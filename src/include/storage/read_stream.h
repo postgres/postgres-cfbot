@@ -82,6 +82,13 @@ typedef struct BlockRangeReadStreamPrivate
 	BlockNumber last_exclusive;
 } BlockRangeReadStreamPrivate;
 
+/* for block_range_read_stream_bw_cb */
+typedef struct BlockRangeReadStreamBackwardPrivate
+{
+	BlockNumber current_blocknum;
+	BlockNumber last_inclusive;		/* InvalidBlockNo == stream stopped */
+} BlockRangeReadStreamBackwardPrivate;
+
 /* Callback that returns the next block number to read. */
 typedef BlockNumber (*ReadStreamBlockNumberCB) (ReadStream *stream,
 												void *callback_private_data,
@@ -90,6 +97,9 @@ typedef BlockNumber (*ReadStreamBlockNumberCB) (ReadStream *stream,
 extern BlockNumber block_range_read_stream_cb(ReadStream *stream,
 											  void *callback_private_data,
 											  void *per_buffer_data);
+extern BlockNumber block_range_read_stream_bw_cb(ReadStream *stream,
+												 void *callback_private_data,
+												 void *per_buffer_data);
 extern ReadStream *read_stream_begin_relation(int flags,
 											  BufferAccessStrategy strategy,
 											  Relation rel,
