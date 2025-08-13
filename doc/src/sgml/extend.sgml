@@ -1704,6 +1704,15 @@ include $(PGXS)
       </listitem>
      </varlistentry>
 
+     <varlistentry id="extend-pgxs-pytest-tests">
+      <term><varname>PYTEST_TESTS</varname></term>
+      <listitem>
+       <para>
+        switch defining if pytest tests need to be run, see below
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="extend-pgxs-no-install">
       <term><varname>NO_INSTALL</varname></term>
       <listitem>
@@ -1916,6 +1925,15 @@ make VPATH=/path/to/extension/source/tree install
     <literal>TAP_TESTS</literal> enables the use of TAP tests.  Data from each
     run is present in a subdirectory named <literal>tmp_check/</literal>.
     See also <xref linkend="regress-tap"/> for more details.
+   </para>
+
+   <para>
+    <literal>PYTEST_TESTS</literal> enables the use of pytest tests, which
+    are the files named <filename>test_*.py</filename> in a subdirectory
+    named <literal>pyt/</literal>.  This requires the server to have been
+    built with pytest support.  Data from each run is present in a
+    subdirectory named <literal>tmp_check/pytest/</literal>.
+    See also <xref linkend="regress-pytest"/> for more details.
    </para>
 
    <tip>
