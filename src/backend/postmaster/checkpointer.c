@@ -776,8 +776,10 @@ FastCheckpointRequested(void)
 /*
  * CheckpointWriteDelay -- control rate of checkpoint
  *
- * This function is called after each page write performed by
- * CheckPointBuffers(). It is responsible for throttling its write rate to hit
+ * This function is called after each batch of page writes performed by
+ * CheckPointBuffers(); npages is the number of pages the call represents
+ * (including pages that were scanned but did not need writing). It is
+ * responsible for throttling the checkpoint's write rate to hit
  * checkpoint_completion_target.
  *
  * The checkpoint request flags should be passed in; currently the only one
@@ -787,7 +789,7 @@ FastCheckpointRequested(void)
  * fraction between 0.0 meaning none, and 1.0 meaning all done.
  */
 void
-CheckpointWriteDelay(int flags, double progress)
+CheckpointWriteDelay(int flags, double progress, int npages)
 {
 	static int	absorb_counter = WRITES_PER_ABSORB;
 
@@ -795,15 +797,17 @@ CheckpointWriteDelay(int flags, double progress)
 	if (!AmCheckpointerProcess())
 		return;
 
+	absorb_counter -= npages;
+
 	/*
-	 * Perform the usual duties and take a nap, unless we're behind schedule,
-	 * in which case we just try to catch up as quickly as possible.
+	 * Allow one nap per page of progress. That means a combined write may
+	 * take multiple naps. Check the schedule after each nap: WAL may have
+	 * advanced while we slept, or we may have been asked to finish the
+	 * checkpoint quickly.
 	 */
-	if (!(flags & CHECKPOINT_FAST) &&
-		!ShutdownXLOGPending &&
-		!ShutdownRequestPending &&
-		!FastCheckpointRequested() &&
-		IsCheckpointOnSchedule(progress))
+	while (npages-- > 0 && !(flags & CHECKPOINT_FAST) &&
+		   !ShutdownXLOGPending && !ShutdownRequestPending &&
+		   !FastCheckpointRequested() && IsCheckpointOnSchedule(progress))
 	{
 		if (ConfigReloadPending)
 		{
@@ -831,14 +835,17 @@ CheckpointWriteDelay(int flags, double progress)
 				  100,
 				  WAIT_EVENT_CHECKPOINT_WRITE_DELAY);
 		ResetLatch(MyLatch);
+
+		if (ProcSignalBarrierPending)
+			ProcessProcSignalBarrier();
 	}
-	else if (--absorb_counter <= 0)
+
+	/*
+	 * If we didn't sleep, absorb requests once we've processed
+	 * WRITES_PER_ABSORB pages.
+	 */
+	if (absorb_counter <= 0)
 	{
-		/*
-		 * Absorb pending fsync requests after each WRITES_PER_ABSORB write
-		 * operations even when we don't sleep, to prevent overflow of the
-		 * fsync request queue.
-		 */
 		AbsorbSyncRequests();
 		absorb_counter = WRITES_PER_ABSORB;
 	}
