@@ -435,6 +435,7 @@ ChangeVarNodes_context
 ChannelName
 CheckPoint
 CheckPointStmt
+CheckpointBufferResult
 CheckpointStatsData
 CheckpointerRequest
 CheckpointerShmemStruct

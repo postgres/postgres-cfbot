@@ -2597,13 +2597,36 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 	return true;
 }
 
-/* Initialize an empty write operation for a single relation fork */
+/*
+ * Limit the next write operation by the maximum I/O size and the pins
+ * available now. Always allow one buffer so the write can make progress.
+ */
+static uint32
+MaxWriteBuffers(void)
+{
+	uint32		available = GetAdditionalPinLimit();
+
+	return Max(1, Min((uint32) io_combine_limit, available));
+}
+
+/*
+ * Initialize an operation for consecutive blocks starting at first_block.
+ * Reduce the caller's limit to the number of blocks we can write together.
+ */
 static void
 InitWriteOperationFromLocator(WriteBuffersOperation *op,
 							  RelFileLocator locator, ForkNumber forkno,
-							  IOContext io_context)
+							  BlockNumber first_block, IOContext io_context,
+							  uint32 *max_buffers)
 {
-	op->reln = smgropen(locator, INVALID_PROC_NUMBER);
+	SMgrRelation reln = smgropen(locator, INVALID_PROC_NUMBER);
+	uint32		smgr_limit = smgrmaxcombine(reln, forkno, first_block);
+	uint32		limit = MaxWriteBuffers();
+
+	Assert(*max_buffers > 0);
+	limit = Min(limit, smgr_limit);
+	*max_buffers = Min(limit, *max_buffers);
+	op->reln = reln;
 	op->forkno = forkno;
 	op->io_context = io_context;
 	op->max_lsn = InvalidXLogRecPtr;
@@ -3668,20 +3691,42 @@ TrackNewBufferPin(Buffer buf)
 #define ST_DEFINE
 #include "lib/sort_template.h"
 
-/*
- * Prepare a checkpoint buffer for writeout. Return false if the candidate
- * no longer needs writing. On success the buffer is pinned and locked and
- * we have started I/O on it.
- */
-static bool
-TryAddCheckpointBuffer(WriteBuffersOperation *op,
-					   const CkptSortItem *candidate)
+typedef enum CheckpointBufferResult
 {
+	CHECKPOINT_BUFFER_ADDED,
+	CHECKPOINT_BUFFER_SKIPPED,
+	CHECKPOINT_BUFFER_RETRY
+} CheckpointBufferResult;
+
+/*
+ * Try to append the next checkpoint buffer. On success, the buffer is
+ * pinned and locked and we have started I/O on it.
+ *
+ * Skip a buffer that no longer needs writing for this checkpoint. Retry
+ * a buffer that starts a new range or that we couldn't lock without
+ * waiting.
+ */
+static CheckpointBufferResult
+TryAddCheckpointBuffer(WriteBuffersOperation *op,
+					   const CkptSortItem *candidate,
+					   BlockNumber nextblk)
+{
+	const RelFileLocator *locator = &op->reln->smgr_rlocator.locator;
 	BufferDesc *bufhdr;
 	Buffer		bufnum;
 	StartBufferIOResult status;
 
 	Assert(candidate->buf_id != -1);
+	Assert(candidate->tsId == locator->spcOid);
+
+	/*
+	 * Leave the first block of a different range for the next write operation
+	 */
+	if (candidate->blockNum != nextblk ||
+		candidate->dbId != locator->dbOid ||
+		candidate->relNumber != locator->relNumber ||
+		candidate->forkNum != op->forkno)
+		return CHECKPOINT_BUFFER_RETRY;
 
 	bufhdr = GetBufferDescriptor(candidate->buf_id);
 	bufnum = BufferDescriptorGetBuffer(bufhdr);
@@ -3696,7 +3741,7 @@ TryAddCheckpointBuffer(WriteBuffersOperation *op,
 	 * this check, since a successful write clears it along with BM_DIRTY.
 	 */
 	if (!(pg_atomic_read_u64(&bufhdr->state) & BM_CHECKPOINT_NEEDED))
-		return false;
+		return CHECKPOINT_BUFFER_SKIPPED;
 
 	ReservePrivateRefCountEntry();
 	ResourceOwnerEnlarge(CurrentResourceOwner);
@@ -3709,26 +3754,41 @@ TryAddCheckpointBuffer(WriteBuffersOperation *op,
 	 * match the one recorded by the scan.
 	 */
 	if (!PinBufferForCheckpoint(bufhdr))
-		return false;
+		return CHECKPOINT_BUFFER_SKIPPED;
 
-	Assert(BufTagMatchesRelFileLocator(&bufhdr->tag,
-									   &op->reln->smgr_rlocator.locator));
+	Assert(bufhdr->tag.blockNum == nextblk);
+	Assert(BufTagMatchesRelFileLocator(&bufhdr->tag, locator));
 	Assert(BufTagGetForkNum(&bufhdr->tag) == op->forkno);
-	Assert(bufhdr->tag.blockNum == candidate->blockNum);
 
 	/*
 	 * If another backend flushed the buffer after we checked
 	 * BM_CHECKPOINT_NEEDED, StartBufferIO() will skip it if it is still
 	 * clean. If it was dirtied again before we acquire the content lock, we
 	 * will write it even though this checkpoint no longer needs to.
+	 *
+	 * Wait only for the content lock on the first buffer to avoid deadlock
+	 * with other writers. The buffer we fail to lock will start the next
+	 * write operation.
 	 */
-	BufferLockAcquire(bufnum, bufhdr, BUFFER_LOCK_SHARE_EXCLUSIVE);
+	if (op->n == 0)
+		BufferLockAcquire(bufnum, bufhdr, BUFFER_LOCK_SHARE_EXCLUSIVE);
+	else if (!BufferLockConditional(bufnum, bufhdr,
+									BUFFER_LOCK_SHARE_EXCLUSIVE))
+	{
+		UnpinBuffer(bufhdr);
+		return CHECKPOINT_BUFFER_RETRY;
+	}
+
+	/*
+	 * If the buffer doesn't need I/O, it need not be part of this or the next
+	 * operation.
+	 */
 	status = StartBufferIO(bufnum, false, true, NULL);
 	if (status != BUFFER_IO_READY_FOR_IO)
 	{
 		Assert(status == BUFFER_IO_ALREADY_DONE);
 		UnlockReleaseBuffer(bufnum);
-		return false;
+		return CHECKPOINT_BUFFER_SKIPPED;
 	}
 
 	/*
@@ -3748,7 +3808,7 @@ TryAddCheckpointBuffer(WriteBuffersOperation *op,
 	}
 
 	op->buffers[op->n++] = bufnum;
-	return true;
+	return CHECKPOINT_BUFFER_ADDED;
 }
 
 /*
@@ -3778,7 +3838,7 @@ CheckPointBuffers(int flags)
 	uint64		mask = BM_DIRTY;
 	WritebackContext wb_context;
 
-	DECLARE_WRITE_BUFFERS_OPERATION(op, 1);
+	DECLARE_WRITE_BUFFERS_OPERATION(op, MAX_IO_COMBINE_LIMIT);
 
 	/*
 	 * Unless this is a shutdown checkpoint or we have been explicitly told,
@@ -3970,12 +4030,48 @@ CheckPointBuffers(int flags)
 			.dbOid = first_item->dbId,
 			.relNumber = first_item->relNumber
 		};
+		uint32		max_buffers = ts_stat->num_to_scan - ts_stat->num_scanned;
+		int			processed = 0;
 
 		InitWriteOperationFromLocator(op, locator, first_item->forkNum,
-									  IOCONTEXT_NORMAL);
+									  first_item->blockNum, IOCONTEXT_NORMAL,
+									  &max_buffers);
 
-		num_processed++;
-		if (TryAddCheckpointBuffer(op, first_item))
+		while (processed < max_buffers)
+		{
+			CheckpointBufferResult result;
+
+			result = TryAddCheckpointBuffer(op, first_item + processed,
+											first_item->blockNum + op->n);
+
+			/*
+			 * processed counts entries we can advance past in CkptBufferIds.
+			 * On RETRY, the buffer may still need writing, so leave it as the
+			 * first candidate for the next write in this tablespace.
+			 *
+			 * On SKIPPED, count the buffer as processed since it no longer
+			 * needs writing. Stop here because we can only combine writes to
+			 * consecutive blocks.
+			 */
+			if (result == CHECKPOINT_BUFFER_RETRY)
+				break;
+			processed++;
+			if (result == CHECKPOINT_BUFFER_SKIPPED)
+				break;
+		}
+
+		/*
+		 * Use processed rather than op->n to measure progress. The initial
+		 * scan included skipped buffers in num_to_scan, so counting only
+		 * writes would make tablespaces with many skips appear to lag behind.
+		 */
+		num_processed += processed;
+		ts_stat->progress += ts_stat->progress_slice * processed;
+		ts_stat->num_scanned += processed;
+		ts_stat->index += processed;
+
+		/* If we skipped the first candidate, there's nothing to write */
+		if (op->n > 0)
 		{
 			StartWriteBuffers(op);
 			CompleteWriteBuffers(op, &wb_context);
@@ -3984,14 +4080,6 @@ CheckPointBuffers(int flags)
 			PendingCheckpointerStats.buffers_written += op->n;
 			num_written += op->n;
 		}
-
-		/*
-		 * Measure progress independent of actually having to flush the buffer
-		 * - otherwise writing becomes unbalanced.
-		 */
-		ts_stat->progress += ts_stat->progress_slice;
-		ts_stat->num_scanned++;
-		ts_stat->index++;
 
 		/* Have all the buffers from the tablespace been processed? */
 		if (ts_stat->num_scanned == ts_stat->num_to_scan)
@@ -4009,7 +4097,8 @@ CheckPointBuffers(int flags)
 		 *
 		 * (This will check for barrier events even if it doesn't sleep.)
 		 */
-		CheckpointWriteDelay(flags, (double) num_processed / num_to_scan);
+		CheckpointWriteDelay(flags, (double) num_processed / num_to_scan,
+							 processed);
 	}
 
 	/*
