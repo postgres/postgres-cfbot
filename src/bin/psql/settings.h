@@ -139,6 +139,8 @@ typedef struct _psqlSettings
 								 * loop */
 	bool		cur_cmd_interactive;
 	int			sversion;		/* backend server version */
+	bool		goaway_reported;	/* have we told the user that the server
+									 * sent GoAway on this connection? */
 	const char *progname;		/* in case you renamed psql */
 	char	   *inputfile;		/* file being currently processed, if any */
 	uint64		lineno;			/* also for error reporting */

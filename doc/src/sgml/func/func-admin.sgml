@@ -166,6 +166,37 @@
       <row>
        <entry role="func_table_entry"><para role="func_signature">
         <indexterm>
+         <primary>pg_goaway_backend</primary>
+        </indexterm>
+        <function>pg_goaway_backend</function> ( <parameter>pid</parameter> <type>integer</type>, <parameter>timeout</parameter> <type>bigint</type> <literal>DEFAULT</literal> <literal>0</literal> )
+        <returnvalue>boolean</returnvalue>
+       </para>
+       <para>
+        Requests the backend process with the specified process ID to send a
+        <link linkend="protocol-async-goaway">GoAway</link> message to its
+        client, asking it to disconnect when convenient.
+        This can be used to get a session replaced by a fresh one without
+        failing any of its queries. It only works for regular client
+        backends, and has no effect if the client did not request the
+        <literal>goaway</literal> protocol extension. The same permission
+        rules as <function>pg_cancel_backend</function> apply.
+       </para>
+       <para>
+        If <parameter>timeout</parameter> is not specified or zero, this
+        function returns <literal>true</literal> whether the process actually
+        terminates or not, indicating only that the sending of the signal was
+        successful.  If the <parameter>timeout</parameter> is specified (in
+        milliseconds) and greater than zero, the function waits until the
+        process is actually terminated or until the given time has passed. If
+        the process is terminated, the function
+        returns <literal>true</literal>.  On timeout, a warning is emitted and
+        <literal>false</literal> is returned.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
          <primary>pg_log_backend_memory_contexts</primary>
         </indexterm>
         <function>pg_log_backend_memory_contexts</function> ( <parameter>pid</parameter> <type>integer</type> )

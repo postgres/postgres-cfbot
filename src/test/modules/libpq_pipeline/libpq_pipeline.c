@@ -2148,6 +2148,77 @@ process_result(PGconn *conn, PGresult *res, int results, int numsent)
 
 
 static void
+test_goaway(PGconn *conn)
+{
+	PGconn	   *otherConn;
+	PGresult   *res;
+	int			pid;
+	char		pid_str[32];
+	const char *env_wait;
+	pg_usec_time_t end_time;
+
+	fprintf(stderr, "test goaway... ");
+
+	otherConn = copy_connection(conn);
+	Assert(PQstatus(otherConn) == CONNECTION_OK);
+
+	if (!PQconsumeInput(conn))
+		pg_fatal("PQconsumeInput failed: %s", PQerrorMessage(conn));
+
+	pid = PQbackendPID(conn);
+	snprintf(pid_str, sizeof(pid_str), "%d", pid);
+
+	/* Verify GoAway has not been received yet */
+	if (PQgoAwayReceived(conn))
+		pg_fatal("GoAway received before sending request");
+
+	/* Ask the target backend to send GoAway */
+	{
+		const char *paramValues[1] = {pid_str};
+
+		res = PQexecParams(otherConn,
+						   "SELECT pg_goaway_backend($1)",
+						   1, NULL, paramValues,
+						   NULL, NULL, 0);
+	}
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("pg_goaway_backend failed: %s", PQerrorMessage(otherConn));
+	if (strcmp(PQgetvalue(res, 0, 0), "t") != 0)
+		pg_fatal("pg_goaway_backend returned false");
+	PQclear(res);
+
+	/*
+	 * The GoAway signal is delivered asynchronously, so wait for the message
+	 * to arrive on the target connection.
+	 */
+	env_wait = getenv("PG_TEST_TIMEOUT_DEFAULT");
+	if (env_wait == NULL)
+		env_wait = "180";
+	end_time = PQgetCurrentTimeUSec() + atoi(env_wait) * (pg_usec_time_t) 1000000;
+
+	while (!PQgoAwayReceived(conn))
+	{
+		if (PQsocketPoll(PQsocket(conn), 1, 0, end_time) <= 0)
+			pg_fatal("GoAway not received after sending pg_goaway_backend");
+
+		if (!PQconsumeInput(conn))
+			pg_fatal("PQconsumeInput failed: %s", PQerrorMessage(conn));
+	}
+
+	/* Verify the connection still works after GoAway */
+	res = PQexec(conn, "SELECT 'still_alive'");
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("query failed after GoAway: %s", PQerrorMessage(conn));
+	if (strcmp(PQgetvalue(res, 0, 0), "still_alive") != 0)
+		pg_fatal("unexpected query result after GoAway");
+	PQclear(res);
+
+	PQfinish(otherConn);
+
+	fprintf(stderr, "ok\n");
+}
+
+static void
 usage(const char *progname)
 {
 	fprintf(stderr, "%s tests libpq's pipeline mode.\n\n", progname);
@@ -2165,6 +2236,7 @@ print_test_list(void)
 	printf("cancel\n");
 	printf("describe_fetch\n");
 	printf("disallowed_in_pipeline\n");
+	printf("goaway\n");
 	printf("multi_pipelines\n");
 	printf("nosync\n");
 	printf("pipeline_abort\n");
@@ -2274,6 +2346,8 @@ main(int argc, char **argv)
 		test_describe_fetch(conn);
 	else if (strcmp(testname, "disallowed_in_pipeline") == 0)
 		test_disallowed_in_pipeline(conn);
+	else if (strcmp(testname, "goaway") == 0)
+		test_goaway(conn);
 	else if (strcmp(testname, "multi_pipelines") == 0)
 		test_multi_pipelines(conn);
 	else if (strcmp(testname, "nosync") == 0)

@@ -2151,7 +2151,17 @@ process_pm_shutdown_request(void)
 			 * later state, do not change it.
 			 */
 			if (pmState == PM_RUN || pmState == PM_HOT_STANDBY)
+			{
 				connsAllowed = false;
+
+				/*
+				 * Have regular backends send a GoAway message to their
+				 * clients.  The SIGUSR1 only wakes up idle backends, they
+				 * find out why by looking at the flag.
+				 */
+				SetSmartShutdownInProgress();
+				SignalChildren(SIGUSR1, btmask(B_BACKEND));
+			}
 			else if (pmState == PM_STARTUP || pmState == PM_RECOVERY)
 			{
 				/* There should be no clients, so proceed to stop children */
