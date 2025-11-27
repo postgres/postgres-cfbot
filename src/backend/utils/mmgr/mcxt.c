@@ -1015,6 +1015,37 @@ MemoryContextStatsInternal(MemoryContext context, int level,
 	}
 }
 
+
+/*
+ * MemoryContextStatsCounter
+ *
+ * Accumulate statistics counts into *totals. totals should not be NULL.
+ * This involves a non-recursive tree traversal.
+ */
+void
+MemoryContextStatsCounter(MemoryContext context, MemoryContextCounters *totals,
+						  int *num_contexts)
+{
+	int			ichild = 1;
+
+	Assert(totals != NULL && num_contexts != NULL);
+	context->methods->stats(context, NULL, NULL, totals, false);
+
+	for (MemoryContext curr = context->firstchild;
+		 curr != NULL;
+		 curr = MemoryContextTraverseNext(curr, context))
+	{
+		curr->methods->stats(curr, NULL, NULL, totals, false);
+		ichild++;
+	}
+
+	/*
+	 * Add the count of all the children contexts which are traversed
+	 * including the parent.
+	 */
+	*num_contexts = ichild;
+}
+
 /*
  * MemoryContextStatsPrint
  *		Print callback used by MemoryContextStatsInternal

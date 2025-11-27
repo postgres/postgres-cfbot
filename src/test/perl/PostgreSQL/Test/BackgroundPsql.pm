@@ -327,6 +327,22 @@ sub query_safe
 
 =pod
 
+=item $session->get_pid()
+
+Returns the pid of the background process.
+
+=cut
+
+sub get_pid
+{
+	my ($self) = @_;
+
+	my $_pid = $self->query('SELECT pg_backend_pid();');
+	return $_pid;
+}
+
+=pod
+
 =item $session->query_until(until, query)
 
 Issue C<query> and wait for C<until> appearing in the query output rather than
