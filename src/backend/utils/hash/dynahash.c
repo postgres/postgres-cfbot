@@ -1839,7 +1839,7 @@ AtEOXact_HashTables(bool isCommit)
 
 		for (i = 0; i < num_seq_scans; i++)
 		{
-			elog(WARNING, "leaked hash_seq_search scan for hash table %p",
+			elog(WARNING, "leaked hash_seq_search/foreach_hash scan for hash table %p",
 				 seq_scan_tables[i]);
 		}
 	}
@@ -1862,7 +1862,7 @@ AtEOSubXact_HashTables(bool isCommit, int nestDepth)
 		if (seq_scan_level[i] >= nestDepth)
 		{
 			if (isCommit)
-				elog(WARNING, "leaked hash_seq_search scan for hash table %p",
+				elog(WARNING, "leaked hash_seq_search/foreach_hash scan for hash table %p",
 					 seq_scan_tables[i]);
 			seq_scan_tables[i] = seq_scan_tables[num_seq_scans - 1];
 			seq_scan_level[i] = seq_scan_level[num_seq_scans - 1];
