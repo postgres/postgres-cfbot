@@ -29,6 +29,10 @@ PROGRAMS = \
 override CPPFLAGS := -I$(libpq_srcdir) $(CPPFLAGS)
 LDFLAGS_INTERNAL += -L$(top_builddir)/src/fe_utils -lpgfeutils $(libpq_pgport)
 
+# cancel.c in libpgfeutils uses a thread to send cancel requests
+override CFLAGS += $(PTHREAD_CFLAGS)
+LIBS += $(PTHREAD_LIBS)
+
 all: $(PROGRAMS)
 
 createdb: createdb.o common.o $(WIN32RES) | submake-libpq submake-libpgport submake-libpgfeutils
