@@ -20,6 +20,7 @@
 
 #include <sys/select.h>
 #ifndef WIN32
+#include <pthread.h>
 #include <signal.h>
 #endif
 
@@ -77,7 +78,7 @@ select_loop(int maxFd, fd_set *workerset)
 
 	sigemptyset(&blockmask);
 	sigaddset(&blockmask, SIGINT);
-	sigprocmask(SIG_BLOCK, &blockmask, &origmask);
+	pthread_sigmask(SIG_BLOCK, &blockmask, &origmask);
 #endif
 
 	for (;;)
@@ -121,7 +122,7 @@ select_loop(int maxFd, fd_set *workerset)
 	}
 
 #ifndef WIN32
-	sigprocmask(SIG_SETMASK, &origmask, NULL);
+	pthread_sigmask(SIG_SETMASK, &origmask, NULL);
 #endif
 
 	return i;

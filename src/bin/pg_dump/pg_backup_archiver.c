@@ -1518,11 +1518,13 @@ StartRestoreLO(ArchiveHandle *AH, Oid oid, bool drop)
 	{
 		if (old_lo_style)
 		{
+			ExitIfCancelRequested();
 			loOid = lo_create(AH->connection, oid);
 			if (loOid == 0 || loOid != oid)
 				pg_fatal("could not create large object %u: %s",
 						 oid, PQerrorMessage(AH->connection));
 		}
+		ExitIfCancelRequested();
 		AH->loFd = lo_open(AH->connection, oid, INV_WRITE);
 		if (AH->loFd == -1)
 			pg_fatal("could not open large object %u: %s",
@@ -1810,6 +1812,7 @@ dump_lo_buf(ArchiveHandle *AH)
 	{
 		int			res;
 
+		ExitIfCancelRequested();
 		res = lo_write(AH->connection, AH->loFd, AH->lo_buf, AH->lo_buf_used);
 		pg_log_debug(ngettext("wrote %zu byte of large object data (result = %d)",
 							  "wrote %zu bytes of large object data (result = %d)",
@@ -1896,48 +1899,50 @@ ahwrite(const void *ptr, size_t size, size_t nmemb, ArchiveHandle *AH)
 void
 warn_or_exit_horribly(ArchiveHandle *AH, const char *fmt, ...)
 {
-	/* Stay quiet if this is a result of our own cancellation. */
-	if (!is_cancel_in_progress())
+	va_list		ap;
+
+	/*
+	 * If this error is the result of the user cancelling us, don't report it
+	 * or continue with the next command, but terminate the process.
+	 */
+	ExitIfCancelRequested();
+
+	switch (AH->stage)
 	{
-		va_list		ap;
 
-		switch (AH->stage)
-		{
+		case STAGE_NONE:
+			/* Do nothing special */
+			break;
 
-			case STAGE_NONE:
-				/* Do nothing special */
-				break;
+		case STAGE_INITIALIZING:
+			if (AH->stage != AH->lastErrorStage)
+				pg_log_info("while INITIALIZING:");
+			break;
 
-			case STAGE_INITIALIZING:
-				if (AH->stage != AH->lastErrorStage)
-					pg_log_info("while INITIALIZING:");
-				break;
+		case STAGE_PROCESSING:
+			if (AH->stage != AH->lastErrorStage)
+				pg_log_info("while PROCESSING TOC:");
+			break;
 
-			case STAGE_PROCESSING:
-				if (AH->stage != AH->lastErrorStage)
-					pg_log_info("while PROCESSING TOC:");
-				break;
-
-			case STAGE_FINALIZING:
-				if (AH->stage != AH->lastErrorStage)
-					pg_log_info("while FINALIZING:");
-				break;
-		}
-		if (AH->currentTE != NULL && AH->currentTE != AH->lastErrorTE)
-		{
-			pg_log_info("from TOC entry %d; %u %u %s %s %s",
-						AH->currentTE->dumpId,
-						AH->currentTE->catalogId.tableoid,
-						AH->currentTE->catalogId.oid,
-						AH->currentTE->desc ? AH->currentTE->desc : "(no desc)",
-						AH->currentTE->tag ? AH->currentTE->tag : "(no tag)",
-						AH->currentTE->owner ? AH->currentTE->owner : "(no owner)");
-		}
-
-		va_start(ap, fmt);
-		pg_log_generic_v(PG_LOG_ERROR, PG_LOG_PRIMARY, fmt, ap);
-		va_end(ap);
+		case STAGE_FINALIZING:
+			if (AH->stage != AH->lastErrorStage)
+				pg_log_info("while FINALIZING:");
+			break;
 	}
+	if (AH->currentTE != NULL && AH->currentTE != AH->lastErrorTE)
+	{
+		pg_log_info("from TOC entry %d; %u %u %s %s %s",
+					AH->currentTE->dumpId,
+					AH->currentTE->catalogId.tableoid,
+					AH->currentTE->catalogId.oid,
+					AH->currentTE->desc ? AH->currentTE->desc : "(no desc)",
+					AH->currentTE->tag ? AH->currentTE->tag : "(no tag)",
+					AH->currentTE->owner ? AH->currentTE->owner : "(no owner)");
+	}
+
+	va_start(ap, fmt);
+	pg_log_generic_v(PG_LOG_ERROR, PG_LOG_PRIMARY, fmt, ap);
+	va_end(ap);
 
 	AH->lastErrorStage = AH->stage;
 	AH->lastErrorTE = AH->currentTE;
@@ -5176,7 +5181,7 @@ CloneArchive(ArchiveHandle *AH)
 
 	/* The clone will have its own connection, so disregard connection state */
 	clone->connection = NULL;
-	clone->connCancel = NULL;
+	clone->cancelConn = NULL;
 	clone->currUser = NULL;
 	clone->currSchema = NULL;
 	clone->currTableAm = NULL;

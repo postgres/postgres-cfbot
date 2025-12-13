@@ -2502,6 +2502,7 @@ dumpTableData_copy(Archive *fout, const void *dcontext)
 	if (ret == -2)
 	{
 		/* copy data transfer failed */
+		ExitIfCancelRequested();
 		pg_log_error("Dumping the contents of table \"%s\" failed: PQgetCopyData() failed.", classname);
 		pg_log_error_detail("Error message from server: %s", PQerrorMessage(conn));
 		pg_log_error_detail("Command was: %s", q->data);
@@ -2512,6 +2513,7 @@ dumpTableData_copy(Archive *fout, const void *dcontext)
 	res = PQgetResult(conn);
 	if (PQresultStatus(res) != PGRES_COMMAND_OK)
 	{
+		ExitIfCancelRequested();
 		pg_log_error("Dumping the contents of table \"%s\" failed: PQgetResult() failed.", classname);
 		pg_log_error_detail("Error message from server: %s", PQerrorMessage(conn));
 		pg_log_error_detail("Command was: %s", q->data);

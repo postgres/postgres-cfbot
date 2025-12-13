@@ -12,6 +12,7 @@
 #include <pwd.h>
 #include <utime.h>
 #ifndef WIN32
+#include <pthread.h>
 #include <sys/stat.h>			/* for stat() */
 #include <sys/time.h>			/* for setitimer() */
 #include <fcntl.h>				/* open() flags */
@@ -5965,7 +5966,7 @@ do_watch(PQExpBuffer query_buf, double sleep, int iter, int min_rows)
 	 * Block SIGALRM and SIGCHLD before we start the timer and the pager (if
 	 * configured), to avoid races.  sigwait() will receive them.
 	 */
-	sigprocmask(SIG_BLOCK, &sigalrm_sigchld, NULL);
+	pthread_sigmask(SIG_BLOCK, &sigalrm_sigchld, NULL);
 
 	/*
 	 * Set a timer to interrupt sigwait() so we can run the query at the
@@ -6088,7 +6089,7 @@ do_watch(PQExpBuffer query_buf, double sleep, int iter, int min_rows)
 		}
 #else
 		/* sigwait() will handle SIGINT. */
-		sigprocmask(SIG_BLOCK, &sigint, NULL);
+		pthread_sigmask(SIG_BLOCK, &sigint, NULL);
 		if (CancelRequested)
 			done = true;
 
@@ -6118,7 +6119,7 @@ do_watch(PQExpBuffer query_buf, double sleep, int iter, int min_rows)
 		}
 
 		/* Unblock SIGINT so that slow queries can be interrupted. */
-		sigprocmask(SIG_UNBLOCK, &sigint, NULL);
+		pthread_sigmask(SIG_UNBLOCK, &sigint, NULL);
 #endif
 	}
 
@@ -6145,7 +6146,7 @@ do_watch(PQExpBuffer query_buf, double sleep, int iter, int min_rows)
 	memset(&interval, 0, sizeof(interval));
 	setitimer(ITIMER_REAL, &interval, NULL);
 	/* Unblock SIGINT, SIGCHLD and SIGALRM. */
-	sigprocmask(SIG_UNBLOCK, &sigalrm_sigchld_sigint, NULL);
+	pthread_sigmask(SIG_UNBLOCK, &sigalrm_sigchld_sigint, NULL);
 #endif
 
 	pg_free(title);
