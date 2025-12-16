@@ -515,6 +515,17 @@ endif
 
 ifeq ($(enable_pytest),yes)
 
+# With ASAN, pytest runs through preload-asan (see src/test/pytest/README).
+# ASAN can be one of a list, like -fsanitize=undefined,address.
+comma := ,
+ifneq (,$(filter address,$(subst $(comma), ,$(patsubst -fsanitize=%,%,$(filter -fsanitize=%,$(CFLAGS))))))
+ifndef PGXS
+preload_asan = '$(abs_top_srcdir)/src/test/pytest/preload-asan'
+else
+preload_asan = '$(top_builddir)/src/test/pytest/preload-asan'
+endif
+endif
+
 # We also configure the same PYTHONPATH in the pytest settings in
 # pyproject.toml, but pytest versions below 8.4 only actually use that value
 # after plugin loading. So we need to configure it here too. This won't help
@@ -536,13 +547,16 @@ cd $(srcdir) && \
    PATH="$(bindir):$(CURDIR):$$PATH" \
    top_builddir='$(CURDIR)/$(top_builddir)' \
    PG_REGRESS='$(CURDIR)/$(top_builddir)/src/test/regress/pg_regress' \
-   $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra ./pyt/
+   $(preload_asan) $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra ./pyt/
 endef
 else # PGXS case
 # pyproject.toml and src/test/pytest are installed into the pgxs directory, in
 # the same layout as in the source tree, so its pythonpath setting works
 # unchanged. --rootdir is needed because pytest would otherwise use the
 # directory of the -c file, and so write its cache into the installation.
+#
+# top_builddir isn't passed: there is no build tree, so the port lock
+# directory falls back to one under TESTDATADIR.
 define pytest_installcheck
 echo "# +++ pytest install-check in $(subdir) +++" && \
 rm -rf '$(CURDIR)'/tmp_check/pytest && \
@@ -553,7 +567,7 @@ cd $(srcdir) && \
    PYTHONPATH='$(top_builddir)/src/test/pytest:$$PYTHONPATH' \
    PATH="$(bindir):$(CURDIR):$$PATH" \
    PG_REGRESS='$(top_builddir)/src/test/regress/pg_regress' \
-   $(PYTEST) -c '$(top_builddir)/pyproject.toml' --rootdir=. --verbose -ra ./pyt/
+   $(preload_asan) $(PYTEST) -c '$(top_builddir)/pyproject.toml' --rootdir=. --verbose -ra ./pyt/
 endef
 endif # PGXS
 
@@ -568,7 +582,7 @@ cd $(srcdir) && \
    $(with_temp_install) \
    top_builddir='$(CURDIR)/$(top_builddir)' \
    PG_REGRESS='$(CURDIR)/$(top_builddir)/src/test/regress/pg_regress' \
-   $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra ./pyt/
+   $(preload_asan) $(PYTEST) -c '$(abs_top_srcdir)/pyproject.toml' --verbose -ra ./pyt/
 endef
 
 else

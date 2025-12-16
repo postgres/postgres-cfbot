@@ -19630,7 +19630,10 @@ fi
     pytest_python=${PYTHON:-python3}
     { $as_echo "$as_me:${as_lineno-$LINENO}: checking whether $pytest_python -m pytest works" >&5
 $as_echo_n "checking whether $pytest_python -m pytest works... " >&6; }
-    if "$pytest_python" -m pytest --version >&5 2>&1; then
+    # Clearing addopts and filterwarnings keeps pytest from importing our
+    # modules, which pytest before 8.4 can't find when run from within the
+    # source tree.
+    if "$pytest_python" -m pytest -o addopts= -o filterwarnings= --version >&5 2>&1; then
       { $as_echo "$as_me:${as_lineno-$LINENO}: result: yes" >&5
 $as_echo "yes" >&6; }
       PYTEST="$pytest_python -m pytest"

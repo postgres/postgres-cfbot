@@ -2519,7 +2519,10 @@ if test "$enable_pytest" = yes; then
     # --with-python, so use python3 from PATH otherwise.
     pytest_python=${PYTHON:-python3}
     AC_MSG_CHECKING([whether $pytest_python -m pytest works])
-    if "$pytest_python" -m pytest --version >&AS_MESSAGE_LOG_FD 2>&1; then
+    # Clearing addopts and filterwarnings keeps pytest from importing our
+    # modules, which pytest before 8.4 can't find when run from within the
+    # source tree.
+    if "$pytest_python" -m pytest -o addopts= -o filterwarnings= --version >&AS_MESSAGE_LOG_FD 2>&1; then
       AC_MSG_RESULT([yes])
       PYTEST="$pytest_python -m pytest"
     else
