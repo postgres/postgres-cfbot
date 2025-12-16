@@ -37,3 +37,24 @@ install_data(
 install_data(
   'pytest/pgtap.py',
   install_dir: dir_pgxs / 'src/test/pytest')
+
+install_data(
+  'pytest/pypg/__init__.py',
+  'pytest/pypg/_env.py',
+  'pytest/pypg/bins.py',
+  'pytest/pypg/fixtures.py',
+  'pytest/pypg/paths.py',
+  'pytest/pypg/portlock.py',
+  'pytest/pypg/proc.py',
+  'pytest/pypg/server.py',
+  'pytest/pypg/util.py',
+  'pytest/pypg/wait.py',
+  install_dir: dir_pgxs / 'src/test/pytest/pypg')
+
+install_data(
+  'pytest/libpq/__init__.py',
+  'pytest/libpq/_bindings.py',
+  'pytest/libpq/_conversions.py',
+  'pytest/libpq/_core.py',
+  'pytest/libpq/errors.py',
+  install_dir: dir_pgxs / 'src/test/pytest/libpq')
