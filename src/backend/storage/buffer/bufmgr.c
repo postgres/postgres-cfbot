@@ -631,8 +631,8 @@ static BlockNumber ExtendBufferedRelShared(BufferManagerRelation bmr,
 										   BlockNumber extend_upto,
 										   Buffer *buffers,
 										   uint32 *extended_by);
-static bool PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
-					  bool skip_if_not_valid);
+static bool PinBuffer(BufferDesc *bufhdr, BufferAccessStrategy strategy);
+static bool PinBufferForRecentRead(BufferDesc *bufhdr);
 static void PinBuffer_Locked(BufferDesc *buf);
 static void UnpinBuffer(BufferDesc *buf);
 static void UnpinBufferNoOwner(BufferDesc *buf);
@@ -861,7 +861,7 @@ ReadRecentBuffer(RelFileLocator rlocator, ForkNumber forkNum, BlockNumber blockN
 		 * pin.
 		 */
 		if (BufferTagsEqual(&tag, &bufHdr->tag) &&
-			PinBuffer(bufHdr, NULL, true))
+			PinBufferForRecentRead(bufHdr))
 		{
 			if (BufferTagsEqual(&tag, &bufHdr->tag))
 			{
@@ -2238,7 +2238,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 		 */
 		buf = GetBufferDescriptor(existing_buf_id);
 
-		valid = PinBuffer(buf, strategy, false);
+		valid = PinBuffer(buf, strategy);
 
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
@@ -2300,7 +2300,7 @@ BufferAlloc(SMgrRelation smgr, char relpersistence, ForkNumber forkNum,
 
 		existing_buf_hdr = GetBufferDescriptor(existing_buf_id);
 
-		valid = PinBuffer(existing_buf_hdr, strategy, false);
+		valid = PinBuffer(existing_buf_hdr, strategy);
 
 		/* Can release the mapping lock as soon as we've pinned it */
 		LWLockRelease(newPartitionLock);
@@ -2957,7 +2957,7 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 			 * Pin the existing buffer before releasing the partition lock,
 			 * preventing it from being evicted.
 			 */
-			valid = PinBuffer(existing_hdr, strategy, false);
+			valid = PinBuffer(existing_hdr, strategy);
 
 			LWLockRelease(partition_lock);
 			UnpinBuffer(victim_buf_hdr);
@@ -3270,8 +3270,13 @@ ReleaseAndReadBuffer(Buffer buffer,
 	return ReadBuffer(relation, blockNum);
 }
 
+/* Flags for PinBufferImpl() */
+#define PIN_BUFFER_BUMP_USAGE_COUNT		(1 << 0)
+#define PIN_BUFFER_BUMP_IF_ZERO			(1 << 1)
+#define PIN_BUFFER_SKIP_IF_NOT_VALID		(1 << 2)
+
 /*
- * PinBuffer -- make buffer unavailable for replacement.
+ * PinBufferImpl -- make buffer unavailable for replacement.
  *
  * For the default access strategy, the buffer's usage_count is incremented
  * when we first pin it; for other strategies we just make sure the usage_count
@@ -3291,15 +3296,14 @@ ReleaseAndReadBuffer(Buffer buffer,
  * must have been done already.
  *
  * Returns true if buffer is BM_VALID, else false.  This provision allows
- * some callers to avoid an extra spinlock cycle.  If skip_if_not_valid is
- * true, then a false return value also indicates that the buffer was
- * (recently) invalid and has not been pinned.
+ * some callers to avoid an extra spinlock cycle. If we don't already hold
+ * a pin and PIN_BUFFER_SKIP_IF_NOT_VALID is set, a false return also means
+ * we didn't pin the buffer.
  */
-static bool
-PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
-		  bool skip_if_not_valid)
+static pg_always_inline bool
+PinBufferImpl(BufferDesc *bufhdr, int flags)
 {
-	Buffer		b = BufferDescriptorGetBuffer(buf);
+	Buffer		b = BufferDescriptorGetBuffer(bufhdr);
 	bool		result;
 	PrivateRefCountEntry *ref;
 
@@ -3313,10 +3317,11 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 		uint64		buf_state;
 		uint64		old_buf_state;
 
-		old_buf_state = pg_atomic_read_u64(&buf->state);
+		old_buf_state = pg_atomic_read_u64(&bufhdr->state);
 		for (;;)
 		{
-			if (unlikely(skip_if_not_valid && !(old_buf_state & BM_VALID)))
+			if (unlikely((flags & PIN_BUFFER_SKIP_IF_NOT_VALID) &&
+						 !(old_buf_state & BM_VALID)))
 				return false;
 
 			/*
@@ -3325,7 +3330,7 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			 */
 			if (unlikely(old_buf_state & BM_LOCKED))
 			{
-				old_buf_state = WaitBufHdrUnlocked(buf);
+				old_buf_state = WaitBufHdrUnlocked(bufhdr);
 
 				/* perform checks at the top of the loop again */
 				continue;
@@ -3336,13 +3341,13 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 			/* increase refcount */
 			buf_state += BUF_REFCOUNT_ONE;
 
-			if (strategy == NULL)
+			if (flags & PIN_BUFFER_BUMP_USAGE_COUNT)
 			{
 				/* Default case: increase usagecount unless already max. */
 				if (BUF_STATE_GET_USAGECOUNT(buf_state) < BM_MAX_USAGE_COUNT)
 					buf_state += BUF_USAGECOUNT_ONE;
 			}
-			else
+			else if (flags & PIN_BUFFER_BUMP_IF_ZERO)
 			{
 				/*
 				 * Ring buffers shouldn't evict others from pool.  Thus we
@@ -3352,7 +3357,7 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 					buf_state += BUF_USAGECOUNT_ONE;
 			}
 
-			if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
+			if (pg_atomic_compare_exchange_u64(&bufhdr->state, &old_buf_state,
 											   buf_state))
 			{
 				result = (buf_state & BM_VALID) != 0;
@@ -3379,7 +3384,7 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 		 * that the buffer page is legitimately non-accessible here.  We
 		 * cannot meddle with that.
 		 */
-		result = (pg_atomic_read_u64(&buf->state) & BM_VALID) != 0;
+		result = (pg_atomic_read_u64(&bufhdr->state) & BM_VALID) != 0;
 
 		Assert(ref->data.refcount > 0);
 		ref->data.refcount++;
@@ -3387,6 +3392,23 @@ PinBuffer(BufferDesc *buf, BufferAccessStrategy strategy,
 	}
 
 	return result;
+}
+
+/* Pass constant flags so the compiler can specialize the CAS loop */
+static bool
+PinBuffer(BufferDesc *bufhdr, BufferAccessStrategy strategy)
+{
+	if (strategy == NULL)
+		return PinBufferImpl(bufhdr, PIN_BUFFER_BUMP_USAGE_COUNT);
+	return PinBufferImpl(bufhdr, PIN_BUFFER_BUMP_IF_ZERO);
+}
+
+/* Pin a buffer for ReadRecentBuffer() */
+static bool
+PinBufferForRecentRead(BufferDesc *bufhdr)
+{
+	return PinBufferImpl(bufhdr, PIN_BUFFER_BUMP_USAGE_COUNT |
+						 PIN_BUFFER_SKIP_IF_NOT_VALID);
 }
 
 /*
