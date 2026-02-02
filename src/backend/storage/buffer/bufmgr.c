@@ -677,8 +677,6 @@ static bool PinBufferForEagerWrite(BufferDesc *bufhdr);
 static void PinBuffer_Locked(BufferDesc *buf);
 static void UnpinBuffer(BufferDesc *buf);
 static void UnpinBufferNoOwner(BufferDesc *buf);
-static int	SyncOneBuffer(int buf_id, WritebackContext *wb_context,
-						  int *reusable_buffers, uint32 max_buffers);
 static void WaitIO(BufferDesc *buf);
 static void AbortBufferIO(Buffer buffer);
 static void shared_buffer_write_error_callback(void *arg);
@@ -4176,6 +4174,98 @@ CheckPointBuffers(int flags)
 }
 
 /*
+ * Clean dirty reusable buffers.
+ *
+ * This is the bgwriter's LRU cleaning scan. It works forward from
+ * next_to_clean and stops after scanning num_to_scan buffers, finding enough
+ * reusable buffers, or hitting lru_maxpages. BgBufferSync() is long and
+ * complicated, so this helps simplify it. It also allows us to directly test
+ * background writer write combining logic.
+ */
+static int
+BgwriterWriteBuffers(int lru_maxpages, WritebackContext *wb_context,
+					 int *next_to_clean, uint32 *next_passes,
+					 int *num_to_scan, int *reusable_buffers,
+					 int upcoming_alloc_est, bool *maxwritten_clean)
+{
+	int			num_written = 0;
+	int			to_scan = *num_to_scan;
+	int			reusable = *reusable_buffers;
+
+	*maxwritten_clean = false;
+	if (lru_maxpages <= 0)
+		return 0;
+
+	/* Execute the LRU scan */
+	while (to_scan > 0 && reusable < upcoming_alloc_est)
+	{
+		uint64		buf_state;
+		BufferDesc *bufhdr;
+		Buffer		bufnum;
+
+		/* Reserve space for the pin before taking the header lock. */
+		ReservePrivateRefCountEntry();
+		ResourceOwnerEnlarge(CurrentResourceOwner);
+
+		bufhdr = GetBufferDescriptor(*next_to_clean);
+
+		buf_state = LockBufHdr(bufhdr);
+		if (BUF_STATE_GET_REFCOUNT(buf_state) != 0 ||
+			BUF_STATE_GET_USAGECOUNT(buf_state) != 0)
+		{
+			UnlockBufHdr(bufhdr);
+			goto next_buffer;
+		}
+
+		reusable++;
+
+		if (!(buf_state & BM_VALID) || !(buf_state & BM_DIRTY))
+		{
+			/* It's clean, so nothing to do */
+			UnlockBufHdr(bufhdr);
+			goto next_buffer;
+		}
+
+		/* Pin the selected buffer and release the header lock. */
+		PinBuffer_Locked(bufhdr);
+
+		bufnum = BufferDescriptorGetBuffer(bufhdr);
+		BufferLockAcquire(bufnum, bufhdr, BUFFER_LOCK_SHARE_EXCLUSIVE);
+
+		/*
+		 * We may opportunistically clean other buffers as part of this batch,
+		 * but we only count the single buffer under the clock hand as
+		 * reusable (above). The others are counted when the clock hand
+		 * reaches them on a later iteration or pass; counting them here as
+		 * well would overestimate the number of reusable buffers (and could
+		 * even count buffers behind the clock hand that we won't hand out).
+		 */
+		num_written += WriteBufferAndNeighbors(bufhdr, IOCONTEXT_NORMAL,
+											   lru_maxpages - num_written,
+											   wb_context);
+
+next_buffer:
+		to_scan--;
+		if (++(*next_to_clean) >= NBuffers)
+		{
+			*next_to_clean = 0;
+			(*next_passes)++;
+		}
+
+		if (num_written >= lru_maxpages)
+		{
+			*maxwritten_clean = true;
+			break;
+		}
+	}
+
+	*num_to_scan = to_scan;
+	*reusable_buffers = reusable;
+
+	return num_written;
+}
+
+/*
  * BgBufferSync -- Write out some dirty buffers in the pool.
  *
  * This is called periodically by the background writer process.
@@ -4225,6 +4315,7 @@ BgBufferSync(WritebackContext *wb_context)
 	int			num_to_scan;
 	int			num_written;
 	int			reusable_buffers;
+	bool		maxwritten_clean;
 
 	/* Variables for final smoothed_density update */
 	long		new_strategy_delta;
@@ -4406,26 +4497,13 @@ BgBufferSync(WritebackContext *wb_context)
 	num_written = 0;
 	reusable_buffers = reusable_buffers_est;
 
-	/* Execute the LRU scan */
-	while (num_to_scan > 0 && reusable_buffers < upcoming_alloc_est)
-	{
-		num_written += SyncOneBuffer(next_to_clean, wb_context,
-									 &reusable_buffers,
-									 bgwriter_lru_maxpages - num_written);
+	num_written = BgwriterWriteBuffers(bgwriter_lru_maxpages, wb_context,
+									   &next_to_clean, &next_passes,
+									   &num_to_scan, &reusable_buffers,
+									   upcoming_alloc_est, &maxwritten_clean);
 
-		if (++next_to_clean >= NBuffers)
-		{
-			next_to_clean = 0;
-			next_passes++;
-		}
-		num_to_scan--;
-
-		if (num_written >= bgwriter_lru_maxpages)
-		{
-			PendingBgWriterStats.maxwritten_clean++;
-			break;
-		}
-	}
+	if (maxwritten_clean)
+		PendingBgWriterStats.maxwritten_clean++;
 
 	PendingBgWriterStats.buf_written_clean += num_written;
 
@@ -4463,56 +4541,6 @@ BgBufferSync(WritebackContext *wb_context)
 
 	/* Return true if OK to hibernate */
 	return (bufs_to_lap == 0 && recent_alloc == 0);
-}
-
-/*
- * SyncOneBuffer -- process one buffer in the background writer's LRU scan.
- *
- * Count the buffer as reusable if its pin count and usage count are both
- * zero, whether or not it needs writing. Return the number of buffers
- * written, including any neighbors, up to max_buffers.
- */
-static int
-SyncOneBuffer(int buf_id, WritebackContext *wb_context, int *reusable_buffers,
-			  uint32 max_buffers)
-{
-	BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
-	uint64		buf_state;
-	Buffer		bufnum;
-
-	/* Make sure we can handle the pin */
-	ReservePrivateRefCountEntry();
-	ResourceOwnerEnlarge(CurrentResourceOwner);
-
-	buf_state = LockBufHdr(bufHdr);
-	if (BUF_STATE_GET_REFCOUNT(buf_state) != 0 ||
-		BUF_STATE_GET_USAGECOUNT(buf_state) != 0)
-	{
-		UnlockBufHdr(bufHdr);
-		return 0;
-	}
-
-	(*reusable_buffers)++;
-
-	if (!(buf_state & BM_VALID) || !(buf_state & BM_DIRTY))
-	{
-		/* It's clean, so nothing to do */
-		UnlockBufHdr(bufHdr);
-		return 0;
-	}
-
-	/* Pin the selected buffer and release the header lock */
-	PinBuffer_Locked(bufHdr);
-
-	bufnum = BufferDescriptorGetBuffer(bufHdr);
-	BufferLockAcquire(bufnum, bufHdr, BUFFER_LOCK_SHARE_EXCLUSIVE);
-
-	/*
-	 * Only count the buffer under the clock hand as reusable. Count its
-	 * neighbors when the scan reaches them, even if we write them now.
-	 */
-	return WriteBufferAndNeighbors(bufHdr, IOCONTEXT_NORMAL, max_buffers,
-								   wb_context);
 }
 
 /*
