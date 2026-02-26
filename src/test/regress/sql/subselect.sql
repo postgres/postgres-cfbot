@@ -1608,15 +1608,19 @@ EXPLAIN (COSTS OFF)
 SELECT ten FROM onek t WHERE 1.0::integer IN ((VALUES (1), (3)));
 
 --
--- Check NOT IN performs an ANTI JOIN when both the outer query's expressions
--- and the sub-select's output columns are provably non-nullable, and the
--- operator itself cannot return NULL for non-null inputs.
+-- Test cases for NOT ANY transformations and ALL transformations
 --
 
 BEGIN;
 
 CREATE TEMP TABLE not_null_tab (id int NOT NULL, val int NOT NULL);
 CREATE TEMP TABLE null_tab (id int, val int);
+
+--
+-- Check NOT IN performs an ANTI JOIN when both the outer query's expressions
+-- and the sub-select's output columns are provably non-nullable, and the
+-- operator itself cannot return NULL for non-null inputs.
+--
 
 -- ANTI JOIN: both sides are defined NOT NULL
 EXPLAIN (COSTS OFF)
@@ -1830,5 +1834,91 @@ CREATE TEMP TABLE not_null_text_tab (t text NOT NULL);
 EXPLAIN (COSTS OFF)
 SELECT * FROM not_null_text_tab
 WHERE t NOT IN (SELECT id FROM not_null_tab);
+
+--
+-- Check ALL SubLink is converted to ANY SubLink if negated testexpr exists
+--
+
+-- Ensure we get a hashed ANY SubPlan
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE id <> ALL (SELECT id FROM null_tab);
+
+-- Ensure we get a hashed ANY SubPlan
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE (id, val) <> ALL (SELECT id, val FROM null_tab);
+
+-- Ensure we get an ANY SubPlan
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE (id, val) > ALL (SELECT id, val FROM null_tab);
+
+-- Ensure we get an anti-join
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE id <> ALL (SELECT id FROM not_null_tab);
+
+-- Ensure we get an anti-join
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE (id, val) <> ALL (SELECT id, val FROM not_null_tab);
+
+-- Ensure we get an anti-join
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE (id, val) > ALL (SELECT id, val FROM not_null_tab);
+
+-- Ensure we get a semi-join
+EXPLAIN (COSTS OFF)
+SELECT * FROM null_tab
+WHERE NOT id <> ALL (SELECT id FROM null_tab);
+
+-- Ensure we get a hashed ANY SubPlan
+EXPLAIN (COSTS OFF)
+SELECT * FROM null_tab t1
+LEFT JOIN null_tab t2
+ON NOT t1.id <> ALL (SELECT id FROM null_tab);
+
+-- Ensure we get a semi-join
+EXPLAIN (COSTS OFF)
+SELECT * FROM null_tab
+WHERE NOT (id, val) <> ALL (SELECT id, val FROM null_tab);
+
+-- Ensure we get a semi-join
+EXPLAIN (COSTS OFF)
+SELECT * FROM null_tab
+WHERE NOT (id, val) > ALL (SELECT id, val FROM null_tab);
+
+-- Ensure we get a hashed ANY SubPlan for an ALL SubLink that is not a
+-- top-level qual
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE id = 1 OR id <> ALL (SELECT id FROM null_tab);
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE id = 1 OR NOT id <> ALL (SELECT id FROM null_tab);
+
+-- Ensure we get ALL SubPlan, as the operator has no negator
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE id ?= ALL (SELECT id FROM not_null_tab);
+
+-- Ensure a row comparison is negated within its opfamily, even if the
+-- operator's negator is not a member of it
+CREATE OPERATOR #< (
+    PROCEDURE = int4lt, LEFTARG = int4, RIGHTARG = int4, NEGATOR = #>=
+);
+CREATE OPERATOR #>= (
+    PROCEDURE = int4ge, LEFTARG = int4, RIGHTARG = int4, NEGATOR = #<
+);
+CREATE OPERATOR CLASS regress_all_int_ops FOR TYPE int4 USING btree AS
+    OPERATOR 1 #<, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >,
+    FUNCTION 1 btint4cmp(int4, int4);
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM not_null_tab
+WHERE (id, id) OPERATOR(#<) ALL (SELECT id, id FROM not_null_tab);
 
 ROLLBACK;
