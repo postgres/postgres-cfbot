@@ -24,6 +24,7 @@ extern JoinExpr *convert_ANY_sublink_to_join(PlannerInfo *root,
 											 SubLink *sublink,
 											 bool under_not,
 											 Relids available_rels);
+extern Node *negate_sublink_testexpr(Node *testexpr);
 extern JoinExpr *convert_EXISTS_sublink_to_join(PlannerInfo *root,
 												SubLink *sublink,
 												bool under_not,

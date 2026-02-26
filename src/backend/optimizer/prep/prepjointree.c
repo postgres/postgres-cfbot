@@ -694,7 +694,8 @@ replace_empty_jointree(Query *parse)
 /*
  * pull_up_sublinks
  *		Attempt to pull up ANY and EXISTS SubLinks to be treated as
- *		semijoins or anti-semijoins.
+ *		semijoins or anti-semijoins.  We also transform ALL SubLinks
+ *		to ANY SubLinks if possible, so that they can be pulled up too.
  *
  * A clause "foo op ANY (sub-SELECT)" can be processed by pulling the
  * sub-SELECT up to become a rangetable entry and treating the implied
@@ -710,6 +711,21 @@ replace_empty_jointree(Query *parse)
  *
  * Under similar conditions, EXISTS and NOT EXISTS clauses can be handled
  * by pulling up the sub-SELECT and creating a semijoin or anti-semijoin.
+ *
+ * A negated clause "NOT (foo op ANY (sub-SELECT))" can be handled
+ * similarly by creating an anti-semijoin.  However, this transformation
+ * is much more restricted than a positive ANY pull-up: to safely bypass
+ * standard SQL's 3-valued logic, we must rigidly prove that both the
+ * outer test expression and the subquery's output expression are strictly
+ * non-nullable, and that the operator itself cannot return NULL for
+ * non-null inputs.
+ *
+ * A clause "foo op ALL (sub-SELECT)" can be logically rewritten into "NOT
+ * (foo negator_op ANY (sub-SELECT))", and its negation into "foo negator_op
+ * ANY (sub-SELECT)".  This exposes the sublink to the pull-up machinery
+ * described above, potentially flattening it into a semijoin or
+ * anti-semijoin.  If it cannot be pulled up, the rewritten form can still be
+ * evaluated using a hashed SubPlan.
  *
  * This routine searches for such clauses and does the necessary parsetree
  * transformations if any are found.
@@ -916,7 +932,7 @@ pull_up_sublinks_qual_recurse(PlannerInfo *root, Node *node,
 		JoinExpr   *j;
 		Relids		child_rels;
 
-		/* Is it a convertible ANY or EXISTS clause? */
+		/* Is it a convertible ANY, EXISTS or ALL clause? */
 		if (sublink->subLinkType == ANY_SUBLINK)
 		{
 			ScalarArrayOpExpr *saop;
@@ -1038,12 +1054,45 @@ pull_up_sublinks_qual_recurse(PlannerInfo *root, Node *node,
 				return NULL;
 			}
 		}
+		else if (sublink->subLinkType == ALL_SUBLINK)
+		{
+			Node	   *negated_expr = negate_sublink_testexpr(sublink->testexpr);
+
+			if (negated_expr != NULL)
+			{
+				SubLink    *any_sublink;
+				Node	   *not_expr;
+
+				any_sublink = makeNode(SubLink);
+				any_sublink->subLinkType = ANY_SUBLINK;
+				any_sublink->subLinkId = 0;
+				any_sublink->testexpr = negated_expr;
+				any_sublink->operName = sublink->operName;
+				any_sublink->subselect = sublink->subselect;
+				any_sublink->location = sublink->location;
+				/* operName is only used for deparsing, so leave it alone */
+
+				not_expr = (Node *) makeBoolExpr(NOT_EXPR,
+												 list_make1(any_sublink),
+												 any_sublink->location);
+
+				return pull_up_sublinks_qual_recurse(root,
+													 not_expr,
+													 jtlink1,
+													 available_rels1,
+													 jtlink2,
+													 available_rels2);
+			}
+		}
 		/* Else return it unmodified */
 		return node;
 	}
 	if (is_notclause(node))
 	{
-		/* If the immediate argument of NOT is ANY or EXISTS, try to convert */
+		/*
+		 * If the immediate argument of NOT is ANY, EXISTS or ALL, try to
+		 * convert.
+		 */
 		SubLink    *sublink = (SubLink *) get_notclausearg((Expr *) node);
 		JoinExpr   *j;
 		Relids		child_rels;
@@ -1156,6 +1205,31 @@ pull_up_sublinks_qual_recurse(PlannerInfo *root, Node *node,
 															 NULL, NULL);
 					/* Return NULL representing constant TRUE */
 					return NULL;
+				}
+			}
+			else if (sublink->subLinkType == ALL_SUBLINK)
+			{
+				Node	   *negated_expr = negate_sublink_testexpr(sublink->testexpr);
+
+				if (negated_expr != NULL)
+				{
+					SubLink    *any_sublink;
+
+					any_sublink = makeNode(SubLink);
+					any_sublink->subLinkType = ANY_SUBLINK;
+					any_sublink->subLinkId = 0;
+					any_sublink->testexpr = negated_expr;
+					any_sublink->operName = sublink->operName;
+					any_sublink->subselect = sublink->subselect;
+					any_sublink->location = sublink->location;
+					/* operName is only used for deparsing, so leave it alone */
+
+					return pull_up_sublinks_qual_recurse(root,
+														 (Node *) any_sublink,
+														 jtlink1,
+														 available_rels1,
+														 jtlink2,
+														 available_rels2);
 				}
 			}
 		}
