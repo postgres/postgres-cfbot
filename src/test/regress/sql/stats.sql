@@ -183,6 +183,22 @@ SELECT pg_stat_force_next_flush();
 SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_all_indexes
   WHERE indexrelid = 'test_idx_tup_read_a_idx'::regclass;
 
+-- Test a plain index scan that ends early
+SELECT pg_stat_reset_single_index_counters('test_idx_tup_read_a_idx'::regclass);
+
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+EXPLAIN (COSTS off) SELECT a FROM test_idx_tup_read WHERE a BETWEEN 1 AND 200 ORDER BY a LIMIT 3;
+SELECT a FROM test_idx_tup_read WHERE a BETWEEN 1 AND 200 ORDER BY a LIMIT 3;
+COMMIT;
+
+-- We expect 1 index scan with 3 tuples read and 3 tuple fetches.  The scan
+-- only counts the index entries that it returns.
+SELECT pg_stat_force_next_flush();
+SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_all_indexes
+  WHERE indexrelid = 'test_idx_tup_read_a_idx'::regclass;
+
 DROP TABLE test_idx_tup_read;
 
 ----

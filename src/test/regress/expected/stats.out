@@ -346,6 +346,48 @@ SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_all_indexes
         2 |          400 |           200
 (1 row)
 
+-- Test a plain index scan that ends early
+SELECT pg_stat_reset_single_index_counters('test_idx_tup_read_a_idx'::regclass);
+ pg_stat_reset_single_index_counters 
+-------------------------------------
+ 
+(1 row)
+
+BEGIN;
+SET LOCAL enable_seqscan TO off;
+SET LOCAL enable_bitmapscan TO off;
+EXPLAIN (COSTS off) SELECT a FROM test_idx_tup_read WHERE a BETWEEN 1 AND 200 ORDER BY a LIMIT 3;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Limit
+   ->  Index Scan using test_idx_tup_read_a_idx on test_idx_tup_read
+         Index Cond: ((a >= 1) AND (a <= 200))
+(3 rows)
+
+SELECT a FROM test_idx_tup_read WHERE a BETWEEN 1 AND 200 ORDER BY a LIMIT 3;
+ a 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+COMMIT;
+-- We expect 1 index scan with 3 tuples read and 3 tuple fetches.  The scan
+-- only counts the index entries that it returns.
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT idx_scan, idx_tup_read, idx_tup_fetch FROM pg_stat_all_indexes
+  WHERE indexrelid = 'test_idx_tup_read_a_idx'::regclass;
+ idx_scan | idx_tup_read | idx_tup_fetch 
+----------+--------------+---------------
+        1 |            3 |             3
+(1 row)
+
 DROP TABLE test_idx_tup_read;
 ----
 -- Basic tests for track_functions
