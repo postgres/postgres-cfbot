@@ -765,7 +765,8 @@ amgetbatch (IndexScanDesc scan,
    used for plain index scans, but it returns one matching entry per call, not
    a batch.  By returning all matching index entries from a single index page
    together, the table AM gains visibility into which table blocks will be
-   needed in the near future.
+   needed in the near future.  It can therefore read ahead in the index and
+   prefetch those blocks.
   </para>
 
   <para>
@@ -984,7 +985,8 @@ amunguardbatch (IndexScanDesc scan,
     cannot be split or compacted during the scan).  It must release them in
     <function>amendscan</function> at the latest (and typically in
     <function>amrescan</function> too), and must keep their number fixed and
-    small.
+    small, because they count against the same per-backend buffer pin limit as
+    the pins that the table AM's index scan prefetching holds on table blocks.
    </para>
   </note>
 
@@ -1109,7 +1111,8 @@ amgettuple (IndexScanDesc scan,
    matching entry per call, and the index AM maintains the scan position
    itself rather than leaving that to the caller.  Such scans are necessarily
    <quote>synchronous</quote>, in the sense described in
-   <xref linkend="index-locking"/>.
+   <xref linkend="index-locking"/>, so they cannot benefit from I/O
+   prefetching.
   </para>
 
   <para>
@@ -1678,10 +1681,11 @@ amtranslatecmptype (CompareType cmptype, Oid opfamily, Oid opcintype);
    interlock, the access method keeps a pin on the index page holding the item
    that it last returned.  An <function>amgetbatch</function> index scan can
    be asynchronous: the table access method can read batches of items from
-   many index pages before it visits their heap tuples.  This is only possible
-   with an MVCC snapshot.  A scan that uses a non-MVCC snapshot would have to
-   hold the interlock on every index page that it reads ahead, which is
-   impractical.  The core system determines whether an
+   many index pages before it visits their heap tuples, which allows it to
+   prefetch heap blocks well ahead of the current scan position.  This is only
+   possible with an MVCC snapshot.  A scan that uses a non-MVCC snapshot would
+   have to hold the interlock on every index page that it reads ahead, which
+   is impractical.  The core system determines whether an
    <function>amgetbatch</function> scan needs the interlock, and the table
    access method determines when to drop it, as described in
    <xref linkend="index-batch-scans"/>.
@@ -1792,6 +1796,24 @@ amtranslatecmptype (CompareType cmptype, Oid opfamily, Oid opcintype);
    </para>
 
    <para>
+    The <structfield>prefetchPos</structfield> field tracks the position used
+    for I/O prefetching.  The table AM moves it ahead of
+    <structfield>scanPos</structfield> in order to prefetch table blocks
+    pointed to by items well before <structfield>scanPos</structfield> reaches
+    them (the heap AM does this within a read stream callback).
+    <structfield>prefetchPos</structfield> starts at
+    <structfield>scanPos</structfield>, but as prefetching ramps up it can get
+    many batches ahead, if that is what it takes to maintain an optimal I/O
+    prefetch distance for table block reads.  The table AM calls
+    <function>amgetbatch</function> when
+    <structfield>prefetchPos</structfield> needs the next batch, which can be
+    long before <structfield>scanPos</structfield> reaches that batch.  The
+    batches that <structfield>prefetchPos</structfield> has moved through stay
+    in the ring buffer until <structfield>scanPos</structfield> is done with
+    them.
+   </para>
+
+   <para>
     A scan can also return to an earlier position.  The executor can reverse
     the direction of a scan, and can mark a position and later restore it
     (when the index AM sets <structfield>amcanbackward</structfield> and
@@ -1883,6 +1905,18 @@ amtranslatecmptype (CompareType cmptype, Oid opfamily, Oid opcintype);
     rely on the visibility cache, and must not repeat the check for those
     items: a repeated check could show a recycled TID as visible to all
     transactions.
+   </para>
+
+   <para>
+    A buffer pin that serves as the interlock counts against the same
+    per-backend pin limit as the pins that the table AM's prefetching holds on
+    table blocks.  A table AM that prefetches should not let guarded batches
+    accumulate.  A scan that uses a non-MVCC snapshot keeps every batch
+    guarded until it has finished with the batch's items, which is why the
+    heap AM only prefetches when the scan uses an MVCC snapshot.  While
+    prefetching is underway during an index-only scan, the heap AM fills in
+    the visibility cache of each new batch up front, so that it can unguard
+    the batch right away.
    </para>
   </sect2>
 

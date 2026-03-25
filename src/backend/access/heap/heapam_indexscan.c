@@ -22,6 +22,19 @@
 #include "pgstat.h"
 #include "storage/predicate.h"
 
+/*
+ * We avoid creating a read stream during very selective scans that require
+ * few heap fetches, where the overhead of creating a read stream is unlikely
+ * to pay for itself
+ */
+#define INDEX_PREFETCH_BLKSWITCH_THRESHOLD 4
+
+/*
+ * Maximum number of batches that a single heapam_index_prefetch_next_block
+ * call may advance prefetchBatch by, each advance requiring its own
+ * amgetbatch call, before prefetching is throttled
+ */
+#define INDEX_PREFETCH_MAX_BATCH_ADVANCES 4
 
 /*
  * heapam's per-batch private opaque area (only used during index-only scans).
@@ -95,6 +108,14 @@ static pg_noinline void heapam_index_batch_pos_visibility(IndexScanDesc scan,
 														  IndexScanBatch batch,
 														  HeapBatchData *hbatch,
 														  BatchRingItemPos *pos);
+static pg_noinline void heapam_index_dirchange_reset(IndexScanDesc scan,
+													 IndexScanHeapData *hscan,
+													 ScanDirection direction);
+static pg_noinline void heapam_index_start_prefetching(IndexScanDesc scan,
+													   IndexScanHeapData *hscan);
+static BlockNumber heapam_index_prefetch_next_block(ReadStream *stream,
+													void *callback_private_data,
+													void *per_buffer_data);
 
 /*
  * TID-based lookup used by constraint enforcement code (e.g., unique index
@@ -144,6 +165,10 @@ heapam_index_scan_begin(IndexScanDesc scan, uint32 flags)
 	/* Pin transfer optimization state */
 	Assert(!hscan->xs_finalseen);
 
+	/* Read stream state (other fields initialized by callback) */
+	Assert(hscan->xs_read_stream_dir == NoMovementScanDirection);
+	Assert(hscan->xs_read_stream == NULL);
+
 	/* Resolve which xs_getnext_slot implementation to use for this scan */
 	if (scan->usebatchring)
 	{
@@ -164,6 +189,18 @@ heapam_index_scan_begin(IndexScanDesc scan, uint32 flags)
 		}
 		else
 			scan->xs_getnext_slot = heapam_index_plain_batch_getnext_slot;
+
+		/*
+		 * We can only safely prefetch during scans where we're able to
+		 * unguard (unpin) each batch's buffers right away (MVCC scans).  We
+		 * are not prepared to sensibly limit the total number of buffer pins
+		 * held.  The read stream handles all pin resource management for us,
+		 * and knows nothing about pins held on index pages/within batches.
+		 * (It's also convenient for debug_disable_indexscan_prefetch to gate
+		 * here.)
+		 */
+		hscan->xs_prefetching_safe =
+			scan->MVCCScan && !debug_disable_indexscan_prefetch;
 	}
 	else
 	{
@@ -172,6 +209,9 @@ heapam_index_scan_begin(IndexScanDesc scan, uint32 flags)
 			scan->xs_getnext_slot = heapam_index_only_tuple_getnext_slot;
 		else
 			scan->xs_getnext_slot = heapam_index_plain_tuple_getnext_slot;
+
+		/* Prefetching isn't supported during amgettuple scans */
+		hscan->xs_prefetching_safe = false;
 	}
 
 	/* Expose heapam's private scan state through the scan's opaque pointer */
@@ -212,6 +252,15 @@ heapam_index_scan_rescan(IndexScanDesc scan)
 	/* Heap fetches from the last rescan don't count towards this limit */
 	hscan->xs_blkswitch_count = 0;
 
+	/* Defensively do an unconditional read stream direction reset */
+	hscan->xs_read_stream_dir = NoMovementScanDirection;
+
+	if (hscan->xs_read_stream)
+	{
+		hscan->xs_paused = false;
+		read_stream_reset(hscan->xs_read_stream);
+	}
+
 	/* Reset batch ring buffer state */
 	if (scan->usebatchring)
 		tableam_index_batchscan_reset(scan);
@@ -239,6 +288,9 @@ heapam_index_scan_end(IndexScanDesc scan)
 	if (BufferIsValid(hscan->xs_vmbuffer))
 		ReleaseBuffer(hscan->xs_vmbuffer);
 
+	if (hscan->xs_read_stream)
+		read_stream_end(hscan->xs_read_stream);
+
 	/* Free all batch related resources */
 	if (scan->usebatchring)
 		tableam_index_batchscan_end(scan);
@@ -264,8 +316,16 @@ heapam_index_scan_markpos(IndexScanDesc scan)
 void
 heapam_index_scan_restrpos(IndexScanDesc scan)
 {
+	IndexScanHeapData *hscan = (IndexScanHeapData *) scan->xs_table_opaque;
+
 	Assert(scan->usebatchring);
 	Assert(scan->indexRelation->rd_indam->amcanmarkpos);
+
+	if (hscan->xs_read_stream)
+	{
+		hscan->xs_paused = false;
+		read_stream_reset(hscan->xs_read_stream);
+	}
 
 	tableam_index_batchscan_restrpos(scan);
 }
@@ -635,6 +695,17 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
 		hscan->xs_blkswitch_count++;
 
 		/*
+		 * Once the scan has switched heap blocks enough times, start
+		 * prefetching (though only if we haven't already).
+		 *
+		 * The counter can overflow.  This is harmless because we only need it
+		 * for this and for xs_visited_pages_limit accounting.
+		 */
+		if (hscan->xs_read_stream == NULL && hscan->xs_prefetching_safe &&
+			hscan->xs_blkswitch_count == INDEX_PREFETCH_BLKSWITCH_THRESHOLD)
+			heapam_index_start_prefetching(scan, hscan);
+
+		/*
 		 * Drop the slot's pin on the old heap block (if any) before we pin
 		 * the new one, while the old buffer is likely still the one in
 		 * bufmgr's one-entry private refcount cache.  Leaving this to
@@ -649,7 +720,14 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
 		if (BufferIsValid(hscan->xs_cbuf))
 			ReleaseBuffer(hscan->xs_cbuf);
 
-		hscan->xs_cbuf = ReadBuffer(rel, hscan->xs_blk);
+		/*
+		 * When using a read stream, the stream will already know which block
+		 * number comes next (though an assertion will verify a match below)
+		 */
+		if (hscan->xs_read_stream)
+			hscan->xs_cbuf = read_stream_next_buffer(hscan->xs_read_stream, NULL);
+		else
+			hscan->xs_cbuf = ReadBuffer(rel, hscan->xs_blk);
 
 		/*
 		 * Prune page when it is pinned for the first time
@@ -895,6 +973,22 @@ heapam_index_batch_getnext_tid(IndexScanDesc scan, ScanDirection direction,
 	Assert(all_visible == NULL || scan->xs_want_itup);
 
 	/*
+	 * Changing the scan direction mid-scan requires an MVCC snapshot: with
+	 * any other snapshot type, more than one member of a HOT chain can be
+	 * visible, and resuming a partially-returned chain only works in the
+	 * forward direction.  All non-MVCC callers scan in one fixed direction.
+	 */
+	Assert(scan->MVCCScan ||
+		   hscan->xs_read_stream_dir == NoMovementScanDirection ||
+		   hscan->xs_read_stream_dir == direction);
+
+	/* Handle resetting the read stream when scan direction changes */
+	if (hscan->xs_read_stream_dir == NoMovementScanDirection)
+		hscan->xs_read_stream_dir = direction;	/* first call */
+	else if (unlikely(hscan->xs_read_stream_dir != direction))
+		heapam_index_dirchange_reset(scan, hscan, direction);
+
+	/*
 	 * Attempt to increment the position of any existing loaded scanBatch
 	 * (always fails on first call here for the scan)
 	 */
@@ -934,7 +1028,25 @@ heapam_index_batch_getnext_tid(IndexScanDesc scan, ScanDirection direction,
 	 * also remove the old head batch/scanBatch from the batch ring buffer,
 	 * and release the underlying batch storage.
 	 */
-	tableam_index_scanpos_nextbatch(scan, direction, scanBatch);
+	if (tableam_index_scanpos_nextbatch(scan, direction, scanBatch))
+	{
+		/* A previously occupied ring buffer slot was freed */
+		if (unlikely(hscan->xs_paused))
+		{
+			/*
+			 * heapam_index_prefetch_next_block paused the scan's read stream
+			 * due to our running out of batch slots (or it "throttled" the
+			 * read stream to avoid reading too far ahead in the index).
+			 *
+			 * Now that the scanBatch that was current when we paused has been
+			 * removed from the batch ring buffer, we must resume prefetching.
+			 */
+			read_stream_resume(hscan->xs_read_stream);
+			hscan->xs_paused = false;
+		}
+	}
+
+	Assert(!hscan->xs_paused);
 
 	/*
 	 * Positioned scanPos at the start of newly loaded scanBatch; save the new
@@ -1003,6 +1115,10 @@ heapam_index_set_scanpos_tid(IndexScanDesc scan, IndexScanHeapData *hscan,
  * check additional items: the need to keep the cost of visibility map access
  * under control when most items will never be returned by the scan anyway,
  * and the need to unguard batches promptly.
+ *
+ * An MVCC scan never keeps more than one batch guarded at a time.  A guard is
+ * typically a buffer pin on an index page, which counts against the same
+ * backend pin limit that the read stream manages for heap pages.
  *
  * Once we've resolved visibility for all items in a batch, we can safely
  * unguard it by calling amunguardbatch.  This is safe with respect to
@@ -1142,4 +1258,290 @@ heapam_index_batch_pos_visibility(IndexScanDesc scan, ScanDirection direction,
 		hscan->xs_vm_items *= 2;
 	else
 		hscan->xs_vm_items = scan->maxitemsbatch;
+}
+
+/*
+ * Handle a change in index scan direction (at the tuple granularity).
+ *
+ * Resets the read stream, since we can't rely on scanPos continuing to agree
+ * with the blocks that read stream already consumed using prefetchPos.  The
+ * ring buffer's batches are left alone; tableam_index_fetch_next_batch deals
+ * with them if and when the scan steps off scanBatch in the new direction.
+ */
+static pg_noinline void
+heapam_index_dirchange_reset(IndexScanDesc scan, IndexScanHeapData *hscan,
+							 ScanDirection direction)
+{
+	/* Reset read stream state */
+	scan->batchringbuf.prefetchPos.valid = false;
+	hscan->xs_paused = false;
+	hscan->xs_read_stream_dir = direction;
+	hscan->xs_blkswitch_count = 0;
+
+	/* Reset read stream itself */
+	if (hscan->xs_read_stream)
+		read_stream_reset(hscan->xs_read_stream);
+}
+
+/*
+ * Start a read stream for heap block prefetching during an index scan
+ */
+static pg_noinline void
+heapam_index_start_prefetching(IndexScanDesc scan, IndexScanHeapData *hscan)
+{
+	Assert(hscan->xs_blk != InvalidBlockNumber);
+	Assert(!hscan->xs_read_stream);
+	Assert(!scan->batchringbuf.prefetchPos.valid);
+
+	hscan->xs_read_stream =
+		read_stream_begin_relation(READ_STREAM_NO_ADVICE, NULL,
+								   scan->heapRelation, MAIN_FORKNUM,
+								   heapam_index_prefetch_next_block, scan, 0);
+}
+
+/*
+ * Return the next block to the read stream when performing index prefetching.
+ *
+ * The initial batch is always loaded by heapam_index_batch_getnext_tid.  We
+ * don't get called until the first read_stream_next_buffer call, when a heap
+ * block is requested from the scan's stream for the first time.
+ *
+ * The position of the read stream is stored in prefetchPos, which typically
+ * stays ahead of scanPos (the scan's read position).  When we return, we
+ * always leave scanPos <= prefetchPos.
+ */
+static BlockNumber
+heapam_index_prefetch_next_block(ReadStream *stream,
+								 void *callback_private_data,
+								 void *per_buffer_data)
+{
+	IndexScanDesc scan = (IndexScanDesc) callback_private_data;
+	IndexScanHeapData *hscan = (IndexScanHeapData *) scan->xs_table_opaque;
+	BatchRingBuffer *batchringbuf = &scan->batchringbuf;
+	BatchRingItemPos *scanPos PG_USED_FOR_ASSERTS_ONLY = &batchringbuf->scanPos;
+	BatchRingItemPos *prefetchPos = &batchringbuf->prefetchPos;
+	ScanDirection direction = hscan->xs_read_stream_dir;
+	IndexScanBatch prefetchBatch;
+	HeapBatchData *hbatch = NULL;
+	int			nbatchadvances_this_call = 0;
+
+	Assert(!hscan->xs_paused && hscan->xs_prefetching_safe);
+	Assert(direction != NoMovementScanDirection);
+
+	/*
+	 * Set prefetchPos from scanPos when it isn't valid, or has fallen behind
+	 * scanPos.  This always happens on the first call here for the scan.
+	 */
+	if (tableam_index_prefetchpos_catchup(scan, direction))
+	{
+		BatchMatchingItem *item;
+
+		/* prefetchPos has been initialized from scanPos for us */
+		prefetchBatch = tableam_index_batch(scan, prefetchPos->batch);
+
+		/*
+		 * We must avoid keeping any batch guarded for more than an instant,
+		 * to avoid undesirable interactions with the scan's read stream. See
+		 * comment and assertion at the top of the loop below.
+		 */
+		if (scan->xs_want_itup)
+		{
+			BatchRingItemPos startPos;
+
+			/*
+			 * The requested item can't be all-visible according to its
+			 * batch's cached visibility information; if it were, we'd never
+			 * have been called in the first place
+			 */
+			hbatch = index_scan_batch_table_area(scan, prefetchBatch);
+			Assert(HEAP_BATCH_VIS_CACHED(hbatch, prefetchPos->item) &&
+				   !hbatch->batchvis[prefetchPos->item]);
+
+			/*
+			 * Have every later heapam_index_batch_pos_visibility call resolve
+			 * the visibility of a whole batch at once, which unguards it
+			 */
+			startPos = *prefetchPos;
+			startPos.item = ScanDirectionIsForward(direction) ?
+				prefetchBatch->firstItem : prefetchBatch->lastItem;
+			hscan->xs_vm_items = scan->maxitemsbatch;
+
+			/*
+			 * Make sure that the existing index-only scan batch is unguarded
+			 */
+			if (prefetchBatch->isGuarded)
+				heapam_index_batch_pos_visibility(scan, direction,
+												  prefetchBatch, hbatch,
+												  &startPos);
+		}
+
+		Assert(!prefetchBatch->isGuarded);	/* matches loop assertion below */
+
+		item = &prefetchBatch->items[prefetchPos->item];
+		hscan->xs_prefetch_block = ItemPointerGetBlockNumber(&item->tableTid);
+
+		/*
+		 * Special case: when we return, prefetchPos won't be ahead of scanPos
+		 * (it'll just be equal to scanPos).  We're merely fetching through a
+		 * read stream; true prefetching hasn't really started yet.
+		 */
+		Assert(tableam_index_pos_cmp(direction, scanPos, prefetchPos) == 0);
+
+		return hscan->xs_prefetch_block;
+	}
+
+	/*
+	 * We're picking up prefetching from where the last call here left off
+	 */
+	Assert(tableam_index_pos_cmp(direction, scanPos, prefetchPos) <= 0);
+	prefetchBatch = tableam_index_batch(scan, prefetchPos->batch);
+	if (scan->xs_want_itup)
+		hbatch = index_scan_batch_table_area(scan, prefetchBatch);
+
+	/*
+	 * Assert in passing that xs_prefetch_block matches the last item we
+	 * returned, to make sure that the last call here left prefetchPos in a
+	 * consistent state (e.g., when the read stream had to be paused)
+	 */
+#ifdef USE_ASSERT_CHECKING
+	{
+		BatchMatchingItem *lastitem = &prefetchBatch->items[prefetchPos->item];
+		BlockNumber last_block = ItemPointerGetBlockNumber(&lastitem->tableTid);
+
+		/*
+		 * Note: when a previous call paused the read stream, prefetchPos
+		 * might point to an item whose TID doesn't match last_block.  This
+		 * can only happen when the item was never returned due to it being
+		 * all-visible.
+		 */
+		Assert(last_block == hscan->xs_prefetch_block ||
+			   (hbatch && HEAP_BATCH_VIS_CACHED(hbatch, prefetchPos->item) &&
+				hbatch->batchvis[prefetchPos->item]));
+	}
+#endif
+
+	for (;;)
+	{
+		BatchMatchingItem *item;
+		BlockNumber prefetch_block;
+		bool		throttle;
+
+		/*
+		 * We never call amgetbatch without immediately unguarding the batch
+		 * once prefetching begins.  That way index AMs won't hold onto any
+		 * "extra" index page pins needed as TID recycling interlock guards.
+		 *
+		 * This is defensive.  The read stream tries to be careful about not
+		 * pinning too many buffers, and that's harder to do reliably if there
+		 * are variable numbers of pins taken without such care.
+		 */
+		Assert(!prefetchBatch->isGuarded);
+
+		/*
+		 * Before advancing prefetchPos, consider how many times read stream's
+		 * current call here has already advanced prefetchBatch.  Advancing
+		 * more than once in a single call is possible during index-only scans
+		 * with long runs of batches containing only items that are
+		 * all-visible (it's also possible during plain index scans with
+		 * unusual batch layouts, though that's much less common).
+		 *
+		 * Once the count reaches INDEX_PREFETCH_MAX_BATCH_ADVANCES, we
+		 * forcibly throttle prefetching, which pauses the read stream.
+		 * That'll give scanPos the opportunity to return the next item to the
+		 * scan.  We impose a ceiling on how far prefetchBatch can get ahead
+		 * of scanBatch without our producing even one additional heap block
+		 * for the read stream to prefetch.
+		 */
+		throttle = nbatchadvances_this_call >= INDEX_PREFETCH_MAX_BATCH_ADVANCES;
+
+		/* Increment prefetchPos to determine the next item to prefetch */
+		switch (tableam_index_prefetchpos_advance(scan, direction,
+												  &prefetchBatch, prefetchPos,
+												  throttle))
+		{
+			case BATCH_POS_ADVANCED:
+				/* Advanced to next item in existing prefetchBatch */
+				break;
+			case BATCH_POS_BATCH_ADVANCED:
+				/* Advanced to first item in new prefetchBatch */
+				nbatchadvances_this_call++;
+				if (hbatch)
+				{
+					/*
+					 * Bulk-load visibility info up front to unguard batch
+					 * immediately
+					 */
+					Assert(scan->xs_want_itup);
+
+					hbatch = index_scan_batch_table_area(scan, prefetchBatch);
+
+					Assert(hscan->xs_vm_items == scan->maxitemsbatch);
+					if (prefetchBatch->isGuarded)
+						heapam_index_batch_pos_visibility(scan, direction,
+														  prefetchBatch,
+														  hbatch, prefetchPos);
+				}
+				break;
+			case BATCH_POS_DONE:
+				/* No more batches in this scan direction */
+				return InvalidBlockNumber;
+			case BATCH_POS_RING_FULL:
+
+				/*
+				 * Edge case: Ran out of items from prefetchBatch, but can't
+				 * advance to the scan's next batch right now (all available
+				 * batchringbuf batch slots are currently in use).  This also
+				 * happens when we deliberately throttled prefetching.
+				 *
+				 * Deal with this by momentarily pausing the read stream.
+				 * heapam_index_batch_getnext_tid will resume the read stream
+				 * later, though only after scanPos has consumed all remaining
+				 * items from scanBatch (at which point the current head batch
+				 * will be freed, making a slot available for reuse).
+				 */
+				hscan->xs_paused = true;
+				return read_stream_pause(stream);
+		}
+
+		/*
+		 * prefetchPos now points to the next item whose TID's heap block
+		 * number might need to be prefetched.
+		 *
+		 * scanPos must be < prefetchPos when we return from this loop path.
+		 */
+		Assert(tableam_index_pos_cmp(direction, scanPos, prefetchPos) < 0);
+
+		if (hbatch)
+		{
+			Assert(scan->xs_want_itup);
+			Assert(HEAP_BATCH_VIS_CACHED(hbatch, prefetchPos->item));
+
+			if (hbatch->batchvis[prefetchPos->item])
+			{
+				/* item is known to be all-visible -- don't prefetch */
+				continue;
+			}
+		}
+
+		item = &prefetchBatch->items[prefetchPos->item];
+		prefetch_block = ItemPointerGetBlockNumber(&item->tableTid);
+
+		if (prefetch_block == hscan->xs_prefetch_block)
+		{
+			/*
+			 * Same heap block as the last one that we returned.  The scan
+			 * only takes a buffer from the read stream when it switches heap
+			 * blocks, so we must not return a block twice in succession.
+			 */
+			continue;
+		}
+
+		/* We have a new heap block number to return to read stream */
+		hscan->xs_prefetch_block = prefetch_block;
+		return prefetch_block;
+	}
+
+	pg_unreachable();
+
+	return InvalidBlockNumber;
 }
