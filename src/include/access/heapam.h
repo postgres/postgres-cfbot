@@ -136,7 +136,21 @@ typedef struct IndexScanHeapData
 	bool		xs_lastinblock; /* last TID on this block in current batch? */
 	bool		xs_finalseen;	/* reached scan's final TID before? */
 
-	uint16		xs_blkswitch_count; /* number of heap blocks fetched */
+	/*
+	 * Read stream state for prefetching (only used during amgetbatch scans).
+	 *
+	 * The read stream moves ahead of the scan's current position using a
+	 * prefetching position.  This is implemented using generic batchringbuf
+	 * management routines.  heapam is entirely responsible for making sure
+	 * that its read stream accurately tracks both standard scan positions.
+	 */
+	bool		xs_paused;		/* paused until next batch is read? */
+	bool		xs_prefetching_safe;	/* prefetching is safe? */
+	uint16		xs_blkswitch_count; /* determines when to prefetch */
+
+	ScanDirection xs_read_stream_dir;	/* index scan direction */
+	BlockNumber xs_prefetch_block;	/* last block returned to xs_read_stream */
+	ReadStream *xs_read_stream; /* prefetching read stream */
 } IndexScanHeapData;
 
 /* Result codes for HeapTupleSatisfiesVacuum */
