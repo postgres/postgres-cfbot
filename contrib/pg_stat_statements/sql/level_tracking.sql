@@ -487,6 +487,24 @@ DROP TRIGGER audit_after_trigger ON test_trigger;
 DROP FUNCTION audit_trigger_func();
 DROP TABLE audit_table, test_trigger;
 
+-- Buffer usage of a set-returning SQL function is attributed to the statement
+-- that called it, even if that does not read all of the function's rows.
+SET pg_stat_statements.track = 'all';
+CREATE TEMP TABLE pgss_srf_tab AS SELECT a FROM generate_series(1, 1000) a;
+-- Scan the table once: the first scan of a table also updates the visibility
+-- map, which would add to the block accesses of the scan below
+SELECT count(*) FROM pgss_srf_tab;
+CREATE FUNCTION pg_temp.pgss_srf() RETURNS SETOF int
+  LANGUAGE sql AS 'SELECT a FROM pgss_srf_tab';
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+SELECT pg_temp.pgss_srf() LIMIT 1;
+SELECT toplevel, calls, local_blks_hit + local_blks_read > 0 AS local_blks, query
+  FROM pg_stat_statements
+  WHERE query LIKE '%pgss_srf%'
+  ORDER BY query COLLATE "C";
+DROP FUNCTION pg_temp.pgss_srf();
+DROP TABLE pgss_srf_tab;
+
 --
 -- pg_stat_statements.track = none
 --
