@@ -41,6 +41,7 @@ typedef struct SerializeDestReceiver
 	MemoryContext tmpcontext;	/* per-row temporary memory context */
 	StringInfoData buf;			/* buffer to hold the constructed message */
 	SerializeMetrics metrics;	/* collected metrics */
+	Instrumentation instr;		/* measures time and buffer usage */
 } SerializeDestReceiver;
 
 /*
@@ -110,15 +111,10 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContext oldcontext;
 	StringInfo	buf = &myState->buf;
 	int			natts = typeinfo->natts;
-	instr_time	start,
-				end;
-	BufferUsage instr_start;
+	Instrumentation *instr = &myState->instr;
 
-	/* only measure time, buffers if requested */
-	if (myState->es->timing)
-		INSTR_TIME_SET_CURRENT(start);
-	if (myState->es->buffers)
-		instr_start = pgBufferUsage;
+	/* Start per-tuple measurement */
+	InstrStart(instr);
 
 	/* Set or update my derived attribute info, if needed */
 	if (myState->attrinfo != typeinfo || myState->nattrs != natts)
@@ -186,18 +182,8 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContextSwitchTo(oldcontext);
 	MemoryContextReset(myState->tmpcontext);
 
-	/* Update timing data */
-	if (myState->es->timing)
-	{
-		INSTR_TIME_SET_CURRENT(end);
-		INSTR_TIME_ACCUM_DIFF(myState->metrics.timeSpent, end, start);
-	}
-
-	/* Update buffer metrics */
-	if (myState->es->buffers)
-		BufferUsageAccumDiff(&myState->metrics.bufferUsage,
-							 &pgBufferUsage,
-							 &instr_start);
+	/* Stop per-tuple measurement */
+	InstrStop(instr);
 
 	return true;
 }
@@ -209,6 +195,7 @@ static void
 serializeAnalyzeStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 {
 	SerializeDestReceiver *receiver = (SerializeDestReceiver *) self;
+	int			instrument_options = 0;
 
 	Assert(receiver->es != NULL);
 
@@ -233,9 +220,15 @@ serializeAnalyzeStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 	/* The output buffer is re-used across rows, as in printtup.c */
 	initStringInfo(&receiver->buf);
 
-	/* Initialize results counters */
+	/* Initialize results counters and per-tuple instrumentation */
 	memset(&receiver->metrics, 0, sizeof(SerializeMetrics));
 	INSTR_TIME_SET_ZERO(receiver->metrics.timeSpent);
+	memset(&receiver->instr, 0, sizeof(Instrumentation));
+	if (receiver->es->timing)
+		instrument_options |= INSTRUMENT_TIMER;
+	if (receiver->es->buffers)
+		instrument_options |= INSTRUMENT_BUFFERS;
+	InstrInitOptions(&receiver->instr, instrument_options);
 }
 
 /*
@@ -302,7 +295,16 @@ GetSerializationMetrics(DestReceiver *dest)
 	SerializeMetrics empty;
 
 	if (dest->mydest == DestExplainSerialize)
-		return ((SerializeDestReceiver *) dest)->metrics;
+	{
+		SerializeDestReceiver *receiver = (SerializeDestReceiver *) dest;
+		SerializeMetrics metrics = receiver->metrics;
+
+		/* Time and buffer usage come from the per-tuple instrumentation */
+		metrics.timeSpent = receiver->instr.total;
+		metrics.bufferUsage = receiver->instr.bufusage;
+
+		return metrics;
+	}
 
 	memset(&empty, 0, sizeof(SerializeMetrics));
 	INSTR_TIME_SET_ZERO(empty.timeSpent);
