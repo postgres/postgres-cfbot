@@ -52,6 +52,7 @@
 #include "utils/backend_status.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/hsearch.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
 
@@ -64,12 +65,36 @@ typedef struct SelectStmtPassthrough
 	List	   *indirection;	/* indirection yet to be applied to target */
 } SelectStmtPassthrough;
 
+/*
+ * Bookkeeping for transformInsertSetClause.  A "variant" is one distinct
+ * assignment target (column name plus indirection); a hash entry groups all
+ * variants that share a column name.
+ */
+typedef struct SetTargetVariant
+{
+	ResTarget  *col;			/* representative target, val == NULL */
+	int			pos;			/* position in the shared column list */
+	int			last_row;		/* last row in which this variant was seen */
+	int			nrows;			/* number of rows containing this variant */
+} SetTargetVariant;
+
+typedef struct SetTargetEntry
+{
+	char		name[NAMEDATALEN];	/* hash key: column name */
+	List	   *variants;		/* list of SetTargetVariant, usually one */
+	int			last_row;		/* last row in which any variant was seen */
+	bool		row_whole;		/* was a whole-column variant seen in
+								 * last_row? */
+} SetTargetEntry;
+
 /* Hook for plugins to get control at end of parse analysis */
 post_parse_analyze_hook_type post_parse_analyze_hook = NULL;
 
 static Query *transformOptionalSelectInto(ParseState *pstate, Node *parseTree);
 static Query *transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt);
 static Query *transformInsertStmt(ParseState *pstate, InsertStmt *stmt);
+static void transformInsertSetClause(ParseState *pstate, List *setClause,
+									 List **cols_p, List **valuesLists_p);
 static OnConflictExpr *transformOnConflictClause(ParseState *pstate,
 												 OnConflictClause *onConflictClause);
 static int	count_rowexpr_columns(ParseState *pstate, Node *expr);
@@ -642,6 +667,262 @@ transformDeleteStmt(ParseState *pstate, DeleteStmt *stmt)
 }
 
 /*
+ * transformInsertSetClause -
+ *	  Transform INSERT ... SET clause into column list and VALUES lists.
+ *
+ * This function handles both single-row and multi-row SET syntax:
+ *   Single row: INSERT INTO t SET c1=1, c2=2
+ *   Multi-row:  INSERT INTO t SET (c1=1, c2=2), (c1=3, c2=4)
+ *
+ * The function supports different column sets across rows. For example:
+ *   INSERT INTO t SET (c1=1, c2=2, c3=3), (c1=4, c2=5)
+ * This will generate:
+ *   - Column list: c1, c2, c3
+ *   - Values: (1, 2, 3), (4, 5, DEFAULT)
+ *
+ * Missing columns in any row are filled with DEFAULT.
+ *
+ * A target's identity is its column name plus its indirection (".field" or
+ * "[subscript]"), so c.x and c.y, or arr[1] and arr[2], are distinct targets,
+ * while a whole-column target conflicts with any other target of that column.
+ * Repeating an identical target within a row is also rejected, so that no
+ * expression is silently discarded unanalyzed.
+ *
+ * All rows share one column list, as in a multi-row VALUES INSERT, so a
+ * partial target cannot be omitted from or replaced by a whole-column target
+ * in some row: that would amount to setting an element or field to DEFAULT.
+ * Hence if a partial target appears in a multi-row SET, every row must
+ * supply that exact same target.
+ *
+ * Targets are tracked in a hash table keyed by column name, so the cost is
+ * linear in the total number of assignments plus (rows * distinct targets)
+ * for DEFAULT filling, rather than quadratic.  A single row without any
+ * partial target needs no bookkeeping at all: checkInsertTargets will detect
+ * duplicate columns, exactly as for a column-list INSERT.
+ */
+static void
+transformInsertSetClause(ParseState *pstate, List *setClause,
+						 List **cols_p, List **valuesLists_p)
+{
+	List	   *all_cols = NIL;		/* distinct targets, in first-seen order */
+	List	   *valuesLists = NIL;
+	List	   *rowvars = NIL;		/* per row: SetTargetVariant * array */
+	int			nrows = list_length(setClause);
+	int			rownum = 0;
+	HTAB	   *htab;
+	HASHCTL		ctl;
+	Node	  **rowvals;
+	int			ncols;
+	ListCell   *lc1;
+	ListCell   *lc2;
+
+	/*
+	 * Fast path: a single row with only whole-column targets.  Duplicates
+	 * are caught later by checkInsertTargets.
+	 */
+	if (nrows == 1)
+	{
+		List	   *row = linitial_node(List, setClause);
+		bool		partial = false;
+
+		foreach_node(ResTarget, res, row)
+		{
+			if (res->indirection != NIL)
+			{
+				partial = true;
+				break;
+			}
+		}
+
+		if (!partial)
+		{
+			List	   *vals = NIL;
+
+			foreach_node(ResTarget, res, row)
+			{
+				ResTarget  *col = makeNode(ResTarget);
+
+				col->name = res->name;
+				col->indirection = NIL;
+				col->val = NULL;
+				col->location = res->location;
+				all_cols = lappend(all_cols, col);
+				vals = lappend(vals, res->val);
+			}
+			*cols_p = all_cols;
+			*valuesLists_p = list_make1(vals);
+			return;
+		}
+	}
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = NAMEDATALEN;
+	ctl.entrysize = sizeof(SetTargetEntry);
+	ctl.hcxt = CurrentMemoryContext;
+	htab = hash_create("INSERT SET targets", 64, &ctl,
+					   HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+
+	/*
+	 * First pass: collect the distinct targets over all rows, checking each
+	 * row for conflicting targets, and remember which variant each
+	 * assignment maps to.
+	 */
+	foreach_node(List, set_clause, setClause)
+	{
+		SetTargetVariant **vars;
+		int			i = 0;
+
+		vars = palloc(list_length(set_clause) * sizeof(SetTargetVariant *));
+
+		foreach_node(ResTarget, res, set_clause)
+		{
+			SetTargetEntry *entry;
+			SetTargetVariant *var = NULL;
+			bool		whole = (res->indirection == NIL);
+			bool		found;
+
+			entry = hash_search(htab, res->name, HASH_ENTER, &found);
+			if (!found)
+			{
+				entry->variants = NIL;
+				entry->last_row = -1;
+				entry->row_whole = false;
+			}
+
+			/* Look for this exact target (same indirection) */
+			foreach_ptr(SetTargetVariant, v, entry->variants)
+			{
+				if (equal(v->col->indirection, res->indirection))
+				{
+					var = v;
+					break;
+				}
+			}
+
+			/*
+			 * A whole-column assignment can't coexist with any other
+			 * assignment to the same column name, and neither can a
+			 * repeated identical partial target (unlike column-list
+			 * INSERT, which allows it).  Partial assignments to different
+			 * targets of the same column are fine.
+			 */
+			if ((var != NULL && var->last_row == rownum) ||
+				(entry->last_row == rownum && (whole || entry->row_whole)))
+				ereport(ERROR,
+						(errcode(ERRCODE_DUPLICATE_COLUMN),
+						 errmsg("column \"%s\" specified more than once",
+								res->name),
+						 parser_errposition(pstate, res->location)));
+
+			/* If this is a new target across all rows, add it to our list */
+			if (var == NULL)
+			{
+				ResTarget  *col = makeNode(ResTarget);
+
+				col->name = res->name;
+				col->indirection = res->indirection;
+				col->val = NULL;
+				col->location = res->location;
+
+				var = palloc0_object(SetTargetVariant);
+				var->col = col;
+				var->pos = list_length(all_cols);
+				var->last_row = -1;
+				entry->variants = lappend(entry->variants, var);
+				all_cols = lappend(all_cols, col);
+			}
+
+			var->last_row = rownum;
+			var->nrows++;
+			entry->last_row = rownum;
+			entry->row_whole = whole;
+			vars[i++] = var;
+		}
+
+		rowvars = lappend(rowvars, vars);
+		rownum++;
+	}
+
+	ncols = list_length(all_cols);
+
+	/*
+	 * Second pass (validation): if a partial (subfield/subscript) target is
+	 * used anywhere and there's more than one row, require every row to
+	 * supply that exact same target.  See the function comment above for
+	 * why this can't be relaxed while still flattening all rows into one
+	 * shared column list.  Report the first offender in column-list order.
+	 */
+	if (nrows > 1)
+	{
+		HASH_SEQ_STATUS status;
+		SetTargetEntry *entry;
+		SetTargetVariant *bad = NULL;
+
+		hash_seq_init(&status, htab);
+		while ((entry = hash_seq_search(&status)) != NULL)
+		{
+			foreach_ptr(SetTargetVariant, v, entry->variants)
+			{
+				if (v->col->indirection != NIL && v->nrows != nrows &&
+					(bad == NULL || v->pos < bad->pos))
+					bad = v;
+			}
+		}
+
+		if (bad != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot omit or vary subfield or array element target \"%s\" between rows of a multi-row INSERT ... SET",
+							bad->col->name),
+					 errdetail("Every row must assign to exactly the same subfield or array element, because a subfield or array element cannot be set to DEFAULT."),
+					 parser_errposition(pstate, bad->col->location)));
+	}
+
+	/*
+	 * Third pass: for each row, create a values list matching the target
+	 * order from all_cols.  Use DEFAULT for any target not present in this
+	 * row.  This can only happen for a whole-column target: the validation
+	 * above guarantees that any partial target is present in every row, so
+	 * we never generate an illegal "set an element/subfield to DEFAULT".
+	 */
+	rowvals = palloc(ncols * sizeof(Node *));
+	forboth(lc1, setClause, lc2, rowvars)
+	{
+		List	   *set_clause = lfirst_node(List, lc1);
+		SetTargetVariant **vars = (SetTargetVariant **) lfirst(lc2);
+		List	   *vals = NIL;
+		int			i = 0;
+		int			pos = 0;
+
+		memset(rowvals, 0, ncols * sizeof(Node *));
+		foreach_node(ResTarget, res, set_clause)
+			rowvals[vars[i++]->pos] = res->val;
+
+		for (; pos < ncols; pos++)
+		{
+			Node	   *val = rowvals[pos];
+
+			if (val == NULL)
+			{
+				SetToDefault *def = makeNode(SetToDefault);
+
+				def->location = -1;
+				val = (Node *) def;
+			}
+			vals = lappend(vals, val);
+		}
+
+		valuesLists = lappend(valuesLists, vals);
+	}
+
+	hash_destroy(htab);
+
+	/* Return the results */
+	*cols_p = all_cols;
+	*valuesLists_p = valuesLists;
+}
+
+/*
  * transformInsertStmt -
  *	  transform an Insert Statement
  */
@@ -679,6 +960,26 @@ transformInsertStmt(ParseState *pstate, InsertStmt *stmt)
 	}
 
 	qry->override = stmt->override;
+
+	/*
+	 * If we have SET clause (INSERT ... SET col=val, ...), transform it
+	 * into column list and VALUES list before further processing.
+	 */
+	if (stmt->setClause != NIL)
+	{
+		List	   *cols = NIL;
+		List	   *valuesLists = NIL;
+
+		/* Transform SET clause into columns and values */
+		transformInsertSetClause(pstate, stmt->setClause, &cols, &valuesLists);
+
+		/* Create a SelectStmt with one or more VALUES rows */
+		selectStmt = makeNode(SelectStmt);
+		selectStmt->valuesLists = valuesLists;
+		stmt->selectStmt = (Node *) selectStmt;
+		stmt->cols = cols;
+		stmt->setClause = NIL;	/* clear it so we don't process again */
+	}
 
 	/*
 	 * ON CONFLICT DO UPDATE and ON CONFLICT DO SELECT FOR UPDATE/SHARE
