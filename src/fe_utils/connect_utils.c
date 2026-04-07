@@ -14,6 +14,7 @@
 #include "common/connect.h"
 #include "common/logging.h"
 #include "common/string.h"
+#include "fe_utils/cancel.h"
 #include "fe_utils/connect_utils.h"
 #include "fe_utils/query_utils.h"
 
@@ -163,7 +164,13 @@ disconnectDatabase(PGconn *conn)
 	{
 		PGcancelConn *cancelConn = PQcancelCreate(conn);
 
-		(void) PQcancelBlocking(cancelConn);
+		/*
+		 * Without a Ctrl-C we're cleaning up after some other error, so don't
+		 * bury that one if cancelling fails too.
+		 */
+		if (!PQcancelBlocking(cancelConn) && CancelRequested)
+			pg_log_warning("could not send cancel request: %s",
+						   PQcancelErrorMessage(cancelConn));
 		PQcancelFinish(cancelConn);
 	}
 
