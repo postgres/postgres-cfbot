@@ -722,3 +722,67 @@ select * from text_support_test where t <@ textrange_supp('a', 'd');
 drop table text_support_test;
 
 drop type textrange_supp;
+
+--
+-- test selectivity of range join operators
+--
+create temp table test_range_join_1 (ir1 int4range);
+create temp table test_range_join_2 (ir2 int4range);
+create temp table test_range_join_3 (ir3 int4range);
+
+insert into test_range_join_1 select int4range(g, g+10) from generate_series(1, 1000) g;
+insert into test_range_join_1 select int4range(g, g+100) from generate_series(1, 1000, 10) g;
+insert into test_range_join_2 select int4range(g, g+10) from generate_series(1, 500) g;
+insert into test_range_join_2 select int4range(g, g+100) from generate_series(1, 500, 10) g;
+insert into test_range_join_3 select int4range(g, g+10) from generate_series(501, 1000) g;
+insert into test_range_join_3 select int4range(g, g+100) from generate_series(501, 1000, 10) g;
+
+analyze test_range_join_1;
+analyze test_range_join_2;
+analyze test_range_join_3;
+
+-- reorder joins based on computed selectivity
+
+-- few ranges of 2 and 3 overlap, so we should join those first
+explain (costs off) select count(*) from test_range_join_1, test_range_join_2, test_range_join_3 where ir1 && ir2 and ir2 && ir3;
+-- few ranges of 1 are left of those of 2, so we should join those first
+explain (costs off) select count(*) from test_range_join_1, test_range_join_2, test_range_join_3 where ir1 << ir2 and ir2 << ir3;
+-- few ranges of 2 are right of those of 3, so we should join those first
+explain (costs off) select count(*) from test_range_join_1, test_range_join_2, test_range_join_3 where ir1 >> ir2 and ir2 >> ir3;
+
+-- semi and anti joins should use the default selectivity
+-- (this makes the semi join smaller than the second table, and the anti join
+-- larger, and we should materialize the smaller side)
+explain (costs off) select count(*) from test_range_join_1, test_range_join_2 where ir1 && ir2 and exists (select 1 from test_range_join_3 where ir1 << ir3);
+explain (costs off) select count(*) from test_range_join_1, test_range_join_2 where ir1 && ir2 and not exists (select 1 from test_range_join_3 where ir1 << ir3);
+
+drop table test_range_join_1, test_range_join_2, test_range_join_3;
+
+--
+-- test selectivity of range join operators with repeated bounds
+-- (we should join on id first, since nearly all pairs of ranges match)
+--
+create temp table test_range_join_1 (id int, nr1 numrange);
+create temp table test_range_join_2 (nr2 numrange);
+
+insert into test_range_join_1 select g, numrange(g-1, g) from generate_series(1, 999) g;
+insert into test_range_join_1 values (1000, numrange(999, 1001));
+insert into test_range_join_2 select numrange(1000, 1000+g) from generate_series(1, 1000) g;
+
+analyze test_range_join_1;
+analyze test_range_join_2;
+
+explain (costs off) select count(*) from test_range_join_1, test_range_join_2, generate_series(1, 2000) g where nr1 << nr2 and id = g;
+
+-- same, but with all compared bounds equal, and histograms of different sizes
+truncate test_range_join_1, test_range_join_2;
+insert into test_range_join_1 select g, numrange(-g, 0, '[]') from generate_series(1, 1000) g;
+insert into test_range_join_2 select numrange(0, g, '[]') from generate_series(1, 1000) g;
+alter table test_range_join_1 alter column nr1 set statistics 99;
+
+analyze test_range_join_1;
+analyze test_range_join_2;
+
+explain (costs off) select count(*) from test_range_join_1, test_range_join_2, generate_series(1, 2000) g where nr1 && nr2 and id = g;
+
+drop table test_range_join_1, test_range_join_2;
