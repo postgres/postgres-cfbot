@@ -695,6 +695,9 @@ static pg_always_inline void TrackBufferHit(IOObject io_object,
 											IOContext io_context,
 											Relation rel, char persistence, SMgrRelation smgr,
 											ForkNumber forknum, BlockNumber blocknum);
+static void InitWriteOperationFromBuffer(BufferDesc *required_bufhdr,
+										 IOContext io_context,
+										 WriteBuffersOperation *op);
 static Buffer GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context);
 static void FlushUnlockedBuffer(BufferDesc *buf, SMgrRelation reln,
 								IOObject io_object, IOContext io_context);
@@ -2594,6 +2597,35 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 }
 
 /*
+ * Write a dirty buffer.
+ *
+ * The caller must hold a pin and a share-exclusive content lock on the
+ * required buffer. Release both even if there is nothing to write.
+ */
+static void
+WriteVictimBuffer(BufferDesc *bufhdr, IOContext io_context,
+				  WritebackContext *wb_context)
+{
+	Buffer		bufnum = BufferDescriptorGetBuffer(bufhdr);
+	StartBufferIOResult status;
+
+	DECLARE_WRITE_BUFFERS_OPERATION(op, 1);
+
+	if ((status = StartBufferIO(bufnum, false, true, NULL)) !=
+		BUFFER_IO_READY_FOR_IO)
+	{
+		Assert(status == BUFFER_IO_ALREADY_DONE);
+		UnlockReleaseBuffer(bufnum);
+		return;
+	}
+
+	InitWriteOperationFromBuffer(bufhdr, io_context, op);
+	op->buffers[op->n++] = bufnum;
+	StartWriteBuffers(op);
+	CompleteWriteBuffers(op, wb_context);
+}
+
+/*
  * Limit the next write operation by the maximum I/O size and the pins
  * available now. Always allow one buffer so the write can make progress.
  */
@@ -2708,12 +2740,12 @@ again:
 			goto again;
 		}
 
-		/* OK, do the I/O */
-		FlushBuffer(buf_hdr, NULL, IOOBJECT_RELATION, io_context);
-		BufferLockUnlock(buf, buf_hdr);
-
-		ScheduleBufferTagsForWriteback(&BackendWritebackContext, buf_hdr->tag,
-									   1, io_context);
+		/*
+		 * WriteVictimBuffer() releases one pin. Keep our original pin on the
+		 * victim for InvalidateVictimBuffer().
+		 */
+		IncrBufferRefCount(buf);
+		WriteVictimBuffer(buf_hdr, io_context, &BackendWritebackContext);
 	}
 
 	/*
@@ -4877,6 +4909,29 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
 
 	/* Pop the error context stack */
 	error_context_stack = errcallback.previous;
+}
+
+/*
+ * Initialize a write operation for the required buffer. The caller has
+ * already pinned and locked the buffer and started I/O on it.
+ */
+static void
+InitWriteOperationFromBuffer(BufferDesc *required_bufhdr,
+							 IOContext io_context,
+							 WriteBuffersOperation *op)
+{
+	Assert(required_bufhdr);
+	op->io_context = io_context;
+	op->forkno = BufTagGetForkNum(&required_bufhdr->tag);
+	op->reln = smgropen(BufTagGetRelFileLocator(&required_bufhdr->tag),
+						INVALID_PROC_NUMBER);
+
+	Assert(BufferIsLockedByMe(BufferDescriptorGetBuffer(required_bufhdr)));
+	op->max_lsn =
+		pg_atomic_read_u64(&required_bufhdr->state) & BM_PERMANENT ?
+		BufferGetLSN(required_bufhdr) : InvalidXLogRecPtr;
+
+	op->n = 0;
 }
 
 /*
