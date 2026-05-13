@@ -710,7 +710,7 @@ eager_clean_rel_block(PG_FUNCTION_ARGS)
 	WritebackContextInit(&wb_context, &flush_after);
 	LockBuffer(buf, BUFFER_LOCK_SHARE_EXCLUSIVE);
 	WriteBufferAndNeighbors(GetBufferDescriptor(buf - 1), IOCONTEXT_NORMAL,
-							&wb_context);
+							MAX_IO_COMBINE_LIMIT, &wb_context);
 
 	relation_close(rel, NoLock);
 

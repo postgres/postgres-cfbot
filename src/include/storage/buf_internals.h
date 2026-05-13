@@ -581,8 +581,9 @@ extern StartBufferIOResult StartSharedBufferIO(BufferDesc *buf, bool forInput, b
 extern void TerminateBufferIO(BufferDesc *buf, bool clear_dirty, uint64 set_flag_bits,
 							  bool forget_owner, bool release_aio);
 
-extern void WriteBufferAndNeighbors(BufferDesc *bufhdr, IOContext io_context,
-									WritebackContext *wb_context);
+extern uint32 WriteBufferAndNeighbors(BufferDesc *bufhdr, IOContext io_context,
+									  uint32 max_buffers,
+									  WritebackContext *wb_context);
 
 
 /* freelist.c */

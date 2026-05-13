@@ -677,8 +677,8 @@ static bool PinBufferForEagerWrite(BufferDesc *bufhdr);
 static void PinBuffer_Locked(BufferDesc *buf);
 static void UnpinBuffer(BufferDesc *buf);
 static void UnpinBufferNoOwner(BufferDesc *buf);
-static bool SyncOneBuffer(int buf_id, WritebackContext *wb_context,
-						  int *reusable_buffers);
+static int	SyncOneBuffer(int buf_id, WritebackContext *wb_context,
+						  int *reusable_buffers, uint32 max_buffers);
 static void WaitIO(BufferDesc *buf);
 static void AbortBufferIO(Buffer buffer);
 static void shared_buffer_write_error_callback(void *arg);
@@ -698,6 +698,7 @@ static pg_always_inline void TrackBufferHit(IOObject io_object,
 											ForkNumber forknum, BlockNumber blocknum);
 static uint32 InitWriteOperationFromBuffer(BufferDesc *required_bufhdr,
 										   IOContext io_context,
+										   uint32 max_buffers,
 										   WriteBuffersOperation *op,
 										   BlockNumber *scan_start,
 										   BlockNumber *scan_end);
@@ -712,6 +713,7 @@ static BufferDesc *TryPrepareBufferForEagerWrite(BufferTag *neighbor_tag,
 static void StartWriteBuffers(WriteBuffersOperation *op);
 static void BuildCenteredWriteOperation(BufferDesc *required_bufhdr,
 										IOContext io_context,
+										uint32 max_buffers,
 										WriteBuffersOperation *op);
 static void CompleteWriteBuffers(WriteBuffersOperation *op,
 								 WritebackContext *wb_context);
@@ -2606,14 +2608,16 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
 }
 
 /*
- * Write the required buffer and any adjacent dirty buffers.
+ * Write the required buffer and any adjacent dirty buffers, up to
+ * max_buffers in total. Return the number of buffers written, or zero if
+ * someone else already wrote the required buffer.
  *
  * The caller must hold a pin and a share-exclusive content lock on the
  * required buffer. Release both even if there is nothing to write.
  */
-void
+uint32
 WriteBufferAndNeighbors(BufferDesc *bufhdr, IOContext io_context,
-						WritebackContext *wb_context)
+						uint32 max_buffers, WritebackContext *wb_context)
 {
 	Buffer		bufnum = BufferDescriptorGetBuffer(bufhdr);
 	StartBufferIOResult status;
@@ -2625,12 +2629,14 @@ WriteBufferAndNeighbors(BufferDesc *bufhdr, IOContext io_context,
 	{
 		Assert(status == BUFFER_IO_ALREADY_DONE);
 		UnlockReleaseBuffer(bufnum);
-		return;
+		return 0;
 	}
 
-	BuildCenteredWriteOperation(bufhdr, io_context, op);
+	BuildCenteredWriteOperation(bufhdr, io_context, max_buffers, op);
 	StartWriteBuffers(op);
 	CompleteWriteBuffers(op, wb_context);
+
+	return op->n;
 }
 
 /*
@@ -2761,7 +2767,8 @@ again:
 		 * on the victim for InvalidateVictimBuffer().
 		 */
 		IncrBufferRefCount(buf);
-		WriteBufferAndNeighbors(buf_hdr, io_context, &BackendWritebackContext);
+		WriteBufferAndNeighbors(buf_hdr, io_context, MAX_IO_COMBINE_LIMIT,
+								&BackendWritebackContext);
 	}
 
 	/*
@@ -4402,8 +4409,9 @@ BgBufferSync(WritebackContext *wb_context)
 	/* Execute the LRU scan */
 	while (num_to_scan > 0 && reusable_buffers < upcoming_alloc_est)
 	{
-		if (SyncOneBuffer(next_to_clean, wb_context, &reusable_buffers))
-			num_written++;
+		num_written += SyncOneBuffer(next_to_clean, wb_context,
+									 &reusable_buffers,
+									 bgwriter_lru_maxpages - num_written);
 
 		if (++next_to_clean >= NBuffers)
 		{
@@ -4461,15 +4469,16 @@ BgBufferSync(WritebackContext *wb_context)
  * SyncOneBuffer -- process one buffer in the background writer's LRU scan.
  *
  * Count the buffer as reusable if its pin count and usage count are both
- * zero, whether or not it needs writing. Return true if we attempted to
- * write the buffer.
+ * zero, whether or not it needs writing. Return the number of buffers
+ * written, including any neighbors, up to max_buffers.
  */
-static bool
-SyncOneBuffer(int buf_id, WritebackContext *wb_context, int *reusable_buffers)
+static int
+SyncOneBuffer(int buf_id, WritebackContext *wb_context, int *reusable_buffers,
+			  uint32 max_buffers)
 {
 	BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
 	uint64		buf_state;
-	BufferTag	tag;
+	Buffer		bufnum;
 
 	/* Make sure we can handle the pin */
 	ReservePrivateRefCountEntry();
@@ -4480,7 +4489,7 @@ SyncOneBuffer(int buf_id, WritebackContext *wb_context, int *reusable_buffers)
 		BUF_STATE_GET_USAGECOUNT(buf_state) != 0)
 	{
 		UnlockBufHdr(bufHdr);
-		return false;
+		return 0;
 	}
 
 	(*reusable_buffers)++;
@@ -4489,24 +4498,21 @@ SyncOneBuffer(int buf_id, WritebackContext *wb_context, int *reusable_buffers)
 	{
 		/* It's clean, so nothing to do */
 		UnlockBufHdr(bufHdr);
-		return false;
+		return 0;
 	}
 
-	/*
-	 * Pin it, share-exclusive-lock it, write it.  (FlushBuffer will do
-	 * nothing if the buffer is clean by the time we've locked it.)
-	 */
+	/* Pin the selected buffer and release the header lock */
 	PinBuffer_Locked(bufHdr);
 
-	FlushUnlockedBuffer(bufHdr, NULL, IOOBJECT_RELATION, IOCONTEXT_NORMAL);
+	bufnum = BufferDescriptorGetBuffer(bufHdr);
+	BufferLockAcquire(bufnum, bufHdr, BUFFER_LOCK_SHARE_EXCLUSIVE);
 
-	tag = bufHdr->tag;
-
-	UnpinBuffer(bufHdr);
-
-	ScheduleBufferTagsForWriteback(wb_context, tag, 1, IOCONTEXT_NORMAL);
-
-	return true;
+	/*
+	 * Only count the buffer under the clock hand as reusable. Count its
+	 * neighbors when the scan reaches them, even if we write them now.
+	 */
+	return WriteBufferAndNeighbors(bufHdr, IOCONTEXT_NORMAL, max_buffers,
+								   wb_context);
 }
 
 /*
@@ -4944,7 +4950,7 @@ FlushBuffer(BufferDesc *buf, SMgrRelation reln, IOObject io_object,
  */
 static uint32
 InitWriteOperationFromBuffer(BufferDesc *required_bufhdr,
-							 IOContext io_context,
+							 IOContext io_context, uint32 max_buffers,
 							 WriteBuffersOperation *op,
 							 BlockNumber *scan_start,
 							 BlockNumber *scan_end)
@@ -4968,6 +4974,7 @@ InitWriteOperationFromBuffer(BufferDesc *required_bufhdr,
 	op->n = 0;
 
 	limit = MaxWriteBuffers(true);
+	limit = Min(limit, max_buffers);
 
 	/* If we can only write out the required buffer, do that */
 	if (limit <= 1)
@@ -5109,7 +5116,7 @@ reject_buffer_unpin:
  */
 static void
 BuildCenteredWriteOperation(BufferDesc *required_bufhdr,
-							IOContext io_context,
+							IOContext io_context, uint32 max_buffers,
 							WriteBuffersOperation *op)
 {
 	BufferDesc *backward_neighbors[MAX_IO_COMBINE_LIMIT];
@@ -5124,7 +5131,7 @@ BuildCenteredWriteOperation(BufferDesc *required_bufhdr,
 	Assert(BufferIsLockedByMe(BufferDescriptorGetBuffer(required_bufhdr)));
 
 	limit = InitWriteOperationFromBuffer(required_bufhdr, io_context,
-										 op,
+										 max_buffers, op,
 										 &scan_start, &scan_end);
 	if (limit <= 1)
 		return;
