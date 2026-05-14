@@ -46,7 +46,10 @@ static int	vacuum_all_databases(ConnParams *cparams,
 								 vacuumingOptions *vacopts,
 								 SimpleStringList *objects,
 								 int concurrentCons,
+								 SimpleStringList *database_exclude_patterns,
 								 const char *progname);
+static void expand_dbname_patterns(PGconn *conn, SimpleStringList *patterns,
+								   SimpleStringList *names, bool echo);
 static RetrievedObjects *retrieve_objects(PGconn *conn,
 										  vacuumingOptions *vacopts,
 										  SimpleStringList *objects);
@@ -68,6 +71,7 @@ vacuuming_main(ConnParams *cparams, const char *dbname,
 			   const char *maintenance_db, vacuumingOptions *vacopts,
 			   SimpleStringList *objects,
 			   unsigned int tbl_count, int concurrentCons,
+			   SimpleStringList *database_exclude_patterns,
 			   const char *progname)
 {
 	setup_cancel_handler(NULL);
@@ -83,6 +87,7 @@ vacuuming_main(ConnParams *cparams, const char *dbname,
 		return vacuum_all_databases(cparams, vacopts,
 									objects,
 									concurrentCons,
+									database_exclude_patterns,
 									progname);
 	}
 	else
@@ -445,14 +450,23 @@ vacuum_all_databases(ConnParams *cparams,
 					 vacuumingOptions *vacopts,
 					 SimpleStringList *objects,
 					 int concurrentCons,
+					 SimpleStringList *database_exclude_patterns,
 					 const char *progname)
 {
 	int			ret = EXIT_SUCCESS;
 	PGconn	   *conn;
 	PGresult   *result;
 	int			numdbs;
+	SimpleStringList database_exclude_names = {NULL, NULL};
 
 	conn = connectMaintenanceDatabase(cparams, progname, vacopts->echo);
+
+	/*
+	 * Get a list of database names that match the exclude patterns
+	 */
+	expand_dbname_patterns(conn, database_exclude_patterns,
+						   &database_exclude_names, vacopts->echo);
+
 	result = executeQuery(conn,
 						  "SELECT datname FROM pg_database WHERE datallowconn AND datconnlimit <> -2 ORDER BY 1;",
 						  vacopts->echo);
@@ -478,6 +492,11 @@ vacuum_all_databases(ConnParams *cparams,
 		{
 			for (int i = 0; i < numdbs; i++)
 			{
+				/* Skip any explicitly excluded database */
+				if (simple_string_list_member(&database_exclude_names,
+											  PQgetvalue(result, i, 0)))
+					continue;
+
 				cparams->override_dbname = PQgetvalue(result, i, 0);
 				ret = vacuum_one_database(cparams, vacopts, stage,
 										  objects,
@@ -502,6 +521,11 @@ vacuum_all_databases(ConnParams *cparams,
 	{
 		for (int i = 0; i < numdbs; i++)
 		{
+			/* Skip any explicitly excluded database */
+			if (simple_string_list_member(&database_exclude_names,
+										  PQgetvalue(result, i, 0)))
+				continue;
+
 			cparams->override_dbname = PQgetvalue(result, i, 0);
 			ret = vacuum_one_database(cparams, vacopts,
 									  ANALYZE_NO_STAGE,
@@ -515,8 +539,64 @@ vacuum_all_databases(ConnParams *cparams,
 	}
 
 	PQclear(result);
+	simple_string_list_destroy(&database_exclude_names);
 
 	return ret;
+}
+
+/*
+ * Find a list of database names that match the given patterns.
+ * See also expand_dbname_patterns() in pg_dumpall.c
+ */
+static void
+expand_dbname_patterns(PGconn *conn,
+					   SimpleStringList *patterns,
+					   SimpleStringList *names,
+					   bool echo)
+{
+	PQExpBuffer query;
+	PGresult   *res;
+
+	if (patterns == NULL || patterns->head == NULL)
+		return;					/* nothing to do */
+
+	query = createPQExpBuffer();
+
+	/*
+	 * The loop below runs multiple SELECTs, which might sometimes result in
+	 * duplicate entries in the name list, but we don't care, since all we're
+	 * going to do is test membership of the list.
+	 */
+
+	for (SimpleStringListCell *cell = patterns->head; cell; cell = cell->next)
+	{
+		int			dotcnt;
+
+		appendPQExpBufferStr(query,
+							 "SELECT datname FROM pg_catalog.pg_database n\n");
+		processSQLNamePattern(conn, query, cell->val, false,
+							  false, NULL, "datname", NULL, NULL, NULL,
+							  &dotcnt);
+
+		if (dotcnt > 0)
+		{
+			pg_log_error("improper qualified name (too many dotted names): %s",
+						 cell->val);
+			PQfinish(conn);
+			exit(1);
+		}
+
+		res = executeQuery(conn, query->data, echo);
+		for (int i = 0; i < PQntuples(res); i++)
+		{
+			simple_string_list_append(names, PQgetvalue(res, i, 0));
+		}
+
+		PQclear(res);
+		resetPQExpBuffer(query);
+	}
+
+	destroyPQExpBuffer(query);
 }
 
 /*
