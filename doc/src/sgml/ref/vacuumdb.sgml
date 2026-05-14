@@ -163,6 +163,28 @@ PostgreSQL documentation
      </varlistentry>
 
      <varlistentry>
+      <term><option>-D <replaceable class="parameter">pattern</replaceable></option></term>
+      <term><option>--exclude-database=<replaceable class="parameter">pattern</replaceable></option></term>
+      <listitem>
+       <para>
+        Do not clean or analyze databases whose name matches
+        <replaceable class="parameter">pattern</replaceable>.
+        Multiple patterns can be excluded by writing multiple
+        <option>-D</option> switches.  The
+        <replaceable class="parameter">pattern</replaceable> parameter is
+        interpreted as a pattern according to the same rules used by
+        <application>psql</application>'s <literal>\d</literal>
+        commands (see <xref linkend="app-psql-patterns"/>),
+        so multiple databases can also be excluded by writing wildcard
+        characters in the pattern.  When using wildcards, be careful to
+        quote the pattern if needed to prevent shell wildcard expansion.
+        This option can only be used together with
+        <option>-a</option>/<option>--all</option>.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry>
       <term><option>--disable-page-skipping</option></term>
       <listitem>
        <para>
@@ -691,6 +713,13 @@ PostgreSQL documentation
     in a database named <literal>xyzzy</literal>:
 <screen>
 <prompt>$ </prompt><userinput>vacuumdb --schema='foo' --schema='bar' xyzzy</userinput>
+</screen></para>
+
+   <para>
+    To clean all databases except <literal>staging_db</literal> and those
+    whose names start with <literal>test_</literal>:
+<screen>
+<prompt>$ </prompt><userinput>vacuumdb --all --exclude-database='test_*' --exclude-database=staging_db</userinput>
 </screen></para>
 
 
