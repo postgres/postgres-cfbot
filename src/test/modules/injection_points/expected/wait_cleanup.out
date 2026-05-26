@@ -49,15 +49,11 @@ injection_points_attach
 
 step wait1: SELECT injection_points_run('injection-points-wait'); <waiting ...>
 step terminate3: 
-	SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+	SELECT pg_terminate_backend(pid, 180000) FROM pg_stat_activity
 	  WHERE wait_event = 'injection-points-wait';
  <waiting ...>
 step wait1: <... completed>
 FATAL:  terminating connection due to administrator command
-server closed the connection unexpectedly
-	This probably means the server terminated abnormally
-	before or while processing the request.
-
 step terminate3: <... completed>
 pg_terminate_backend
 --------------------

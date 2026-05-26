@@ -843,6 +843,32 @@ pqSaveWriteError(PGconn *conn)
 }
 
 /*
+ * pqIsFatalSeverity - does this severity mean the server closes the connection?
+ *
+ * This expects the value of PG_DIAG_SEVERITY_NONLOCALIZED, because
+ * PG_DIAG_SEVERITY depends on the server's lc_messages setting.
+ */
+bool
+pqIsFatalSeverity(const char *severity)
+{
+	return strcmp(severity, "FATAL") == 0 || strcmp(severity, "PANIC") == 0;
+}
+
+/*
+ * pqIsFatalResult - is this a FATAL or PANIC error sent by the server?
+ *
+ * PGRES_FATAL_ERROR can't be used for this, because that is the status of
+ * regular errors too.
+ */
+static bool
+pqIsFatalResult(const PGresult *res)
+{
+	const char *severity = PQresultErrorField(res, PG_DIAG_SEVERITY_NONLOCALIZED);
+
+	return severity != NULL && pqIsFatalSeverity(severity);
+}
+
+/*
  * pqPrepareAsyncResult -
  *	  prepare the current async result object for return to the caller
  *
@@ -2197,6 +2223,18 @@ PQgetResult(PGconn *conn)
 				 */
 				if (res->resultStatus == PGRES_PIPELINE_SYNC)
 					pqPipelineProcessQueue(conn);
+			}
+			else if (pqIsFatalResult(res))
+			{
+				/*
+				 * The server closes the connection after a FATAL error.  So
+				 * this was the last result of the command.  We cannot rely on
+				 * CONNECTION_BAD for this like PQexec does, because that
+				 * could make us miss results that are still in the input
+				 * buffer due to an earlier PQconsumeInput call.
+				 */
+				pqCommandQueueAdvance(conn, true, false);
+				conn->asyncStatus = PGASYNC_IDLE;
 			}
 			else
 			{

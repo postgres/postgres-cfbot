@@ -3881,10 +3881,14 @@ PERFORM pg_terminate_backend(pid, 180000) FROM pg_stat_activity
 	WHERE application_name = 'fdw_retry_check';
 END $$;
 SAVEPOINT s;
--- The text of the error might vary across platforms, so only show SQLSTATE.
-\set VERBOSITY sqlstate
-SELECT 1 FROM ft1 LIMIT 1;    -- should fail
-\set VERBOSITY default
+-- Normally this fails with the FATAL error that the remote server sent.  But on
+-- Windows that error can get lost, in which case we only notice that the
+-- connection was closed.  Accept both.
+DO $$ BEGIN
+PERFORM 1 FROM ft1 LIMIT 1;    -- should fail
+EXCEPTION WHEN admin_shutdown OR connection_failure THEN
+	RAISE EXCEPTION 'remote connection was lost';
+END $$;
 COMMIT;
 
 -- =============================================================================

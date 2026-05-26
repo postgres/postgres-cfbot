@@ -36,7 +36,7 @@ step cancel3	{
 	  WHERE wait_event = 'injection-points-wait';
 }
 step terminate3	{
-	SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+	SELECT pg_terminate_backend(pid, 180000) FROM pg_stat_activity
 	  WHERE wait_event = 'injection-points-wait';
 }
 step wakeup3	{ SELECT injection_points_wakeup('injection-points-wait'); }
