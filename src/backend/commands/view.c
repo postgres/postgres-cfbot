@@ -381,6 +381,7 @@ DefineView(ViewStmt *stmt, const char *queryString,
 
 		pstate->p_sourcetext = queryString;
 		pstate->p_creating_stored_object = true;
+		pstate->p_stored_object_supports_key_join = true;
 
 		viewParse = transformTopLevelStmt(pstate, rawstmt);
 

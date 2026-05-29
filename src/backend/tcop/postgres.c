@@ -887,15 +887,30 @@ pg_rewrite_query(Query *query)
 
 			/*
 			 * Likewise key-join proof dependencies are not written out.  But
-			 * cached-plan invalidation reads them from this tree, so we copy
-			 * them back.
+			 * dependency recording and cached-plan invalidation read them from
+			 * this tree and a matview's into->viewQuery, so we copy them back.
 			 */
 			if (curr_query->commandType != CMD_UTILITY)
 				copyKeyJoinProofDependencies((Node *) new_query,
 											 (Node *) curr_query);
 			else
-				copyKeyJoinProofDependencies((Node *) UtilityContainsQuery(new_query->utilityStmt),
-											 (Node *) UtilityContainsQuery(curr_query->utilityStmt));
+			{
+				Node	   *new_stmt = new_query->utilityStmt;
+				Node	   *curr_stmt = curr_query->utilityStmt;
+
+				copyKeyJoinProofDependencies((Node *) UtilityContainsQuery(new_stmt),
+											 (Node *) UtilityContainsQuery(curr_stmt));
+
+				/* The matview may be created through EXPLAIN. */
+				if (IsA(curr_stmt, ExplainStmt))
+				{
+					new_stmt = castNode(Query, castNode(ExplainStmt, new_stmt)->query)->utilityStmt;
+					curr_stmt = castNode(Query, castNode(ExplainStmt, curr_stmt)->query)->utilityStmt;
+				}
+				if (curr_stmt != NULL && IsA(curr_stmt, CreateTableAsStmt))
+					copyKeyJoinProofDependencies((Node *) castNode(CreateTableAsStmt, new_stmt)->into->viewQuery,
+												 (Node *) castNode(CreateTableAsStmt, curr_stmt)->into->viewQuery);
+			}
 
 			new_list = lappend(new_list, new_query);
 			pfree(str);

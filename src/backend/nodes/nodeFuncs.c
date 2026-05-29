@@ -3492,6 +3492,10 @@ expression_tree_mutator_impl(Node *node,
 					copyObject(key_join->referencingAttnums);
 				newnode->referencedAttnums =
 					copyObject(key_join->referencedAttnums);
+				newnode->leftRefAttnums =
+					copyObject(key_join->leftRefAttnums);
+				newnode->rightRefAttnums =
+					copyObject(key_join->rightRefAttnums);
 				newnode->proofDependencies =
 					copyObject(key_join->proofDependencies);
 				return (Node *) newnode;
@@ -4262,8 +4266,14 @@ raw_expression_tree_walker_impl(Node *node,
 			return WALK(((NullTest *) node)->arg);
 		case T_BooleanTest:
 			return WALK(((BooleanTest *) node)->arg);
-		case T_KeyJoinNode:
+		case T_KeyJoinProofDependency:
 			break;
+		case T_KeyJoinNode:
+			{
+				KeyJoinNode *key_join = (KeyJoinNode *) node;
+
+				return WALK(key_join->proofDependencies);
+			}
 		case T_KeyJoinClause:
 			{
 				KeyJoinClause *kjc = (KeyJoinClause *) node;
