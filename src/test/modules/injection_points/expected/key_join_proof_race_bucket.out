@@ -1,0 +1,77 @@
+Parsed test spec with 3 sessions
+
+starting permutation: attach_match create_view drop_operator release_match
+step attach_match: 
+	SELECT FROM injection_points_attach('key-join-after-proof-match', 'wait');
+
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_key, o.customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step drop_operator: 
+	DROP OPERATOR key_join.=# (integer, integer) CASCADE;
+ <waiting ...>
+step release_match: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+ddl: NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to operator class key_join.bucket_int4_ops for access method btree
+drop cascades to index key_join.customers_bucket_idx
+drop cascades to constraint orders_customer_id_fkey on table key_join.orders
+drop cascades to view key_join.consumer
+step create_view: <... completed>
+step drop_operator: <... completed>
+
+starting permutation: attach_fkcopy create_view drop_operator release_fkcopy
+step attach_fkcopy: 
+	SELECT FROM injection_points_attach('key-join-after-fkey-list-copy', 'wait');
+
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_key, o.customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+ddl: NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to operator class key_join.bucket_int4_ops for access method btree
+drop cascades to index key_join.customers_bucket_idx
+drop cascades to constraint orders_customer_id_fkey on table key_join.orders
+step drop_operator: 
+	DROP OPERATOR key_join.=# (integer, integer) CASCADE;
+ <waiting ...>
+step release_fkcopy: 
+	SELECT FROM injection_points_wakeup('key-join-after-fkey-list-copy');
+	SELECT FROM injection_points_detach('key-join-after-fkey-list-copy');
+
+step drop_operator: <... completed>
+step create_view: <... completed>
+ERROR:  deadlock detected
+
+starting permutation: attach_eqop create_view drop_function release_eqop
+step attach_eqop: 
+	SELECT FROM injection_points_attach('key-join-after-equality-operator-lock', 'wait');
+
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_key, o.customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step drop_function: 
+	DROP FUNCTION key_join.bucket_eq(integer, integer) CASCADE;
+ <waiting ...>
+step release_eqop: 
+	SELECT FROM injection_points_wakeup('key-join-after-equality-operator-lock');
+	SELECT FROM injection_points_detach('key-join-after-equality-operator-lock');
+
+ddl: NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to operator key_join.=#(integer,integer)
+drop cascades to operator class key_join.bucket_int4_ops for access method btree
+drop cascades to index key_join.customers_bucket_idx
+drop cascades to constraint orders_customer_id_fkey on table key_join.orders
+step drop_function: <... completed>
+step create_view: <... completed>
+ERROR:  deadlock detected

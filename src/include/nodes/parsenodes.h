@@ -984,17 +984,18 @@ typedef struct PartitionCmd
  *
  * KeyJoinSurfaceFacts is the parser's transient cache for FOR KEY proof
  * facts, hung off RangeTblEntry.keyJoinFacts; the other types are its
- * contents.  KeyJoinProofDependency is also embedded in KeyJoinNodes to
- * record an accepted proof's dependencies.
+ * contents.  KeyJoinProofDependency is also embedded in stored KeyJoinNodes
+ * to record an accepted proof's catalog dependencies.
  */
 
 /*
  * KeyJoinProofDependency -
  *	  catalog object that a key-join proof depends on
  *
- * ObjectAddress-like, but a Node so it can be embedded in query trees.
- * Key-join proofs depend only on whole objects, so there is no objectSubId
- * field.
+ * ObjectAddress-like, but a Node so it can be embedded in query trees and
+ * recorded as DEPENDENCY_KEYJOIN for stored parse trees.  Key-join proofs
+ * depend only on whole objects (relations, constraints, operators, and
+ * functions), so there is no objectSubId field.
  */
 typedef struct KeyJoinProofDependency
 {
@@ -1102,7 +1103,7 @@ typedef enum KeyJoinBarrier
  *	  transient key-join proof fact attached to an RTE surface
  *
  * The parser attaches these to RangeTblEntry.keyJoinFacts while proving FOR
- * KEY joins; KeyJoinNodes retain only the dependencies they actually
+ * KEY joins; stored KeyJoinNodes retain only the dependencies they actually
  * consumed.  The kind field discriminates which sub-case of fields below is
  * meaningful.
  */
@@ -1460,8 +1461,8 @@ typedef struct RangeTblEntry
 
 	/*
 	 * Transient proof caches for FOR KEY joins, populated lazily during live
-	 * parse analysis or view fact projection.  Never read from stored query
-	 * trees.
+	 * parse analysis, view fact projection, or stored-query revalidation.
+	 * Never read from stored query trees.
 	 */
 	bool		keyJoinFactsComputed pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(false));
 	KeyJoinSurfaceFacts *keyJoinFacts pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(NULL));
@@ -2328,22 +2329,30 @@ typedef struct KeyJoinClause
  *
  * Produced by parse analysis from a KeyJoinClause once the referencing and
  * referenced columns and supporting catalog objects have been resolved.
- * Stored on JoinExpr.keyJoin as the retained record of the proof.
+ * Stored on JoinExpr.keyJoin so stored-object revalidation can replay the
+ * proof against the current catalog state and so the deparser can reproduce
+ * the original FOR KEY syntax.
  *
  * referencingVarno/referencingAttnums and referencedVarno/referencedAttnums
- * identify the referencing and referenced sides of the proof regardless of
- * which side appeared on which side of the arrow in source.
+ * identify the referencing and referenced sides of the proof by the join
+ * operand surfaces they live on, regardless of which side appeared on which
+ * side of the arrow in source.  leftRefVarno/leftRefAttnums and
+ * rightRefVarno/rightRefAttnums preserve the table references named before
+ * and after the arrow in source, so the deparser can print those names and
+ * column lists in source order.
  *
- * We assume these varnos are read only from a pre-planning tree: as parsed
- * or rewritten, never from a planned one.  The parser's join-output fact
- * projection (compute_join_output_facts) is the only reader, and it honors
- * this.  Any new reader must do the same.
+ * We assume these varnos are read only from a pre-planning tree: as parsed,
+ * rewritten, or reloaded from the catalog, never from a planned one.  Deparse,
+ * revalidation and the parser's join-output fact projection
+ * (compute_join_output_facts) are the only readers, and all honor this;
+ * execution does not read them.  Any new reader must do the same.
  */
 typedef struct KeyJoinNode
 {
 	pg_node_attr(no_query_jumble)
 
 	NodeTag		type;
+	KeyJoinDirection direction; /* arrow direction in source; for deparse/errors */
 	Index		referencingVarno;	/* rtindex of the referencing RTE */
 	Index		referencedVarno;	/* rtindex of the referenced RTE */
 
@@ -2351,10 +2360,21 @@ typedef struct KeyJoinNode
 	List	   *referencingAttnums;
 	List	   *referencedAttnums;
 
+	/* The table references named before and after the arrow in source: */
+	Index		leftRefVarno;
+	List	   *leftRefAttnums;
+	Index		rightRefVarno;
+	List	   *rightRefAttnums;
+
 	/*
-	 * Proof evidence: the FK constraint and the relations the proof relies
-	 * on.  Like keyJoinFacts, these are filled in by parse analysis and left
-	 * out when the tree is stored.  The plan cache rechecks proofDependencies
+	 * Proof evidence: the FK constraint plus the catalog dependencies the
+	 * proof relies on.  Like keyJoinFacts, these are filled in by parse
+	 * analysis and left out when the tree is stored.  pg_depend is the
+	 * source of truth for a stored proof, so readers of a reloaded tree
+	 * re-derive them from the current catalog first.
+	 *
+	 * proofDependencies is the complete deduplicated set: FK, uniqueness,
+	 * row-coverage, and not-null evidence.  The plan cache rechecks it
 	 * before building a plan (see key_join_childless_walker).
 	 */
 	Oid			constraint pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(0));

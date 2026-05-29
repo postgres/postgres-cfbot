@@ -162,6 +162,7 @@ static void add_target_column_dependencies(List *targetList, Oid relid,
 										   find_expr_references_context *context);
 static bool find_expr_references_walker(Node *node,
 										find_expr_references_context *context);
+static bool find_keyjoin_proof_dependencies_walker(Node *node, void *context);
 static void process_function_rte_ref(RangeTblEntry *rte, AttrNumber attnum,
 									 find_expr_references_context *context);
 static void eliminate_duplicate_dependencies(ObjectAddresses *addrs);
@@ -563,6 +564,7 @@ findDependentObjects(const ObjectAddress *object,
 		switch (foundDep->deptype)
 		{
 			case DEPENDENCY_NORMAL:
+			case DEPENDENCY_KEYJOIN:
 			case DEPENDENCY_AUTO:
 			case DEPENDENCY_AUTO_EXTENSION:
 				/* no problem */
@@ -890,6 +892,7 @@ findDependentObjects(const ObjectAddress *object,
 		switch (foundDep->deptype)
 		{
 			case DEPENDENCY_NORMAL:
+			case DEPENDENCY_KEYJOIN:
 				subflags = DEPFLAG_NORMAL;
 				break;
 			case DEPENDENCY_AUTO:
@@ -1594,6 +1597,33 @@ recordDependencyOnExpr(const ObjectAddress *depender,
 }
 
 /*
+ * recordDependencyOnKeyJoinProofs - record FOR KEY proof dependencies
+ *
+ * Stored FOR KEY joins carry proof dependencies in KeyJoinNode nodes.  These
+ * are not ordinary expression references: revalidation uses them to find which
+ * stored joins to recheck when a referenced object changes, so record them
+ * with DEPENDENCY_KEYJOIN after the normal expression dependency pass has run.
+ * pg_dump follows these edges too: they order a dumped container after the
+ * constraints its proof needs, so the re-proof at restore succeeds.
+ */
+void
+recordDependencyOnKeyJoinProofs(const ObjectAddress *depender, Node *expr)
+{
+	ObjectAddresses *addrs;
+
+	addrs = new_object_addresses();
+
+	(void) find_keyjoin_proof_dependencies_walker(expr, addrs);
+
+	eliminate_duplicate_dependencies(addrs);
+	recordMultipleDependencies(depender,
+							   addrs->refs, addrs->numrefs,
+							   DEPENDENCY_KEYJOIN);
+
+	free_object_addresses(addrs);
+}
+
+/*
  * collectDependenciesOfExpr - collect expression dependencies
  *
  * This function analyzes an expression or query in node-tree form to
@@ -1845,6 +1875,47 @@ CheckUsageOnTypesInSingleRelExpr(Node *expr, Oid relId, Oid roleid)
 	eliminate_duplicate_dependencies(context.addrs);
 	check_usage_on_types(context.addrs, roleid);
 	free_object_addresses(context.addrs);
+}
+
+/*
+ * CheckPrivilegesOnKeyJoinProofs - check that a role may store FOR KEY proofs
+ *
+ * A stored proof can block later DDL on the relations it uses.  Storing one
+ * therefore takes the same privilege as creating a foreign key.  For a view,
+ * that means the view itself and the relations below it.
+ */
+void
+CheckPrivilegesOnKeyJoinProofs(Node *expr, Oid roleid)
+{
+	ObjectAddresses *addrs = new_object_addresses();
+
+	(void) find_keyjoin_proof_dependencies_walker(expr, addrs);
+	eliminate_duplicate_dependencies(addrs);
+
+	for (int i = 0; i < addrs->numrefs; i++)
+	{
+		Oid			objid = addrs->refs[i].objectId;
+
+		if (addrs->refs[i].classId == RelationRelationId)
+		{
+			char		relkind = get_rel_relkind(objid);
+
+			/* An index has no privileges; its table is in the list, too. */
+			if (relkind == RELKIND_INDEX ||
+				relkind == RELKIND_PARTITIONED_INDEX)
+				continue;
+
+			if (pg_class_aclcheck(objid, roleid, ACL_REFERENCES) != ACLCHECK_OK)
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						 relkind == RELKIND_VIEW ?
+						 errmsg("permission denied for view %s", get_rel_name(objid)) :
+						 errmsg("permission denied for table %s", get_rel_name(objid)),
+						 errdetail("Storing a FOR KEY join requires the REFERENCES privilege on every table and view its proof uses.")));
+		}
+	}
+
+	free_object_addresses(addrs);
 }
 
 /*
@@ -2585,6 +2656,55 @@ find_expr_references_walker(Node *node,
 
 	return expression_tree_walker(node, find_expr_references_walker,
 								  context);
+}
+
+/*
+ * find_keyjoin_proof_dependencies_walker
+ *
+ * Collect only the proof dependencies embedded in stored KeyJoinNodes.  The
+ * ordinary expression dependency walker deliberately skips these nodes.
+ */
+static bool
+find_keyjoin_proof_dependencies_walker(Node *node, void *context)
+{
+	ObjectAddresses *addrs = (ObjectAddresses *) context;
+
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, KeyJoinNode))
+	{
+		KeyJoinNode *key_join = castNode(KeyJoinNode, node);
+
+		foreach_node(KeyJoinProofDependency, dep,
+					 key_join->proofDependencies)
+			add_object_address(dep->classId, dep->objectId, 0, addrs);
+
+		return false;
+	}
+
+	if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *join = castNode(JoinExpr, node);
+
+		(void) find_keyjoin_proof_dependencies_walker(join->keyJoin, addrs);
+		(void) find_keyjoin_proof_dependencies_walker(join->larg, addrs);
+		(void) find_keyjoin_proof_dependencies_walker(join->rarg, addrs);
+		(void) find_keyjoin_proof_dependencies_walker(join->quals, addrs);
+		return false;
+	}
+
+	if (IsA(node, Query))
+	{
+		(void) query_tree_walker(castNode(Query, node),
+								 find_keyjoin_proof_dependencies_walker,
+								 addrs, 0);
+		return false;
+	}
+
+	(void) expression_tree_walker(node, find_keyjoin_proof_dependencies_walker,
+								  addrs);
+	return false;
 }
 
 /*

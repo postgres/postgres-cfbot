@@ -351,6 +351,7 @@ static void addBoundaryDependencies(DumpableObject **dobjs, int numObjs,
 									DumpableObject *boundaryObjs);
 
 static void addConstrChildIdxDeps(DumpableObject *dobj, const IndxInfo *refidx);
+static void addKeyJoinProofDependencies(DumpableObject *dobj, DumpableObject *refdobj);
 static void getDomainConstraints(Archive *fout, TypeInfo *tyinfo);
 static void getTableData(DumpOptions *dopt, TableInfo *tblinfo, int numTables, char relkind);
 static void makeTableDataInfo(DumpOptions *dopt, TableInfo *tbinfo);
@@ -8452,20 +8453,19 @@ getConstraints(Archive *fout, TableInfo tblinfo[], int numTables)
 /*
  * addConstrChildIdxDeps
  *
- * Recursive subroutine for getConstraints
+ * Recursive subroutine for getConstraints and addKeyJoinProofDependencies
  *
- * Given an object representing a foreign key constraint and an index on the
- * partitioned table it references, mark the constraint object as dependent
- * on the DO_INDEX_ATTACH object of each index partition, recursively
- * drilling down to their partitions if any.  This ensures that the FK is not
- * restored until the index is fully marked valid.
+ * Given an object that needs a valid index on a partitioned table, mark the
+ * object as dependent on the DO_INDEX_ATTACH object of each index partition,
+ * recursively drilling down to their partitions if any.  The object is either
+ * a foreign key constraint that references the table, or one whose FOR KEY
+ * proof uses the index.  This ensures that it is not restored until the index
+ * is fully marked valid.
  */
 static void
 addConstrChildIdxDeps(DumpableObject *dobj, const IndxInfo *refidx)
 {
 	SimplePtrListCell *cell;
-
-	Assert(dobj->objType == DO_FK_CONSTRAINT);
 
 	for (cell = refidx->partattaches.head; cell; cell = cell->next)
 	{
@@ -20429,6 +20429,25 @@ getDependencies(Archive *fout)
 						 "classid = 'pg_amproc'::regclass AND objid = p.oid "
 						 "AND NOT (refclassid = 'pg_opfamily'::regclass AND amprocfamily = refobjid)\n");
 
+	/*
+	 * Inherited foreign keys are dumped only through their root constraint, so
+	 * make FOR KEY proofs that use one depend on its ancestors too.  All but
+	 * the root are ignored below.
+	 */
+	if (fout->remoteVersion >= 200000)
+		appendPQExpBufferStr(query, "UNION ALL\n"
+							 "(WITH RECURSIVE fk AS ("
+							 "SELECT classid, objid, refclassid, conparentid "
+							 "FROM pg_depend d, pg_constraint c "
+							 "WHERE deptype = 'k' AND "
+							 "refclassid = 'pg_constraint'::regclass AND refobjid = c.oid "
+							 "AND contype = 'f' AND conparentid <> 0 "
+							 "UNION ALL "
+							 "SELECT classid, objid, refclassid, c.conparentid "
+							 "FROM fk, pg_constraint c "
+							 "WHERE c.oid = fk.conparentid AND c.conparentid <> 0) "
+							 "SELECT classid, objid, refclassid, conparentid, 'k' FROM fk)\n");
+
 	/* Sort the output for efficiency below */
 	appendPQExpBufferStr(query, "ORDER BY 1,2");
 
@@ -20517,11 +20536,53 @@ getDependencies(Archive *fout)
 		else
 			/* normal case */
 			addObjectDependency(dobj, refdobj->dumpId);
+
+		/* A FOR KEY proof needs more than the mere existence of the object */
+		if (deptype == 'k')
+			addKeyJoinProofDependencies(dobj, refdobj);
 	}
 
 	PQclear(res);
 
 	destroyPQExpBuffer(query);
+}
+
+/*
+ * addKeyJoinProofDependencies - order an object after what its FOR KEY proof
+ * reads from refdobj
+ *
+ * The proof is derived again at restore.  It looks into the views it depends
+ * on, so it needs their real definition and not the dummy one that
+ * repairViewRuleMultiLoop may make of them.  It also needs unique indexes on
+ * partitioned tables to be valid, which they are only once the indexes of all
+ * partitions are attached.
+ */
+static void
+addKeyJoinProofDependencies(DumpableObject *dobj, DumpableObject *refdobj)
+{
+	if (refdobj->objType == DO_TABLE &&
+		((TableInfo *) refdobj)->relkind == RELKIND_VIEW)
+	{
+		for (int i = 0; i < refdobj->nDeps; i++)
+		{
+			DumpableObject *rule = findObjectByDumpId(refdobj->dependencies[i]);
+
+			if (rule != NULL && rule->objType == DO_RULE &&
+				((RuleInfo *) rule)->ruletable == (TableInfo *) refdobj &&
+				rule != dobj)
+				addObjectDependency(dobj, rule->dumpId);
+		}
+	}
+	else if (refdobj->objType == DO_INDEX)
+		addConstrChildIdxDeps(dobj, (IndxInfo *) refdobj);
+	else if (refdobj->objType == DO_CONSTRAINT &&
+			 ((ConstraintInfo *) refdobj)->conindex != 0)
+	{
+		DumpableObject *idx = findObjectByDumpId(((ConstraintInfo *) refdobj)->conindex);
+
+		if (idx != NULL && idx->objType == DO_INDEX)
+			addConstrChildIdxDeps(dobj, (IndxInfo *) idx);
+	}
 }
 
 
