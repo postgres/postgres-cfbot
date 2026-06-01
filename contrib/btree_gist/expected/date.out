@@ -74,10 +74,10 @@ SELECT count(*) FROM datetmp WHERE a >  '2001-02-13'::date;
 
 EXPLAIN (COSTS OFF)
 SELECT a, a <-> '2001-02-13' FROM datetmp ORDER BY a <-> '2001-02-13' LIMIT 3;
-                   QUERY PLAN                   
-------------------------------------------------
+                  QUERY PLAN                  
+----------------------------------------------
  Limit
-   ->  Index Only Scan using dateidx on datetmp
+   ->  Index Scan using dateidx on datetmp
          Order By: (a <-> '02-13-2001'::date)
 (3 rows)
 
@@ -97,10 +97,10 @@ INSERT INTO dateinf SELECT 'infinity' FROM generate_series(1, 3);
 INSERT INTO dateinf SELECT '-infinity' FROM generate_series(1, 3);
 EXPLAIN (COSTS OFF)
 SELECT a FROM dateinf ORDER BY a <-> '2000-01-01'::date LIMIT 3;
-                    QUERY PLAN                     
----------------------------------------------------
+                  QUERY PLAN                  
+----------------------------------------------
  Limit
-   ->  Index Only Scan using dateinfidx on dateinf
+   ->  Index Scan using dateinfidx on dateinf
          Order By: (a <-> '01-01-2000'::date)
 (3 rows)
 

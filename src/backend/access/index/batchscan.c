@@ -203,12 +203,13 @@ batchscan_alloc(IndexScanDesc scan)
 			/*
 			 * We lazily compute batch_base_offset on scan's first call.  The
 			 * table AM's area is optional (its size is always 0 during
-			 * batch-based bitmap scans), though we always need an index AM
-			 * area.
+			 * batch-based bitmap scans), as is the index AM's dynamic area,
+			 * though we always need a static index AM area.
 			 */
 			Assert(scan->usebatchring || scan->batch_table_opaque_size == 0);
 			scan->batch_base_offset =
 				MAXALIGN(scan->batch_table_opaque_size) +
+				MAXALIGN(scan->batch_index_opaque_dyn) +
 				scan->batch_index_opaque_static;
 		}
 

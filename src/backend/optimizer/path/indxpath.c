@@ -951,9 +951,12 @@ build_index_paths(PlannerInfo *root, RelOptInfo *rel,
 	/*
 	 * 3. Check if an index-only scan is possible.  If we're not building
 	 * plain indexscans, this isn't relevant since bitmap scans don't support
-	 * index data retrieval anyway.
+	 * index data retrieval anyway.  An index-only scan depends on the index
+	 * AM's TID recycling interlock, so if there are ordering operators then
+	 * the index AM must be able to keep the interlock during such a scan.
 	 */
 	index_only_scan = (scantype != ST_BITMAPSCAN &&
+					   (orderbyclauses == NIL || index->amcanguardorderbyop) &&
 					   check_index_only(rel, index));
 
 	/*
