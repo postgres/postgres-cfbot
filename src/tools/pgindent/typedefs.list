@@ -1052,6 +1052,8 @@ GBT_NUMKEY_R
 GBT_VARKEY
 GBT_VARKEY_R
 GENERAL_NAME
+GISTBatchData
+GISTBatchItem
 GISTBuildBuffers
 GISTBuildState
 GISTDeletedPageContents
@@ -3584,6 +3586,7 @@ amendscan_function
 amestimateparallelscan_function
 amgetbatch_function
 amgetbitmap_function
+amgettransform_function
 amgettreeheight_function
 amgettuple_function
 aminitparallelscan_function

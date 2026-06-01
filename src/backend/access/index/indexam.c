@@ -353,6 +353,17 @@ index_beginscan_internal(Relation indexRelation, Relation heapRelation,
 		scan->batchImmediateUnguard = (scan->MVCCScan && !index_only_scan);
 
 		/*
+		 * Not every index AM can keep its TID recycling interlock during a
+		 * scan that uses ordering operators
+		 */
+		if (norderbys > 0 && !scan->batchImmediateUnguard &&
+			!indexRelation->rd_indam->amcanguardorderbyop)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("index \"%s\" does not support ordering operators in index-only scans or non-MVCC scans",
+							RelationGetRelationName(indexRelation))));
+
+		/*
 		 * The "name" type's btree opclass stores index keys as cstrings
 		 * rather than names to save space, so keys returned by an index-only
 		 * scan must be re-padded to NAMEDATALEN allocations.  Set up the

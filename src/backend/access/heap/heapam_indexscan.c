@@ -1071,6 +1071,8 @@ heapam_index_set_scanpos_tid(IndexScanDesc scan, IndexScanHeapData *hscan,
 							 BatchRingItemPos *scanPos,
 							 bool *all_visible)
 {
+	amgettransform_function amgettransform =
+		scan->indexRelation->rd_indam->amgettransform;
 	HeapBatchData *hbatch;
 
 	Assert((all_visible != NULL) == scan->xs_want_itup);
@@ -1078,12 +1080,29 @@ heapam_index_set_scanpos_tid(IndexScanDesc scan, IndexScanHeapData *hscan,
 	/* Set xs_heaptid for caller */
 	scan->xs_heaptid = scanBatch->items[scanPos->item].tableTid;
 
+	/*
+	 * Let the index AM set this item's per-tuple output.  An AM that provides
+	 * amgettransform uses it to set the item's qual recheck flag
+	 * (scan->xs_recheck), an ordered scan's ORDER BY distances
+	 * (xs_orderbyvals/xs_recheckorderby), and an index-only scan's returnable
+	 * tuple (xs_hitup).
+	 */
+	if (amgettransform != NULL)
+		amgettransform(scan, scanBatch, scanPos->item);
+
 	if (all_visible == NULL)
 		return;
 
-	/* Index-only scan */
-	scan->xs_itup = (IndexTuple) (scanBatch->tuples +
-								  scanBatch->items[scanPos->item].tupleOffset);
+	/*
+	 * Index-only scan.
+	 *
+	 * Unless the index AM already produced the returnable tuple via
+	 * amgettransform above (in xs_hitup), set the original index tuple that
+	 * amgetbatch stored in tuples in xs_itup.
+	 */
+	if (amgettransform == NULL)
+		scan->xs_itup = (IndexTuple) (scanBatch->tuples +
+									  scanBatch->items[scanPos->item].tupleOffset);
 
 	/*
 	 * Set visibility info for the current scanPos item (plus possibly some
