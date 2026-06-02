@@ -15,6 +15,7 @@
  */
 #include "postgres.h"
 
+#include "access/xlog.h"
 #include "pgstat.h"
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
@@ -60,6 +61,8 @@ static BufferStrategyControl *StrategyControl = NULL;
 
 static void StrategyCtlShmemRequest(void *arg);
 static void StrategyCtlShmemInit(void *arg);
+static bool StrategyRejectBuffer(BufferAccessStrategy strategy, Buffer bufnum,
+								 uint64 buf_state);
 
 const ShmemCallbacks StrategyCtlShmemCallbacks = {
 	.request_fn = StrategyCtlShmemRequest,
@@ -580,41 +583,19 @@ FreeAccessStrategy(BufferAccessStrategy strategy)
 }
 
 /*
- * GetBufferFromRing -- returns a buffer from the ring, or NULL if the
- *		ring is empty / not usable.
+ * Check whether the buffer can be used and pin it if so. Do this using a
+ * CAS loop, to avoid having to lock the buffer header.
  *
- * The buffer is pinned and marked as owned, using TrackNewBufferPin(), before
- * returning.
+ * On success, set *buf_state to the state installed by the CAS. The caller
+ * must then call TrackNewBufferPin().
  */
-BufferDesc *
-GetBufferFromRing(BufferAccessStrategy strategy, uint64 *buf_state)
+static bool
+TryPinRingBuffer(BufferDesc *bufhdr, uint64 *buf_state)
 {
-	BufferDesc *buf;
-	Buffer		bufnum;
 	uint64		old_buf_state;
 	uint64		local_buf_state;	/* to avoid repeated (de-)referencing */
 
-
-	/* Advance to next ring slot */
-	if (++strategy->current >= strategy->nbuffers)
-		strategy->current = 0;
-
-	/*
-	 * If the slot hasn't been filled yet, tell the caller to allocate a new
-	 * buffer with the normal allocation strategy.  He will then fill this
-	 * slot by calling AddBufferToRing with the new buffer.
-	 */
-	bufnum = strategy->buffers[strategy->current];
-	if (bufnum == InvalidBuffer)
-		return NULL;
-
-	buf = GetBufferDescriptor(bufnum - 1);
-
-	/*
-	 * Check whether the buffer can be used and pin it if so. Do this using a
-	 * CAS loop, to avoid having to lock the buffer header.
-	 */
-	old_buf_state = pg_atomic_read_u64(&buf->state);
+	old_buf_state = pg_atomic_read_u64(&bufhdr->state);
 	for (;;)
 	{
 		local_buf_state = old_buf_state;
@@ -630,33 +611,81 @@ GetBufferFromRing(BufferAccessStrategy strategy, uint64 *buf_state)
 		 */
 		if (BUF_STATE_GET_REFCOUNT(local_buf_state) != 0
 			|| BUF_STATE_GET_USAGECOUNT(local_buf_state) > 1)
-			break;
+			return false;
 
 		/* See equivalent code in PinBuffer() */
 		if (unlikely(local_buf_state & BM_LOCKED))
 		{
-			old_buf_state = WaitBufHdrUnlocked(buf);
+			old_buf_state = WaitBufHdrUnlocked(bufhdr);
 			continue;
 		}
 
 		/* pin the buffer if the CAS succeeds */
 		local_buf_state += BUF_REFCOUNT_ONE;
 
-		if (pg_atomic_compare_exchange_u64(&buf->state, &old_buf_state,
+		if (pg_atomic_compare_exchange_u64(&bufhdr->state, &old_buf_state,
 										   local_buf_state))
 		{
 			*buf_state = local_buf_state;
-
-			TrackNewBufferPin(BufferDescriptorGetBuffer(buf));
-			return buf;
+			return true;
 		}
 	}
+}
+
+/*
+ * GetBufferFromRing -- returns a buffer from the ring, or NULL if the
+ *		ring is empty / not usable.
+ *
+ * The buffer is pinned and marked as owned, using TrackNewBufferPin(), before
+ * returning.
+ */
+BufferDesc *
+GetBufferFromRing(BufferAccessStrategy strategy, uint64 *buf_state)
+{
+	Assert(strategy);
 
 	/*
-	 * Tell caller to allocate a new buffer with the normal allocation
-	 * strategy.  He'll then replace this ring element via AddBufferToRing.
+	 * Try the next slot only if the strategy rejects a buffer. If the slot is
+	 * empty or its buffer is pinned or has a high usage count, return NULL so
+	 * the caller can fill the slot using the clock sweep.
 	 */
-	return NULL;
+	for (;;)
+	{
+		BufferDesc *bufhdr;
+		Buffer		bufnum;
+		uint64		local_buf_state;
+
+		/* Advance to next ring slot */
+		if (++strategy->current >= strategy->nbuffers)
+			strategy->current = 0;
+
+		bufnum = strategy->buffers[strategy->current];
+		if (bufnum == InvalidBuffer)
+			return NULL;
+
+		bufhdr = GetBufferDescriptor(bufnum - 1);
+		if (!TryPinRingBuffer(bufhdr, &local_buf_state))
+			return NULL;
+
+		TrackNewBufferPin(bufnum);
+
+		if (!(local_buf_state & BM_DIRTY) ||
+			!StrategyRejectBuffer(strategy, bufnum, local_buf_state))
+		{
+			*buf_state = local_buf_state;
+			return bufhdr;
+		}
+
+		/*
+		 * Since the pin is the most recently remembered resource, releasing
+		 * it frees both the resource owner slot and the private refcount
+		 * entry for the next candidate.
+		 */
+		ReleaseBuffer(bufnum);
+
+		/* Clear the slot so we stop if we reject every buffer */
+		strategy->buffers[strategy->current] = InvalidBuffer;
+	}
 }
 
 /*
@@ -704,31 +733,30 @@ IOContextForStrategy(BufferAccessStrategy strategy)
 /*
  * StrategyRejectBuffer -- consider rejecting a dirty buffer
  *
- * When a nondefault strategy is used, the buffer manager calls this function
- * when it turns out that the buffer selected by GetBufferFromRing needs to
- * be written out and doing so would require flushing WAL too.  This gives us
- * a chance to choose a different victim.
+ * Returns true if the strategy prefers to try another victim rather than
+ * flush WAL to reuse this buffer.
  *
- * Returns true if buffer manager should ask for a new victim, and false
- * if this buffer should be written and re-used.
+ * The caller holds a pin but no content lock, so the LSN we read is only
+ * a hint for choosing a victim. Writeout enforces WAL ordering using the
+ * LSN of the locked page.
  */
-bool
-StrategyRejectBuffer(BufferAccessStrategy strategy, BufferDesc *buf, bool from_ring)
+static bool
+StrategyRejectBuffer(BufferAccessStrategy strategy, Buffer bufnum,
+					 uint64 buf_state)
 {
+	Assert(strategy);
+	Assert(buf_state & BM_DIRTY);
+
 	/* We only do this in bulkread mode */
 	if (strategy->btype != BAS_BULKREAD)
 		return false;
 
-	/* Don't muck with behavior of normal buffer-replacement strategy */
-	if (!from_ring ||
-		strategy->buffers[strategy->current] != BufferDescriptorGetBuffer(buf))
+	/*
+	 * This only applies to permanent buffers; unlogged buffers can have fake
+	 * LSNs, so XLogNeedsFlush() is not meaningful for them.
+	 */
+	if (!(buf_state & BM_PERMANENT))
 		return false;
 
-	/*
-	 * Remove the dirty buffer from the ring; necessary to prevent infinite
-	 * loop if all ring members are dirty.
-	 */
-	strategy->buffers[strategy->current] = InvalidBuffer;
-
-	return true;
+	return XLogNeedsFlush(BufferGetLSNAtomic(bufnum));
 }
