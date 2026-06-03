@@ -36,6 +36,7 @@
 #include "utils/builtins.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/tuplestore.h"
 #include "utils/wait_event.h"
 
@@ -537,6 +538,32 @@ invalidate_rel_block(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+PG_FUNCTION_INFO_V1(invalidate_rel_blocks);
+Datum
+invalidate_rel_blocks(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	ArrayType  *blocksarray = PG_GETARG_ARRAYTYPE_P(1);
+	Relation	rel;
+	uint32	   *blocks;
+	int			nblocks;
+
+	if (ARR_NDIM(blocksarray) != 1 ||
+		ARR_HASNULL(blocksarray) ||
+		ARR_ELEMTYPE(blocksarray) != INT4OID)
+		elog(ERROR, "expected 1 dimensional int4 array");
+
+	blocks = (uint32 *) ARR_DATA_PTR(blocksarray);
+	nblocks = ARR_DIMS(blocksarray)[0];
+
+	rel = relation_open(relid, AccessExclusiveLock);
+	for (int i = 0; i < nblocks; i++)
+		invalidate_one_block(rel, MAIN_FORKNUM, blocks[i]);
+	relation_close(rel, AccessExclusiveLock);
+
+	PG_RETURN_VOID();
+}
+
 PG_FUNCTION_INFO_V1(evict_rel);
 Datum
 evict_rel(PG_FUNCTION_ARGS)
@@ -584,6 +611,117 @@ evict_rel(PG_FUNCTION_ARGS)
 
 
 	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(flush_rel_buffers);
+Datum
+flush_rel_buffers(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	Relation	rel;
+
+	rel = relation_open(relid, AccessExclusiveLock);
+	FlushRelationBuffers(rel);
+	relation_close(rel, NoLock);
+
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(make_blocks_dirty_flushed);
+Datum
+make_blocks_dirty_flushed(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	ArrayType  *blocksarray = PG_GETARG_ARRAYTYPE_P(1);
+	Relation	rel;
+	uint32	   *blocks;
+	int			nblocks;
+
+	if (ARR_NDIM(blocksarray) != 1 ||
+		ARR_HASNULL(blocksarray) ||
+		ARR_ELEMTYPE(blocksarray) != INT4OID)
+		elog(ERROR, "expected 1 dimensional int4 array");
+
+	blocks = (uint32 *) ARR_DATA_PTR(blocksarray);
+	nblocks = ARR_DIMS(blocksarray)[0];
+
+	rel = relation_open(relid, AccessExclusiveLock);
+	if (RelationUsesLocalBuffers(rel))
+		ereport(ERROR,
+				errmsg("this function doesn't prepare local buffers"));
+
+	for (int i = 0; i < nblocks; i++)
+	{
+		Buffer		buf;
+
+		CHECK_FOR_INTERRUPTS();
+
+		buf = ReadBufferExtended(rel, MAIN_FORKNUM, blocks[i], RBM_NORMAL, NULL);
+		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+		FlushOneBuffer(buf);
+		MarkBufferDirty(buf);
+		UnlockReleaseBuffer(buf);
+	}
+
+	relation_close(rel, NoLock);
+
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(rel_blocks_are_dirty);
+Datum
+rel_blocks_are_dirty(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	ArrayType  *blocksarray = PG_GETARG_ARRAYTYPE_P(1);
+	Relation	rel;
+	uint32	   *blocks;
+	int			nblocks;
+	Datum	   *dirty_datums;
+	ArrayType  *dirty_array;
+
+	if (ARR_NDIM(blocksarray) != 1 ||
+		ARR_HASNULL(blocksarray) ||
+		ARR_ELEMTYPE(blocksarray) != INT4OID)
+		elog(ERROR, "expected 1 dimensional int4 array");
+
+	blocks = (uint32 *) ARR_DATA_PTR(blocksarray);
+	nblocks = ARR_DIMS(blocksarray)[0];
+	dirty_datums = palloc0(sizeof(Datum) * nblocks);
+
+	rel = relation_open(relid, AccessShareLock);
+	for (int i = 0; i < nblocks; i++)
+	{
+		BufferTag	tag;
+		uint32		hash;
+		LWLock	   *partition_lock;
+		int			buf_id;
+		bool		is_dirty = false;
+
+		InitBufferTag(&tag, &rel->rd_locator, MAIN_FORKNUM, blocks[i]);
+		hash = BufTableHashCode(&tag);
+		partition_lock = BufMappingPartitionLock(hash);
+
+		LWLockAcquire(partition_lock, LW_SHARED);
+		buf_id = BufTableLookup(&tag, hash);
+
+		if (buf_id >= 0)
+		{
+			BufferDesc *desc = GetBufferDescriptor(buf_id);
+
+			is_dirty = (pg_atomic_read_u64(&desc->state) & BM_DIRTY) != 0;
+		}
+
+		LWLockRelease(partition_lock);
+
+		dirty_datums[i] = BoolGetDatum(is_dirty);
+	}
+	relation_close(rel, NoLock);
+
+	dirty_array = construct_array(dirty_datums, nblocks, BOOLOID, 1, true,
+								  TYPALIGN_CHAR);
+
+	PG_RETURN_ARRAYTYPE_P(dirty_array);
 }
 
 PG_FUNCTION_INFO_V1(buffer_create_toy);
