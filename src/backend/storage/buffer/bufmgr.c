@@ -2611,7 +2611,7 @@ InvalidateVictimBuffer(BufferDesc *buf_hdr)
  * The caller must hold a pin and a share-exclusive content lock on the
  * required buffer. Release both even if there is nothing to write.
  */
-static void
+void
 WriteBufferAndNeighbors(BufferDesc *bufhdr, IOContext io_context,
 						WritebackContext *wb_context)
 {
