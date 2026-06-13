@@ -76,6 +76,7 @@ tests += {
     'tests': [
       't/001_basic.pl',
       't/010_tab_completion.pl',
+      't/011_key_join_tab_completion.pl',
       't/020_cancel.pl',
       't/030_pager.pl',
       't/040_interrupt.pl',

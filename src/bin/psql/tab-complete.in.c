@@ -212,6 +212,18 @@ typedef struct SchemaQuery
 	const char *refnamespace;
 } SchemaQuery;
 
+/*
+ * A dynamically grown list of strings, used to build completion candidate
+ * lists whose size is not known in advance.  The list owns its strings:
+ * string_list_free() releases them along with the array.
+ */
+typedef struct StringList
+{
+	char	  **items;
+	int			nitems;			/* number of valid entries */
+	int			alloc;			/* allocated length of items[] */
+} StringList;
+
 
 /*
  * Store maximum number of records we want from database queries
@@ -1482,13 +1494,17 @@ static void set_completion_reference(const char *word);
 static void set_completion_reference_verbatim(const char *word);
 static char *complete_from_list(const char *text, int state);
 static char *complete_from_const(const char *text, int state);
-static void append_variable_names(char ***varnames, int *nvars,
-								  int *maxvars, const char *varname,
-								  const char *prefix, const char *suffix);
+static void string_list_free(StringList *list);
+static void string_list_add(StringList *list, char *s);
+static bool string_list_contains(const StringList *list, const char *s);
+static char **complete_from_string_list(const char *text, StringList *list);
 static char **complete_from_variables(const char *text,
 									  const char *prefix, const char *suffix, bool need_value);
 static char *complete_from_files(const char *text, int state);
 static char *_complete_from_files(const char *text, int state);
+static char **complete_for_key_join(const char *text, int start,
+									char **previous_words,
+									int previous_words_count);
 
 static char *pg_strdup_keyword_case(const char *s, const char *ref);
 static char *escape_string(const char *text);
@@ -5655,14 +5671,31 @@ match_previous_words(int pattern_id,
 /* ... JOIN ... */
 	else if (TailMatches("JOIN"))
 		COMPLETE_WITH_SCHEMA_QUERY_PLUS(Query_for_list_of_selectables, "LATERAL");
+
+	/*
+	 * Complete a JOIN condition with FOR KEY join clauses inferred from
+	 * foreign keys between the joined relation and earlier FROM-clause
+	 * references: whole clauses, or one phrase at a time while several
+	 * foreign keys match.  This rule must precede the generic JOIN-condition
+	 * rules below, which take over whenever the inference does not apply.
+	 * The HeadMatches(MatchAny) test is always true here (this code is
+	 * reached only with at least one previous word); it exists because
+	 * gen_tabcomplete.pl requires each rule to start with a *Matches call.
+	 */
+	else if (HeadMatches(MatchAny) &&
+			 (matches = complete_for_key_join(text, start, previous_words,
+											  previous_words_count)))
+	{
+		/* complete_for_key_join() built the matches list */
+	}
 	else if (TailMatches("JOIN", MatchAny) && !TailMatches("CROSS|NATURAL", "JOIN", MatchAny))
-		COMPLETE_WITH("ON", "USING (");
+		COMPLETE_WITH("FOR KEY", "ON", "USING (");
 	else if (TailMatches("JOIN", MatchAny, MatchAny) &&
-			 !TailMatches("CROSS|NATURAL", "JOIN", MatchAny, MatchAny) && !TailMatches("ON|USING"))
-		COMPLETE_WITH("ON", "USING (");
+			 !TailMatches("CROSS|NATURAL", "JOIN", MatchAny, MatchAny) && !TailMatches("FOR|ON|USING"))
+		COMPLETE_WITH("FOR KEY", "ON", "USING (");
 	else if (TailMatches("JOIN", "LATERAL", MatchAny, MatchAny) &&
-			 !TailMatches("CROSS|NATURAL", "JOIN", "LATERAL", MatchAny, MatchAny) && !TailMatches("ON|USING"))
-		COMPLETE_WITH("ON", "USING (");
+			 !TailMatches("CROSS|NATURAL", "JOIN", "LATERAL", MatchAny, MatchAny) && !TailMatches("FOR|ON|USING"))
+		COMPLETE_WITH("FOR KEY", "ON", "USING (");
 	else if (TailMatches("JOIN", MatchAny, "USING") ||
 			 TailMatches("JOIN", MatchAny, MatchAny, "USING") ||
 			 TailMatches("JOIN", "LATERAL", MatchAny, MatchAny, "USING"))
@@ -6545,21 +6578,66 @@ complete_from_const(const char *text, int state)
 
 
 /*
- * This function appends the variable name with prefix and suffix to
- * the variable names array.
+ * Release a StringList's strings and its array storage, resetting it to the
+ * empty state.
  */
 static void
-append_variable_names(char ***varnames, int *nvars,
-					  int *maxvars, const char *varname,
-					  const char *prefix, const char *suffix)
+string_list_free(StringList *list)
 {
-	if (*nvars >= *maxvars)
-	{
-		*maxvars *= 2;
-		*varnames = pg_realloc_array(*varnames, char *, (*maxvars) + 1);
-	}
+	for (int i = 0; i < list->nitems; i++)
+		free(list->items[i]);
+	free(list->items);
+	list->items = NULL;
+	list->nitems = list->alloc = 0;
+}
 
-	(*varnames)[(*nvars)++] = psprintf("%s%s%s", prefix, varname, suffix);
+/*
+ * Append a malloc'd string (or NULL) to the list, which takes ownership.
+ */
+static void
+string_list_add(StringList *list, char *s)
+{
+	if (list->nitems >= list->alloc)
+	{
+		/* grow from a small initial allocation, doubling as needed */
+		list->alloc = (list->alloc == 0) ? 8 : list->alloc * 2;
+		list->items = pg_realloc_array(list->items, char *, list->alloc);
+	}
+	list->items[list->nitems++] = s;
+}
+
+/*
+ * Does the list already contain a string equal to s?  Must not be used
+ * after the list has been NULL-terminated.
+ */
+static bool
+string_list_contains(const StringList *list, const char *s)
+{
+	for (int i = 0; i < list->nitems; i++)
+	{
+		if (strcmp(list->items[i], s) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Produce completion matches from a dynamically built string list, matching
+ * with COMPLETE_WITH_LIST_CS semantics, then release the list.  An empty
+ * list yields no matches.
+ */
+static char **
+complete_from_string_list(const char *text, StringList *list)
+{
+	char	  **matches;
+
+	string_list_add(list, NULL);	/* NULL-terminate the array */
+	completion_case_sensitive = true;
+	completion_charpp = (const char *const *) list->items;
+	matches = rl_completion_matches(text, complete_from_list);
+	completion_charpp = NULL;
+	string_list_free(list);		/* frees the NULL terminator harmlessly */
+	return matches;
 }
 
 
@@ -6574,31 +6652,19 @@ static char **
 complete_from_variables(const char *text, const char *prefix, const char *suffix,
 						bool need_value)
 {
-	char	  **matches;
-	char	  **varnames;
-	int			nvars = 0;
-	int			maxvars = 100;
-	int			i;
+	StringList	varnames = {0};
 	struct _variable *ptr;
-
-	varnames = pg_malloc_array(char *, maxvars + 1);
 
 	for (ptr = pset.vars->next; ptr; ptr = ptr->next)
 	{
 		if (need_value && !(ptr->value))
 			continue;
-		append_variable_names(&varnames, &nvars, &maxvars, ptr->name,
-							  prefix, suffix);
+
+		string_list_add(&varnames,
+						psprintf("%s%s%s", prefix, ptr->name, suffix));
 	}
 
-	varnames[nvars] = NULL;
-	COMPLETE_WITH_LIST_CS((const char *const *) varnames);
-
-	for (i = 0; i < nvars; i++)
-		pg_free(varnames[i]);
-	pg_free(varnames);
-
-	return matches;
+	return complete_from_string_list(text, &varnames);
 }
 
 
@@ -6758,6 +6824,387 @@ _complete_from_files(const char *text, int state)
 
 	return ret;
 #endif							/* USE_FILENAME_QUOTING_FUNCTIONS */
+}
+
+
+/*
+ * FOR KEY join completion
+ *
+ * After "JOIN rel", offer a FOR KEY clause for each foreign key between rel
+ * and a table reference earlier in the FROM clause.  For
+ * "FROM customers c JOIN orders o" this offers
+ * "FOR KEY c ( id ) <- o ( customer_id )".
+ */
+
+/* Maximum number of earlier FROM-clause references we consider */
+#define KEYJOIN_MAX_REFS	32
+
+/*
+ * Subquery listing the quoted key columns of constraint c that belong to
+ * side (lr or rr), in key order.  dir.fwd means rr references lr; key1 is
+ * side's key array in that case, key2 otherwise.
+ */
+#define KEYJOIN_COLS(key1, key2, side) \
+	"(SELECT pg_catalog.string_agg(pg_catalog.quote_ident(a.attname), ', '" \
+	" ORDER BY k.ord)" \
+	" FROM pg_catalog.unnest(CASE WHEN dir.fwd" \
+	" THEN c." key1 " ELSE c." key2 " END)" \
+	" WITH ORDINALITY AS k(attnum, ord)" \
+	" JOIN pg_catalog.pg_attribute a ON a.attrelid = " side ".reloid" \
+	" AND a.attnum = k.attnum)"
+
+/*
+ * Can this word be a relation name or alias?  As in the grammar's ColId:
+ * anything identifier-like except reserved and type/function name keywords,
+ * so JOIN, LEFT and ON end a table reference but KEY does not.  A false
+ * positive is harmless; to_regclass() returns NULL for it.
+ */
+static bool
+is_name_word(const char *word)
+{
+	int			kwnum;
+
+	if (!isalpha((unsigned char) word[0]) &&
+		word[0] != '_' &&
+		word[0] != '"' &&
+		!IS_HIGHBIT_SET(word[0]))
+		return false;
+
+	/*
+	 * ScanKeywordLookup() compares case-insensitively; quoted or qualified
+	 * names cannot match any keyword.
+	 */
+	kwnum = ScanKeywordLookup(word, &ScanKeywords);
+	return (kwnum < 0 ||
+			ScanKeywordCategories[kwnum] == UNRESERVED_KEYWORD ||
+			ScanKeywordCategories[kwnum] == COL_NAME_KEYWORD);
+}
+
+/*
+ * Parse "[LATERAL] relname [[AS] alias]" starting at previous_words[idx].
+ * previous_words is in reverse order, so idx decreases while reading.  On
+ * success, set *relp, *aliasp (NULL if none) and *nextp, the index of the
+ * next word (-1 if none), and return true.  Return false if no complete
+ * relation name starts there.
+ */
+static bool
+parse_table_ref(char **previous_words, int idx,
+				const char **relp, const char **aliasp, int *nextp)
+{
+	if (idx >= 0 && pg_strcasecmp(previous_words[idx], "LATERAL") == 0)
+		idx--;
+	if (idx < 0 || !is_name_word(previous_words[idx]))
+		return false;
+
+	*relp = previous_words[idx--];
+	*aliasp = NULL;
+	if (idx >= 0 && pg_strcasecmp(previous_words[idx], "AS") == 0)
+		idx--;
+	if (idx >= 0 && is_name_word(previous_words[idx]))
+		*aliasp = previous_words[idx--];
+	*nextp = idx;
+	return true;
+}
+
+/*
+ * Return the end of the phrase of clause that contains offset pos: one past
+ * the first unquoted parenthesis at or after pos, or the clause length if
+ * there is none.  The phrases of "FOR KEY c ( id ) <- o ( customer_id )" are
+ * "FOR KEY c (", " id )", " <- o (" and " customer_id )".
+ */
+static size_t
+keyjoin_phrase_end(const char *clause, size_t pos)
+{
+	bool		in_quotes = false;
+	size_t		i;
+
+	for (i = 0; clause[i] != '\0'; i++)
+	{
+		if (clause[i] == '"')
+			in_quotes = !in_quotes;
+		else if (!in_quotes &&
+				 (clause[i] == '(' || clause[i] == ')') &&
+				 i >= pos)		/* i + 1 > pos: strictly past pos */
+			return i + 1;
+	}
+	return i;
+}
+
+/*
+ * Complete a FOR KEY clause in the join condition after "JOIN rel".  A single
+ * matching clause is completed in full; when several match, each TAB
+ * completes one phrase (see keyjoin_phrase_end).  Return NULL when this does
+ * not apply, so the regular rules take over.
+ */
+static char **
+complete_for_key_join(const char *text, int start,
+					  char **previous_words, int previous_words_count)
+{
+	static const char for_key[] = "FOR KEY ";
+	const char *rel;
+	const char *alias;
+	const char *lrels[KEYJOIN_MAX_REFS];
+	const char *laliases[KEYJOIN_MAX_REFS];
+	int			nrefs = 0;
+	int			join;
+	int			tailstart;
+	int			nmatch = 0;
+	char	   *prefix;
+	char	   *kw;
+	char	  **matches;
+	PQExpBufferData prefixbuf;
+	size_t		prefixlen;
+	size_t		for_key_len = strlen(for_key);
+	size_t		replace_offset;
+	const char *caseref = "";
+	StringList	clauses = {0};
+	StringList	candidates = {0};
+
+	/* Servers before version 20 do not support FOR KEY joins. */
+	if (pset.sversion < 200000)
+		return NULL;
+
+	/*
+	 * Find the JOIN that introduced the relation being joined.  Stop at a
+	 * semicolon, so completion never looks through an earlier statement.
+	 */
+	for (join = 0; join < previous_words_count; join++)
+	{
+		if (pg_strcasecmp(previous_words[join], "JOIN") == 0)
+			break;
+		if (strchr(previous_words[join], ';') != NULL)
+			return NULL;
+	}
+	if (join >= previous_words_count)
+		return NULL;
+
+	/* CROSS and NATURAL joins do not take a join condition. */
+	if (join + 1 < previous_words_count &&
+		(pg_strcasecmp(previous_words[join + 1], "CROSS") == 0 ||
+		 pg_strcasecmp(previous_words[join + 1], "NATURAL") == 0))
+		return NULL;
+
+	/*
+	 * Read the joined relation; the words past its alias, if any, are the
+	 * join condition typed so far.
+	 */
+	if (!parse_table_ref(previous_words, join - 1, &rel, &alias, &tailstart))
+		return NULL;			/* still typing the relation name */
+
+	/*
+	 * Collect the table reference after each earlier JOIN and after the FROM,
+	 * skipping join conditions.  Only the first comma-separated FROM item is
+	 * recognized.
+	 */
+	for (int k = join + 1; k < previous_words_count; k++)
+	{
+		const char *lrel;
+		const char *lalias;
+		bool		is_from;
+		int			next;
+
+		if (strchr(previous_words[k], ';') != NULL)
+			break;
+		is_from = (pg_strcasecmp(previous_words[k], "FROM") == 0);
+		if (!is_from && pg_strcasecmp(previous_words[k], "JOIN") != 0)
+			continue;
+
+		if (parse_table_ref(previous_words, k - 1, &lrel, &lalias, &next) &&
+			nrefs < KEYJOIN_MAX_REFS)
+		{
+			lrels[nrefs] = lrel;
+			laliases[nrefs] = lalias;
+			nrefs++;
+		}
+		if (is_from)
+			break;
+	}
+
+	/*
+	 * Rebuild the typed join condition in the catalog query's spelling: words
+	 * joined by single spaces, except that readline splits "<-" into "<" "-"
+	 * and "->" into "-" ">", so those are rejoined.  The current word goes at
+	 * replace_offset; candidates replace the text from there on.
+	 */
+	initPQExpBuffer(&prefixbuf);
+	for (int i = tailstart; i >= 0; i--)
+	{
+		if (prefixbuf.len > 0)
+		{
+			char		last = prefixbuf.data[prefixbuf.len - 1];
+
+			if (!((last == '<' && strcmp(previous_words[i], "-") == 0) ||
+				  (last == '-' && strcmp(previous_words[i], ">") == 0)))
+				appendPQExpBufferChar(&prefixbuf, ' ');
+		}
+		appendPQExpBufferStr(&prefixbuf, previous_words[i]);
+	}
+	if (prefixbuf.len > 0 && start > 0 &&
+		isspace((unsigned char) rl_line_buffer[start - 1]))
+		appendPQExpBufferChar(&prefixbuf, ' ');
+
+	replace_offset = prefixbuf.len;
+	appendPQExpBufferStr(&prefixbuf, text);
+	prefix = pg_strdup(prefixbuf.data);
+	termPQExpBuffer(&prefixbuf);
+
+	/*
+	 * Take over completions only while the typed prefix can still become "FOR
+	 * KEY " followed by a left reference.  Otherwise, leave the regular JOIN
+	 * completion rules alone.
+	 */
+	prefixlen = strlen(prefix);
+	if (prefixlen == 0 ||
+		pg_strncasecmp(prefix, for_key, Min(prefixlen, for_key_len)) != 0)
+	{
+		free(prefix);
+		return NULL;
+	}
+
+	/*
+	 * Render each usable foreign key between rel and a left reference as a
+	 * FOR KEY clause, naming each relation by its alias if it has one.  dir
+	 * tries both directions, because in a self-join a self-referencing foreign
+	 * key connects the two references both ways.
+	 */
+	if (nrefs > 0 && pset.db != NULL && PQstatus(pset.db) == CONNECTION_OK)
+	{
+		PQExpBufferData query;
+		PGresult   *result;
+		char	   *e;
+
+		initPQExpBuffer(&query);
+		appendPQExpBufferStr(&query,
+							 "SELECT DISTINCT 'FOR KEY ' || "
+							 "COALESCE(lr.alias, pg_catalog.quote_ident(cl.relname))"
+							 " || ' ( ' || "
+							 KEYJOIN_COLS("confkey", "conkey", "lr")
+							 " || CASE WHEN dir.fwd"
+							 " THEN ' ) <- ' ELSE ' ) -> ' END"
+							 " || COALESCE(rr.alias, pg_catalog.quote_ident(rcl.relname))"
+							 " || ' ( ' || "
+							 KEYJOIN_COLS("conkey", "confkey", "rr")
+							 " || ' )' AS clause "
+							 "FROM (SELECT pg_catalog.to_regclass('");
+		e = escape_string(rel);
+		appendPQExpBufferStr(&query, e);
+		free(e);
+		appendPQExpBufferStr(&query, "') AS reloid, ");
+		if (alias != NULL)
+		{
+			e = escape_string(alias);
+			appendPQExpBuffer(&query, "'%s'", e);
+			free(e);
+		}
+		else
+			appendPQExpBufferStr(&query, "NULL::pg_catalog.text");
+		appendPQExpBufferStr(&query,
+							 " AS alias) AS rr"
+							 " JOIN pg_catalog.pg_class rcl"
+							 " ON rcl.oid = rr.reloid"
+							 " CROSS JOIN (VALUES ");
+		for (int i = 0; i < nrefs; i++)
+		{
+			appendPQExpBuffer(&query, "%s(pg_catalog.to_regclass('",
+							  (i > 0) ? ", " : "");
+			e = escape_string(lrels[i]);
+			appendPQExpBufferStr(&query, e);
+			free(e);
+			appendPQExpBufferStr(&query, "'), ");
+			if (laliases[i] != NULL)
+			{
+				e = escape_string(laliases[i]);
+				appendPQExpBuffer(&query, "'%s')", e);
+				free(e);
+			}
+			else
+				appendPQExpBufferStr(&query, "NULL::pg_catalog.text)");
+		}
+		appendPQExpBufferStr(&query,
+							 ") AS lr(reloid, alias)"
+							 " JOIN pg_catalog.pg_class cl"
+							 " ON cl.oid = lr.reloid"
+							 " CROSS JOIN (VALUES (true), (false)) AS dir(fwd)"
+							 " JOIN pg_catalog.pg_constraint c"
+							 " ON ((dir.fwd AND c.conrelid = rr.reloid"
+							 " AND c.confrelid = lr.reloid)"
+							 " OR (NOT dir.fwd AND c.confrelid = rr.reloid"
+							 " AND c.conrelid = lr.reloid)) "
+							 "WHERE c.contype = 'f'"
+							 " AND c.conenforced AND c.convalidated"
+							 " AND NOT c.condeferrable AND c.conparentid = 0 "
+							 "ORDER BY clause");
+		result = exec_query(query.data);
+		termPQExpBuffer(&query);
+		if (result != NULL)
+		{
+			for (int row = 0; row < PQntuples(result); row++)
+			{
+				if (!PQgetisnull(result, row, 0))
+					string_list_add(&clauses,
+									pg_strdup(PQgetvalue(result, row, 0)));
+			}
+			PQclear(result);
+		}
+	}
+
+	/*
+	 * Recase only "FOR KEY", following the word being completed or, if there
+	 * is none, the last typed word.  Identifiers keep the catalog spelling.
+	 */
+	if (prefix[replace_offset] != '\0')
+		caseref = prefix + replace_offset;
+	else if (tailstart >= 0)
+		caseref = previous_words[tailstart];
+	kw = pg_strdup_keyword_case("FOR KEY", caseref);
+
+	for (int i = 0; i < clauses.nitems; i++)
+	{
+		char	   *clause = clauses.items[i];
+
+		/* Recasing keeps the length; every clause starts with "FOR KEY ". */
+		memcpy(clause, kw, strlen(kw));
+
+		if (prefixlen <= strlen(clause) &&
+			pg_strncasecmp(prefix, clause, prefixlen) == 0)
+			nmatch++;
+	}
+	free(kw);
+
+	/*
+	 * One candidate per matching clause: the rest of the clause if only one
+	 * matches, otherwise the rest of the current phrase.  Duplicates are
+	 * merged, so a phrase shared by all matches completes at once.
+	 */
+	for (int i = 0; i < clauses.nitems; i++)
+	{
+		const char *clause = clauses.items[i];
+		char	   *cand;
+
+		/* replace_offset <= prefixlen, so this also bounds the suffix */
+		if (prefixlen > strlen(clause) ||
+			pg_strncasecmp(prefix, clause, prefixlen) != 0)
+			continue;
+
+		if (nmatch == 1)
+			cand = pg_strdup(clause + replace_offset);
+		else
+		{
+			size_t		end = keyjoin_phrase_end(clause, prefixlen);
+
+			cand = pnstrdup(clause + replace_offset, end - replace_offset);
+		}
+		if (string_list_contains(&candidates, cand))
+			free(cand);
+		else
+			string_list_add(&candidates, cand);
+	}
+
+	/* The filter above ignores case; complete_from_string_list() does not. */
+	matches = complete_from_string_list(text, &candidates);
+	string_list_free(&clauses);
+	free(prefix);
+	return matches;
 }
 
 
