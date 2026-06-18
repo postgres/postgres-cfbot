@@ -61,6 +61,8 @@
 
 #include "access/transam.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
@@ -71,6 +73,7 @@
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
+#include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
@@ -95,6 +98,7 @@ static dlist_head cached_expression_list = DLIST_STATIC_INIT(cached_expression_l
 static void ReleaseGenericPlan(CachedPlanSource *plansource);
 static bool StmtPlanRequiresRevalidation(CachedPlanSource *plansource);
 static bool BuildingPlanRequiresSnapshot(CachedPlanSource *plansource);
+static bool key_join_childless_walker(Node *node, bool *changed);
 static List *RevalidateCachedQuery(CachedPlanSource *plansource,
 								   QueryEnvironment *queryEnv);
 static bool CheckCachedPlan(CachedPlanSource *plansource);
@@ -675,6 +679,52 @@ BuildingPlanRequiresSnapshot(CachedPlanSource *plansource)
 	return false;
 }
 
+
+/*
+ * key_join_childless_walker: set *changed if a table that a FOR KEY proof in
+ * the tree assumed childless now has inheritance children.
+ *
+ * Each such table is locked as parse analysis locks it (see
+ * compute_key_join_relation_facts), so if it is still childless, no child
+ * can be attached before this transaction ends.  The generic walkers do not
+ * descend into JoinExpr.keyJoin, so check each KeyJoinNode's dependencies
+ * here.  A proof over an ONLY scan assumes nothing about children.
+ */
+static bool
+key_join_childless_walker(Node *node, bool *changed)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, JoinExpr) && castNode(JoinExpr, node)->keyJoin != NULL)
+	{
+		KeyJoinNode *key_join = castNode(KeyJoinNode,
+										 castNode(JoinExpr, node)->keyJoin);
+
+		foreach_node(KeyJoinProofDependency, dep, key_join->proofDependencies)
+		{
+			if (dep->classId != RelationRelationId || !dep->assumesChildless)
+				continue;
+			LockDatabaseObject(RelationRelationId, dep->objectId,
+							   KEYJOIN_INHERIT_SHAPE_OBJSUBID, AccessShareLock);
+			if (has_subclass(dep->objectId))
+				*changed = true;
+		}
+	}
+
+	if (IsA(node, Query))
+	{
+		Query	   *query = castNode(Query, node);
+
+		if (query->commandType == CMD_UTILITY)
+			return key_join_childless_walker((Node *) UtilityContainsQuery(query->utilityStmt),
+											 changed);
+		return query_tree_walker(query, key_join_childless_walker, changed, 0);
+	}
+
+	return expression_tree_walker(node, key_join_childless_walker, changed);
+}
+
 /*
  * RevalidateCachedQuery: ensure validity of analyzed-and-rewritten query tree.
  *
@@ -1068,6 +1118,25 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
 	 */
 	if (!plansource->is_valid)
 		qlist = RevalidateCachedQuery(plansource, queryEnv);
+
+	/*
+	 * The analysis may come from an earlier transaction, so recheck the
+	 * tables its FOR KEY proofs assumed childless, and redo it if one has
+	 * gained a child.  One-shot plans live within one transaction.
+	 */
+	if (!plansource->is_oneshot)
+	{
+		bool		changed = false;
+
+		INJECTION_POINT("build-cached-plan-before-key-join-check", NULL);
+		(void) key_join_childless_walker((Node *) plansource->query_list,
+										 &changed);
+		if (changed)
+		{
+			plansource->is_valid = false;
+			qlist = RevalidateCachedQuery(plansource, queryEnv);
+		}
+	}
 
 	/*
 	 * If we don't already have a copy of the querytree list that can be

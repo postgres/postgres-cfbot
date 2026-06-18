@@ -51,6 +51,7 @@
 #include "nodes/print.h"
 #include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parse_key_join.h"
 #include "parser/parser.h"
 #include "pg_trace.h"
 #include "pgstat.h"
@@ -883,6 +884,18 @@ pg_rewrite_query(Query *query)
 			 * here to avoid breaking pg_stat_statements.
 			 */
 			new_query->queryId = curr_query->queryId;
+
+			/*
+			 * Likewise key-join proof dependencies are not written out.  But
+			 * cached-plan invalidation reads them from this tree, so we copy
+			 * them back.
+			 */
+			if (curr_query->commandType != CMD_UTILITY)
+				copyKeyJoinProofDependencies((Node *) new_query,
+											 (Node *) curr_query);
+			else
+				copyKeyJoinProofDependencies((Node *) UtilityContainsQuery(new_query->utilityStmt),
+											 (Node *) UtilityContainsQuery(curr_query->utilityStmt));
 
 			new_list = lappend(new_list, new_query);
 			pfree(str);

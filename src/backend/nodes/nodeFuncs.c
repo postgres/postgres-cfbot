@@ -2408,6 +2408,10 @@ expression_tree_walker_impl(Node *node,
 			return WALK(((NullTest *) node)->arg);
 		case T_BooleanTest:
 			return WALK(((BooleanTest *) node)->arg);
+		case T_KeyJoinProofDependency:
+			break;
+		case T_KeyJoinNode:
+			break;
 		case T_CoerceToDomain:
 			return WALK(((CoerceToDomain *) node)->arg);
 		case T_TargetEntry:
@@ -2609,7 +2613,8 @@ expression_tree_walker_impl(Node *node,
 					return true;
 
 				/*
-				 * alias clause, using list are deemed uninteresting.
+				 * Key-join proof metadata is not expression semantics.  Alias
+				 * clause, using list are deemed uninteresting.
 				 */
 			}
 			break;
@@ -3475,6 +3480,18 @@ expression_tree_mutator_impl(Node *node,
 				return (Node *) newnode;
 			}
 			break;
+		case T_KeyJoinProofDependency:
+			return copyObject(node);
+		case T_KeyJoinNode:
+			{
+				KeyJoinNode *key_join = (KeyJoinNode *) node;
+				KeyJoinNode *newnode;
+
+				FLATCOPY(newnode, key_join, KeyJoinNode);
+				newnode->proofDependencies =
+					copyObject(key_join->proofDependencies);
+				return (Node *) newnode;
+			}
 		case T_CoerceToDomain:
 			{
 				CoerceToDomain *ctest = (CoerceToDomain *) node;
@@ -3654,6 +3671,9 @@ expression_tree_mutator_impl(Node *node,
 				MUTATE(newnode->larg, join->larg, Node *);
 				MUTATE(newnode->rarg, join->rarg, Node *);
 				MUTATE(newnode->quals, join->quals, Node *);
+
+				/* Copy, don't mutate: keyJoin holds no expressions. */
+				newnode->keyJoin = copyObject(join->keyJoin);
 				/* We do not mutate alias or using by default */
 				return (Node *) newnode;
 			}
@@ -4234,6 +4254,21 @@ raw_expression_tree_walker_impl(Node *node,
 			return WALK(((NullTest *) node)->arg);
 		case T_BooleanTest:
 			return WALK(((BooleanTest *) node)->arg);
+		case T_KeyJoinNode:
+			break;
+		case T_KeyJoinClause:
+			{
+				KeyJoinClause *kjc = (KeyJoinClause *) node;
+
+				/*
+				 * The RangeVars are just names resolved against the join's
+				 * operands, so they can't add CTE dependencies.  Therefore we
+				 * must skip them.
+				 */
+				if (WALK(kjc->leftCols))
+					return true;
+				return WALK(kjc->rightCols);
+			}
 		case T_JoinExpr:
 			{
 				JoinExpr   *join = (JoinExpr *) node;
@@ -4243,6 +4278,8 @@ raw_expression_tree_walker_impl(Node *node,
 				if (WALK(join->rarg))
 					return true;
 				if (WALK(join->quals))
+					return true;
+				if (WALK(join->keyJoin))
 					return true;
 				if (WALK(join->alias))
 					return true;
