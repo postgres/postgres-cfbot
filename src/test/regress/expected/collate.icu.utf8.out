@@ -3419,6 +3419,23 @@ SELECT * FROM test12fk;  -- was updated
 (2 rows)
 
 DROP TABLE test12pk, test12fk;
+-- Key join proof accepts a nondeterministic collation when every key and
+-- equality proof fact has the same collation identity.  The byte-distinct
+-- values below are equal under case_insensitive.
+CREATE TABLE keyjoin_nondet_pk (x text COLLATE case_insensitive PRIMARY KEY);
+CREATE TABLE keyjoin_nondet_fk
+  (a int PRIMARY KEY, b text COLLATE case_insensitive NOT NULL REFERENCES keyjoin_nondet_pk (x));
+INSERT INTO keyjoin_nondet_pk VALUES ('abc');
+INSERT INTO keyjoin_nondet_fk VALUES (1, 'ABC');
+SELECT *
+FROM keyjoin_nondet_pk p
+JOIN keyjoin_nondet_fk f FOR KEY p (x) <- f (b);
+  x  | a |  b  
+-----+---+-----
+ abc | 1 | ABC
+(1 row)
+
+DROP TABLE keyjoin_nondet_fk, keyjoin_nondet_pk;
 -- partitioning
 CREATE TABLE test20 (a int, b text COLLATE case_insensitive) PARTITION BY LIST (b);
 CREATE TABLE test20_1 PARTITION OF test20 FOR VALUES IN ('abc');

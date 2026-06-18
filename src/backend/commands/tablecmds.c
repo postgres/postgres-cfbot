@@ -3630,6 +3630,15 @@ StoreCatalogInheritance1(Oid relationId, Oid parentOid,
 	ObjectAddress childobject,
 				parentobject;
 
+	/*
+	 * A non-partition child breaks FOR KEY proofs that rely on this parent
+	 * having no children, so wait for the transactions holding such proofs.
+	 */
+	if (!child_is_partition)
+		LockDatabaseObject(RelationRelationId, parentOid,
+						   KEYJOIN_INHERIT_SHAPE_OBJSUBID,
+						   AccessExclusiveLock);
+
 	/* store the pg_inherits row */
 	StoreSingleInheritance(relationId, parentOid, seqNumber);
 

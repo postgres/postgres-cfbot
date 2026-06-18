@@ -1525,6 +1525,16 @@ KAXCompressReason
 KeyAction
 KeyActions
 KeyArray
+KeyJoinClause
+KeyJoinColumn
+KeyJoinDirection
+KeyJoinFact
+KeyJoinFactKind
+KeyJoinKeyPosition
+KeyJoinMatch
+KeyJoinNode
+KeyJoinProofDependency
+KeyJoinSurfaceFacts
 KeySuffix
 KeyWord
 LARGE_INTEGER

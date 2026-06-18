@@ -924,8 +924,13 @@ _out${n}(StringInfo str, const $n *node)
 
 	if (!$no_read)
 	{
+		# read_write_ignore fields read no tokens
+		my $read_fields = grep {
+			!elem 'read_write_ignore',
+			  @{ $node_type_info{$n}->{field_attrs}{$_} }
+		} @{ $node_type_info{$n}->{fields} };
 		my $macro =
-		  (@{ $node_type_info{$n}->{fields} } > 0)
+		  ($read_fields > 0)
 		  ? 'READ_LOCALS'
 		  : 'READ_LOCALS_NO_FIELDS';
 		print $rff "
