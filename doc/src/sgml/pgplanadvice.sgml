@@ -319,6 +319,50 @@ DO_NOT_SCAN(<replaceable>target</replaceable> [ ... ])</synopsis>
 
   </sect3>
 
+  <sect3 id="pgplanadvice-no-scan-method">
+  <title>Negative Scan Method Advice</title>
+   <synopsis>
+NO_SEQ_SCAN(<replaceable>target</replaceable> [ ... ])
+NO_TID_SCAN(<replaceable>target</replaceable> [ ... ])
+NO_INDEX_SCAN(<replaceable>target</replaceable> [ ... ])
+NO_INDEX_ONLY_SCAN(<replaceable>target</replaceable> [ ... ])
+NO_BITMAP_HEAP_SCAN(<replaceable>target</replaceable> [ ... ])</synopsis>
+
+   <para>
+    A negative scan method tag specifies that the named scan method should
+    not be used for the specified relation or relations. The planner will
+    choose any other eligible scan method instead. For example,
+    <literal>NO_SEQ_SCAN(t)</literal> tells the planner not to use a
+    <literal>Seq Scan</literal> on <literal>t</literal>. If no alternative
+    is available, the plan still uses the forbidden method and the advice is
+    reported as <literal>failed</literal>.
+   </para>
+
+   <para>
+    Multiple negative scan method tags for the same relation can be combined
+    freely. <literal>NO_SEQ_SCAN(t) NO_BITMAP_HEAP_SCAN(t)</literal> is valid
+    and restricts the planner to an index scan or TID scan on
+    <literal>t</literal>.
+   </para>
+
+   <para>
+    A negative tag conflicts with a positive tag that requires the same
+    method, so <literal>SEQ_SCAN(t) NO_SEQ_SCAN(t)</literal> is a
+    contradiction. A negative tag for one method does not conflict with a
+    positive tag for a different method. If the positive tags already
+    conflict with each other, they have no effect, and the negative tags are
+    still enforced.
+   </para>
+
+   <para>
+    Negative scan tags use the same target syntax as the positive scan
+    method tags: a flat list of relation identifiers. Parenthesized sublists
+    are not valid, because scan methods apply to individual relations, not
+    join products.
+   </para>
+
+  </sect3>
+
   <sect3 id="pgplanadvice-join-order">
   <title>Join Order Advice</title>
    <synopsis>
@@ -428,6 +472,56 @@ join_method_name(<replaceable>join_method_item</replaceable> [ ... ])
     relations on the inner side of a hash join. When using both join order
     advice and join method advice for the same query, it is a good idea to make
     sure that they do not mandate incompatible join orders.
+   </para>
+
+  </sect3>
+
+  <sect3 id="pgplanadvice-no-join-method">
+  <title>Negative Join Method Advice</title>
+   <synopsis>
+no_join_method_name(<replaceable>join_method_item</replaceable> [ ... ])
+
+<phrase>where <replaceable>no_join_method_name</replaceable> is:</phrase>
+
+{ NO_HASH_JOIN |
+  NO_NESTED_LOOP | NO_NESTED_LOOP_PLAIN | NO_NESTED_LOOP_MATERIALIZE | NO_NESTED_LOOP_MEMOIZE |
+  NO_MERGE_JOIN | NO_MERGE_JOIN_PLAIN | NO_MERGE_JOIN_MATERIALIZE }
+
+<phrase>and <replaceable>join_method_item</replaceable> is:</phrase>
+
+{ <replaceable>advice_target</replaceable> |
+( <replaceable>advice_target</replaceable> [ ... ] ) }</synopsis>
+
+   <para>
+    Negative join method advice specifies a relation, or set of relations,
+    that should appear on the inner side of a join, but which should not use
+    the named join method. For example, <literal>NO_HASH_JOIN(a)</literal>
+    means that <literal>a</literal> should appear on the inner side of some
+    join that is not a hash join.
+   </para>
+
+   <para>
+    For nested-loop and merge-join, a group form and a specific form are
+    available. <literal>NO_NESTED_LOOP(t)</literal> disables all three
+    nested-loop variants, while <literal>NO_NESTED_LOOP_PLAIN(t)</literal>
+    disables only the plain variant; <literal>NO_MERGE_JOIN(t)</literal> and
+    <literal>NO_MERGE_JOIN_PLAIN(t)</literal> work the same way for the two
+    merge-join variants. <literal>NO_HASH_JOIN</literal> has only one form.
+   </para>
+
+   <para>
+    Like positive join method tags, negative join method tags accept
+    parenthesized sublists specifying a set of relations that should appear
+    together on the inner side.
+   </para>
+
+   <para>
+    Multiple negative join method tags can be combined freely, and a negative
+    tag for one method does not conflict with a positive tag for a different
+    method. A negative tag conflicts only with a positive tag that requires
+    the same method, so <literal>HASH_JOIN(t) NO_HASH_JOIN(t)</literal> is a
+    contradiction. If the positive tags already conflict with each other,
+    they have no effect, and the negative tags are still enforced.
    </para>
 
   </sect3>
