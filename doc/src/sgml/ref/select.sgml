@@ -781,9 +781,12 @@ TABLE [ ONLY ] <replaceable class="parameter">table_name</replaceable> [ * ]
         <literal>REFERENCES</literal> privilege on every table and view that
         its proof uses.  If the join reads a view, the user storing the join
         needs the privilege both on that view and on the tables and views
-        below it; the privileges of the view's owner do not matter.  The
-        privilege is checked only when the join is stored.  Running a query
-        that contains a <literal>FOR KEY</literal> join does not require it.
+        below it; the privileges of the view's owner do not matter.  The user
+        must also own the functions that the proof uses, except built-in
+        functions and those of operators that belong to an index operator
+        class.  All of this is checked only when the join is stored.  Running
+        a query that contains a <literal>FOR KEY</literal> join does not
+        require any of it.
        </para>
 
        <para>
@@ -798,6 +801,29 @@ TABLE [ ONLY ] <replaceable class="parameter">table_name</replaceable> [ * ]
         referenced uniqueness.  <literal>FOR KEY</literal> does not suppress
         duplicate output columns; its output column behavior is like
         <literal>JOIN ON</literal>.
+       </para>
+
+       <para>
+        A filtered referenced input can still be proven when the referencing
+        input is filtered in the same way.  Each condition on the referenced
+        input must then have the form
+        <literal><replaceable>key_column</replaceable> =
+        <replaceable>value</replaceable></literal>, and the referencing input
+        must have the same condition on the corresponding column.  The value
+        can be a constant, a function such as <literal>CURRENT_USER</literal>,
+        or a call of a non-volatile function whose arguments are such values.
+        The functions used in its parameter defaults must not be volatile
+        either.  The call must not omit an argument of type
+        <type>anycompatible</type> or a related type
+        (see <xref linkend="extend-types-polymorphic"/>), unless its default
+        is an untyped literal such as <literal>'7'</literal>.
+        The declared volatility of these functions is trusted.  Volatile
+        functions called inside the body of another function are not detected.
+       </para>
+
+       <para>
+        When the join is stored, for example in a view, a later change that
+        makes one of these functions volatile is rejected.
        </para>
       </listitem>
      </varlistentry>

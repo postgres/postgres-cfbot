@@ -370,7 +370,7 @@ ERROR:  key join from g to c cannot be proven
 LINE 2: JOIN customers c FOR KEY g (customer_id) -> c (id);
                          ^
 DETAIL:  This inner join could filter rows from g. Referencing columns g (customer_id) can be null because GROUP BY can output nulls for omitted grouping columns.
--- rejected, reason: the referenced input is filtered
+-- rejected, reason: the referenced input is filtered, and not by a matched key = value filter
 SELECT FROM orders o JOIN (SELECT id FROM customers WHERE id > 1) c
   FOR KEY o (customer_id) -> c (id);
 ERROR:  key join from o to c cannot be proven
@@ -497,6 +497,80 @@ ERROR:  key join from o to c cannot be proven
 LINE 3:   FOR KEY o (customer_id) -> c (id);
           ^
 DETAIL:  Referenced columns c (id) are not proven unique. Referenced relation c may duplicate key values because of GROUP BY.
+-- The same key = value filter on both sides keeps the join proven.
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1) o
+JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY o (customer_id) -> c (id);
+--
+(1 row)
+
+-- A cross-type comparison counts as the same filter.
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1::bigint) o
+JOIN (SELECT * FROM customers WHERE id = 1::bigint) c
+  FOR KEY o (customer_id) -> c (id);
+--
+(1 row)
+
+-- A matched filter carries through to the next key join.
+SELECT FROM (SELECT * FROM shipments WHERE order_id = 10) s
+JOIN order_items i
+  FOR KEY s (order_id, item_no) -> i (order_id, item_no)
+JOIN (SELECT * FROM orders WHERE id = 10) o
+  FOR KEY i (order_id) -> o (id);
+--
+(1 row)
+
+-- When a table appears twice, a matched filter carries through only to the
+-- occurrence it matched.
+BEGIN;
+CREATE TABLE loyalty_cards (customer_id int PRIMARY KEY REFERENCES customers,
+                            sponsor_id int NOT NULL UNIQUE REFERENCES loyalty_cards);
+INSERT INTO loyalty_cards VALUES (1, 2), (2, 1);
+ALTER TABLE orders ADD FOREIGN KEY (customer_id) REFERENCES loyalty_cards;
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1) o
+JOIN (loyalty_cards l1 LEFT JOIN loyalty_cards l2
+        FOR KEY l1 (customer_id) <- l2 (sponsor_id))
+  FOR KEY o (customer_id) -> l1 (customer_id)
+LEFT JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY l1 (customer_id) -> c (id);
+--
+(1 row)
+
+-- rejected, reason: l2 is the card customer 1 sponsors, not customer 1's card
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1) o
+JOIN (loyalty_cards l1 LEFT JOIN loyalty_cards l2
+        FOR KEY l1 (customer_id) <- l2 (sponsor_id))
+  FOR KEY o (customer_id) -> l1 (customer_id)
+LEFT JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY l2 (customer_id) -> c (id);
+ERROR:  key join from l2 to c cannot be proven
+LINE 6:   FOR KEY l2 (customer_id) -> c (id);
+          ^
+DETAIL:  Not every l2 (customer_id) value can be proven to have a matching c row. Referenced relation c has a filter that is not matched by referencing relation l2.
+ROLLBACK;
+-- rejected, reason: the two filters use different values
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 2) o
+JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 3:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c has a filter that is not matched by referencing relation o.
+-- rejected, reason: only the referenced side is filtered
+SELECT FROM orders o JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 2:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c has a filter that is not matched by referencing relation o.
+-- rejected, reason: not a key = value filter
+SELECT FROM (SELECT * FROM orders WHERE customer_id > 1) o
+JOIN (SELECT * FROM customers WHERE id > 1) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 3:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
 -- A stored join keeps the declared form and records what its proof used.
 CREATE VIEW order_customers AS
 SELECT o.id, c.name FROM orders o JOIN customers c FOR KEY o (customer_id) -> c (id);
@@ -646,6 +720,101 @@ CREATE OR REPLACE VIEW customer_keys AS SELECT id FROM bucketed_customers;
 ERROR:  stored key join proof would change its executable form
 CONTEXT:  while rechecking FOR KEY joins in view order_customer_keys
 ROLLBACK;
+-- rejected, reason: a matched filter must not compare with a volatile
+-- function
+SELECT FROM (SELECT * FROM orders WHERE customer_id = random()::int) o
+JOIN (SELECT * FROM customers WHERE id = random()::int) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 3:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
+-- A function in a matched filter must not become volatile, by either ALTER
+-- or CREATE OR REPLACE.
+CREATE FUNCTION first_customer() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1';
+CREATE VIEW first_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = first_customer()) o
+JOIN (SELECT * FROM customers WHERE id = first_customer()) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION first_customer() VOLATILE;
+ERROR:  key join from o to c cannot be proven
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
+CONTEXT:  while rechecking FOR KEY joins in view first_customer_orders
+CREATE OR REPLACE FUNCTION first_customer() RETURNS int VOLATILE LANGUAGE sql AS 'SELECT 1';
+ERROR:  key join from o to c cannot be proven
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
+CONTEXT:  while rechecking FOR KEY joins in view first_customer_orders
+ALTER FUNCTION first_customer() STABLE;
+-- After its tables gain columns, the view is still rechecked against the
+-- columns it was created with.
+BEGIN;
+ALTER TABLE customers ADD COLUMN email text UNIQUE;
+ALTER TABLE orders ADD COLUMN coupon int NOT NULL DEFAULT 0;
+ALTER FUNCTION first_customer() IMMUTABLE;
+ALTER FUNCTION first_customer() VOLATILE;
+ERROR:  key join from o to c cannot be proven
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
+CONTEXT:  while rechecking FOR KEY joins in view first_customer_orders
+ROLLBACK;
+DROP VIEW first_customer_orders;
+DROP FUNCTION first_customer();
+-- rejected, reason: the same holds for a function the matched filter calls
+-- only through a parameter default
+BEGIN;
+CREATE FUNCTION default_customer() RETURNS int STABLE LANGUAGE plpgsql
+  AS 'BEGIN RETURN 1; END';
+CREATE FUNCTION customer_or_default(customer int DEFAULT default_customer())
+  RETURNS int STABLE LANGUAGE plpgsql AS 'BEGIN RETURN customer; END';
+CREATE VIEW default_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = customer_or_default()) o
+JOIN (SELECT * FROM customers WHERE id = customer_or_default()) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION default_customer() VOLATILE;
+ERROR:  key join from o to c cannot be proven
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
+CONTEXT:  while rechecking FOR KEY joins in view default_customer_orders
+ROLLBACK;
+-- A parameter default matters only if the call omits that argument.
+BEGIN;
+CREATE FUNCTION pick_customer(customer int, seed int DEFAULT random()::int, step int DEFAULT 1)
+  RETURNS int STABLE LANGUAGE plpgsql AS 'BEGIN RETURN customer; END';
+CREATE VIEW picked_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = pick_customer(1, 2)) o
+JOIN (SELECT * FROM customers WHERE id = pick_customer(1, 2)) c
+  FOR KEY o (customer_id) -> c (id);
+ROLLBACK;
+-- A proof does not run the functions in a matched filter.  Otherwise they would
+-- run as whoever changes an object that the proof depends on.
+BEGIN;
+CREATE FUNCTION noisy_customer(int) RETURNS int IMMUTABLE LANGUAGE plpgsql
+  AS $$BEGIN RAISE NOTICE 'noisy_customer was run'; RETURN $1; END$$;
+CREATE VIEW noisy_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = noisy_customer(1)) o
+JOIN (SELECT * FROM customers WHERE id = noisy_customer(1)) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION noisy_customer(int) STABLE;
+ROLLBACK;
+-- Nor does it run a domain check on an untyped parameter default.
+BEGIN;
+CREATE FUNCTION noisy_check(int) RETURNS boolean IMMUTABLE LANGUAGE plpgsql
+  AS $$BEGIN RAISE NOTICE 'noisy_check was run'; RETURN true; END$$;
+CREATE DOMAIN noisy_id AS int CHECK (noisy_check(VALUE));
+CREATE TYPE noisy_key AS (id noisy_id);
+CREATE FUNCTION no_key() RETURNS noisy_key STABLE LANGUAGE plpgsql
+  AS 'BEGIN RETURN NULL; END';
+CREATE FUNCTION key_customer(anyelement, anyelement DEFAULT '(1)')
+  RETURNS int STABLE LANGUAGE plpgsql AS 'BEGIN RETURN 1; END';
+CREATE VIEW noisy_key_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = key_customer(no_key())) o
+JOIN (SELECT * FROM customers WHERE id = key_customer(no_key())) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION no_key() IMMUTABLE;
+ROLLBACK;
 -- Materialized views are checked the same way.  Once no stored proof is
 -- left, the change goes through.
 CREATE MATERIALIZED VIEW order_customers_mv AS
@@ -771,6 +940,28 @@ ALTER TABLE orders ALTER CONSTRAINT orders_customer_id_fkey NOT ENFORCED;
 ERROR:  key join from o to c cannot be proven
 DETAIL:  There is no matching foreign key constraint for o (customer_id) referencing c (id).
 CONTEXT:  while rechecking FOR KEY joins in function customer_of(integer)
+ROLLBACK;
+-- rejected, reason: a body that filters on its own function is checked
+-- against the new definition, which is volatile
+BEGIN;
+CREATE FUNCTION self_filtered() RETURNS int STABLE RETURN 1;
+CREATE OR REPLACE FUNCTION self_filtered() RETURNS int STABLE
+BEGIN ATOMIC
+  SELECT o.customer_id
+  FROM (SELECT * FROM orders WHERE customer_id = self_filtered()) o
+  JOIN (SELECT * FROM customers WHERE id = self_filtered()) c
+    FOR KEY o (customer_id) -> c (id);
+END;
+CREATE OR REPLACE FUNCTION self_filtered() RETURNS int VOLATILE
+BEGIN ATOMIC
+  SELECT o.customer_id
+  FROM (SELECT * FROM orders WHERE customer_id = self_filtered()) o
+  JOIN (SELECT * FROM customers WHERE id = self_filtered()) c
+    FOR KEY o (customer_id) -> c (id);
+END;
+ERROR:  key join from o to c cannot be proven
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
+CONTEXT:  while rechecking FOR KEY joins in function self_filtered()
 ROLLBACK;
 -- A string-literal body is not parsed at creation, so it records no proof
 -- and does not block the change.
