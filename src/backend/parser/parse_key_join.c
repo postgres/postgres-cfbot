@@ -47,6 +47,7 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
+#include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_agg.h"
 #include "parser/parse_coerce.h"
@@ -93,6 +94,7 @@ typedef enum KeyJoinReq
 	REQ_UNIQUE,					/* unique fact on the referenced relation */
 	REQ_COVERAGE,				/* referenced row-coverage fact */
 	REQ_FKPAIR,					/* FK pairs the named columns (cond. 2a) */
+	REQ_FILTER,					/* referenced filters remap (cond. 2c) */
 	REQ_NOTNULL,				/* referencing not-null evidence (cond. 3) */
 	REQ_REFERENCING_OPERAND,	/* referencing operand exposes no facts */
 	REQ_REFERENCED_OPERAND,		/* referenced operand exposes no facts */
@@ -190,6 +192,11 @@ static bool find_key_join_match(RangeTblEntry *referencing_rte,
 								List *referencing_attnums,
 								List *referenced_attnums,
 								bool need_notnull, KeyJoinMatch *match);
+static Node *remap_filter_conjunct(Node *conjunct, List *position_map);
+static bool filter_conjunct_can_remap(Node *conjunct, List *position_map);
+static bool filter_conjunct_matches_key_positions(Node *conjunct,
+												  List *keyPositions);
+static bool filter_value_allowed(Node *node);
 static void trim_key_join_facts_to_surface(RangeTblEntry *rte);
 static KeyJoinFact *flat_copy_fact(KeyJoinFact *old, List *keyPositions);
 static void explain_key_join_failure(KeyJoinFactContext *referencing_context,
@@ -217,13 +224,25 @@ static void project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst,
 											bool preserve_unique,
 											KeyJoinInactiveReason unique_inact_reason,
 											bool preserve_rowcoverage,
-											bool filter_present,
+											Node *filter_qual, Query *filter_query,
+											Node *filter_jtnode,
 											List *rowcoverage_key_position_sets,
 											List *extra_unique_deps,
 											KeyJoinInactiveReason inact_reason);
 static List *make_rowcollapse_key_positions(Query *query, List *clauses);
+static bool add_filter_conjuncts(List **dst, List *keyPositions,
+								 Node *qual, Query *filter_query,
+								 Node *filter_jtnode,
+								 List **filter_attrmap, int filter_natts,
+								 List **dependencies,
+								 bool reject_lossy_filter);
+static bool filter_dependencies_are_volatile(List *dependencies);
 static List *map_var_to_jtnode_surface(Query *query, Node *jtnode,
 									   Index varno, AttrNumber attno);
+static bool collect_filter_expr_dependencies_walker(Node *node,
+													void *context_arg);
+static bool filter_function_dependency_checker(Oid func_id, void *context_arg);
+static List *add_op_function_deps(List *deps, Oid opno, Oid opfuncid);
 static void compute_join_output_facts(JoinExpr *j, Index left_rtindex,
 									  RangeTblEntry *left_rte,
 									  Index right_rtindex,
@@ -272,8 +291,25 @@ static bool key_position_identity_equal(KeyJoinKeyPosition *left,
 #ifdef USE_ASSERT_CHECKING
 static bool int_lists_same_members(List *a, List *b);
 #endif
+static List *make_filter_position_map(List *src_base_attnums,
+									  List *src_selected_base,
+									  List *dst_base_attnums,
+									  List *dst_selected_base);
+static List *make_join_filter_position_map(List *src_positions,
+										   List *dst_positions,
+										   KeyJoinNode *key_join_node);
+static Node *remap_filter_param_mutator(Node *node, void *context_arg);
+static bool filter_conjunct_unremappable_param_walker(Node *node,
+													  void *context_arg);
+static Node *make_canonical_filter_conjunct(KeyJoinKeyPosition *keypos,
+											int pos, OpExpr *op,
+											Node *value);
+static bool filter_operator_matches_key_position(OpExpr *op,
+												 KeyJoinKeyPosition *keypos,
+												 bool lock_operator);
+static bool filter_operator_is_compatible_equality(Oid opno, Oid keyop);
+static bool list_contains_equal_node(List *list, Node *node);
 static List *append_dependencies_unique(List *dst, List *src);
-static List *add_op_function_deps(List *deps, Oid opno, Oid opfuncid);
 static List *append_dependency_unique(List *dependencies, Oid classId,
 									  Oid objectId);
 static List *append_relation_dependency(List *dependencies, Oid relid,
@@ -283,6 +319,8 @@ static KeyJoinProofDependency *find_dependency(List *deps, Oid classId,
 static KeyJoinProofDependency *make_dependency(Oid classId, Oid objectId);
 static void append_dependency_to_facts(KeyJoinSurfaceFacts *facts,
 									   Oid classId, Oid objectId);
+static void lock_key_join_dependency_or_error(const KeyJoinProofDependency *dep);
+static void lock_key_join_dependencies_or_error(List *dependencies);
 static HeapTuple lock_and_fetch_key_join_constraint(Oid constraintOid);
 static HeapTuple lock_and_fetch_key_join_operator(Oid opno);
 static HeapTuple lock_and_fetch_key_join_proc(Oid procid);
@@ -298,6 +336,8 @@ static List *append_join_input_mapping(RangeTblEntry *joinrte, bool leftside,
 static int	join_output_attno_for_input(RangeTblEntry *joinrte,
 										bool leftside, int input_colno);
 static Var *direct_var_from_node(Node *node);
+static Var *direct_filter_var_from_node(Node *node);
+static Node *make_filter_param(KeyJoinKeyPosition *keypos, int pos);
 static List **build_join_attrmap(RangeTblEntry *joinrte, bool leftside,
 								 int nattrs);
 static bool join_null_extends_side(JoinType jointype, bool leftside);
@@ -802,7 +842,8 @@ build_key_join_quals(List *referenced_args,
  * The proof has three pieces:
  *	  1. The referenced side has a unique fact covering the selected columns.
  *	  2. The referencing side has a foreign-key fact pointing at that unique
- *		 fact.
+ *		 fact.  Each filter on the referenced side has a matching filter on
+ *		 the referencing side.
  *	  3. If the join type does not preserve the referencing side, each
  *		 referencing column has not-null evidence.
  *
@@ -1111,8 +1152,44 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 													   fk_key_positions))
 					continue;
 
-				if (reached < REQ_NOTNULL)
-					reached = REQ_NOTNULL;
+				/* ---- Condition 2c: referenced filters remap into FK ---- */
+				if (coverage->filterConjuncts != NIL)
+				{
+					List	   *position_map;
+					bool		filters_match = true;
+
+					position_map =
+						make_filter_position_map(coverage->baseAttnums,
+												 coverage_base,
+												 fkfact->baseAttnums,
+												 referencing_base);
+
+					foreach_ptr(Node, needed, coverage->filterConjuncts)
+					{
+						Node	   *remapped;
+
+						/*
+						 * The selected key-join columns cover both complete
+						 * key lists, so every canonical coverage filter has
+						 * a target FK key position.
+						 */
+						Assert(filter_conjunct_can_remap(needed,
+														 position_map));
+						remapped = remap_filter_conjunct(needed, position_map);
+						Assert(filter_conjunct_matches_key_positions(remapped,
+																	 fkfact->keyPositions));
+						if (!list_contains_equal_node(fkfact->filterConjuncts,
+													  remapped))
+						{
+							filters_match = false;
+							break;
+						}
+					}
+					if (!filters_match)
+						continue;
+				}
+				if (reached < REQ_FILTER)
+					reached = REQ_FILTER;
 
 				/* ---- Condition 3: not-null evidence on referencing side ---- */
 				if (need_notnull)
@@ -1206,10 +1283,10 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 		match->failReq = REQ_UNIQUE;
 	else if (reached < REQ_COVERAGE)
 		match->failReq = REQ_COVERAGE;
-	else if (reached < REQ_NOTNULL)
+	else if (reached < REQ_FILTER)
 	{
 		Assert(reached >= REQ_FKPAIR);
-		match->failReq = REQ_COVERAGE;
+		match->failReq = REQ_FILTER;
 	}
 	else
 		match->failReq = REQ_NOTNULL;
@@ -1441,6 +1518,408 @@ int_lists_same_members(List *a, List *b)
 #endif
 
 /*
+ * make_filter_position_map
+ *
+ *		Build a Param-position map between source and target key lists.
+ *
+ *		Entries of -1 mark source filters outside the selected key join.
+ */
+static List *
+make_filter_position_map(List *src_base_attnums, List *src_selected_base,
+						 List *dst_base_attnums, List *dst_selected_base)
+{
+	List	   *result = NIL;
+
+	Assert(list_length(src_selected_base) == list_length(dst_selected_base));
+
+	foreach_int(srcbase, src_base_attnums)
+	{
+		int			dstpos = -1;
+		ListCell   *lcsrc;
+		ListCell   *lcdst;
+
+		forboth(lcsrc, src_selected_base, lcdst, dst_selected_base)
+		{
+			if (lfirst_int(lcsrc) == srcbase)
+			{
+				int			dstbase = lfirst_int(lcdst);
+
+				foreach_int(baseattno, dst_base_attnums)
+				{
+					if (baseattno == dstbase)
+					{
+						dstpos = foreach_current_index(baseattno);
+						break;
+					}
+				}
+				break;
+			}
+		}
+		result = lappend_int(result, dstpos);
+	}
+	return result;
+}
+
+/*
+ * make_join_filter_position_map
+ *
+ *		Like make_filter_position_map, but pairs positions by the key join's
+ *		own columns instead of base columns, so a filter cannot land on
+ *		another instance of the same table.
+ *
+ *		Entries of -1 mark positions the key join does not equate.
+ */
+static List *
+make_join_filter_position_map(List *src_positions, List *dst_positions,
+							  KeyJoinNode *key_join_node)
+{
+	List	   *result = NIL;
+
+	foreach_node(KeyJoinKeyPosition, src, src_positions)
+	{
+		int			dstpos = -1;
+		ListCell   *lcing;
+		ListCell   *lced;
+
+		forboth(lcing, key_join_node->referencingAttnums,
+				lced, key_join_node->referencedAttnums)
+		{
+			if (list_member_int(src->attnums, lfirst_int(lcing)))
+			{
+				dstpos = key_position_index_for_attnum(dst_positions,
+													   lfirst_int(lced));
+				break;
+			}
+		}
+		result = lappend_int(result, dstpos);
+	}
+	return result;
+}
+
+/*
+ * remap_filter_conjunct
+ *
+ *		Remap proof-filter Params through a position map.
+ */
+static Node *
+remap_filter_conjunct(Node *conjunct, List *position_map)
+{
+	return remap_filter_param_mutator(conjunct, position_map);
+}
+
+/*
+ * filter_conjunct_can_remap
+ *
+ *		Return true if every proof-filter Param used by this conjunct has a
+ *		target key position in the supplied map.
+ */
+static bool
+filter_conjunct_can_remap(Node *conjunct, List *position_map)
+{
+	return !filter_conjunct_unremappable_param_walker(conjunct, position_map);
+}
+
+/*
+ * remap_filter_param_mutator
+ *
+ *		Mutator callback for remapping key-join proof filter Params.
+ */
+static Node *
+remap_filter_param_mutator(Node *node, void *context_arg)
+{
+	List	   *position_map = (List *) context_arg;
+
+	if (node == NULL)
+		return NULL;
+
+	if (IsA(node, Param))
+	{
+		Param	   *param = castNode(Param, node);
+		Param	   *newparam;
+		int			oldpos;
+		int			newpos;
+
+		Assert(param->paramkind == PARAM_KEYJOIN);
+
+		/*
+		 * paramid is a 1-based position into the key-position list that the
+		 * caller already sized.  These two conditions are therefore
+		 * programmer invariants, not user-reachable errors.
+		 */
+		oldpos = param->paramid - 1;
+		Assert(oldpos >= 0);
+		Assert(oldpos < list_length(position_map));
+
+		newpos = list_nth_int(position_map, oldpos);
+		Assert(newpos >= 0);
+		newparam = copyObject(param);
+		newparam->paramid = newpos + 1;
+		return (Node *) newparam;
+	}
+
+	return expression_tree_mutator(node, remap_filter_param_mutator, position_map);
+}
+
+/*
+ * filter_conjunct_unremappable_param_walker
+ *
+ *		Walker callback for finding proof-filter Params that cannot remap.
+ */
+static bool
+filter_conjunct_unremappable_param_walker(Node *node, void *context_arg)
+{
+	List	   *position_map = (List *) context_arg;
+
+	Assert(node != NULL);
+
+	if (IsA(node, Param))
+	{
+		Param	   *param = castNode(Param, node);
+		int			oldpos;
+
+		Assert(param->paramkind == PARAM_KEYJOIN);
+
+		oldpos = param->paramid - 1;
+		Assert(oldpos >= 0);
+		Assert(oldpos < list_length(position_map));
+		return list_nth_int(position_map, oldpos) < 0;
+	}
+
+	return expression_tree_walker(node,
+								  filter_conjunct_unremappable_param_walker,
+								  position_map);
+}
+
+/*
+ * filter_conjunct_matches_key_positions
+ *
+ *		Check that a key-join proof filter matches key identity.
+ */
+static bool
+filter_conjunct_matches_key_positions(Node *conjunct, List *keyPositions)
+{
+	OpExpr	   *op;
+	Param	   *param;
+	KeyJoinKeyPosition *keypos;
+	int			pos;
+#ifdef USE_ASSERT_CHECKING
+	Node	   *value;
+#endif
+
+	Assert(conjunct != NULL);
+	op = castNode(OpExpr, conjunct);
+	Assert(list_length(op->args) == 2);
+	param = castNode(Param, linitial(op->args));
+	Assert(param->paramkind == PARAM_KEYJOIN);
+
+	pos = param->paramid - 1;
+	Assert(pos >= 0);
+	Assert(pos < list_length(keyPositions));
+	keypos = list_nth_node(KeyJoinKeyPosition, keyPositions, pos);
+
+	/*
+	 * Remapping changes solely Param ids.  A filter whose operator or type
+	 * is not compatible with the destination key is not carried over.
+	 */
+	if (!filter_operator_matches_key_position(op, keypos, false))
+		return false;
+
+#ifdef USE_ASSERT_CHECKING
+	value = lsecond(op->args);
+	Assert(filter_value_allowed(value));
+#endif
+	return true;
+}
+
+/*
+ * filter_value_allowed
+ *
+ *		Return true if a filter value can be stored in proof-filter form.
+ *		Proof filters use a strict allowlist: constants, SQL value functions,
+ *		non-volatile scalar functions, and transparent type/collation wrappers
+ *		whose arguments are also allowed.  Functions in parameter defaults are
+ *		checked later, see filter_dependencies_are_volatile.
+ */
+static bool
+filter_value_allowed(Node *node)
+{
+	Assert(node != NULL);
+
+	if (IsA(node, Const))
+		return true;
+
+	if (IsA(node, SQLValueFunction))
+		return true;
+
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *expr = castNode(FuncExpr, node);
+
+		Assert(!expr->funcretset);
+		if (func_volatile(expr->funcid) == PROVOLATILE_VOLATILE)
+			return false;
+		foreach_ptr(Node, arg, expr->args)
+		{
+			if (!filter_value_allowed(arg))
+				return false;
+		}
+		return true;
+	}
+
+	if (IsA(node, RelabelType))
+		return filter_value_allowed((Node *) castNode(RelabelType, node)->arg);
+
+	if (IsA(node, CoerceViaIO))
+		return filter_value_allowed((Node *) castNode(CoerceViaIO, node)->arg);
+
+	if (IsA(node, CollateExpr))
+		return filter_value_allowed((Node *) castNode(CollateExpr, node)->arg);
+
+	return false;
+}
+
+/*
+ * make_canonical_filter_conjunct
+ *
+ *		Build the stored proof-filter representation for a direct key filter.
+ */
+static Node *
+make_canonical_filter_conjunct(KeyJoinKeyPosition *keypos, int pos, OpExpr *op,
+							   Node *value)
+{
+	OpExpr	   *newop;
+
+	Assert(op != NULL);
+	Assert(value != NULL);
+	Assert(filter_value_allowed(value));
+	Assert(filter_operator_matches_key_position(op, keypos, false));
+
+	newop = copyObject(op);
+	set_opfuncid(newop);
+	Assert(OidIsValid(newop->opfuncid));
+	newop->args = list_make2(make_filter_param(keypos, pos),
+							 copyObject(value));
+	newop->location = -1;
+	return (Node *) newop;
+}
+
+/*
+ * filter_operator_matches_key_position
+ *
+ *		Check whether a direct key-filter operator is compatible with keypos.
+ */
+static bool
+filter_operator_matches_key_position(OpExpr *op, KeyJoinKeyPosition *keypos,
+									 bool lock_operator)
+{
+	Node	   *left;
+	Node	   *right;
+	RegProcedure funcid;
+	Oid			lefttype;
+	Oid			righttype;
+	Oid			rettype;
+	bool		result;
+
+	Assert(op != NULL);
+	Assert(keypos != NULL);
+	Assert(list_length(op->args) == 2);
+
+	left = linitial(op->args);
+	right = lsecond(op->args);
+
+	Assert(OidIsValid(op->opno));
+
+	if (lock_operator)
+	{
+		HeapTuple	optup;
+		HeapTuple	proctup;
+		Form_pg_operator opform;
+		Form_pg_proc procform;
+
+		optup = lock_and_fetch_key_join_operator(op->opno);
+		opform = (Form_pg_operator) GETSTRUCT(optup);
+		funcid = opform->oprcode;
+		lefttype = opform->oprleft;
+		righttype = opform->oprright;
+		rettype = opform->oprresult;
+		ReleaseSysCache(optup);
+
+		Assert(OidIsValid(funcid));
+
+		proctup = lock_and_fetch_key_join_proc((Oid) funcid);
+		procform = (Form_pg_proc) GETSTRUCT(proctup);
+		Assert(!procform->proretset);
+		result = procform->proisstrict &&
+			procform->provolatile == PROVOLATILE_IMMUTABLE;
+		ReleaseSysCache(proctup);
+	}
+	else
+	{
+		funcid = get_opcode(op->opno);
+		op_input_types(op->opno, &lefttype, &righttype);
+		rettype = get_op_rettype(op->opno);
+		Assert(OidIsValid(funcid));
+		Assert(func_strict(funcid));
+		Assert(func_volatile(funcid) == PROVOLATILE_IMMUTABLE);
+		Assert(!get_func_retset(funcid));
+		result = true;
+	}
+
+	result &= lefttype == keypos->eqTypeOid;
+	result &= righttype == exprType(right);
+	result &= rettype == BOOLOID;
+	result &= !op->opretset;
+	result &= op->opresulttype == BOOLOID;
+	result &= exprType(left) == keypos->eqTypeOid;
+	result &= exprTypmod(left) == keypos->eqTypmod;
+	result &= exprCollation(left) == keypos->collationOid;
+	result &= filter_operator_is_compatible_equality(op->opno,
+													 keypos->eqOperator);
+	result &= collations_agree_on_equality(op->inputcollid,
+										   keypos->collationOid);
+
+	return result;
+}
+
+/*
+ * filter_operator_is_compatible_equality
+ *
+ *		Check whether opno is itself an equality operator compatible with keyop.
+ */
+static bool
+filter_operator_is_compatible_equality(Oid opno, Oid keyop)
+{
+	RegProcedure hash_proc;
+
+	if (opno == keyop)
+		return true;
+	if (!equality_ops_are_compatible(opno, keyop))
+		return false;
+
+	foreach_ptr(OpIndexInterpretation, interpretation,
+				get_op_index_interpretation(opno))
+	{
+		if (interpretation->cmptype != COMPARE_EQ)
+			continue;
+		if (op_in_opfamily(keyop, interpretation->opfamily_id))
+			return true;
+	}
+
+	return get_op_hash_functions(opno, &hash_proc, NULL);
+}
+
+static bool
+list_contains_equal_node(List *list, Node *node)
+{
+	foreach_ptr(Node, oldnode, list)
+	{
+		if (equal(node, oldnode))
+			return true;
+	}
+	return false;
+}
+
+/*
  * append_dependencies_unique
  *
  *		Append dependency entries from src to dst, suppressing duplicates.
@@ -1554,6 +2033,55 @@ append_dependency_to_facts(KeyJoinSurfaceFacts *facts,
 		fact->dependencies = lappend(list_copy(fact->dependencies),
 									 make_dependency(classId, objectId));
 	}
+}
+
+/*
+ * lock_key_join_dependency_or_error
+ *
+ *		Lock one filter expression dependency with the same object-lock family
+ *		used by dependency deletion, then verify the locked object still
+ *		exists.  Filter expressions can depend on operators and functions only.
+ *		Relation and constraint proof dependencies are locked by their fact
+ *		builders before publication.
+ */
+static void
+lock_key_join_dependency_or_error(const KeyJoinProofDependency *dep)
+{
+	Assert(dep->classId == OperatorRelationId ||
+		   dep->classId == ProcedureRelationId);
+
+	if (dep->classId == OperatorRelationId)
+	{
+		HeapTuple	optup;
+
+		optup = lock_and_fetch_key_join_operator(dep->objectId);
+		ReleaseSysCache(optup);
+	}
+	else
+	{
+		HeapTuple	proctup;
+
+		Assert(dep->classId == ProcedureRelationId);
+		proctup = lock_and_fetch_key_join_proc(dep->objectId);
+		ReleaseSysCache(proctup);
+	}
+}
+
+/*
+ * lock_key_join_dependencies_or_error
+ *
+ *		Block until every dependency is locked and known to still exist.  Facts
+ *		may only publish dependencies that have passed through this helper or an
+ *		equivalent lock-and-fetch path.
+ */
+static void
+lock_key_join_dependencies_or_error(List *dependencies)
+{
+	if (!key_join_keep_inactive)	/* not again when explaining */
+		INJECTION_POINT("key-join-before-dependency-lock", NULL);
+
+	foreach_node(KeyJoinProofDependency, dep, dependencies)
+		lock_key_join_dependency_or_error(dep);
 }
 
 /*
@@ -2807,7 +3335,8 @@ project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
 										query->groupingSets == NIL,
 										KJI_GROUP_BY,
 										!block_rowcoverage,
-										query->jointree->quals != NULL,
+										query->jointree->quals,
+										query, topjtnode,
 										rowcoverage_key_position_sets, NIL,
 										KJI_ROW_REMOVING_CLAUSE);
 		pfree(attrmap);
@@ -2912,8 +3441,8 @@ project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
  *
  *		The preservation flags describe which proof meanings the caller preserved.
  *		Foreign-key containment projects whenever its key columns survive;
- *		row-coverage projection ends at any filter because filters define the
- *		referenced multiset.
+ *		row-coverage projection rejects lossy filter handling because filters
+ *		define the referenced multiset.
  */
 static void
 project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
@@ -2922,7 +3451,8 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 								bool preserve_unique,
 								KeyJoinInactiveReason unique_inact_reason,
 								bool preserve_rowcoverage,
-								bool filter_present,
+								Node *filter_qual, Query *filter_query,
+								Node *filter_jtnode,
 								List *rowcoverage_key_position_sets,
 								List *extra_unique_deps,
 								KeyJoinInactiveReason inact_reason)
@@ -3051,24 +3581,33 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 											   rowcollapse_reason);
 						continue;
 					}
-
-					/*
-					 * Row coverage must account for every filter: a filtered
-					 * referenced input may have dropped rows the join still
-					 * needs, so any filter on this surface ends coverage here.
-					 */
-					if (filter_present)
-					{
-						add_inactive_projected(dst, old, identity, attrmap,
-											   KJI_REFERENCED_FILTER);
-						continue;
-					}
-					if (identity)
+					if (identity && filter_qual == NULL)
 					{
 						dst->facts = lappend(dst->facts, old);
 						continue;
 					}
+
 					new = flat_copy_fact(old, newpositions);
+					if (filter_qual != NULL)
+					{
+						new->filterConjuncts = copyObject(new->filterConjuncts);
+						new->dependencies = copyObject(new->dependencies);
+					}
+					/*
+					 * Row coverage must account for every filter.  Dropping
+					 * one would claim coverage for rows no longer visible.
+					 */
+					if (!add_filter_conjuncts(&new->filterConjuncts,
+											  new->keyPositions, filter_qual,
+											  filter_query, filter_jtnode,
+											  attrmap, natts,
+											  &new->dependencies,
+											  true))
+					{
+						add_inactive_projected(dst, old, identity, attrmap,
+											   KJI_UNACCOUNTED_FILTER);
+						continue;
+					}
 					dst->facts = lappend(dst->facts, new);
 					continue;
 				}
@@ -3077,7 +3616,7 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 				Assert(old->kind == KJF_FOREIGN_KEY);
 				Assert(list_length(old->baseAttnums) ==
 					   list_length(old->keyPositions));
-				if (identity)
+				if (identity && filter_qual == NULL)
 				{
 					dst->facts = lappend(dst->facts, old);
 					continue;
@@ -3087,6 +3626,21 @@ project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
 				if (newpositions == NIL)
 					continue;
 				new = flat_copy_fact(old, newpositions);
+				if (filter_qual != NULL)
+				{
+					new->filterConjuncts = copyObject(new->filterConjuncts);
+					new->dependencies = copyObject(new->dependencies);
+				}
+				/*
+				 * Referencing-side filters are optional precision;
+				 * unrecognized conjuncts only remove referencing rows.
+				 */
+				(void) add_filter_conjuncts(&new->filterConjuncts,
+											new->keyPositions, filter_qual,
+											filter_query, filter_jtnode,
+											attrmap, natts,
+											&new->dependencies,
+											false);
 				dst->facts = lappend(dst->facts, new);
 				continue;
 		}
@@ -3217,6 +3771,155 @@ make_rowcollapse_key_positions(Query *query, List *clauses)
 		}
 	}
 	return result;
+}
+
+/*
+ * add_filter_conjuncts
+ *
+ *		Canonicalize filter conjuncts for a projected proof fact.
+ *
+ *		Only direct key = value filters matching the key's equality-input
+ *		identity are retained.  If reject_lossy_filter is true, failure to
+ *		retain any conjunct makes the whole projection fail; otherwise such
+ *		conjuncts are ignored.
+ */
+static bool
+add_filter_conjuncts(List **dst, List *keyPositions,
+					 Node *qual, Query *filter_query, Node *filter_jtnode,
+					 List **filter_attrmap, int filter_natts,
+					 List **dependencies,
+					 bool reject_lossy_filter)
+{
+	if (qual == NULL)
+		return true;
+	Assert(filter_query != NULL);
+	Assert(filter_jtnode != NULL);
+	Assert(filter_attrmap != NULL);
+
+	foreach_ptr(Node, conjunct, make_ands_implicit((Expr *) qual))
+	{
+		Node	   *canon = NULL;
+
+		Assert(conjunct != NULL);
+		if (IsA(conjunct, OpExpr))
+		{
+			OpExpr	   *op = castNode(OpExpr, conjunct);
+
+			if (list_length(op->args) == 2)
+			{
+				Node	   *left = linitial(op->args);
+				Node	   *right = lsecond(op->args);
+				Var		   *leftvar = direct_filter_var_from_node(left);
+				int			pos = -1;
+
+				if (leftvar != NULL &&
+					!contain_vars_of_level(right, 0))
+				{
+					List	   *surface_attnums = NIL;
+
+					/*
+					 * A filter attached above a join tree names an RTE below
+					 * that tree.  Map the filter Var to the visible surface
+					 * column(s) of the filtered jointree, then through the
+					 * attrmap, before matching a projected key position.
+					 */
+					Assert(leftvar->varlevelsup == 0);
+					Assert(leftvar->varattno > 0);
+					surface_attnums =
+						map_var_to_jtnode_surface(filter_query, filter_jtnode,
+												  leftvar->varno,
+												  leftvar->varattno);
+
+					foreach_int(srcattno, surface_attnums)
+					{
+						List	   *dst_attnums;
+
+						Assert(srcattno > 0);
+						Assert(srcattno <= filter_natts);
+
+						/*
+						 * Projection may duplicate or drop source columns.
+						 * Follow every surviving output attnum.
+						 */
+						dst_attnums = filter_attrmap[srcattno];
+
+						foreach_int(dstattno, dst_attnums)
+						{
+							int			keypos =
+								key_position_index_for_attnum(keyPositions,
+															  dstattno);
+
+							if (keypos < 0)
+								continue;
+							Assert(pos < 0 || pos == keypos);
+							pos = keypos;
+						}
+					}
+				}
+
+				if (pos >= 0)
+				{
+					List	   *value_deps = NIL;
+					bool		hidden_cast;
+
+					/*
+					 * The RHS must be inspected only after locking objects that
+					 * could change filter proof semantics, such as functions.
+					 */
+					hidden_cast =
+						collect_filter_expr_dependencies_walker(right,
+																&value_deps);
+					lock_key_join_dependencies_or_error(value_deps);
+
+					if (!hidden_cast && filter_value_allowed(right))
+					{
+						KeyJoinKeyPosition *keypos =
+							list_nth_node(KeyJoinKeyPosition, keyPositions,
+										  pos);
+
+						Assert(leftvar->vartype == keypos->typeOid);
+						Assert(leftvar->vartypmod == keypos->typmod);
+						Assert(leftvar->varcollid == keypos->collationOid);
+						if (filter_operator_matches_key_position(op, keypos,
+																 true))
+							canon = make_canonical_filter_conjunct(keypos,
+																   pos,
+																   op, right);
+					}
+				}
+			}
+		}
+
+		if (canon != NULL)
+		{
+			List	   *lockdeps = NIL;
+			bool		hidden_cast;
+
+			/*
+			 * Lock filter operators and functions before publishing them as
+			 * fact dependencies.
+			 */
+			hidden_cast = collect_filter_expr_dependencies_walker(canon,
+																  &lockdeps);
+			lock_key_join_dependencies_or_error(lockdeps);
+			Assert(!contain_subplans(canon));
+			if (hidden_cast || filter_dependencies_are_volatile(lockdeps))
+			{
+				if (reject_lossy_filter)
+					return false;
+				continue;
+			}
+			Assert(dependencies != NULL);
+			(void) collect_filter_expr_dependencies_walker(canon,
+														   dependencies);
+			if (!list_contains_equal_node(*dst, canon))
+				*dst = lappend(*dst, canon);
+			continue;
+		}
+		if (reject_lossy_filter)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -3357,6 +4060,219 @@ direct_var_from_node(Node *node)
 }
 
 /*
+ * direct_filter_var_from_node
+ *
+ *		Return a direct current-query Var from a key-filter operand.  Domain
+ *		equality operators are resolved on the base type, so the parser may
+ *		wrap a domain Var in a RelabelType before filter canonicalization sees
+ *		the OpExpr.  Other RelabelType shapes are not direct key filters.
+ */
+static Var *
+direct_filter_var_from_node(Node *node)
+{
+	Var		   *var = direct_var_from_node(node);
+
+	if (var != NULL)
+		return var;
+	Assert(node != NULL);
+	if (!IsA(node, RelabelType))
+		return NULL;
+
+	{
+		RelabelType *relabel = castNode(RelabelType, node);
+		int32		baseTypmod;
+		Oid			baseType;
+
+		var = direct_var_from_node((Node *) relabel->arg);
+		if (var == NULL)
+			return NULL;
+
+		baseTypmod = var->vartypmod;
+		baseType = key_join_equality_type(var->vartype, var->vartypmod,
+										  &baseTypmod);
+		if (relabel->resulttype == baseType &&
+			relabel->resulttypmod == baseTypmod)
+		{
+			Assert(relabel->resultcollid == var->varcollid);
+			return var;
+		}
+		if (baseType == VARCHAROID &&
+			relabel->resulttype == TEXTOID)
+		{
+			Assert(relabel->resultcollid == var->varcollid);
+			Assert(relabel->resulttypmod == -1);
+			Assert(IsBinaryCoercible(var->vartype, relabel->resulttype));
+			return var;
+		}
+		return NULL;
+	}
+}
+
+/*
+ * make_filter_param
+ *
+ *		Build the placeholder Param for a key-join proof filter.
+ *
+ *		These PARAM_KEYJOIN nodes are parser-private placeholders that may
+ *		appear only inside the filterConjuncts of transient KeyJoinFacts.
+ *		Accepted KeyJoinNodes carry only the dependencies consumed by the proof,
+ *		never these proof filter expressions.
+ */
+static Node *
+make_filter_param(KeyJoinKeyPosition *keypos, int pos)
+{
+	Param	   *param = makeNode(Param);
+
+	param->paramkind = PARAM_KEYJOIN;
+	param->paramid = pos + 1;
+	param->paramtype = keypos->eqTypeOid;
+	param->paramtypmod = keypos->eqTypmod;
+	param->paramcollid = keypos->collationOid;
+	param->location = -1;
+	return (Node *) param;
+}
+
+/*
+ * filter_dependencies_are_volatile
+ *
+ *		Return true if a filter depends on a volatile function.
+ *
+ * This trusts the declared volatility.  Planning the filter would look deeper,
+ * but it evaluates immutable functions.  The user making the proof is often
+ * not the author of the view.  For example, pg_restore creates the view as the
+ * restoring user, and DDL such as adding an inheritance child or ALTER FUNCTION
+ * rechecks stored proofs.  The author's functions would then run with the
+ * privileges of that user.
+ */
+static bool
+filter_dependencies_are_volatile(List *dependencies)
+{
+	foreach_node(KeyJoinProofDependency, dep, dependencies)
+	{
+		if (dep->classId == ProcedureRelationId &&
+			func_volatile(dep->objectId) == PROVOLATILE_VOLATILE)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * collect_filter_expr_dependencies_walker
+ *
+ *		Walker callback for collecting filter expression dependencies,
+ *		including those of the parameter defaults a function call relies on.
+ *
+ * Functions called inside another function's body are missed, so changing one
+ * does not revalidate the proof.  Index expressions and generated columns have
+ * the same limitation.
+ *
+ * Returns true if the planner may cast an omitted polymorphic default with a
+ * function that appears in no stored expression.  The walk stops there, so
+ * the collected dependencies are then incomplete and the filter must not be
+ * used.
+ */
+static bool
+collect_filter_expr_dependencies_walker(Node *node, void *context_arg)
+{
+	List	  **dependencies = (List **) context_arg;
+
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, OpExpr))
+	{
+		OpExpr	   *expr = castNode(OpExpr, node);
+
+		set_opfuncid(expr);
+		*dependencies = add_op_function_deps(*dependencies, expr->opno,
+											 expr->opfuncid);
+	}
+	else
+		(void) check_functions_in_node(node, filter_function_dependency_checker,
+									   context_arg);
+
+	/*
+	 * The planner adds defaults for omitted arguments; collect theirs too.
+	 * expand_function_arguments would find them, but it also converts untyped
+	 * literals, which can execute user code in domain checks.
+	 */
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *expr = castNode(FuncExpr, node);
+		HeapTuple	proctup;
+		List	   *defaults = NIL;
+		Bitmapset  *supplied = NULL;
+		int			argno = 0;
+		Oid			argtypes[FUNC_MAX_ARGS];
+
+		/* A function dropped meanwhile is reported when it is locked. */
+		proctup = SearchSysCache1(PROCOID, ObjectIdGetDatum(expr->funcid));
+		if (HeapTupleIsValid(proctup))
+		{
+			int			pronargs = ((Form_pg_proc) GETSTRUCT(proctup))->pronargs;
+
+			if (list_length(expr->args) < pronargs)
+			{
+				Datum		proargdefaults;
+
+				proargdefaults = SysCacheGetAttrNotNull(PROCOID, proctup,
+														Anum_pg_proc_proargdefaults);
+				defaults = castNode(List,
+									stringToNode(TextDatumGetCString(proargdefaults)));
+				memcpy(argtypes,
+					   ((Form_pg_proc) GETSTRUCT(proctup))->proargtypes.values,
+					   pronargs * sizeof(Oid));
+			}
+			ReleaseSysCache(proctup);
+
+			foreach_ptr(Node, arg, expr->args)
+				supplied = bms_add_member(supplied,
+										  IsA(arg, NamedArgExpr) ?
+										  castNode(NamedArgExpr, arg)->argnumber :
+										  argno++);
+
+			/* The defaults belong to the last parameters. */
+			argno = pronargs - list_length(defaults);
+			foreach_ptr(Node, def, defaults)
+			{
+				int			defno = argno++;
+
+				if (bms_is_member(defno, supplied))
+					continue;
+
+				/*
+				 * The planner may cast this default to the common type with a
+				 * function that does not appear in any stored expression.
+				 */
+				if (IsPolymorphicTypeFamily2(argtypes[defno]) &&
+					exprType(def) != UNKNOWNOID)
+					return true;
+				if (collect_filter_expr_dependencies_walker(def, context_arg))
+					return true;
+			}
+		}
+	}
+
+	return expression_tree_walker(node, collect_filter_expr_dependencies_walker,
+								  context_arg);
+}
+
+/*
+ * filter_function_dependency_checker
+ *
+ *		check_functions_in_node callback for collecting procedure dependencies.
+ */
+static bool
+filter_function_dependency_checker(Oid func_id, void *context_arg)
+{
+	List	  **dependencies = (List **) context_arg;
+
+	*dependencies = append_dependency_unique(*dependencies, ProcedureRelationId,
+											 func_id);
+	return false;
+}
+
+/*
  * add_op_function_deps
  *
  *		Append an operator OID and its underlying function as dependencies.
@@ -3376,8 +4292,8 @@ add_op_function_deps(List *deps, Oid opno, Oid opfuncid)
  *
  *		Project still-valid surface facts into a join result RTE.
  *
- *		Join type, key-join proof, and referencing-side uniqueness decide
- *		which facts survive.
+ *		Join type, key-join proof, referencing-side uniqueness, and filters
+ *		decide which facts survive.
  */
 static void
 compute_join_output_facts(JoinExpr *j,
@@ -3529,8 +4445,7 @@ compute_join_output_facts(JoinExpr *j,
 									preserve_referencing_notnull,
 									KJI_NULL_EXTENDING_JOIN,
 									true, KJI_NONE, true,
-									false,
-									NIL, NIL,
+									NULL, NULL, NULL, NIL, NIL,
 									KJI_NONE);
 	project_key_join_facts_from_rte(result, referenced_rte, referenced_map,
 									preserve_referenced_notnull,
@@ -3538,11 +4453,136 @@ compute_join_output_facts(JoinExpr *j,
 									referencing_unique,
 									KJI_JOIN_FANOUT,
 									referenced_preserved,
-									false,
-									NIL,
+									NULL, NULL, NULL, NIL,
 									referencing_unique_deps,
 									KJI_JOIN_NOT_PRESERVED);
 
+	/*
+	 * Filter propagation lets Condition 2c prove a further key join on
+	 * this join's output.  Only safe when referenced side is fully matched.
+	 * Filters move only onto referenced-side facts keyed on the columns
+	 * this key join equates.
+	 */
+	if (!referenced_preserved)
+	{
+		KeyJoinSurfaceFacts *referencing_facts = referencing_rte->keyJoinFacts;
+		KeyJoinSurfaceFacts *referenced_facts = referenced_rte->keyJoinFacts;
+
+		foreach_node(KeyJoinFact, referencing_fact, referencing_facts->facts)
+		{
+			if (referencing_fact->kind != KJF_FOREIGN_KEY)
+				continue;
+			Assert(KeyJoinFactIsActive(referencing_fact));
+			if (referencing_fact->constraint != key_join_node->constraint ||
+				referencing_fact->filterConjuncts == NIL)
+				continue;
+			if (!select_key_position_parts(key_join_node->referencingAttnums,
+										   referencing_fact->keyPositions,
+										   NIL, NULL, NULL))
+				continue;
+
+			/*
+			 * Match referenced-side FK facts to out-facts.  Its row-coverage
+			 * facts are inactive here, since this join does not preserve it.
+			 */
+			foreach_node(KeyJoinFact, referenced_fact, referenced_facts->facts)
+			{
+				List	   *projected_positions;
+				List	   *position_map;
+				ListCell   *lcout;
+
+				if (referenced_fact->kind != KJF_FOREIGN_KEY)
+					continue;
+				if (!KeyJoinFactIsActive(referenced_fact))
+					continue;
+				if (referenced_fact->relid != referencing_fact->referencedRelid)
+					continue;
+				projected_positions =
+					project_key_positions(referenced_fact->keyPositions,
+										  referenced_map, false);
+				Assert(projected_positions != NIL);
+				position_map =
+					make_join_filter_position_map(referencing_fact->keyPositions,
+												  referenced_fact->keyPositions,
+												  key_join_node);
+
+				foreach(lcout, result->facts)
+				{
+					KeyJoinFact *out = lfirst_node(KeyJoinFact, lcout);
+					bool		private_lists = false;
+
+					if (out->kind != referenced_fact->kind)
+						continue;
+					if (!KeyJoinFactIsActive(out))
+						continue;
+					/*
+					 * XXX: Is this check needed?  An FK fact that passes the
+					 * checks below has the same columns and key positions,
+					 * so it receives the same filters in its own pass.
+					 */
+					if (out->constraint != referenced_fact->constraint)
+						continue;
+					if (!equal(out->keyPositions, projected_positions))
+						continue;
+
+					/*
+					 * A key position traces to one column of one table
+					 * occurrence, so equal positions imply the same table
+					 * and columns.
+					 */
+					Assert(out->relid == referenced_fact->relid);
+					Assert(equal(out->baseAttnums, referenced_fact->baseAttnums));
+
+					/*
+					 * Remap each canonical referencing-side filter onto the
+					 * output fact.  Keep only filters that still constrain
+					 * the output key positions after projection.
+					 */
+					foreach_ptr(Node, conjunct,
+								referencing_fact->filterConjuncts)
+					{
+						Node	   *remapped;
+
+						if (!filter_conjunct_can_remap(conjunct,
+													   position_map))
+							continue;
+						remapped = remap_filter_conjunct(conjunct,
+														 position_map);
+						if (!filter_conjunct_matches_key_positions(remapped,
+																   out->keyPositions))
+							continue;
+
+						/* copy-on-write, once for all filters of this fact */
+						if (!private_lists)
+						{
+							lfirst(lcout) = out =
+								flat_copy_fact(out, out->keyPositions);
+							out->dependencies = copyObject(out->dependencies);
+							/* the copied filters hold only while their views do */
+							foreach_node(KeyJoinProofDependency, dep,
+										 referencing_fact->dependencies)
+							{
+								if (dep->classId == RelationRelationId &&
+									get_rel_relkind(dep->objectId) == RELKIND_VIEW)
+									out->dependencies =
+										append_dependency_unique(out->dependencies,
+																 RelationRelationId,
+																 dep->objectId);
+							}
+							out->filterConjuncts = copyObject(out->filterConjuncts);
+							private_lists = true;
+						}
+						(void) collect_filter_expr_dependencies_walker(remapped,
+																	   &out->dependencies);
+						if (!list_contains_equal_node(out->filterConjuncts,
+													  remapped))
+							out->filterConjuncts =
+								lappend(out->filterConjuncts, remapped);
+					}
+				}
+			}
+		}
+	}
 	Assert(result->facts != NIL);
 	joinrte->keyJoinFacts = result;
 
@@ -4311,6 +5351,7 @@ key_join_failure_detail(KeyJoinReq req,
 				psprintf(_("The matching foreign key for %s references different columns than %s."),
 						 referencing_relcols, referenced_relcols);
 			break;
+		case REQ_FILTER:
 		case REQ_COVERAGE:
 			requirement_sentence =
 				psprintf(_("Not every %s value can be proven to have a matching %s row."),
@@ -4370,6 +5411,11 @@ key_join_failure_detail(KeyJoinReq req,
 					break;
 			}
 			break;
+		case REQ_FILTER:
+			reason_sentence =
+				psprintf(_("Referenced relation %s has a filter that is not matched by referencing relation %s."),
+						 referenced_relation, referencing_relation);
+			break;
 		case REQ_UNIQUE:
 			if (reason != KJI_NONE)
 			{
@@ -4393,7 +5439,7 @@ key_join_failure_detail(KeyJoinReq req,
 			{
 				switch (reason)
 				{
-					case KJI_REFERENCED_FILTER:
+					case KJI_UNACCOUNTED_FILTER:
 						reason_sentence =
 							psprintf(_("Referenced relation %s is filtered before this key join."),
 									 referenced_relation);

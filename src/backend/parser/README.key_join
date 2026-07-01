@@ -94,8 +94,22 @@ surface
 
 row coverage (KJF_ROW_COVERAGE)
     Evidence that every all-non-null referenced key value still reaches a
-    given point -- that is, needed referenced rows have not been filtered
-    away by a clause below.
+    given point.  A filter below may drop referenced rows with the fact still
+    active only when the fact captures that filter and the proof makes the
+    referencing side drop the same rows; otherwise the fact goes inactive.
+
+proof filter (PARAM_KEYJOIN)
+    A filter condition captured in a restricted, canonical form.  These are
+    parser-private placeholders held only in transient surface facts; an
+    accepted key-join node stores dependencies, never these expressions.
+    A filter condition must not contain volatile functions.  This is judged
+    by how the functions in the condition and in their parameter defaults are
+    declared.  The condition is never planned, since that could execute its
+    functions as whoever runs the DDL.  A call that omits an argument of the
+    anycompatible family is rejected unless the default is an untyped literal,
+    because the planner may cast the default with a function that appears in no
+    stored expression.  Functions called inside another function's body are not
+    recorded, so changing one does not revalidate the proof.
 
 active / inactive fact
     Whether a fact survived propagation.  An invalidated fact is not dropped
@@ -124,9 +138,10 @@ proof dependency (KeyJoinProofDependency)
 
 privileges
     Whoever stores a proof needs REFERENCES on every table and view it depends
-    on, because the proof can block their owners' later DDL.  This is checked
-    for the current user, and only when the proof is recorded, not at
-    revalidation.
+    on, and must own its functions, because the proof can block their owners'
+    later DDL.  Built-in functions and those of operator class members are
+    exempt.  This is checked for the current user, and only when the proof is
+    recorded, not at revalidation.
 
 revalidation / re-pin
     Rechecking a stored join's proof after DDL: re-deriving its facts and

@@ -234,7 +234,7 @@ JOIN customers c FOR KEY g (customer_id) -> c (id);
 SELECT FROM (SELECT customer_id FROM orders GROUP BY GROUPING SETS ((customer_id), ())) g
 JOIN customers c FOR KEY g (customer_id) -> c (id);
 
--- rejected, reason: the referenced input is filtered
+-- rejected, reason: the referenced input is filtered, and not by a matched key = value filter
 SELECT FROM orders o JOIN (SELECT id FROM customers WHERE id > 1) c
   FOR KEY o (customer_id) -> c (id);
 -- rejected, reason: the referenced input is sampled
@@ -303,6 +303,53 @@ SELECT FROM orders o JOIN (SELECT id FROM customers GROUP BY id HAVING id > 1) c
 -- rejected, reason: a grouping set can duplicate the key
 SELECT FROM orders o
 JOIN (SELECT id FROM customers GROUP BY GROUPING SETS ((id), (id))) c
+  FOR KEY o (customer_id) -> c (id);
+
+-- The same key = value filter on both sides keeps the join proven.
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1) o
+JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY o (customer_id) -> c (id);
+-- A cross-type comparison counts as the same filter.
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1::bigint) o
+JOIN (SELECT * FROM customers WHERE id = 1::bigint) c
+  FOR KEY o (customer_id) -> c (id);
+-- A matched filter carries through to the next key join.
+SELECT FROM (SELECT * FROM shipments WHERE order_id = 10) s
+JOIN order_items i
+  FOR KEY s (order_id, item_no) -> i (order_id, item_no)
+JOIN (SELECT * FROM orders WHERE id = 10) o
+  FOR KEY i (order_id) -> o (id);
+-- When a table appears twice, a matched filter carries through only to the
+-- occurrence it matched.
+BEGIN;
+CREATE TABLE loyalty_cards (customer_id int PRIMARY KEY REFERENCES customers,
+                            sponsor_id int NOT NULL UNIQUE REFERENCES loyalty_cards);
+INSERT INTO loyalty_cards VALUES (1, 2), (2, 1);
+ALTER TABLE orders ADD FOREIGN KEY (customer_id) REFERENCES loyalty_cards;
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1) o
+JOIN (loyalty_cards l1 LEFT JOIN loyalty_cards l2
+        FOR KEY l1 (customer_id) <- l2 (sponsor_id))
+  FOR KEY o (customer_id) -> l1 (customer_id)
+LEFT JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY l1 (customer_id) -> c (id);
+-- rejected, reason: l2 is the card customer 1 sponsors, not customer 1's card
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 1) o
+JOIN (loyalty_cards l1 LEFT JOIN loyalty_cards l2
+        FOR KEY l1 (customer_id) <- l2 (sponsor_id))
+  FOR KEY o (customer_id) -> l1 (customer_id)
+LEFT JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY l2 (customer_id) -> c (id);
+ROLLBACK;
+-- rejected, reason: the two filters use different values
+SELECT FROM (SELECT * FROM orders WHERE customer_id = 2) o
+JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY o (customer_id) -> c (id);
+-- rejected, reason: only the referenced side is filtered
+SELECT FROM orders o JOIN (SELECT * FROM customers WHERE id = 1) c
+  FOR KEY o (customer_id) -> c (id);
+-- rejected, reason: not a key = value filter
+SELECT FROM (SELECT * FROM orders WHERE customer_id > 1) o
+JOIN (SELECT * FROM customers WHERE id > 1) c
   FOR KEY o (customer_id) -> c (id);
 
 -- A stored join keeps the declared form and records what its proof used.
@@ -404,6 +451,91 @@ SELECT o.id FROM orders o JOIN customer_keys c FOR KEY o (customer_id) -> c (id)
 CREATE OR REPLACE VIEW customer_keys AS SELECT id FROM bucketed_customers;
 ROLLBACK;
 
+-- rejected, reason: a matched filter must not compare with a volatile
+-- function
+SELECT FROM (SELECT * FROM orders WHERE customer_id = random()::int) o
+JOIN (SELECT * FROM customers WHERE id = random()::int) c
+  FOR KEY o (customer_id) -> c (id);
+
+-- A function in a matched filter must not become volatile, by either ALTER
+-- or CREATE OR REPLACE.
+CREATE FUNCTION first_customer() RETURNS int IMMUTABLE LANGUAGE sql AS 'SELECT 1';
+CREATE VIEW first_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = first_customer()) o
+JOIN (SELECT * FROM customers WHERE id = first_customer()) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION first_customer() VOLATILE;
+CREATE OR REPLACE FUNCTION first_customer() RETURNS int VOLATILE LANGUAGE sql AS 'SELECT 1';
+ALTER FUNCTION first_customer() STABLE;
+-- After its tables gain columns, the view is still rechecked against the
+-- columns it was created with.
+BEGIN;
+ALTER TABLE customers ADD COLUMN email text UNIQUE;
+ALTER TABLE orders ADD COLUMN coupon int NOT NULL DEFAULT 0;
+ALTER FUNCTION first_customer() IMMUTABLE;
+ALTER FUNCTION first_customer() VOLATILE;
+ROLLBACK;
+DROP VIEW first_customer_orders;
+DROP FUNCTION first_customer();
+
+-- rejected, reason: the same holds for a function the matched filter calls
+-- only through a parameter default
+BEGIN;
+CREATE FUNCTION default_customer() RETURNS int STABLE LANGUAGE plpgsql
+  AS 'BEGIN RETURN 1; END';
+CREATE FUNCTION customer_or_default(customer int DEFAULT default_customer())
+  RETURNS int STABLE LANGUAGE plpgsql AS 'BEGIN RETURN customer; END';
+CREATE VIEW default_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = customer_or_default()) o
+JOIN (SELECT * FROM customers WHERE id = customer_or_default()) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION default_customer() VOLATILE;
+ROLLBACK;
+
+-- A parameter default matters only if the call omits that argument.
+BEGIN;
+CREATE FUNCTION pick_customer(customer int, seed int DEFAULT random()::int, step int DEFAULT 1)
+  RETURNS int STABLE LANGUAGE plpgsql AS 'BEGIN RETURN customer; END';
+CREATE VIEW picked_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = pick_customer(1, 2)) o
+JOIN (SELECT * FROM customers WHERE id = pick_customer(1, 2)) c
+  FOR KEY o (customer_id) -> c (id);
+ROLLBACK;
+
+-- A proof does not run the functions in a matched filter.  Otherwise they would
+-- run as whoever changes an object that the proof depends on.
+BEGIN;
+CREATE FUNCTION noisy_customer(int) RETURNS int IMMUTABLE LANGUAGE plpgsql
+  AS $$BEGIN RAISE NOTICE 'noisy_customer was run'; RETURN $1; END$$;
+CREATE VIEW noisy_customer_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = noisy_customer(1)) o
+JOIN (SELECT * FROM customers WHERE id = noisy_customer(1)) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION noisy_customer(int) STABLE;
+ROLLBACK;
+
+-- Nor does it run a domain check on an untyped parameter default.
+BEGIN;
+CREATE FUNCTION noisy_check(int) RETURNS boolean IMMUTABLE LANGUAGE plpgsql
+  AS $$BEGIN RAISE NOTICE 'noisy_check was run'; RETURN true; END$$;
+CREATE DOMAIN noisy_id AS int CHECK (noisy_check(VALUE));
+CREATE TYPE noisy_key AS (id noisy_id);
+CREATE FUNCTION no_key() RETURNS noisy_key STABLE LANGUAGE plpgsql
+  AS 'BEGIN RETURN NULL; END';
+CREATE FUNCTION key_customer(anyelement, anyelement DEFAULT '(1)')
+  RETURNS int STABLE LANGUAGE plpgsql AS 'BEGIN RETURN 1; END';
+CREATE VIEW noisy_key_orders AS
+SELECT o.id
+FROM (SELECT * FROM orders WHERE customer_id = key_customer(no_key())) o
+JOIN (SELECT * FROM customers WHERE id = key_customer(no_key())) c
+  FOR KEY o (customer_id) -> c (id);
+ALTER FUNCTION no_key() IMMUTABLE;
+ROLLBACK;
+
 -- Materialized views are checked the same way.  Once no stored proof is
 -- left, the change goes through.
 CREATE MATERIALIZED VIEW order_customers_mv AS
@@ -477,6 +609,26 @@ END;
 SELECT pg_get_functiondef('customer_of'::regproc);
 -- rejected, reason: the body's proof needs the foreign key enforced
 ALTER TABLE orders ALTER CONSTRAINT orders_customer_id_fkey NOT ENFORCED;
+ROLLBACK;
+
+-- rejected, reason: a body that filters on its own function is checked
+-- against the new definition, which is volatile
+BEGIN;
+CREATE FUNCTION self_filtered() RETURNS int STABLE RETURN 1;
+CREATE OR REPLACE FUNCTION self_filtered() RETURNS int STABLE
+BEGIN ATOMIC
+  SELECT o.customer_id
+  FROM (SELECT * FROM orders WHERE customer_id = self_filtered()) o
+  JOIN (SELECT * FROM customers WHERE id = self_filtered()) c
+    FOR KEY o (customer_id) -> c (id);
+END;
+CREATE OR REPLACE FUNCTION self_filtered() RETURNS int VOLATILE
+BEGIN ATOMIC
+  SELECT o.customer_id
+  FROM (SELECT * FROM orders WHERE customer_id = self_filtered()) o
+  JOIN (SELECT * FROM customers WHERE id = self_filtered()) c
+    FOR KEY o (customer_id) -> c (id);
+END;
 ROLLBACK;
 
 -- A string-literal body is not parsed at creation, so it records no proof

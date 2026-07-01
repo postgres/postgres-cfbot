@@ -163,6 +163,8 @@ static void add_target_column_dependencies(List *targetList, Oid relid,
 static bool find_expr_references_walker(Node *node,
 										find_expr_references_context *context);
 static bool find_keyjoin_proof_dependencies_walker(Node *node, void *context);
+static bool is_opclass_operator_function(Oid funcid,
+										 const ObjectAddresses *addrs);
 static void process_function_rte_ref(RangeTblEntry *rte, AttrNumber attnum,
 									 find_expr_references_context *context);
 static void eliminate_duplicate_dependencies(ObjectAddresses *addrs);
@@ -1880,9 +1882,10 @@ CheckUsageOnTypesInSingleRelExpr(Node *expr, Oid relId, Oid roleid)
 /*
  * CheckPrivilegesOnKeyJoinProofs - check that a role may store FOR KEY proofs
  *
- * A stored proof can block later DDL on the relations it uses.  Storing one
- * therefore takes the same privilege as creating a foreign key.  For a view,
- * that means the view itself and the relations below it.
+ * A stored proof can block later DDL on the relations and functions it uses.
+ * For relations, storing one therefore takes the same privilege as creating a
+ * foreign key.  For a view, that means the view itself and the relations below
+ * it.  Functions have no such privilege, so the role must own them.
  */
 void
 CheckPrivilegesOnKeyJoinProofs(Node *expr, Oid roleid)
@@ -1913,9 +1916,41 @@ CheckPrivilegesOnKeyJoinProofs(Node *expr, Oid roleid)
 						 errmsg("permission denied for table %s", get_rel_name(objid)),
 						 errdetail("Storing a FOR KEY join requires the REFERENCES privilege on every table and view its proof uses.")));
 		}
+		else if (addrs->refs[i].classId == ProcedureRelationId)
+		{
+			if (IsPinnedObject(ProcedureRelationId, objid) ||
+				is_opclass_operator_function(objid, addrs) ||
+				object_ownercheck(ProcedureRelationId, objid, roleid))
+				continue;
+
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("must be owner of function %s", get_func_name(objid)),
+					 errdetail("Storing a FOR KEY join requires ownership of the functions its proof uses.")));
+		}
 	}
 
 	free_object_addresses(addrs);
+}
+
+/*
+ * is_opclass_operator_function - does funcid implement one of the operators in
+ * addrs that belong to an operator class?
+ *
+ * Only superusers can create operator classes, so using their operators needs
+ * no consent from the function's owner.
+ */
+static bool
+is_opclass_operator_function(Oid funcid, const ObjectAddresses *addrs)
+{
+	for (int i = 0; i < addrs->numrefs; i++)
+	{
+		if (addrs->refs[i].classId == OperatorRelationId &&
+			get_opcode(addrs->refs[i].objectId) == funcid &&
+			op_is_safe_index_member(addrs->refs[i].objectId))
+			return true;
+	}
+	return false;
 }
 
 /*

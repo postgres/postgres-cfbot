@@ -1,0 +1,19 @@
+Parsed test spec with 3 sessions
+
+starting permutation: create_view drop_operator release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_key, o.customer_id
+	FROM (SELECT id FROM key_join.customers
+		  WHERE id OPERATOR(key_join.=##) 1::bigint) c
+	LEFT JOIN key_join.orders o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step drop_operator: 
+	DROP OPERATOR key_join.=## (integer, bigint) CASCADE;
+
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-fkey-list-copy');
+	SELECT FROM injection_points_detach('key-join-after-fkey-list-copy');
+
+step create_view: <... completed>
+ERROR:  key join proof dependency operator was concurrently dropped

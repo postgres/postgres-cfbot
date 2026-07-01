@@ -41,6 +41,8 @@ ISOLATION = basic \
 	    on_conflict_probe_window \
 	    multixact-aborted-updater \
 	    key_join_proof_race_bucket \
+	    key_join_proof_race_filter_function_prelock \
+	    key_join_proof_race_filter_operator_prelock \
 	    key_join_proof_race_indexes \
 	    key_join_proof_race_producer_view \
 	    key_join_proof_race_relation_facts \
