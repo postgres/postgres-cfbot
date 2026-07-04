@@ -1009,6 +1009,9 @@ typedef struct KeyJoinProofDependency
  * KeyJoinKeyPosition -
  *	  position of a key participating in a key-join proof
  *
+ * A position may list multiple attnums when projection exposes the same
+ * key component through multiple direct aliases.
+ *
  * (typeOid, typmod, collationOid) is the surface Var type the position
  * exposes; the prover asserts it matches the corresponding Var's vartype,
  * vartypmod and collationOid exactly.
@@ -1021,7 +1024,7 @@ typedef struct KeyJoinProofDependency
 typedef struct KeyJoinKeyPosition
 {
 	NodeTag		type;
-	AttrNumber	attnum;			/* attnum forming this position */
+	List	   *attnums;		/* attnums forming this position */
 
 	/* Surface Var type the position exposes: */
 	Oid			typeOid;
@@ -1039,16 +1042,40 @@ typedef struct KeyJoinKeyPosition
  *	  what kind of key-join proof fact a KeyJoinFact represents
  *
  * KJF_UNIQUE and KJF_FOREIGN_KEY use SQL null semantics: they prove
- * uniqueness and containment for all-non-null key values.  KJF_NOT_NULL is
- * separate evidence consumed only when a key join might otherwise discard
- * null referencing rows.
+ * uniqueness and containment for all-non-null key values.  KJF_ROW_COVERAGE
+ * likewise tracks coverage of all-non-null referenced key values, not literal
+ * preservation of every nullable referenced row.  KJF_NOT_NULL is separate
+ * evidence consumed only when a key join might otherwise discard null
+ * referencing rows.
  */
 typedef enum KeyJoinFactKind
 {
 	KJF_NOT_NULL,				/* attnum is proven non-null */
 	KJF_UNIQUE,					/* all-non-null keyPositions are unique */
 	KJF_FOREIGN_KEY,			/* baseAttnums reference referencedAttnums */
+	KJF_ROW_COVERAGE,			/* all-non-null relid key values reach this surface */
 } KeyJoinFactKind;
+
+/*
+ * KeyJoinInactiveReason -
+ *	  why a transient proof fact is inactive
+ *
+ * Diagnostic-only.  A propagation step that cannot keep a fact usable as
+ * proof marks it inactive with one of these reasons instead of dropping it,
+ * so that a later rejection can explain itself.  KJI_NONE marks an active
+ * fact (see KeyJoinFactIsActive).
+ */
+typedef enum KeyJoinInactiveReason
+{
+	KJI_NONE = 0,
+	KJI_NULL_EXTENDING_JOIN,	/* outer join null-extends a side */
+	KJI_JOIN_NOT_PRESERVED,		/* join does not retain all referenced rows */
+	KJI_JOIN_FANOUT,			/* join may match a referenced row more than once */
+	KJI_ROW_REMOVING_CLAUSE,	/* HAVING / LIMIT / OFFSET / FOR UPDATE / TABLESAMPLE */
+	KJI_GROUP_BY,				/* row coverage lost by GROUP BY */
+	KJI_DISTINCT,				/* row coverage lost by DISTINCT */
+	KJI_REFERENCED_FILTER,		/* the referenced input carries a filter */
+} KeyJoinInactiveReason;
 
 /*
  * KeyJoinBarrier -
@@ -1064,6 +1091,8 @@ typedef enum KeyJoinBarrier
 	KJB_ROW_SECURITY,			/* table with row-level security */
 	KJB_INHERITANCE,			/* inheritance parent scanned with children */
 	KJB_ONLY_PARTITIONED,		/* ONLY scan of a partitioned table */
+	KJB_LATERAL,				/* LATERAL subquery */
+	KJB_ORDINARY_JOIN,			/* output of a join that is not a key join */
 	KJB_NOT_TRACEABLE,			/* anything else whose rows cannot be traced to
 								 * one table */
 } KeyJoinBarrier;
@@ -1086,9 +1115,9 @@ typedef struct KeyJoinFact
 	AttrNumber	attnum;			/* surface column attnum */
 
 	/*
-	 * KJF_UNIQUE, KJF_FOREIGN_KEY.  relid is the base relation supplying the
-	 * proof.  baseAttnums has one entry per keyPositions entry: the base
-	 * relation attnums of the key.
+	 * KJF_UNIQUE, KJF_FOREIGN_KEY, KJF_ROW_COVERAGE.  relid is the base
+	 * relation supplying the proof.  baseAttnums has one entry per
+	 * keyPositions entry: the base relation attnums of the key.
 	 */
 	List	   *keyPositions;	/* list of KeyJoinKeyPosition */
 	Oid			relid;
@@ -1097,10 +1126,20 @@ typedef struct KeyJoinFact
 	/* KJF_FOREIGN_KEY only: */
 	Oid			referencedRelid;
 	List	   *referencedAttnums;
+	Oid			constraint;
 
 	/* All kinds: */
 	List	   *dependencies;	/* list of KeyJoinProofDependency */
+
+	/*
+	 * Why the fact is inactive (KJI_NONE if active); see
+	 * KeyJoinInactiveReason.
+	 */
+	KeyJoinInactiveReason inactiveReason;
+	Oid			inactiveOriginView;
 } KeyJoinFact;
+
+#define KeyJoinFactIsActive(fact)	((fact)->inactiveReason == KJI_NONE)
 
 /*
  * KeyJoinSurfaceFacts -
@@ -1418,8 +1457,9 @@ typedef struct RangeTblEntry
 	List	   *securityQuals pg_node_attr(query_jumble_ignore);
 
 	/*
-	 * Transient proof caches for FOR KEY joins, populated lazily during
-	 * parse analysis.  Never read from stored query trees.
+	 * Transient proof caches for FOR KEY joins, populated lazily during live
+	 * parse analysis or view fact projection.  Never read from stored query
+	 * trees.
 	 */
 	bool		keyJoinFactsComputed pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(false));
 	KeyJoinSurfaceFacts *keyJoinFacts pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(NULL));
@@ -2287,19 +2327,35 @@ typedef struct KeyJoinClause
  * Produced by parse analysis from a KeyJoinClause once the referencing and
  * referenced columns and supporting catalog objects have been resolved.
  * Stored on JoinExpr.keyJoin as the retained record of the proof.
+ *
+ * referencingVarno/referencingAttnums and referencedVarno/referencedAttnums
+ * identify the referencing and referenced sides of the proof regardless of
+ * which side appeared on which side of the arrow in source.
+ *
+ * We assume these varnos are read only from a pre-planning tree: as parsed
+ * or rewritten, never from a planned one.  The parser's join-output fact
+ * projection (compute_join_output_facts) is the only reader, and it honors
+ * this.  Any new reader must do the same.
  */
 typedef struct KeyJoinNode
 {
 	pg_node_attr(no_query_jumble)
 
 	NodeTag		type;
+	Index		referencingVarno;	/* rtindex of the referencing RTE */
+	Index		referencedVarno;	/* rtindex of the referenced RTE */
+
+	/* Paired 1:1, in proof-matched order: */
+	List	   *referencingAttnums;
+	List	   *referencedAttnums;
 
 	/*
-	 * Proof evidence: the relations the proof relies on.  Like keyJoinFacts,
-	 * this is filled in by parse analysis and left out when the tree is
-	 * stored.  The plan cache rechecks it before building a plan (see
-	 * key_join_childless_walker).
+	 * Proof evidence: the FK constraint and the relations the proof relies
+	 * on.  Like keyJoinFacts, these are filled in by parse analysis and left
+	 * out when the tree is stored.  The plan cache rechecks proofDependencies
+	 * before building a plan (see key_join_childless_walker).
 	 */
+	Oid			constraint pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(0));
 	List	   *proofDependencies pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(NULL));
 } KeyJoinNode;
 
