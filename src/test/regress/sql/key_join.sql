@@ -307,3 +307,22 @@ ALTER TABLE customers ADD COLUMN email text UNIQUE, ADD COLUMN active boolean NO
 ALTER TABLE orders ADD COLUMN seller_id int NOT NULL DEFAULT 1 REFERENCES customers;
 SELECT FROM order_rows o JOIN customer_rows c FOR KEY o (customer_id) -> c (id);
 ROLLBACK;
+
+-- DISTINCT exactly on the key keeps every key value, once.
+SELECT FROM orders o JOIN (SELECT DISTINCT id FROM customers) c
+  FOR KEY o (customer_id) -> c (id);
+-- GROUP BY restores the uniqueness that a fan-out lost.
+SELECT FROM orders o
+JOIN (SELECT c.id FROM customers c LEFT JOIN orders o2
+        FOR KEY c (id) <- o2 (customer_id) GROUP BY c.id) c
+  FOR KEY o (customer_id) -> c (id);
+-- Extra grouping columns are fine, because the key determines them.
+SELECT FROM orders o JOIN (SELECT id, name FROM customers GROUP BY id, name) c
+  FOR KEY o (customer_id) -> c (id);
+-- rejected, reason: HAVING can remove a group
+SELECT FROM orders o JOIN (SELECT id FROM customers GROUP BY id HAVING id > 1) c
+  FOR KEY o (customer_id) -> c (id);
+-- rejected, reason: a grouping set can duplicate the key
+SELECT FROM orders o
+JOIN (SELECT id FROM customers GROUP BY GROUPING SETS ((id), (id))) c
+  FOR KEY o (customer_id) -> c (id);
