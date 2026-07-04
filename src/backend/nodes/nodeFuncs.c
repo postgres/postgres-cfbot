@@ -3488,6 +3488,10 @@ expression_tree_mutator_impl(Node *node,
 				KeyJoinNode *newnode;
 
 				FLATCOPY(newnode, key_join, KeyJoinNode);
+				newnode->referencingAttnums =
+					copyObject(key_join->referencingAttnums);
+				newnode->referencedAttnums =
+					copyObject(key_join->referencedAttnums);
 				newnode->proofDependencies =
 					copyObject(key_join->proofDependencies);
 				return (Node *) newnode;
@@ -3672,7 +3676,11 @@ expression_tree_mutator_impl(Node *node,
 				MUTATE(newnode->rarg, join->rarg, Node *);
 				MUTATE(newnode->quals, join->quals, Node *);
 
-				/* Copy, don't mutate: keyJoin holds no expressions. */
+				/*
+				 * Copy, don't mutate: we assume keyJoin is read only from a
+				 * pre-planning tree (see KeyJoinNode), so it need not track the
+				 * varno rewrites a mutator makes.
+				 */
 				newnode->keyJoin = copyObject(join->keyJoin);
 				/* We do not mutate alias or using by default */
 				return (Node *) newnode;

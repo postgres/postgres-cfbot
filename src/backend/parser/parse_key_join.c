@@ -47,9 +47,12 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
+#include "optimizer/optimizer.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_key_join.h"
 #include "parser/parse_relation.h"
+#include "parser/parsetree.h"
+#include "rewrite/rewriteHandler.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
 #include "utils/errcodes.h"
@@ -86,7 +89,7 @@ typedef enum KeyJoinReq
 	REQ_NONE = 0,
 	REQ_FK,						/* referencing FK fact covering the columns */
 	REQ_UNIQUE,					/* unique fact on the referenced relation */
-	REQ_COVERAGE,				/* referenced side keeps every row */
+	REQ_COVERAGE,				/* referenced row-coverage fact */
 	REQ_FKPAIR,					/* FK pairs the named columns (cond. 2a) */
 	REQ_NOTNULL,				/* referencing not-null evidence (cond. 3) */
 	REQ_REFERENCING_OPERAND,	/* referencing operand exposes no facts */
@@ -102,13 +105,16 @@ typedef enum KeyJoinReq
  */
 typedef struct KeyJoinMatch
 {
+	Oid			constraint;
 	List	   *eqoperators;
 	List	   *eqtypes;
 	List	   *eqtypmods;
 	List	   *proofdeps;
 	/* Filled only on failure, for the rejection message. */
 	KeyJoinReq	failReq;
+	KeyJoinInactiveReason failReason;
 	KeyJoinBarrier failBarrier;
+	Oid			failOriginView;
 } KeyJoinMatch;
 
 /*
@@ -124,13 +130,79 @@ typedef struct KeyJoinFailureSide
 	int			ncolumns;
 } KeyJoinFailureSide;
 
+/*
+ * KeyJoinQueryStack
+ *
+ *		View fact projection runs on a copied Query with no ParseState chain.
+ *		Keep the copied Query ownership stack explicitly so CTE RTEs can resolve
+ *		ctelevelsup without guessing or exposing facts from the wrong WITH level.
+ */
+typedef struct KeyJoinQueryStack
+{
+	struct KeyJoinQueryStack *parent;
+	Query	   *query;
+} KeyJoinQueryStack;
+
+/*
+ * KeyJoinFactContext
+ *
+ *		Fact computation runs either during live parse analysis or while
+ *		projecting facts from a copied Query (e.g. a view body).  Keep that
+ *		mode explicit instead of spreading nullable ParseState/Query arguments
+ *		through the proof code.  A NULL pstate marks the copied-query case:
+ *		outer scopes resolve through query_stack rather than a ParseState.
+ */
+typedef struct KeyJoinFactContext
+{
+	ParseState *pstate;
+	Query	   *query;
+	KeyJoinQueryStack *query_stack;
+} KeyJoinFactContext;
+
 static bool find_key_join_match(RangeTblEntry *referencing_rte,
 								RangeTblEntry *referenced_rte,
 								List *referencing_attnums,
 								List *referenced_attnums,
 								bool need_notnull, KeyJoinMatch *match);
-static void ensure_key_join_surface_facts(RangeTblEntry *rte);
+static void trim_key_join_facts_to_surface(RangeTblEntry *rte);
+static KeyJoinFact *flat_copy_fact(KeyJoinFact *old, List *keyPositions);
+static void explain_key_join_failure(KeyJoinFactContext *referencing_context,
+									 RangeTblEntry *referencing_rte,
+									 KeyJoinFactContext *referenced_context,
+									 RangeTblEntry *referenced_rte,
+									 List *referencing_attnums,
+									 List *referenced_attnums,
+									 bool need_notnull,
+									 KeyJoinMatch *match);
+static void ensure_key_join_surface_facts(KeyJoinFactContext *context,
+										  RangeTblEntry *rte);
 static void compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel);
+static KeyJoinSurfaceFacts *project_key_join_query_facts(KeyJoinFactContext *context,
+														 Query *query,
+														 KeyJoinBarrier *barrier);
+static JoinExpr *find_join_expr_for_rtindex(KeyJoinFactContext *context,
+											Index rtindex);
+static void project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst,
+											RangeTblEntry *src, List **attrmap,
+											bool preserve_notnull,
+											KeyJoinInactiveReason notnull_inact_reason,
+											bool preserve_unique,
+											KeyJoinInactiveReason unique_inact_reason,
+											bool preserve_rowcoverage,
+											bool filter_present,
+											List *extra_unique_deps,
+											KeyJoinInactiveReason inact_reason);
+static List *map_var_to_jtnode_surface(Query *query, Node *jtnode,
+									   Index varno, AttrNumber attno);
+static void compute_join_output_facts(JoinExpr *j, Index left_rtindex,
+									  RangeTblEntry *left_rte,
+									  Index right_rtindex,
+									  RangeTblEntry *right_rte,
+									  RangeTblEntry *joinrte);
+static void add_inactive_projected(KeyJoinSurfaceFacts *dst, KeyJoinFact *old,
+								   bool identity,
+								   List **attrmap,
+								   KeyJoinInactiveReason reason);
 
 static ParseNamespaceItem *lookup_key_join_table_ref(ParseState *pstate,
 													 List *namespace,
@@ -170,9 +242,27 @@ static KeyJoinProofDependency *make_dependency(Oid classId, Oid objectId);
 static HeapTuple lock_and_fetch_key_join_constraint(Oid constraintOid);
 static HeapTuple lock_and_fetch_key_join_operator(Oid opno);
 static HeapTuple lock_and_fetch_key_join_proc(Oid procid);
+static Index rtindex_for_rte(KeyJoinFactContext *context,
+							 RangeTblEntry *rte);
+static JoinExpr *find_join_expr_in_jointree(Node *jtnode, Index rtindex);
+static List *project_key_positions(List *keyPositions, List **attrmap,
+								   bool identity);
+static bool attrmap_is_identity(List **attrmap, int natts);
+static Index jtnode_surface_rtindex(Node *jtnode);
+static List *append_join_input_mapping(RangeTblEntry *joinrte, bool leftside,
+									   List *input_attnums);
+static int	join_output_attno_for_input(RangeTblEntry *joinrte,
+										bool leftside, int input_colno);
+static Var *direct_var_from_node(Node *node);
+static List **build_join_attrmap(RangeTblEntry *joinrte, bool leftside,
+								 int nattrs);
+static bool join_null_extends_side(JoinType jointype, bool leftside);
 static bool collect_key_join_nodes_walker(Node *node, List **nodes);
 static KeyJoinFact *add_fact(KeyJoinSurfaceFacts *set,
 							 KeyJoinFactKind kind);
+static void add_paired_row_coverage(KeyJoinSurfaceFacts *set,
+									List *keypositions, Oid relid,
+									List *baseAttnums, List *deps);
 static bool key_join_equality_identity_is_usable(Oid typeOid, int32 typmod,
 												 Oid eqTypeOid,
 												 int32 *eqTypmod);
@@ -187,13 +277,15 @@ static List *make_key_positions_from_attrnums(const TupleDesc tupdesc,
 											  const Oid *eqTypes,
 											  const int32 *eqTypmods,
 											  const Oid *eqOperators);
-static KeyJoinKeyPosition *make_key_position(AttrNumber attnum, Oid typeOid,
+static KeyJoinKeyPosition *make_key_position(List *attnums, Oid typeOid,
 											 int32 typmod, Oid collationOid,
 											 Oid eqTypeOid, int32 eqTypmod,
 											 Oid eqOperator);
 static List *list_make_attrnums(const AttrNumber *attnums, int nattnums);
 static char *key_join_failure_detail(KeyJoinReq req,
+									 KeyJoinInactiveReason reason,
 									 KeyJoinBarrier barrier,
+									 Oid origin_view,
 									 const char *referencing_relcols,
 									 const char *referenced_relcols,
 									 const char *referencing_relation,
@@ -204,6 +296,15 @@ static void key_join_report_failure(ParseState *pstate, ParseLoc location,
 									const KeyJoinMatch *match,
 									const KeyJoinFailureSide *referencing,
 									const KeyJoinFailureSide *referenced);
+
+/*
+ * Inactive facts only supply the error DETAIL of a failed proof.  Carrying
+ * them through every join level would slow down every successful proof, so
+ * instead they are dropped by default.  A failed proof ends in an error and
+ * therefore may be slow. We recompute them with explain_key_join_failure().
+ */
+static bool key_join_keep_inactive = false;
+static List *key_join_recomputed = NIL; /* RTEs recomputed by that pass */
 
 /*
  * transformAndValidateKeyJoin
@@ -235,6 +336,8 @@ transformAndValidateKeyJoin(ParseState *pstate, JoinExpr *j,
 	List	   *referenced_attnums = NIL;
 	List	   *referencing_vars = NIL;
 	List	   *referenced_vars = NIL;
+	KeyJoinFactContext referencing_context = {.pstate = pstate};
+	KeyJoinFactContext referenced_context = {.pstate = pstate};
 	KeyJoinMatch match;
 	KeyJoinNode *key_join;
 	int			ncols = list_length(key_clause->leftCols);
@@ -292,26 +395,11 @@ transformAndValidateKeyJoin(ParseState *pstate, JoinExpr *j,
 								  referencing_left ? rightvar : leftvar);
 	}
 
-	/*
-	 * FOR KEY proof facts are derived only from base relations named directly
-	 * as the join operands.  Reject any operand whose surface is a derived
-	 * table -- a join tree, subquery, CTE, view, or function -- before
-	 * computing facts.
-	 */
-	if (referencing_surface->p_rte->rtekind != RTE_RELATION ||
-		referencing_surface->p_rte->relkind == RELKIND_VIEW ||
-		referenced_surface->p_rte->rtekind != RTE_RELATION ||
-		referenced_surface->p_rte->relkind == RELKIND_VIEW)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("FOR KEY join operands must be tables referenced directly in the join"),
-				 parser_errposition(pstate, key_clause->location)));
+	ensure_key_join_surface_facts(&referencing_context,
+								  referencing_surface->p_rte);
 
-	/* With directly referenced operands, each named reference is its operand. */
-	Assert(left_nsitem == l_nsitem && right_nsitem == r_nsitem);
-
-	ensure_key_join_surface_facts(referencing_surface->p_rte);
-	ensure_key_join_surface_facts(referenced_surface->p_rte);
+	ensure_key_join_surface_facts(&referenced_context,
+								  referenced_surface->p_rte);
 
 	if (!find_key_join_match(referencing_surface->p_rte,
 							 referenced_surface->p_rte,
@@ -321,6 +409,15 @@ transformAndValidateKeyJoin(ParseState *pstate, JoinExpr *j,
 	{
 		KeyJoinFailureSide referencing = {0};
 		KeyJoinFailureSide referenced = {0};
+
+		explain_key_join_failure(&referencing_context,
+								 referencing_surface->p_rte,
+								 &referenced_context,
+								 referenced_surface->p_rte,
+								 referencing_attnums, referenced_attnums,
+								 !join_preserves_side(j->jointype,
+													  referencing_left),
+								 &match);
 
 		referencing.alias = referencing_left ?
 			left_nsitem->p_names->aliasname : right_nsitem->p_names->aliasname;
@@ -341,6 +438,11 @@ transformAndValidateKeyJoin(ParseState *pstate, JoinExpr *j,
 									key_clause->location);
 
 	key_join = makeNode(KeyJoinNode);
+	key_join->referencingVarno = referencing_surface->p_rtindex;
+	key_join->referencedVarno = referenced_surface->p_rtindex;
+	key_join->referencingAttnums = referencing_attnums;
+	key_join->referencedAttnums = referenced_attnums;
+	key_join->constraint = match.constraint;
 	key_join->proofDependencies = match.proofdeps;
 
 	j->keyJoin = (Node *) key_join;
@@ -627,10 +729,10 @@ build_key_join_quals(List *referenced_args,
  *	  3. If the join type does not preserve the referencing side, each
  *		 referencing column has not-null evidence.
  *
- * On success, *match receives the equality operators and equality-input
- * identities in key-join column order, and the accumulated dependency
- * lists.  On failure, *match receives diagnostic fields describing the
- * first unmet proof requirement.
+ * On success, *match receives the selected constraint, equality operators
+ * and equality-input identities in key-join column order, and the
+ * accumulated dependency lists.  On failure, *match receives diagnostic
+ * fields describing the first unmet proof requirement.
  */
 static bool
 find_key_join_match(RangeTblEntry *referencing_rte,
@@ -643,6 +745,9 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 	List	   *referencing_facts;
 	List	   *referenced_facts;
 	KeyJoinReq	reached = REQ_NONE;
+	KeyJoinFact *inactive_unique = NULL;
+	KeyJoinFact *inactive_coverage = NULL;
+	KeyJoinFact *inactive_notnull = NULL;
 	bool		referenced_rel_matched = false;
 	bool		referenced_rel_failure = false;
 	bool		referenced_pair_failure = false;
@@ -652,11 +757,18 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 	Assert(referenced_rte != NULL);
 
 	match->failReq = REQ_NONE;
+	match->failReason = KJI_NONE;
 	match->failBarrier = KJB_NONE;
+	match->failOriginView = InvalidOid;
 
 	if (referenced_rte->tablesample != NULL)
 	{
+		/*
+		 * TABLESAMPLE can skip referenced rows that a referencing row needs,
+		 * so a sampled input has no row coverage.
+		 */
 		match->failReq = REQ_COVERAGE;
+		match->failReason = KJI_ROW_REMOVING_CLAUSE;
 		return false;
 	}
 
@@ -679,6 +791,7 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 
 		if (fkfact->kind != KJF_FOREIGN_KEY)
 			continue;
+		Assert(KeyJoinFactIsActive(fkfact));
 
 		Assert(list_length(fkfact->keyPositions) ==
 			   list_length(fkfact->baseAttnums));
@@ -694,9 +807,9 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 			reached = REQ_FK;
 
 		/*
-		 * Before blaming referenced-side proof facts, use row provenance to
-		 * detect when the written referenced columns are not the target of
-		 * this FK at all.
+		 * Before blaming referenced-side proof facts, check through the active
+		 * row-coverage facts whether the written referenced columns are the
+		 * FK's referenced columns at all.
 		 */
 		{
 			List	   *fk_referenced_base;
@@ -709,28 +822,30 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 										  &fk_referenced_base, NULL);
 			Assert(fk_referenced_selected);
 
-			foreach_node(KeyJoinFact, uniq, referenced_facts)
+			foreach_node(KeyJoinFact, coverage, referenced_facts)
 			{
-				List	   *uniq_base;
+				List	   *coverage_base;
 
-				if (uniq->kind != KJF_UNIQUE)
+				if (coverage->kind != KJF_ROW_COVERAGE)
+					continue;
+				if (!KeyJoinFactIsActive(coverage))
 					continue;
 
-				Assert(list_length(uniq->keyPositions) ==
-					   list_length(uniq->baseAttnums));
+				Assert(list_length(coverage->keyPositions) ==
+					   list_length(coverage->baseAttnums));
 
 				if (!select_key_position_parts(referenced_attnums,
-											   uniq->keyPositions,
-											   uniq->baseAttnums,
-											   &uniq_base, NULL))
+											   coverage->keyPositions,
+											   coverage->baseAttnums,
+											   &coverage_base, NULL))
 					continue;
-				if (uniq->relid != fkfact->referencedRelid)
+				if (coverage->relid != fkfact->referencedRelid)
 				{
 					referenced_rel_failure = true;
 					continue;
 				}
 
-				if (equal(fk_referenced_base, uniq_base))
+				if (equal(fk_referenced_base, coverage_base))
 				{
 					referenced_rel_matched = true;
 					break;
@@ -742,18 +857,8 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 		/* ---- Candidate 2: pick a unique fact on the referenced side ---- */
 		foreach_node(KeyJoinFact, uniqfact, referenced_facts)
 		{
-			/*
-			 * Per-candidate scratch.  These live only inside this candidate;
-			 * if any check below rejects it, the next unique candidate
-			 * starts fresh.
-			 */
 			List	   *unique_base;
 			List	   *unique_key_positions;
-			List	   *fk_key_positions = NIL;
-			List	   *fk_eqoperators = NIL;
-			List	   *fk_eqtypes = NIL;
-			List	   *fk_eqtypmods = NIL;
-			List	   *local_notnulldeps = NIL;
 
 			if (uniqfact->kind != KJF_UNIQUE)
 				continue;
@@ -768,6 +873,12 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 										   &unique_key_positions))
 				continue;
 			Assert(int_lists_same_members(uniqfact->baseAttnums, unique_base));
+			if (!KeyJoinFactIsActive(uniqfact))
+			{
+				if (inactive_unique == NULL)
+					inactive_unique = uniqfact;
+				continue;
+			}
 			/*
 			 * The unique fact has to be on the same relation the FK fact
 			 * targets; without that, condition 1 doesn't hold over the
@@ -778,156 +889,220 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 			if (reached < REQ_UNIQUE)
 				reached = REQ_UNIQUE;
 
-			/* ---- Condition 2a: FK pairs match the selected columns ---- */
+			/* ---- Candidate 3: pick a row-coverage fact ---- */
+			foreach_node(KeyJoinFact, coverage, referenced_facts)
 			{
-				ListCell   *lcfkbase;
-				ListCell   *lcpkbase;
-				bool		fk_pairs_match = true;
+				/*
+				 * Per-coverage scratch.  These live only inside this
+				 * candidate; if any check below rejects it, the next
+				 * coverage candidate starts fresh.
+				 */
+				List	   *coverage_base;
+				List	   *coverage_key_positions;
+				List	   *fk_key_positions = NIL;
+				List	   *fk_eqoperators = NIL;
+				List	   *fk_eqtypes = NIL;
+				List	   *fk_eqtypmods = NIL;
+				List	   *local_notnulldeps = NIL;
+
+				if (coverage->kind != KJF_ROW_COVERAGE)
+					continue;
+
+				Assert(list_length(coverage->keyPositions) ==
+					   list_length(coverage->baseAttnums));
+
+				if (!select_key_position_parts(referenced_attnums,
+											   coverage->keyPositions,
+											   coverage->baseAttnums,
+											   &coverage_base,
+											   &coverage_key_positions))
+					continue;
+				if (!KeyJoinFactIsActive(coverage))
+				{
+					if (inactive_coverage == NULL)
+						inactive_coverage = coverage;
+					continue;
+				}
 
 				/*
-				 * Key-join columns must cover the whole FK; a partial FK
-				 * match cannot prove containment for a multi-column key.
-				 * referencing_base and unique_base are already in key-join
-				 * column order, so we drive the result lists from them.
+				 * Matching row-coverage key positions for the selected
+				 * referenced columns must be rooted in the FK's referenced
+				 * relation.  Fact projection does not merge row-coverage
+				 * identities across base relations.
 				 */
-				Assert(list_length(referencing_base) ==
-					   list_length(fkfact->keyPositions));
-				Assert(list_length(unique_base) ==
-					   list_length(fkfact->keyPositions));
+				if (coverage->relid != fkfact->referencedRelid)
+					continue;
+				Assert(int_lists_same_members(coverage_base, unique_base));
+				Assert(int_lists_same_members(coverage->baseAttnums,
+											  coverage_base));
+				if (reached < REQ_COVERAGE)
+					reached = REQ_COVERAGE;
 
-				forboth(lcfkbase, referencing_base,
-						lcpkbase, unique_base)
+				/* ---- Condition 2a: FK pairs match the selected columns ---- */
 				{
-					int			fkbase = lfirst_int(lcfkbase);
-					int			pkbase = lfirst_int(lcpkbase);
-					int			fk_catalog_pos = -1;
-					ListCell   *lcfkatt;
-					ListCell   *lcrefatt;
-					KeyJoinKeyPosition *keypos;
+					ListCell   *lcfkbase;
+					ListCell   *lcpkbase;
+					bool		fk_pairs_match = true;
 
 					/*
-					 * FK facts pair referencing and referenced base
-					 * attnums in catalog order.  Locate the pair for this
-					 * selected referencing column; the matching
-					 * referenced attnum must equal the column we selected
-					 * on the other side.
+					 * Key-join columns must cover the whole FK; a partial FK
+					 * match cannot prove containment for a multi-column key.
+					 * referencing_base and coverage_base are already in
+					 * key-join column order, so we drive the result lists
+					 * from them.
 					 */
-					forboth(lcfkatt, fkfact->baseAttnums,
-							lcrefatt, fkfact->referencedAttnums)
+					Assert(list_length(referencing_base) ==
+						   list_length(fkfact->keyPositions));
+					Assert(list_length(coverage_base) ==
+						   list_length(fkfact->keyPositions));
+
+					forboth(lcfkbase, referencing_base,
+							lcpkbase, coverage_base)
 					{
-						if (lfirst_int(lcfkatt) != fkbase)
-							continue;
-						if (lfirst_int(lcrefatt) != pkbase)
+						int			fkbase = lfirst_int(lcfkbase);
+						int			pkbase = lfirst_int(lcpkbase);
+						int			fk_catalog_pos = -1;
+						ListCell   *lcfkatt;
+						ListCell   *lcrefatt;
+						KeyJoinKeyPosition *keypos;
+
+						/*
+						 * FK facts pair referencing and referenced base
+						 * attnums in catalog order.  Locate the pair for this
+						 * selected referencing column; the matching
+						 * referenced attnum must equal the column we selected
+						 * on the other side.
+						 */
+						forboth(lcfkatt, fkfact->baseAttnums,
+								lcrefatt, fkfact->referencedAttnums)
 						{
-							fk_pairs_match = false;
+							if (lfirst_int(lcfkatt) != fkbase)
+								continue;
+							if (lfirst_int(lcrefatt) != pkbase)
+							{
+								fk_pairs_match = false;
+								break;
+							}
+							fk_catalog_pos = foreach_current_index(lcfkatt);
 							break;
 						}
-						fk_catalog_pos = foreach_current_index(lcfkatt);
-						break;
+						if (!fk_pairs_match)
+							break;
+
+						/*
+						 * referencing_base was selected from
+						 * fkfact->baseAttnums, so this lookup must find the
+						 * catalog position.
+						 */
+						Assert(fk_catalog_pos >= 0);
+
+						keypos = list_nth_node(KeyJoinKeyPosition,
+											   fkfact->keyPositions,
+											   fk_catalog_pos);
+						fk_key_positions = lappend(fk_key_positions, keypos);
+						fk_eqoperators = lappend_oid(fk_eqoperators,
+													 keypos->eqOperator);
+						fk_eqtypes = lappend_oid(fk_eqtypes,
+												 keypos->eqTypeOid);
+						fk_eqtypmods = lappend_int(fk_eqtypmods,
+												   keypos->eqTypmod);
 					}
 					if (!fk_pairs_match)
-						break;
-
-					/*
-					 * referencing_base was selected from
-					 * fkfact->baseAttnums, so this lookup must find the
-					 * catalog position.
-					 */
-					Assert(fk_catalog_pos >= 0);
-
-					keypos = list_nth_node(KeyJoinKeyPosition,
-										   fkfact->keyPositions,
-										   fk_catalog_pos);
-					fk_key_positions = lappend(fk_key_positions, keypos);
-					fk_eqoperators = lappend_oid(fk_eqoperators,
-												 keypos->eqOperator);
-					fk_eqtypes = lappend_oid(fk_eqtypes,
-											 keypos->eqTypeOid);
-					fk_eqtypmods = lappend_int(fk_eqtypmods,
-											   keypos->eqTypmod);
+						continue;
 				}
-				if (!fk_pairs_match)
+				if (reached < REQ_FKPAIR)
+					reached = REQ_FKPAIR;
+
+				/*
+				 * ---- Condition 2b: unique + coverage agree on identity ----
+				 *
+				 * A relation can expose multiple usable unique indexes on the
+				 * same column list.  Only the unique and row-coverage facts
+				 * whose key identity matches the FK key identity can prove
+				 * this key join.  Identity mismatches are normal candidate
+				 * misses, not separately reportable user-facing failures.
+				 */
+				if (!key_position_identity_lists_equal(unique_key_positions,
+													   fk_key_positions))
 					continue;
-			}
-			if (reached < REQ_FKPAIR)
-				reached = REQ_FKPAIR;
+				if (!key_position_identity_lists_equal(coverage_key_positions,
+													   fk_key_positions))
+					continue;
 
-			/*
-			 * ---- Condition 2b: unique agrees with the FK on identity ----
-			 *
-			 * A relation can expose multiple usable unique indexes on the
-			 * same column list.  Only a unique fact whose key identity
-			 * matches the FK key identity can prove this key join.  Identity
-			 * mismatches are normal candidate misses, not separately
-			 * reportable user-facing failures.
-			 */
-			if (!key_position_identity_lists_equal(unique_key_positions,
-												   fk_key_positions))
-				continue;
+				if (reached < REQ_NOTNULL)
+					reached = REQ_NOTNULL;
 
-			if (reached < REQ_NOTNULL)
-				reached = REQ_NOTNULL;
-
-			/* ---- Condition 3: not-null evidence on referencing side ---- */
-			if (need_notnull)
-			{
-				bool		notnull_match = true;
-
-				foreach_int(attno, referencing_attnums)
+				/* ---- Condition 3: not-null evidence on referencing side ---- */
+				if (need_notnull)
 				{
-					bool		found = false;
+					bool		notnull_match = true;
 
-					foreach_node(KeyJoinFact, fact, referencing_facts)
+					foreach_int(attno, referencing_attnums)
 					{
-						if (fact->kind != KJF_NOT_NULL)
-							continue;
-						if (fact->attnum != attno)
-							continue;
-						local_notnulldeps =
-							append_dependencies_unique(local_notnulldeps,
-													   fact->dependencies);
-						found = true;
-						break;
+						bool		found = false;
+
+						foreach_node(KeyJoinFact, fact, referencing_facts)
+						{
+							if (fact->kind != KJF_NOT_NULL)
+								continue;
+							if (fact->attnum != attno)
+								continue;
+							if (!KeyJoinFactIsActive(fact))
+							{
+								if (inactive_notnull == NULL)
+									inactive_notnull = fact;
+								continue;
+							}
+							local_notnulldeps =
+								append_dependencies_unique(local_notnulldeps,
+														   fact->dependencies);
+							found = true;
+							break;
+						}
+						if (!found)
+						{
+							notnull_match = false;
+							break;
+						}
 					}
-					if (!found)
-					{
-						notnull_match = false;
-						break;
-					}
+					if (!notnull_match)
+						continue;
 				}
-				if (!notnull_match)
-					continue;
+
+				/*
+				 * ---- Success: construct the result, exactly once ----
+				 *
+				 * Proof fields are filled only here.  proofdeps is built
+				 * locally before commit, so a partial accumulation cannot
+				 * leak into the result.
+				 */
+				{
+					List	   *proofdeps = NIL;
+
+					proofdeps = append_dependencies_unique(proofdeps,
+														   fkfact->dependencies);
+					proofdeps = append_dependencies_unique(proofdeps,
+														   uniqfact->dependencies);
+					proofdeps = append_dependencies_unique(proofdeps,
+														   coverage->dependencies);
+					proofdeps = append_dependencies_unique(proofdeps,
+														   local_notnulldeps);
+
+					match->constraint = fkfact->constraint;
+					match->eqoperators = fk_eqoperators;
+					match->eqtypes = fk_eqtypes;
+					match->eqtypmods = fk_eqtypmods;
+					match->proofdeps = proofdeps;
+				}
+				return true;
 			}
-
-			/*
-			 * ---- Success: construct the result, exactly once ----
-			 *
-			 * Proof fields are filled only here.  proofdeps is built locally
-			 * before commit, so a partial accumulation cannot leak into the
-			 * result.
-			 */
-			{
-				List	   *proofdeps = NIL;
-
-				proofdeps = append_dependencies_unique(proofdeps,
-													   fkfact->dependencies);
-				proofdeps = append_dependencies_unique(proofdeps,
-													   uniqfact->dependencies);
-				proofdeps = append_dependencies_unique(proofdeps,
-													   local_notnulldeps);
-
-				match->eqoperators = fk_eqoperators;
-				match->eqtypes = fk_eqtypes;
-				match->eqtypmods = fk_eqtypmods;
-				match->proofdeps = proofdeps;
-			}
-			return true;
 		}
 	}
 
 	/*
-	 * No proof.  Report the first unmet requirement: the deepest a candidate
-	 * reached, plus one.
+	 * No proof.  Report the first unmet requirement: the deepest an active
+	 * candidate reached, plus one.  When a later requirement is a fact we
+	 * never found active, blame the inactive one stashed for it, if any.
 	 */
 	if (reached < REQ_FK && referencing_rte->keyJoinBarrier != KJB_NONE)
 	{
@@ -947,13 +1122,32 @@ find_key_join_match(RangeTblEntry *referencing_rte,
 	}
 	else if (reached < REQ_UNIQUE)
 		match->failReq = REQ_UNIQUE;
+	else if (reached < REQ_COVERAGE)
+		match->failReq = REQ_COVERAGE;
 	else if (reached < REQ_NOTNULL)
 	{
 		Assert(reached >= REQ_FKPAIR);
-		match->failReq = REQ_UNIQUE;
+		match->failReq = REQ_COVERAGE;
 	}
 	else
 		match->failReq = REQ_NOTNULL;
+
+	{
+		KeyJoinFact *blame = NULL;
+
+		if (match->failReq == REQ_UNIQUE)
+			blame = inactive_unique;
+		else if (match->failReq == REQ_COVERAGE)
+			blame = inactive_coverage;
+		else if (match->failReq == REQ_NOTNULL)
+			blame = inactive_notnull;
+
+		if (blame != NULL)
+		{
+			match->failReason = blame->inactiveReason;
+			match->failOriginView = blame->inactiveOriginView;
+		}
+	}
 
 	return false;
 }
@@ -1011,7 +1205,7 @@ key_position_index_for_attnum(List *keyPositions, int attno)
 
 	foreach_node(KeyJoinKeyPosition, keypos, keyPositions)
 	{
-		if (keypos->attnum == attno)
+		if (list_member_int(keypos->attnums, attno))
 		{
 			if (match >= 0)
 				return -1;
@@ -1217,35 +1411,450 @@ lock_and_fetch_key_join_proc(Oid procid)
 }
 
 /*
+ * trim_key_join_facts_to_surface
+ *
+ *		Drop facts about columns that a stored query predates.
+ */
+static void
+trim_key_join_facts_to_surface(RangeTblEntry *rte)
+{
+	int			natts = list_length(rte->eref->colnames);
+	List	   *kept = NIL;
+
+	foreach_node(KeyJoinFact, fact, rte->keyJoinFacts->facts)
+	{
+		bool		keep = true;
+
+		if (fact->kind == KJF_NOT_NULL)
+			keep = (fact->attnum <= natts);
+		else
+		{
+			List	   *positions = NIL;
+			bool		changed = false;
+
+			/*
+			 * Projected facts may share their key positions and the fact
+			 * itself with other facts (see flat_copy_fact), so build new ones
+			 * instead of trimming in place.
+			 */
+			foreach_node(KeyJoinKeyPosition, pos, fact->keyPositions)
+			{
+				List	   *attnums = NIL;
+
+				foreach_int(attno, pos->attnums)
+				{
+					if (attno <= natts)
+						attnums = lappend_int(attnums, attno);
+				}
+				if (attnums == NIL)
+				{
+					keep = false;
+					break;
+				}
+				if (list_length(attnums) != list_length(pos->attnums))
+				{
+					KeyJoinKeyPosition *newpos = makeNode(KeyJoinKeyPosition);
+
+					*newpos = *pos;
+					newpos->attnums = attnums;
+					pos = newpos;
+					changed = true;
+				}
+				positions = lappend(positions, pos);
+			}
+			if (keep && changed)
+			{
+				KeyJoinFact *new = palloc_object(KeyJoinFact);
+
+				*new = *fact;
+				new->keyPositions = positions;
+				fact = new;
+			}
+		}
+		if (keep)
+			kept = lappend(kept, fact);
+	}
+
+	rte->keyJoinFacts->facts = kept;
+	if (kept == NIL)
+		rte->keyJoinFacts = NULL;
+}
+
+/*
+ * Projection rebuilds a fact's key positions, but its other lists only when
+ * it adds dependencies or filters to them.  Projected facts therefore share
+ * unchanged lists with their source, and an unchanged fact is shared as a
+ * whole.  Hence facts and their lists are copy-on-write.
+ */
+
+/*
+ * flat_copy_fact
+ *
+ *		Copy a fact for projection, sharing its lists (see above).  The caller
+ *		supplies the projected key positions.
+ */
+static KeyJoinFact *
+flat_copy_fact(KeyJoinFact *old, List *keyPositions)
+{
+	KeyJoinFact *new = palloc_object(KeyJoinFact);
+
+	*new = *old;
+	new->keyPositions = keyPositions;
+	return new;
+}
+
+/*
+ * explain_key_join_failure
+ *
+ *		Rematch with inactive facts kept, so *match tells why the proof failed.
+ */
+static void
+explain_key_join_failure(KeyJoinFactContext *referencing_context,
+						 RangeTblEntry *referencing_rte,
+						 KeyJoinFactContext *referenced_context,
+						 RangeTblEntry *referenced_rte,
+						 List *referencing_attnums,
+						 List *referenced_attnums,
+						 bool need_notnull,
+						 KeyJoinMatch *match)
+{
+	KeyJoinMatch again;
+	volatile bool matched = false;
+
+	Assert(!key_join_keep_inactive);
+	key_join_keep_inactive = true;
+	key_join_recomputed = NIL;
+	PG_TRY();
+	{
+		ensure_key_join_surface_facts(referencing_context, referencing_rte);
+		ensure_key_join_surface_facts(referenced_context, referenced_rte);
+		matched = find_key_join_match(referencing_rte, referenced_rte,
+									  referencing_attnums, referenced_attnums,
+									  need_notnull, &again);
+	}
+	PG_FINALLY();
+	{
+		key_join_keep_inactive = false;
+		key_join_recomputed = NIL;
+	}
+	PG_END_TRY();
+
+	/*
+	 * The rematch only adds the reason.  If it succeeds, the catalogs changed
+	 * in between; keep the first result.
+	 */
+	if (!matched)
+		*match = again;
+}
+
+/*
  * ensure_key_join_surface_facts
  *
  *		Key-join validation needs a demand-driven fact cache on each RTE it
- *		inspects.  Some relations have no sound surface facts in this proof
- *		model (for example, relation kinds that provide no usable
- *		constraints), so the cache also records "computed, but no facts".
+ *		inspects.  Some RTEs have no sound surface facts in this proof model
+ *		(for example, lateral subqueries, recursive CTEs, and ordinary
+ *		joins whose output cannot preserve input facts), so the cache also
+ *		records "computed, but no facts".
+ *
+ *		Keep that decision on a single path across live parse analysis and
+ *		view projection.  Those callers reach the same RTEs with different
+ *		context available (a ParseState for live parsing, a copied Query
+ *		stack for views).
  */
 static void
-ensure_key_join_surface_facts(RangeTblEntry *rte)
+ensure_key_join_surface_facts(KeyJoinFactContext *context, RangeTblEntry *rte)
 {
-	Relation	rel;
-
+	Assert(context != NULL);
 	Assert(rte != NULL);
-	Assert(rte->rtekind == RTE_RELATION);
-	Assert(rte->relkind != RELKIND_VIEW);
+	Assert(context->pstate != NULL ||
+		   (context->query != NULL &&
+			context->query_stack != NULL));
 
 	if (rte->keyJoinFactsComputed)
-		return;
+	{
+		/* explain_key_join_failure() recomputes each RTE once */
+		if (!key_join_keep_inactive ||
+			list_member_ptr(key_join_recomputed, rte))
+			return;
+		rte->keyJoinFacts = NULL;
+		rte->keyJoinFactsComputed = false;
+		rte->keyJoinBarrier = KJB_NONE;
+	}
+	if (key_join_keep_inactive)
+		key_join_recomputed = lappend(key_join_recomputed, rte);
 
 	Assert(rte->keyJoinFacts == NULL);
 
-	/*
-	 * The RTE already holds its rellockmode lock from range table
-	 * construction.  Hold this lock until transaction end so DDL cannot
-	 * change relation state during fact selection.
-	 */
-	rel = relation_open(rte->relid, AccessShareLock);
-	compute_key_join_relation_facts(rte, rel);
-	relation_close(rel, NoLock);
+	switch (rte->rtekind)
+	{
+		case RTE_RELATION:
+			{
+				/*
+				 * Live parser RTEs already hold their rellockmode lock from
+				 * range table construction, but view fact computation can reach
+				 * this helper with only a copied Query tree.  Hold this lock
+				 * until transaction end so DDL cannot change relation state or
+				 * view definitions during fact selection.
+				 */
+				Relation	rel = relation_open(rte->relid, AccessShareLock);
+
+				if (rte->relkind == RELKIND_VIEW)
+				{
+					/*
+					 * Views expose facts by projecting a copy of their
+					 * query.  Keep this query-projection path at the RTE
+					 * dispatcher rather than inside the catalog fact
+					 * collector for base relations.
+					 */
+					Query	   *viewquery = get_view_query(rel);
+					KeyJoinQueryStack qs;
+					KeyJoinFactContext view_context = *context;
+
+					viewquery = copyObject(viewquery);
+					qs.parent = NULL;
+					qs.query = viewquery;
+					view_context.pstate = NULL;
+					view_context.query = viewquery;
+					view_context.query_stack = &qs;
+					rte->keyJoinFacts =
+						project_key_join_query_facts(&view_context,
+													 viewquery,
+													 &rte->keyJoinBarrier);
+
+					/*
+					 * Facts that became inactive inside the view's body carry
+					 * no usable caret, since its text is not the current
+					 * statement.  When the view is referenced from locatable
+					 * top-level text, name it so a rejection can point the
+					 * user at the view to inspect.  Only this outermost
+					 * boundary (enclosing context live) claims origin; inner
+					 * views ran with a null pstate (copied-query mode).
+					 */
+					if (rte->keyJoinFacts != NULL &&
+						context->pstate != NULL)
+					{
+						ListCell   *lc;
+
+						foreach(lc, rte->keyJoinFacts->facts)
+						{
+							KeyJoinFact *fact = lfirst_node(KeyJoinFact, lc);
+
+							if (!KeyJoinFactIsActive(fact))
+							{
+								Assert(!OidIsValid(fact->inactiveOriginView));
+								/* may be shared with the view's query */
+								lfirst(lc) = fact =
+									flat_copy_fact(fact, fact->keyPositions);
+								fact->inactiveOriginView = rte->relid;
+							}
+						}
+					}
+				}
+				else
+					compute_key_join_relation_facts(rte, rel);
+				if (rte->keyJoinFacts != NULL)
+					trim_key_join_facts_to_surface(rte);
+				relation_close(rel, NoLock);
+			}
+			break;
+		case RTE_SUBQUERY:
+			{
+				KeyJoinQueryStack qs;
+
+				Assert(rte->subquery != NULL);
+
+				/*
+				 * LATERAL subqueries need per-outer-row cardinality proof
+				 * before their projected facts can be used soundly, so expose
+				 * no facts from them.
+				 */
+				if (rte->lateral)
+				{
+					rte->keyJoinBarrier = KJB_LATERAL;
+					break;
+				}
+
+				/*
+				 * View fact projection reaches a FROM-subquery through this
+				 * demand path, which projects facts only.
+				 */
+				Assert(context->pstate != NULL ||
+					   context->query_stack != NULL);
+
+				qs.parent = context->query_stack;
+				qs.query = rte->subquery;
+				{
+					KeyJoinFactContext subcontext = *context;
+
+					subcontext.query = rte->subquery;
+					subcontext.query_stack = &qs;
+					rte->keyJoinFacts =
+						project_key_join_query_facts(&subcontext,
+													 rte->subquery,
+													 &rte->keyJoinBarrier);
+				}
+				break;
+			}
+		case RTE_CTE:
+			{
+				CommonTableExpr *cte = NULL;
+				KeyJoinQueryStack *cte_owner_stack;
+				ParseState *cte_owner_pstate = NULL;
+				int			levelsup = (int) rte->ctelevelsup;
+
+				/*
+				 * A recursive self-reference names the recursive working
+				 * table, not an ordinary CTE result surface.
+				 */
+				if (rte->self_reference)
+				{
+					rte->keyJoinBarrier = KJB_NOT_TRACEABLE;
+					break;
+				}
+
+				cte_owner_stack = context->query_stack;
+				while (cte_owner_stack != NULL && levelsup > 0)
+				{
+					cte_owner_stack = cte_owner_stack->parent;
+					levelsup--;
+				}
+				if (cte_owner_stack != NULL)
+				{
+					foreach_node(CommonTableExpr, candidate,
+								 cte_owner_stack->query->cteList)
+					{
+						if (strcmp(candidate->ctename, rte->ctename) == 0)
+						{
+							cte = candidate;
+							break;
+						}
+					}
+				}
+				else
+				{
+					/* Levels beyond the stack continue at context->pstate. */
+					cte_owner_pstate = context->pstate;
+					while (cte_owner_pstate != NULL && levelsup-- > 0)
+						cte_owner_pstate = cte_owner_pstate->parentParseState;
+					if (cte_owner_pstate == NULL)
+						elog(ERROR, "bad levelsup for CTE \"%s\"", rte->ctename);
+					foreach_node(CommonTableExpr, candidate,
+								 cte_owner_pstate->p_ctenamespace)
+					{
+						if (strcmp(candidate->ctename, rte->ctename) == 0)
+						{
+							cte = candidate;
+							break;
+						}
+					}
+				}
+				if (cte == NULL)
+					elog(ERROR, "could not find CTE \"%s\"", rte->ctename);
+
+				/*
+				 * Only ordinary, resolved, non-recursive CTE queries have a
+				 * single query result surface we can project facts from.  A
+				 * recursive CTE needs fixpoint reasoning this proof model does
+				 * not attempt.
+				 */
+				Assert(IsA(cte->ctequery, Query));
+				if (cte->cterecursive)
+				{
+					rte->keyJoinBarrier = KJB_NOT_TRACEABLE;
+					break;
+				}
+
+				{
+					KeyJoinQueryStack qs;
+
+					qs.parent = cte_owner_stack;
+					qs.query = (Query *) cte->ctequery;
+					{
+						KeyJoinFactContext cte_context = *context;
+
+						cte_context.query = (Query *) cte->ctequery;
+						cte_context.query_stack = &qs;
+						if (cte_owner_pstate != NULL)
+							cte_context.pstate = cte_owner_pstate;
+						rte->keyJoinFacts =
+							project_key_join_query_facts(&cte_context,
+														 (Query *) cte->ctequery,
+														 &rte->keyJoinBarrier);
+					}
+				}
+				break;
+			}
+		case RTE_JOIN:
+			{
+				Index		rtindex = rtindex_for_rte(context, rte);
+				JoinExpr   *j = find_join_expr_for_rtindex(context, rtindex);
+				Index		left_rtindex;
+				Index		right_rtindex;
+				RangeTblEntry *left_rte;
+				RangeTblEntry *right_rte;
+				bool		use_query = (context->pstate == NULL);
+
+				/*
+				 * Live parse analysis can find the JoinExpr through
+				 * ParseState.  View fact projection has only the copied
+				 * Query tree, so retry the lookup there.
+				 */
+				if (j == NULL)
+				{
+					KeyJoinFactContext query_context = *context;
+
+					Assert(context->query != NULL);
+					query_context.pstate = NULL;
+					rtindex = rtindex_for_rte(&query_context, rte);
+					j = find_join_expr_for_rtindex(&query_context, rtindex);
+					use_query = true;
+				}
+
+				/* Without the JoinExpr, we cannot find the input surfaces. */
+				Assert(j != NULL);
+
+				/*
+				 * Ordinary joins expose no key-join facts.  Only accepted key
+				 * joins need the input surfaces below.
+				 */
+				if (j->keyJoin == NULL)
+				{
+					rte->keyJoinBarrier = KJB_ORDINARY_JOIN;
+					break;
+				}
+
+				left_rtindex = jtnode_surface_rtindex(j->larg);
+				right_rtindex = jtnode_surface_rtindex(j->rarg);
+
+				/*
+				 * A transformed JoinExpr's operands must expose concrete
+				 * surface RTEs.
+				 */
+				Assert(left_rtindex != 0);
+				Assert(right_rtindex != 0);
+				if (use_query)
+				{
+					left_rte = rt_fetch(left_rtindex, context->query->rtable);
+					right_rte = rt_fetch(right_rtindex, context->query->rtable);
+				}
+				else
+				{
+					left_rte = rt_fetch(left_rtindex, context->pstate->p_rtable);
+					right_rte = rt_fetch(right_rtindex, context->pstate->p_rtable);
+				}
+
+				ensure_key_join_surface_facts(context, left_rte);
+				ensure_key_join_surface_facts(context, right_rte);
+
+				compute_join_output_facts(j, left_rtindex, left_rte,
+										  right_rtindex, right_rte,
+										  rte);
+				break;
+			}
+		default:
+			rte->keyJoinBarrier = KJB_NOT_TRACEABLE;
+			break;
+	}
 
 	rte->keyJoinFactsComputed = true;
 }
@@ -1357,7 +1966,7 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 		ReleaseSysCache(contup);
 	}
 
-	/* Usable unique indexes feed condition 1. */
+	/* Usable unique indexes feed condition 1 plus base row coverage. */
 	foreach_oid(indexoid, RelationGetIndexList(rel))
 	{
 		Relation	indexrel;
@@ -1465,17 +2074,22 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 
 		if (usable)
 		{
-			KeyJoinFact *ufact = add_fact(set, KJF_UNIQUE);
-
-			ufact->keyPositions =
+			List	   *keyattnums =
+				list_make_attrnums(attnums, index->indnkeyatts);
+			List	   *keypositions =
 				make_key_positions_from_attrnums(tupdesc, attnums,
 												 index->indnkeyatts,
 												 eqtypes, eqtypmods,
 												 eqoperators);
+			KeyJoinFact *ufact = add_fact(set, KJF_UNIQUE);
+
+			ufact->keyPositions = copyObject(keypositions);
 			ufact->relid = rte->relid;
-			ufact->baseAttnums = list_make_attrnums(attnums,
-													index->indnkeyatts);
+			ufact->baseAttnums = list_copy(keyattnums);
 			ufact->dependencies = copyObject(deps);
+
+			add_paired_row_coverage(set, keypositions, rte->relid,
+									keyattnums, copyObject(deps));
 			keep_index_lock = true;
 		}
 
@@ -1484,7 +2098,7 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 
 	/*
 	 * Validated, catalog-enforced, nondeferrable equality FKs feed condition
-	 * 2; period FKs are skipped.
+	 * 2 plus base row coverage; period FKs are skipped.
 	 *
 	 * This intentionally trusts pg_constraint's catalog contract.  We do not
 	 * inspect current or historical RI trigger enablement here; orphan rows
@@ -1494,7 +2108,8 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 	 */
 	fkeylist = copyObject(RelationGetFKeyList(rel));
 
-	INJECTION_POINT("key-join-after-fkey-list-copy", NULL);
+	if (!key_join_keep_inactive)	/* not again when explaining */
+		INJECTION_POINT("key-join-after-fkey-list-copy", NULL);
 
 	foreach_node(ForeignKeyCacheInfo, fk, fkeylist)
 	{
@@ -1644,7 +2259,12 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 		fact->baseAttnums = list_make_attrnums(conkey, nkeys);
 		fact->referencedRelid = con->confrelid;
 		fact->referencedAttnums = list_make_attrnums(confkey, nkeys);
-		fact->dependencies = deps;
+		fact->constraint = con->oid;
+		fact->dependencies = copyObject(deps);
+
+		add_paired_row_coverage(set, copyObject(fact->keyPositions),
+								fact->relid, list_copy(fact->baseAttnums),
+								deps);
 
 		ReleaseSysCache(contup);
 	}
@@ -1652,6 +2272,821 @@ compute_key_join_relation_facts(RangeTblEntry *rte, Relation rel)
 
 	if (set->facts != NIL)
 		rte->keyJoinFacts = set;
+}
+
+/*
+ * rtindex_for_rte
+ *
+ *		Find the range-table index for an RTE pointer in the live ParseState
+ *		or saved Query that owns it.
+ */
+static Index
+rtindex_for_rte(KeyJoinFactContext *context, RangeTblEntry *rte)
+{
+	List	   *rtable;
+	int			rtindex = 1;
+
+	Assert(context != NULL);
+	Assert(rte != NULL);
+
+	if (context->pstate != NULL)
+		rtable = context->pstate->p_rtable;
+	else
+	{
+		Assert(context->query != NULL);
+		rtable = context->query->rtable;
+	}
+
+	foreach_node(RangeTblEntry, candidate, rtable)
+	{
+		if (candidate == rte)
+			return rtindex;
+		rtindex++;
+	}
+
+	Assert(context->pstate != NULL);
+	return 0;
+}
+
+/*
+ * find_join_expr_for_rtindex
+ *
+ *		Find the JoinExpr attached to a JOIN RTE.
+ */
+static JoinExpr *
+find_join_expr_for_rtindex(KeyJoinFactContext *context, Index rtindex)
+{
+	Assert(context != NULL);
+
+	if (rtindex == 0)
+		return NULL;
+
+	if (context->pstate != NULL)
+	{
+		Node	   *node;
+
+		Assert(rtindex <= list_length(context->pstate->p_joinexprs));
+		node = list_nth(context->pstate->p_joinexprs, rtindex - 1);
+		Assert(node != NULL);
+		return castNode(JoinExpr, node);
+	}
+
+	Assert(context->query != NULL);
+	return find_join_expr_in_jointree((Node *) context->query->jointree,
+									  rtindex);
+}
+
+/*
+ * find_join_expr_in_jointree
+ *
+ *		Search a saved Query jointree for the JoinExpr with rtindex.
+ */
+static JoinExpr *
+find_join_expr_in_jointree(Node *jtnode, Index rtindex)
+{
+	Assert(jtnode != NULL);
+
+	if (IsA(jtnode, JoinExpr))
+	{
+		JoinExpr   *j = castNode(JoinExpr, jtnode);
+		JoinExpr   *result;
+
+		if (j->rtindex == rtindex)
+			return j;
+		result = find_join_expr_in_jointree(j->larg, rtindex);
+		return result ? result : find_join_expr_in_jointree(j->rarg, rtindex);
+	}
+	if (IsA(jtnode, FromExpr))
+	{
+		JoinExpr   *result = NULL;
+
+		foreach_ptr(Node, child, castNode(FromExpr, jtnode)->fromlist)
+		{
+			result = find_join_expr_in_jointree(child, rtindex);
+
+			if (result != NULL)
+				break;
+		}
+		return result;
+	}
+
+	return NULL;
+}
+
+/*
+ * project_key_join_query_facts
+ *
+ *		Compute surface facts exposed by a query targetlist.
+ *
+ *		Query shape determines which base facts survive projection.
+ */
+static KeyJoinSurfaceFacts *
+project_key_join_query_facts(KeyJoinFactContext *context, Query *query,
+							 KeyJoinBarrier *barrier)
+{
+	KeyJoinSurfaceFacts *result;
+	int			natts;
+	int		   *srcvarno;
+	int		   *srcattno;
+	int			outattno = 0;
+	Node	   *topjtnode = NULL;
+	Index		top_rtindex = 0;
+	RangeTblEntry *toprte = NULL;
+	bool		block_rowcoverage;
+	KeyJoinInactiveReason rowcoverage_inact_reason = KJI_ROW_REMOVING_CLAUSE;
+
+	Assert(context != NULL);
+	Assert(query != NULL);
+	Assert(context->query == NULL || context->query == query);
+	Assert(context->pstate != NULL ||
+		   context->query_stack != NULL);
+
+	/*
+	 * Non-SELECT query trees, set operations, and SRFs do not expose a simple
+	 * targetlist projection surface for facts to pass through.
+	 */
+	if (query->commandType != CMD_SELECT ||
+		query->setOperations != NULL ||
+		query->hasTargetSRFs)
+	{
+		*barrier = KJB_NOT_TRACEABLE;
+		return NULL;
+	}
+
+	natts = list_length(query->targetList);
+	srcvarno = palloc0_array(int, natts + 1);
+	srcattno = palloc0_array(int, natts + 1);
+
+	foreach_node(TargetEntry, tle, query->targetList)
+	{
+		Var		   *var;
+
+		if (tle->resjunk)
+			continue;
+		outattno++;
+		var = direct_var_from_node((Node *) tle->expr);
+		if (var)
+		{
+			RangeTblEntry *varrte = rt_fetch(var->varno, query->rtable);
+
+			if (varrte->rtekind == RTE_GROUP)
+			{
+				Assert(var->varattno > 0);
+				Assert(var->varattno <= list_length(varrte->groupexprs));
+				var = direct_var_from_node((Node *)
+										   list_nth(varrte->groupexprs,
+													var->varattno - 1));
+			}
+		}
+		if (var)
+		{
+			srcvarno[outattno] = var->varno;
+			srcattno[outattno] = var->varattno;
+		}
+	}
+
+	result = makeNode(KeyJoinSurfaceFacts);
+
+	/*
+	 * HAVING/LIMIT/OFFSET/FOR UPDATE can remove rows post-base, so they block
+	 * row coverage but not other facts.  FOR UPDATE pushed down from an outer
+	 * query is in rowMarks only.  It locks the rows of the join result.
+	 * GROUP BY and DISTINCT collapse rows, which can likewise remove
+	 * referenced key rows.  GROUP BY is blamed first when both are present.
+	 */
+	if (query->havingQual != NULL ||
+		query->limitOffset != NULL ||
+		query->limitCount != NULL ||
+		query->hasForUpdate)
+		block_rowcoverage = true;
+	else if (query->groupClause != NIL || query->groupingSets != NIL)
+	{
+		block_rowcoverage = true;
+		rowcoverage_inact_reason = KJI_GROUP_BY;
+	}
+	else if (query->distinctClause != NIL)
+	{
+		block_rowcoverage = true;
+		rowcoverage_inact_reason = KJI_DISTINCT;
+	}
+	else
+		block_rowcoverage = false;
+
+	Assert(query->jointree != NULL);
+	if (list_length(query->jointree->fromlist) == 1)
+	{
+		topjtnode = linitial(query->jointree->fromlist);
+		top_rtindex = jtnode_surface_rtindex(topjtnode);
+		Assert(top_rtindex > 0);
+		toprte = rt_fetch(top_rtindex, query->rtable);
+		ensure_key_join_surface_facts(context, toprte);
+		*barrier = toprte->keyJoinBarrier;
+	}
+	else if (query->jointree->fromlist != NIL)
+		*barrier = KJB_ORDINARY_JOIN;
+
+	if (toprte != NULL && toprte->keyJoinFacts != NULL)
+	{
+		int			ncols = list_length(toprte->eref->colnames);
+		List	  **attrmap = palloc0_array(List *, ncols + 1);
+
+		for (int i = 1; i <= outattno; i++)
+		{
+			List	   *mapped_attnums;
+
+			if (srcattno[i] <= 0)
+				continue;
+			mapped_attnums = map_var_to_jtnode_surface(query, topjtnode,
+													   srcvarno[i], srcattno[i]);
+			foreach_int(topattno, mapped_attnums)
+			{
+				Assert(topattno > 0);
+				Assert(topattno <= ncols);
+				attrmap[topattno] = lappend_int(attrmap[topattno], i);
+			}
+		}
+
+		project_key_join_facts_from_rte(result, toprte, attrmap,
+										query->groupingSets == NIL,
+										KJI_GROUP_BY,
+										query->groupingSets == NIL,
+										KJI_GROUP_BY,
+										!block_rowcoverage,
+										query->jointree->quals != NULL,
+										NIL,
+										rowcoverage_inact_reason);
+		pfree(attrmap);
+	}
+
+	pfree(srcvarno);
+	pfree(srcattno);
+
+	if (result->facts == NIL)
+		return NULL;
+	return result;
+}
+
+/*
+ * project_key_join_facts_from_rte
+ *
+ *		Project surface facts from one RTE into another surface fact set.
+ *
+ *		The preservation flags describe which proof meanings the caller preserved.
+ *		Foreign-key containment projects whenever its key columns survive;
+ *		row-coverage projection ends at any filter because filters define the
+ *		referenced multiset.
+ */
+static void
+project_key_join_facts_from_rte(KeyJoinSurfaceFacts *dst, RangeTblEntry *src,
+								List **attrmap, bool preserve_notnull,
+								KeyJoinInactiveReason notnull_inact_reason,
+								bool preserve_unique,
+								KeyJoinInactiveReason unique_inact_reason,
+								bool preserve_rowcoverage,
+								bool filter_present,
+								List *extra_unique_deps,
+								KeyJoinInactiveReason inact_reason)
+{
+	bool		tablesample;
+	int			natts;
+	bool		identity;
+
+	Assert(src != NULL);
+	Assert(src->keyJoinFacts != NULL);
+
+	tablesample = (src->rtekind == RTE_RELATION && src->tablesample != NULL);
+	Assert(attrmap != NULL);
+	natts = list_length(src->eref->colnames);
+	identity = attrmap_is_identity(attrmap, natts);
+
+	foreach_node(KeyJoinFact, old, src->keyJoinFacts->facts)
+	{
+		KeyJoinFact *new;
+		List	   *newpositions;
+
+		/* Carry an already-inactive fact forward (keeps its stamp). */
+		if (!KeyJoinFactIsActive(old))
+		{
+			add_inactive_projected(dst, old, identity, attrmap, KJI_NONE);
+			continue;
+		}
+
+		switch (old->kind)
+		{
+			case KJF_NOT_NULL:
+				if (!preserve_notnull)
+				{
+					Assert(notnull_inact_reason != KJI_NONE);
+					add_inactive_projected(dst, old, identity, attrmap,
+										   notnull_inact_reason);
+					continue;
+				}
+				Assert(old->attnum > 0 && old->attnum <= natts);
+				if (identity)
+				{
+					dst->facts = lappend(dst->facts, old);
+					continue;
+				}
+				if (attrmap[old->attnum] == NIL)
+					continue;
+				foreach_int(attno, attrmap[old->attnum])
+				{
+					new = flat_copy_fact(old, old->keyPositions);
+					new->attnum = attno;
+					dst->facts = lappend(dst->facts, new);
+				}
+				continue;
+
+			case KJF_UNIQUE:
+				if (!preserve_unique)
+				{
+					Assert(unique_inact_reason != KJI_NONE);
+					add_inactive_projected(dst, old, identity, attrmap,
+										   unique_inact_reason);
+					continue;
+				}
+				Assert(list_length(old->baseAttnums) ==
+					   list_length(old->keyPositions));
+				if (identity && extra_unique_deps == NIL)
+				{
+					dst->facts = lappend(dst->facts, old);
+					continue;
+				}
+				newpositions = project_key_positions(old->keyPositions, attrmap,
+													 identity);
+				if (newpositions == NIL)
+					continue;
+				new = flat_copy_fact(old, newpositions);
+				if (extra_unique_deps != NIL)
+					new->dependencies =
+						append_dependencies_unique(copyObject(new->dependencies),
+												   extra_unique_deps);
+				dst->facts = lappend(dst->facts, new);
+				continue;
+
+			case KJF_ROW_COVERAGE:
+				if (!preserve_rowcoverage)
+				{
+					add_inactive_projected(dst, old, identity, attrmap,
+										   inact_reason);
+					continue;
+				}
+				if (tablesample)
+				{
+					add_inactive_projected(dst, old, identity, attrmap,
+										   KJI_ROW_REMOVING_CLAUSE);
+					continue;
+				}
+				Assert(list_length(old->baseAttnums) ==
+					   list_length(old->keyPositions));
+				newpositions = project_key_positions(old->keyPositions,
+													 attrmap, identity);
+				if (newpositions == NIL)
+					continue;
+
+				/*
+				 * Row coverage must account for every filter: a filtered
+				 * referenced input may have dropped rows the join still
+				 * needs, so any filter on this surface ends coverage here.
+				 */
+				if (filter_present)
+				{
+					add_inactive_projected(dst, old, identity, attrmap,
+										   KJI_REFERENCED_FILTER);
+					continue;
+				}
+				if (identity)
+				{
+					dst->facts = lappend(dst->facts, old);
+					continue;
+				}
+				new = flat_copy_fact(old, newpositions);
+				dst->facts = lappend(dst->facts, new);
+				continue;
+
+			default:
+				Assert(old->kind == KJF_FOREIGN_KEY);
+				Assert(list_length(old->baseAttnums) ==
+					   list_length(old->keyPositions));
+				if (identity)
+				{
+					dst->facts = lappend(dst->facts, old);
+					continue;
+				}
+				newpositions = project_key_positions(old->keyPositions, attrmap,
+													 identity);
+				if (newpositions == NIL)
+					continue;
+				new = flat_copy_fact(old, newpositions);
+				dst->facts = lappend(dst->facts, new);
+				continue;
+		}
+	}
+}
+
+/*
+ * project_key_positions
+ *
+ *		Project key positions through an attrmap.  Returns NIL if any key
+ *		position is lost by the projection.  If the attrmap is the identity
+ *		(e.g. for the left input of a join), returns keyPositions itself.
+ */
+static List *
+project_key_positions(List *keyPositions, List **attrmap, bool identity)
+{
+	List	   *result = NIL;
+
+	if (identity)
+		return keyPositions;
+
+	foreach_node(KeyJoinKeyPosition, oldpos, keyPositions)
+	{
+		List	   *newattnums = NIL;
+
+		foreach_int(attno, oldpos->attnums)
+		{
+			Assert(attno > 0);
+			newattnums = list_concat(newattnums, list_copy(attrmap[attno]));
+		}
+		if (newattnums == NIL)
+			return NIL;
+		result = lappend(result,
+						 make_key_position(newattnums, oldpos->typeOid,
+										   oldpos->typmod, oldpos->collationOid,
+										   oldpos->eqTypeOid,
+										   oldpos->eqTypmod,
+										   oldpos->eqOperator));
+	}
+	return result;
+}
+
+/*
+ * attrmap_is_identity
+ *
+ *		Does attrmap map each of the natts columns to just itself?
+ */
+static bool
+attrmap_is_identity(List **attrmap, int natts)
+{
+	for (int attno = 1; attno <= natts; attno++)
+	{
+		if (list_length(attrmap[attno]) != 1 ||
+			linitial_int(attrmap[attno]) != attno)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * jtnode_surface_rtindex
+ *
+ *		Return the RTE index for a jointree node surface.
+ */
+static Index
+jtnode_surface_rtindex(Node *jtnode)
+{
+	Assert(jtnode != NULL);
+	Assert(IsA(jtnode, RangeTblRef) || IsA(jtnode, JoinExpr));
+
+	if (IsA(jtnode, RangeTblRef))
+		return castNode(RangeTblRef, jtnode)->rtindex;
+	else
+		return castNode(JoinExpr, jtnode)->rtindex;
+}
+
+/*
+ * map_var_to_jtnode_surface
+ *
+ *		Map a Var reference to column numbers on a jointree surface.
+ */
+static List *
+map_var_to_jtnode_surface(Query *query, Node *jtnode,
+						  Index varno, AttrNumber attno)
+{
+	Assert(jtnode != NULL);
+	Assert(attno > 0);
+
+	if (IsA(jtnode, RangeTblRef))
+	{
+		Index		rtindex = castNode(RangeTblRef, jtnode)->rtindex;
+
+		return (rtindex == varno) ? list_make1_int(attno) : NIL;
+	}
+
+	{
+		JoinExpr   *j = castNode(JoinExpr, jtnode);
+		RangeTblEntry *joinrte = rt_fetch(j->rtindex, query->rtable);
+		List	   *result = NIL;
+
+		Assert(j->rtindex != varno);
+
+		result = list_concat(result,
+							 append_join_input_mapping(joinrte, true,
+													   map_var_to_jtnode_surface(query, j->larg,
+																				 varno, attno)));
+		result = list_concat(result,
+							 append_join_input_mapping(joinrte, false,
+													   map_var_to_jtnode_surface(query, j->rarg,
+																				 varno, attno)));
+		return result;
+	}
+}
+
+/*
+ * append_join_input_mapping
+ *
+ *		Map input attnums from one join side to JOIN output attnums.
+ */
+static List *
+append_join_input_mapping(RangeTblEntry *joinrte, bool leftside,
+						  List *input_attnums)
+{
+	List	   *result = NIL;
+	List	   *joincols = leftside ? joinrte->joinleftcols :
+		joinrte->joinrightcols;
+
+	foreach_int(input_attno, input_attnums)
+	{
+		foreach_int(joinattno, joincols)
+		{
+			int			input_colno = foreach_current_index(joinattno) + 1;
+
+			if (joinattno == input_attno)
+				result = list_append_unique_int(result,
+												join_output_attno_for_input(joinrte,
+																			leftside,
+																			input_colno));
+		}
+	}
+	return result;
+}
+
+/*
+ * join_output_attno_for_input
+ *
+ *		Return the JOIN output attnum for one input column number.
+ */
+static int
+join_output_attno_for_input(RangeTblEntry *joinrte, bool leftside, int input_colno)
+{
+	if (leftside)
+		return input_colno;
+
+	Assert(joinrte->joinmergedcols == 0);
+	return list_length(joinrte->joinleftcols) +
+		input_colno;
+}
+
+/*
+ * direct_var_from_node
+ *
+ *		Return a direct current-query Var, rejecting parser coercion wrappers.
+ */
+static Var *
+direct_var_from_node(Node *node)
+{
+	Assert(node != NULL);
+
+	if (IsA(node, Var))
+	{
+		Var		   *var = castNode(Var, node);
+
+		return (var->varattno > 0 && var->varlevelsup == 0) ? var : NULL;
+	}
+	if (IsA(node, RelabelType))
+	{
+		RelabelType *relabel = castNode(RelabelType, node);
+		Node	   *arg PG_USED_FOR_ASSERTS_ONLY = (Node *) relabel->arg;
+
+		Assert(arg != NULL);
+		/*
+		 * The parser constructors that can reach key-join proof either return
+		 * the original node for no-op coercions or generate RelabelTypes that
+		 * change type, typmod, or collation.  An identity RelabelType here
+		 * would be a parse-tree invariant violation, not a testable SQL
+		 * shape.
+		 */
+		Assert(relabel->resulttype != exprType(arg) ||
+			   relabel->resulttypmod != exprTypmod(arg) ||
+			   relabel->resultcollid != exprCollation(arg));
+		return NULL;
+	}
+	return NULL;
+}
+
+/*
+ * compute_join_output_facts
+ *
+ *		Project still-valid surface facts into a join result RTE.
+ *
+ *		Join type, key-join proof, and referencing-side uniqueness decide
+ *		which facts survive.
+ */
+static void
+compute_join_output_facts(JoinExpr *j,
+						  Index left_rtindex, RangeTblEntry *left_rte,
+						  Index right_rtindex, RangeTblEntry *right_rte,
+						  RangeTblEntry *joinrte)
+{
+	KeyJoinSurfaceFacts *result;
+	List	  **lmap;
+	List	  **rmap;
+	KeyJoinNode *key_join_node;
+	bool		referencing_left;
+	bool		referenced_left;
+	RangeTblEntry *referencing_rte;
+	RangeTblEntry *referenced_rte;
+	List	  **referencing_map;
+	List	  **referenced_map;
+	bool		referenced_preserved;
+	bool		preserve_referencing_notnull;
+	bool		preserve_referenced_notnull;
+	bool		referencing_unique = false;
+	List	   *referencing_unique_deps = NIL;
+
+	Assert(left_rte != NULL);
+	Assert(right_rte != NULL);
+	Assert(joinrte->rtekind == RTE_JOIN);
+	Assert(j->keyJoin != NULL);
+
+	joinrte->keyJoinFacts = NULL;
+	result = makeNode(KeyJoinSurfaceFacts);
+
+	lmap = build_join_attrmap(joinrte, true,
+							  list_length(left_rte->eref->colnames));
+	rmap = build_join_attrmap(joinrte, false,
+							  list_length(right_rte->eref->colnames));
+
+	/* Accepted key joins can export facts for later key-join proofs. */
+	key_join_node = castNode(KeyJoinNode, j->keyJoin);
+	referencing_left = (key_join_node->referencingVarno == left_rtindex);
+	referenced_left = (key_join_node->referencedVarno == left_rtindex);
+	referencing_rte = referencing_left ? left_rte : right_rte;
+	referenced_rte = referenced_left ? left_rte : right_rte;
+	referencing_map = referencing_left ? lmap : rmap;
+	referenced_map = referenced_left ? lmap : rmap;
+	referenced_preserved = join_preserves_side(j->jointype, referenced_left);
+	preserve_referencing_notnull =
+		!join_null_extends_side(j->jointype, referencing_left);
+	preserve_referenced_notnull =
+		!join_null_extends_side(j->jointype, referenced_left);
+
+	Assert(key_join_node->referencingVarno == left_rtindex ||
+		   key_join_node->referencingVarno == right_rtindex);
+	Assert(key_join_node->referencedVarno == left_rtindex ||
+		   key_join_node->referencedVarno == right_rtindex);
+	Assert(key_join_node->referencingVarno != key_join_node->referencedVarno);
+
+	Assert(referencing_rte->keyJoinFactsComputed);
+	Assert(referenced_rte->keyJoinFactsComputed);
+	Assert(referencing_rte->keyJoinFacts != NULL);
+	Assert(referenced_rte->keyJoinFacts != NULL);
+
+	/*
+	 * Output-fact maintenance: detect referencing-side uniqueness
+	 * compatible with the accepted FK join predicate.
+	 */
+	{
+		KeyJoinSurfaceFacts *set = referencing_rte->keyJoinFacts;
+
+		foreach_node(KeyJoinFact, fkfact, set->facts)
+		{
+			List	   *fk_key_positions;
+
+			if (fkfact->kind != KJF_FOREIGN_KEY)
+				continue;
+			Assert(KeyJoinFactIsActive(fkfact));
+			if (fkfact->constraint != key_join_node->constraint)
+				continue;
+			if (!select_key_position_parts(key_join_node->referencingAttnums,
+										   fkfact->keyPositions,
+										   NIL, NULL, &fk_key_positions))
+				continue;
+			foreach_node(KeyJoinFact, fact, set->facts)
+			{
+				bool		unique_matches = true;
+
+				if (fact->kind != KJF_UNIQUE)
+					continue;
+				if (!KeyJoinFactIsActive(fact))
+					continue;
+
+				Assert(list_length(key_join_node->referencingAttnums) ==
+					   list_length(fk_key_positions));
+
+				/*
+				 * A referencing-side unique fact proves at-most-one match
+				 * only if it covers each referencing join column with the
+				 * same key identity as the FK positions selected for the
+				 * accepted join predicate.
+				 */
+				foreach_node(KeyJoinKeyPosition, keypos, fact->keyPositions)
+				{
+					ListCell   *lcattno;
+					ListCell   *lcfkpos;
+					bool		found = false;
+
+					forboth(lcattno, key_join_node->referencingAttnums,
+							lcfkpos, fk_key_positions)
+					{
+						KeyJoinKeyPosition *fkpos =
+							lfirst_node(KeyJoinKeyPosition, lcfkpos);
+
+						if (!list_member_int(keypos->attnums,
+											 lfirst_int(lcattno)))
+							continue;
+						if (!key_position_identity_equal(keypos, fkpos))
+						{
+							unique_matches = false;
+							break;
+						}
+						found = true;
+						break;
+					}
+					if (!found)
+						unique_matches = false;
+					if (!unique_matches)
+						break;
+				}
+
+				if (unique_matches)
+				{
+					referencing_unique = true;
+					referencing_unique_deps =
+						append_dependencies_unique(referencing_unique_deps,
+												   fact->dependencies);
+					break;
+				}
+			}
+			if (referencing_unique)
+				break;
+		}
+	}
+
+	/*
+	 * Project both input surfaces through the join output.  Null
+	 * extension can kill not-null facts; FK containment survives as
+	 * nullable containment, with not-null facts carrying condition 3.
+	 */
+	project_key_join_facts_from_rte(result, referencing_rte, referencing_map,
+									preserve_referencing_notnull,
+									KJI_NULL_EXTENDING_JOIN,
+									true, KJI_NONE, true,
+									false,
+									NIL,
+									KJI_NONE);
+	project_key_join_facts_from_rte(result, referenced_rte, referenced_map,
+									preserve_referenced_notnull,
+									KJI_NULL_EXTENDING_JOIN,
+									referencing_unique,
+									KJI_JOIN_FANOUT,
+									referenced_preserved,
+									false,
+									referencing_unique_deps,
+									KJI_JOIN_NOT_PRESERVED);
+
+	Assert(result->facts != NIL);
+	joinrte->keyJoinFacts = result;
+
+	pfree(lmap);
+	pfree(rmap);
+}
+
+/*
+ * build_join_attrmap
+ *
+ *		Build a mapping from one join input to JOIN output columns.
+ */
+static List **
+build_join_attrmap(RangeTblEntry *joinrte, bool leftside, int nattrs)
+{
+	List	  **attrmap = palloc0_array(List *, nattrs + 1);
+	List	   *joincols = leftside ? joinrte->joinleftcols :
+		joinrte->joinrightcols;
+
+	foreach_int(input_attno, joincols)
+	{
+		int			jcolno =
+			join_output_attno_for_input(joinrte, leftside,
+										foreach_current_index(input_attno) + 1);
+
+		Assert(input_attno > 0);
+		Assert(input_attno <= nattrs);
+		attrmap[input_attno] = lappend_int(attrmap[input_attno], jcolno);
+	}
+	return attrmap;
+}
+
+/*
+ * join_null_extends_side
+ *
+ *		Return true if the join type can null-extend the requested side.
+ */
+static bool
+join_null_extends_side(JoinType jointype, bool leftside)
+{
+	return jointype == JOIN_FULL ||
+		(leftside ? jointype == JOIN_RIGHT : jointype == JOIN_LEFT);
 }
 
 /*
@@ -1717,8 +3152,27 @@ add_fact(KeyJoinSurfaceFacts *set, KeyJoinFactKind kind)
 	KeyJoinFact *fact = makeNode(KeyJoinFact);
 
 	fact->kind = kind;
+	fact->inactiveReason = KJI_NONE;
+	fact->inactiveOriginView = InvalidOid;
 	set->facts = lappend(set->facts, fact);
 	return fact;
+}
+
+/*
+ * add_paired_row_coverage
+ *
+ *		Append a row-coverage fact paired with the current unique or FK fact.
+ */
+static void
+add_paired_row_coverage(KeyJoinSurfaceFacts *set, List *keypositions,
+						Oid relid, List *baseAttnums, List *deps)
+{
+	KeyJoinFact *cov = add_fact(set, KJF_ROW_COVERAGE);
+
+	cov->keyPositions = keypositions;
+	cov->relid = relid;
+	cov->baseAttnums = baseAttnums;
+	cov->dependencies = deps;
 }
 
 /*
@@ -1850,7 +3304,7 @@ make_key_positions_from_attrnums(const TupleDesc tupdesc, const AttrNumber *attn
 		Assert(attnums[i] > 0);
 		att = TupleDescAttr(tupdesc, attnums[i] - 1);
 		result = lappend(result,
-						 make_key_position(att->attnum,
+						 make_key_position(list_make1_int(att->attnum),
 										   att->atttypid, att->atttypmod,
 										   att->attcollation,
 										   eqTypes[i], eqTypmods[i],
@@ -1865,13 +3319,13 @@ make_key_positions_from_attrnums(const TupleDesc tupdesc, const AttrNumber *attn
  *		Build one KeyJoinKeyPosition node.
  */
 static KeyJoinKeyPosition *
-make_key_position(AttrNumber attnum, Oid typeOid, int32 typmod,
+make_key_position(List *attnums, Oid typeOid, int32 typmod,
 				  Oid collationOid, Oid eqTypeOid, int32 eqTypmod,
 				  Oid eqOperator)
 {
 	KeyJoinKeyPosition *pos = makeNode(KeyJoinKeyPosition);
 
-	pos->attnum = attnum;
+	pos->attnums = list_copy(attnums);
 	pos->typeOid = typeOid;
 	pos->typmod = typmod;
 	pos->collationOid = collationOid;
@@ -1892,22 +3346,97 @@ list_make_attrnums(const AttrNumber *attnums, int nattnums)
 }
 
 /*
+ * add_inactive_projected
+ *
+ *		Carry a fact forward as inactive (diagnostics only), remapping its
+ *		columns through attrmap so a later rejection can still locate it.  An
+ *		active fact is stamped with reason now; an already-inactive fact
+ *		keeps its earlier stamp, and reason is ignored.
+ *		A fact whose columns the projection does not carry is dropped.
+ */
+static void
+add_inactive_projected(KeyJoinSurfaceFacts *dst, KeyJoinFact *old,
+					   bool identity, List **attrmap,
+					   KeyJoinInactiveReason reason)
+{
+	KeyJoinInactiveReason stamp;
+
+	if (!key_join_keep_inactive)
+		return;
+
+	stamp = KeyJoinFactIsActive(old) ? reason : old->inactiveReason;
+
+	/* A KJI_NONE stamp would leave the fact usable as proof. */
+	if (stamp == KJI_NONE)
+		elog(ERROR, "key-join proof fact cannot be inactivated without a reason");
+
+	if (identity && !KeyJoinFactIsActive(old))
+	{
+		dst->facts = lappend(dst->facts, old);
+		return;
+	}
+
+	if (old->kind == KJF_NOT_NULL)
+	{
+		Assert(old->attnum > 0);
+		foreach_int(attno, attrmap[old->attnum])
+		{
+			KeyJoinFact *new = flat_copy_fact(old, old->keyPositions);
+
+			new->attnum = attno;
+			new->inactiveReason = stamp;
+			dst->facts = lappend(dst->facts, new);
+		}
+	}
+	else
+	{
+		List	   *newpositions;
+		KeyJoinFact *new;
+
+		newpositions = project_key_positions(old->keyPositions, attrmap,
+											 identity);
+		if (newpositions == NIL)
+			return;
+		new = flat_copy_fact(old, newpositions);
+		new->inactiveReason = stamp;
+		dst->facts = lappend(dst->facts, new);
+	}
+}
+
+/*
  * key_join_failure_detail
  *
  *		Build the DETAIL for a rejected key join using relation aliases and
  *		columns from the rejected FOR KEY clause.
  */
 static char *
-key_join_failure_detail(KeyJoinReq req, KeyJoinBarrier barrier,
+key_join_failure_detail(KeyJoinReq req,
+						KeyJoinInactiveReason reason, KeyJoinBarrier barrier,
+						Oid origin_view,
 						const char *referencing_relcols,
 						const char *referenced_relcols,
 						const char *referencing_relation,
 						const char *referenced_relation,
 						const char *join_name)
 {
+	char	   *origin_view_name = NULL;
+	char	   *origin_sentence = NULL;
 	char	   *reason_sentence = NULL;
 	char	   *requirement_sentence;
 	StringInfoData detail;
+
+	if (OidIsValid(origin_view))
+	{
+		char	   *relname = get_rel_name(origin_view);
+		char	   *nspname = get_namespace_name(get_rel_namespace(origin_view));
+
+		Assert(relname != NULL);
+		Assert(nspname != NULL);
+		origin_view_name = quote_qualified_identifier(nspname, relname);
+		origin_sentence =
+			psprintf(_("The relevant operation occurs inside view %s."),
+					 origin_view_name);
+	}
 
 	switch (req)
 	{
@@ -1921,15 +3450,15 @@ key_join_failure_detail(KeyJoinReq req, KeyJoinBarrier barrier,
 				psprintf(_("The matching foreign key for %s references different columns than %s."),
 						 referencing_relcols, referenced_relcols);
 			break;
-		case REQ_UNIQUE:
-			requirement_sentence =
-				psprintf(_("Referenced columns %s are not proven unique."),
-						 referenced_relcols);
-			break;
 		case REQ_COVERAGE:
 			requirement_sentence =
 				psprintf(_("Not every %s value can be proven to have a matching %s row."),
 						 referencing_relcols, referenced_relation);
+			break;
+		case REQ_UNIQUE:
+			requirement_sentence =
+				psprintf(_("Referenced columns %s are not proven unique."),
+						 referenced_relcols);
 			break;
 		case REQ_NOTNULL:
 			requirement_sentence =
@@ -1954,12 +3483,6 @@ key_join_failure_detail(KeyJoinReq req, KeyJoinBarrier barrier,
 	{
 		case REQ_FK:
 		case REQ_FKPAIR:
-		case REQ_UNIQUE:
-			break;
-		case REQ_COVERAGE:
-			reason_sentence =
-				psprintf(_("Referenced relation %s may lose rows before this key join because of TABLESAMPLE."),
-						 referenced_relation);
 			break;
 		case REQ_REFERENCING_OPERAND:
 		case REQ_REFERENCED_OPERAND:
@@ -1974,16 +3497,95 @@ key_join_failure_detail(KeyJoinReq req, KeyJoinBarrier barrier,
 				case KJB_ONLY_PARTITIONED:
 					reason_sentence = _("It is a partitioned table scanned with ONLY.");
 					break;
+				case KJB_LATERAL:
+					reason_sentence = _("It is a LATERAL subquery.");
+					break;
+				case KJB_ORDINARY_JOIN:
+					reason_sentence = _("It is produced by a join that is not a key join.");
+					break;
 				default:
 					Assert(barrier == KJB_NOT_TRACEABLE);
 					reason_sentence = _("Its rows cannot be traced to a single table.");
 					break;
 			}
 			break;
+		case REQ_UNIQUE:
+			if (reason != KJI_NONE)
+			{
+				if (reason == KJI_JOIN_FANOUT)
+				{
+					reason_sentence =
+						psprintf(_("A preceding join may duplicate rows from referenced relation %s."),
+								 referenced_relation);
+				}
+				else
+				{
+					Assert(reason == KJI_GROUP_BY);
+					reason_sentence =
+						psprintf(_("Referenced relation %s may duplicate key values because of GROUP BY."),
+								 referenced_relation);
+				}
+			}
+			break;
+		case REQ_COVERAGE:
+			if (reason != KJI_NONE)
+			{
+				switch (reason)
+				{
+					case KJI_REFERENCED_FILTER:
+						reason_sentence =
+							psprintf(_("Referenced relation %s is filtered before this key join."),
+									 referenced_relation);
+						break;
+					case KJI_JOIN_NOT_PRESERVED:
+						reason_sentence =
+							psprintf(_("Referenced relation %s may lose rows before this key join because of a preceding join."),
+									 referenced_relation);
+						break;
+					case KJI_ROW_REMOVING_CLAUSE:
+						reason_sentence =
+							psprintf(_("Referenced relation %s may lose rows before this key join because of HAVING, LIMIT, OFFSET, FOR UPDATE or TABLESAMPLE."),
+									 referenced_relation);
+						break;
+					case KJI_GROUP_BY:
+						reason_sentence =
+							psprintf(_("Referenced relation %s may lose rows before this key join because of GROUP BY."),
+									 referenced_relation);
+						break;
+					default:
+						Assert(reason == KJI_DISTINCT);
+						reason_sentence =
+							psprintf(_("Referenced relation %s may lose rows before this key join because of DISTINCT."),
+									 referenced_relation);
+						break;
+				}
+			}
+			else
+				reason_sentence =
+					psprintf(_("Referenced relation %s is not proven to contain every referenced key row."),
+							 referenced_relation);
+			break;
 		case REQ_NOTNULL:
-			reason_sentence =
-				psprintf(_("Referencing columns %s can be null."),
-						 referencing_relcols);
+			if (reason != KJI_NONE)
+			{
+				if (reason == KJI_NULL_EXTENDING_JOIN)
+				{
+					reason_sentence =
+						psprintf(_("Referencing columns %s can be null because a preceding outer join can null-extend the referencing side."),
+								 referencing_relcols);
+				}
+				else
+				{
+					Assert(reason == KJI_GROUP_BY);
+					reason_sentence =
+						psprintf(_("Referencing columns %s can be null because GROUP BY can output nulls for omitted grouping columns."),
+								 referencing_relcols);
+				}
+			}
+			else
+				reason_sentence =
+					psprintf(_("Referencing columns %s can be null."),
+							 referencing_relcols);
 			break;
 		default:
 			elog(ERROR, "unrecognized key join requirement: %d", (int) req);
@@ -1995,6 +3597,11 @@ key_join_failure_detail(KeyJoinReq req, KeyJoinBarrier barrier,
 	{
 		appendStringInfoChar(&detail, ' ');
 		appendStringInfoString(&detail, reason_sentence);
+	}
+	if (origin_sentence != NULL)
+	{
+		appendStringInfoChar(&detail, ' ');
+		appendStringInfoString(&detail, origin_sentence);
 	}
 	return detail.data;
 }
@@ -2045,7 +3652,9 @@ key_join_report_failure(ParseState *pstate, ParseLoc location,
 	}
 
 	detail =
-		key_join_failure_detail(match->failReq, match->failBarrier,
+		key_join_failure_detail(match->failReq,
+								match->failReason, match->failBarrier,
+								match->failOriginView,
 								relcols[0], relcols[1],
 								relations[0], relations[1],
 								jointype == JOIN_INNER ?

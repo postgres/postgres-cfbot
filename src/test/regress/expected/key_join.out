@@ -143,12 +143,6 @@ SELECT FROM orders o JOIN customers c FOR KEY o (customer_id) < - c (id);
 ERROR:  key join arrow must be written as <-
 LINE 1: ...orders o JOIN customers c FOR KEY o (customer_id) < - c (id)...
                                                              ^
--- rejected, reason: an operand must be a table referenced directly
-SELECT FROM orders o JOIN (SELECT id FROM customers) c
-  FOR KEY o (customer_id) -> c (id);
-ERROR:  FOR KEY join operands must be tables referenced directly in the join
-LINE 2:   FOR KEY o (customer_id) -> c (id);
-          ^
 -- rejected, reason: two visible relations are named customers
 BEGIN;
 CREATE TEMP TABLE customers (id int);
@@ -201,7 +195,7 @@ SELECT FROM orders o JOIN customers c TABLESAMPLE SYSTEM (100)
 ERROR:  key join from o to c cannot be proven
 LINE 2:   FOR KEY o (customer_id) -> c (id);
           ^
-DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c may lose rows before this key join because of TABLESAMPLE.
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c may lose rows before this key join because of HAVING, LIMIT, OFFSET, FOR UPDATE or TABLESAMPLE.
 -- An inheritance child is not covered by the parent's key, but ONLY avoids it.
 BEGIN;
 CREATE TABLE vip_customers () INHERITS (customers);
@@ -343,4 +337,162 @@ ROLLBACK;
 BEGIN;
 CREATE POLICY stored_policy ON shipments USING (EXISTS (SELECT FROM orders o JOIN customers c FOR KEY o (customer_id) -> c (id)));
 ERROR:  FOR KEY join is not supported in a stored object definition
+ROLLBACK;
+-- An endpoint can be reached through any operand that passes its rows and
+-- key columns through unchanged: a join, a subquery with renamed columns, a
+-- CTE and a view.
+SELECT FROM order_items i
+JOIN orders o FOR KEY i (order_id) -> o (id)
+JOIN customers c FOR KEY o (customer_id) -> c (id);
+--
+(3 rows)
+
+SELECT FROM orders o
+JOIN (SELECT id AS customer_key FROM customers) c
+  FOR KEY o (customer_id) -> c (customer_key);
+--
+(2 rows)
+
+WITH c AS (SELECT * FROM customers)
+SELECT FROM orders o JOIN c FOR KEY o (customer_id) -> c (id);
+--
+(2 rows)
+
+-- A CTE reference names the CTE of its own WITH level: here y reads the
+-- outer x, not the later x of the inner WITH.
+WITH x AS (SELECT * FROM customers)
+SELECT FROM (WITH y AS (SELECT * FROM x),
+                  x AS (SELECT * FROM customers WHERE id > 1)
+             SELECT FROM orders o JOIN y FOR KEY o (customer_id) -> y (id)) s;
+--
+(2 rows)
+
+-- rejected, reason: y reads the outer x, which is filtered
+WITH x AS (SELECT * FROM customers WHERE id > 1)
+SELECT FROM (WITH y AS (SELECT * FROM x),
+                  x AS (SELECT * FROM customers)
+             SELECT FROM orders o JOIN y FOR KEY o (customer_id) -> y (id)) s;
+ERROR:  key join from o to y cannot be proven
+LINE 4:              SELECT FROM orders o JOIN y FOR KEY o (customer...
+                                                 ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching y row. Referenced relation y is filtered before this key join.
+BEGIN;
+CREATE VIEW customer_names AS SELECT id, name FROM customers;
+SELECT FROM orders o JOIN customer_names c
+  FOR KEY o (customer_id) -> c (id);
+--
+(2 rows)
+
+ROLLBACK;
+-- Only the referenced side must be complete; the referencing side may be
+-- filtered.
+SELECT FROM (SELECT * FROM orders WHERE id = 11) o
+JOIN customers c FOR KEY o (customer_id) -> c (id);
+--
+(1 row)
+
+-- Grouping the referencing side keeps its values, so it still references.
+SELECT FROM (SELECT customer_id FROM orders GROUP BY customer_id) g
+JOIN customers c FOR KEY g (customer_id) -> c (id);
+--
+(2 rows)
+
+-- rejected, reason: grouping sets output null for omitted columns
+SELECT FROM (SELECT customer_id FROM orders GROUP BY GROUPING SETS ((customer_id), ())) g
+JOIN customers c FOR KEY g (customer_id) -> c (id);
+ERROR:  key join from g to c cannot be proven
+LINE 2: JOIN customers c FOR KEY g (customer_id) -> c (id);
+                         ^
+DETAIL:  This inner join could filter rows from g. Referencing columns g (customer_id) can be null because GROUP BY can output nulls for omitted grouping columns.
+-- rejected, reason: the referenced input is filtered
+SELECT FROM orders o JOIN (SELECT id FROM customers WHERE id > 1) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 2:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c is filtered before this key join.
+-- rejected, reason: the referenced input is sampled
+SELECT FROM orders o
+JOIN (SELECT id FROM customers TABLESAMPLE SYSTEM (100)) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 3:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c may lose rows before this key join because of HAVING, LIMIT, OFFSET, FOR UPDATE or TABLESAMPLE.
+-- rejected, reason: a key expression is not the key column
+SELECT FROM orders o JOIN (SELECT id + 0 AS id FROM customers) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 2:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Referenced columns c (id) are not proven unique.
+-- Every order keeps exactly one row through its own key join to customers,
+-- so that join can still be the referenced side.
+SELECT FROM order_items i
+JOIN (customers c JOIN orders o FOR KEY c (id) <- o (customer_id))
+  FOR KEY i (order_id) -> o (id);
+--
+(3 rows)
+
+-- An endpoint can be a join alias rather than a table.
+SELECT FROM (orders o JOIN customers c FOR KEY o (customer_id) -> c (id)) AS j(order_id)
+LEFT JOIN customers r FOR KEY j (referrer_id) -> r (id);
+--
+(2 rows)
+
+-- rejected, reason: an inner join to a child can drop referenced rows
+BEGIN;
+CREATE TABLE loyalty_cards (customer_id int PRIMARY KEY REFERENCES customers);
+SELECT FROM orders o
+JOIN (SELECT c.id FROM customers c
+      JOIN loyalty_cards l FOR KEY c (id) <- l (customer_id)) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 4:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c may lose rows before this key join because of a preceding join.
+ROLLBACK;
+-- rejected, reason: the row loss happens inside a view, and the detail says so
+BEGIN;
+CREATE VIEW top_customers AS SELECT id FROM customers LIMIT 1;
+SELECT FROM orders o JOIN top_customers c FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 1: SELECT FROM orders o JOIN top_customers c FOR KEY o (custome...
+                                                  ^
+DETAIL:  Not every o (customer_id) value can be proven to have a matching c row. Referenced relation c may lose rows before this key join because of HAVING, LIMIT, OFFSET, FOR UPDATE or TABLESAMPLE. The relevant operation occurs inside view public.top_customers.
+ROLLBACK;
+-- rejected, reason: an earlier join repeats referenced rows
+SELECT FROM orders o
+JOIN (customers c JOIN orders o2 FOR KEY c (id) <- o2 (customer_id))
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 3:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  Referenced columns c (id) are not proven unique. A preceding join may duplicate rows from referenced relation c.
+-- rejected, reason: an outer join can null-extend the referencing column
+SELECT FROM (customers c LEFT JOIN orders o FOR KEY c (id) <- o (customer_id))
+JOIN customers c2 FOR KEY o (customer_id) -> c2 (id);
+ERROR:  key join from o to c2 cannot be proven
+LINE 2: JOIN customers c2 FOR KEY o (customer_id) -> c2 (id);
+                          ^
+DETAIL:  This inner join could filter rows from o. Referencing columns o (customer_id) can be null because a preceding outer join can null-extend the referencing side.
+-- rejected, reason: a set operation's output has no proven key
+SELECT FROM orders o
+JOIN (SELECT id FROM customers UNION ALL SELECT id FROM customers) c
+  FOR KEY o (customer_id) -> c (id);
+ERROR:  key join from o to c cannot be proven
+LINE 3:   FOR KEY o (customer_id) -> c (id);
+          ^
+DETAIL:  The keys of c cannot be used. Its rows cannot be traced to a single table.
+-- Views created before their tables gained NOT NULL, unique and foreign key
+-- columns still serve as key join inputs.
+BEGIN;
+CREATE VIEW customer_rows AS SELECT * FROM customers;
+CREATE VIEW order_rows AS SELECT * FROM orders;
+ALTER TABLE customers ADD COLUMN email text UNIQUE, ADD COLUMN active boolean NOT NULL DEFAULT true;
+ALTER TABLE orders ADD COLUMN seller_id int NOT NULL DEFAULT 1 REFERENCES customers;
+SELECT FROM order_rows o JOIN customer_rows c FOR KEY o (customer_id) -> c (id);
+--
+(2 rows)
+
 ROLLBACK;

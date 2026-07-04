@@ -1530,12 +1530,15 @@ KeyJoinClause
 KeyJoinColumn
 KeyJoinDirection
 KeyJoinFact
+KeyJoinFactContext
 KeyJoinFactKind
 KeyJoinFailureSide
+KeyJoinInactiveReason
 KeyJoinKeyPosition
 KeyJoinMatch
 KeyJoinNode
 KeyJoinProofDependency
+KeyJoinQueryStack
 KeyJoinReq
 KeyJoinSurfaceFacts
 KeySuffix
