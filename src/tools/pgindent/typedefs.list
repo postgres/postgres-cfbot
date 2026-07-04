@@ -1540,6 +1540,7 @@ KeyJoinNode
 KeyJoinProofDependency
 KeyJoinQueryStack
 KeyJoinReq
+KeyJoinRowCollapse
 KeyJoinSurfaceFacts
 KeySuffix
 KeyWord
