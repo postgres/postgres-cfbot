@@ -2402,10 +2402,11 @@ REVOKE ALL ON accounts FROM PUBLIC;
       </para>
       <para>
        Also allows use of a table or view in the proof of a <literal>FOR
-       KEY</literal> join that is stored in a view, materialized view, or
-       rule.  This requires the privilege on the whole table or view, not just
-       on specific columns.  Such a proof can prevent the owner from making
-       changes that would invalidate it, such as enabling row-level security.
+       KEY</literal> join that is stored in a view, materialized view, rule,
+       or SQL function body.  This requires the privilege on the whole table
+       or view, not just on specific columns.  Such a proof can prevent the
+       owner from making changes that would invalidate it, such as enabling
+       row-level security.
       </para>
      </listitem>
     </varlistentry>

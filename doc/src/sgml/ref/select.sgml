@@ -776,14 +776,14 @@ TABLE [ ONLY ] <replaceable class="parameter">table_name</replaceable> [ * ]
        </para>
 
        <para>
-        Storing a <literal>FOR KEY</literal> join, for example in a view,
-        requires the <literal>REFERENCES</literal> privilege on every table
-        and view that its proof uses.  If the join reads a view, the user
-        storing the join needs the privilege both on that view and on the
-        tables and views below it; the privileges of the view's owner do not
-        matter.  The privilege is checked only when the join is stored.
-        Running a query that contains a <literal>FOR KEY</literal> join does
-        not require it.
+        Storing a <literal>FOR KEY</literal> join, for example in a view or in
+        the body of an SQL function, requires the
+        <literal>REFERENCES</literal> privilege on every table and view that
+        its proof uses.  If the join reads a view, the user storing the join
+        needs the privilege both on that view and on the tables and views
+        below it; the privileges of the view's owner do not matter.  The
+        privilege is checked only when the join is stored.  Running a query
+        that contains a <literal>FOR KEY</literal> join does not require it.
        </para>
 
        <para>

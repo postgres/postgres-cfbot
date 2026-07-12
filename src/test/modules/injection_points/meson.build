@@ -51,6 +51,7 @@ injection_points_isolation = [
   'key_join_proof_race_indexes',
   'key_join_proof_race_producer_view',
   'key_join_proof_race_relation_facts',
+  'key_join_stale_function_dependency',
   'key_join_cached_plan_inherit',
 ]
 
