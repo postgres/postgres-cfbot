@@ -701,6 +701,7 @@ ProcedureCreate(const char *procedureName,
 	if (languageObjectId == SQLlanguageId && prosqlbody)
 	{
 		CheckUsageOnTypesInExpr(prosqlbody, NIL, GetUserId());
+		CheckPrivilegesOnKeyJoinProofs(prosqlbody, GetUserId());
 		collectDependenciesOfExpr(addrs, prosqlbody, NIL);
 	}
 
@@ -737,6 +738,10 @@ ProcedureCreate(const char *procedureName,
 	record_object_address_dependencies(&myself, addrs, DEPENDENCY_NORMAL);
 
 	free_object_addresses(addrs);
+
+	/* Record FOR KEY proof dependencies separately from ordinary references. */
+	if (languageObjectId == SQLlanguageId && prosqlbody)
+		recordDependencyOnKeyJoinProofs(&myself, prosqlbody);
 
 	/* dependency on owner */
 	if (!is_update)

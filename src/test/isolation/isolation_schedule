@@ -131,6 +131,7 @@ test: cluster-conflict
 test: cluster-conflict-partition
 test: key-join-select-locks
 test: key-join-function-definition-race
+test: key-join-plain-function-locks
 test: key-join-recursive-revalidation-lock
 test: key-join-stored-proof-locks
 test: key-join-plain-view-locks

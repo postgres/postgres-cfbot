@@ -700,6 +700,17 @@ CREATE FUNCTION foo(int, int default 42) ...
     array has null elements.
    </para>
 
+   <para>
+    A function whose <replaceable class="parameter">sql_body</replaceable>
+    contains a <literal>FOR KEY</literal> join (see
+    <xref linkend="sql-from"/>) depends on the constraints the join's proof
+    uses, so <application>pg_dump</application> restores it after those
+    constraints.  Column defaults, aggregates, casts and operators that call
+    such a function are normally restored before the constraints.  They then
+    restore correctly only when the whole dump is restored in one pass, not
+    with <command>pg_restore -j</command> or one section at a time.
+   </para>
+
  </refsect1>
 
  <refsect1 id="sql-createfunction-examples">
