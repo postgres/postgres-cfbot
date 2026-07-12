@@ -3782,9 +3782,12 @@ revalidate_stored_key_join_proofs_in_query(bool for_stored_object,
 
 	/*
 	 * Stored key-join proofs are re-derived from scratch below, so first reset
-	 * any surface facts cached on each RTE.  A catalog-reloaded stored tree is
-	 * already fact-clean, since key-join evidence is read_write_ignore and never
-	 * serialized.
+	 * any surface facts cached on each RTE.  The input may be a catalog-reloaded
+	 * stored tree (already fact-clean, since key-join evidence is
+	 * read_write_ignore and never serialized) or a freshly parsed expression
+	 * that still carries the parser's scratch facts -- e.g. ALTER POLICY
+	 * re-supplying a USING/WITH CHECK clause.  Both are normalized to the
+	 * one-shot replay state here.
 	 */
 	foreach_node(RangeTblEntry, rte, query->rtable)
 	{

@@ -1,0 +1,23 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_lock_guarded s2_alter_function s1_alter_policy s1_rollback
+step s1_begin: BEGIN;
+step s1_lock_guarded: 
+	SET deadlock_timeout = '10ms';
+	LOCK TABLE key_join.guarded IN ACCESS EXCLUSIVE MODE;
+
+step s2_alter_function: 
+	SET deadlock_timeout = '10s';
+	ALTER FUNCTION key_join.f() VOLATILE;
+
+step s1_alter_policy: 
+	ALTER POLICY pol ON key_join.guarded
+	USING (EXISTS (
+		SELECT 1
+		FROM (SELECT * FROM key_join.customers WHERE region = key_join.f()) c
+		JOIN (SELECT * FROM key_join.orders WHERE region = key_join.f()) o
+			FOR KEY c (region, id) <- o (region, customer_id)
+	));
+
+ERROR:  key join from o to c cannot be proven
+step s1_rollback: ROLLBACK;
