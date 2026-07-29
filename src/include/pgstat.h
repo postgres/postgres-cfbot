@@ -629,6 +629,7 @@ extern void pgstat_before_server_shutdown(int code, Datum arg);
 
 /* Functions for backend initialization */
 extern void pgstat_initialize(void);
+extern void pgstat_set_my_backend_type(BackendType backend_type);
 
 /* Functions called from backends */
 extern long pgstat_report_stat(bool force);
