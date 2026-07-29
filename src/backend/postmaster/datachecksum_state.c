@@ -1266,7 +1266,7 @@ DataChecksumsWorkerLauncherMain(Datum arg)
 
 	BackgroundWorkerUnblockSignals();
 
-	MyBackendType = B_DATACHECKSUMSWORKER_LAUNCHER;
+	pgstat_set_my_backend_type(B_DATACHECKSUMSWORKER_LAUNCHER);
 	init_ps_display(NULL);
 
 	INJECTION_POINT("datachecksumsworker-launcher-delay", NULL);
@@ -1778,7 +1778,7 @@ DataChecksumsWorkerMain(Datum arg)
 
 	BackgroundWorkerUnblockSignals();
 
-	MyBackendType = B_DATACHECKSUMSWORKER_WORKER;
+	pgstat_set_my_backend_type(B_DATACHECKSUMSWORKER_WORKER);
 	init_ps_display(NULL);
 
 	LWLockAcquire(DataChecksumsWorkerLock, LW_SHARED);
