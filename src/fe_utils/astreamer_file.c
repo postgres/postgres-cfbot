@@ -39,6 +39,7 @@ typedef struct astreamer_extractor
 	char		filename[MAXPGPATH];
 	int			fd;
 	bool		discard_backup;
+	bool		use_fallocate;
 } astreamer_extractor;
 
 static void astreamer_plain_writer_content(astreamer *streamer,
@@ -63,9 +64,14 @@ static void astreamer_extractor_free(astreamer *streamer);
 static void extract_directory(const char *filename, mode_t mode);
 static void extract_link(const char *filename, const char *linktarget);
 static int	create_file_for_extract(const char *filename, mode_t mode,
-									bool discard_backup);
+									bool discard_backup, pgoff_t size,
+									bool use_fallocate);
 static void write_file_range(int fd, const char *filename,
 							 const char *data, int len);
+#ifdef HAVE_POSIX_FALLOCATE
+static bool preallocate_file(int fd, const char *filename,
+							 pgoff_t offset, pgoff_t len);
+#endif
 
 static const astreamer_ops astreamer_extractor_ops = {
 	.content = astreamer_extractor_content,
@@ -181,12 +187,15 @@ astreamer_plain_writer_free(astreamer *streamer)
  *
  * If 'discard_backup' is true, the extracted archive is thrown away rather
  * than written to the filesystem.
+ *
+ * If 'use_fallocate' is true, space for each extracted file is preallocated
+ * using posix_fallocate() if that's possible.
  */
 astreamer *
 astreamer_extractor_new(const char *basepath,
 						const char *(*link_map) (const char *),
 						void (*report_output_file) (const char *),
-						bool discard_backup)
+						bool discard_backup, bool use_fallocate)
 {
 	astreamer_extractor *streamer;
 
@@ -197,6 +206,7 @@ astreamer_extractor_new(const char *basepath,
 	streamer->link_map = link_map;
 	streamer->report_output_file = report_output_file;
 	streamer->discard_backup = discard_backup;
+	streamer->use_fallocate = use_fallocate;
 	streamer->fd = -1;
 
 	return &streamer->base;
@@ -241,7 +251,9 @@ astreamer_extractor_content(astreamer *streamer, astreamer_member *member,
 				mystreamer->fd =
 					create_file_for_extract(mystreamer->filename,
 											member->mode,
-											mystreamer->discard_backup);
+											mystreamer->discard_backup,
+											member->size,
+											mystreamer->use_fallocate);
 			else if (member->is_directory)
 			{
 				if (!mystreamer->discard_backup)
@@ -377,7 +389,7 @@ extract_link(const char *filename, const char *linktarget)
  */
 static int
 create_file_for_extract(const char *filename, mode_t mode,
-						bool discard_backup)
+						bool discard_backup, pgoff_t size, bool use_fallocate)
 {
 	int			fd;
 
@@ -400,8 +412,53 @@ create_file_for_extract(const char *filename, mode_t mode,
 				 filename);
 #endif
 
+	/*
+	 * Preallocate the file to its final size.  We know the size up front from
+	 * the tar header, so this lets the filesystem allocate all the blocks in
+	 * one go rather than growing the file on every write.
+	 */
+#ifdef HAVE_POSIX_FALLOCATE
+	if (use_fallocate && size > 0)
+		(void) preallocate_file(fd, filename, 0, size);
+#endif
+
 	return fd;
 }
+
+#ifdef HAVE_POSIX_FALLOCATE
+/*
+ * Wrapper for preallocating 'len' bytes at 'offset' of the file using
+ * posix_fallocate().
+ *
+ * Return false if it is not supported. Any other failure (EIO and others)
+ * might be real problem, so report it rather than hide it.
+ */
+static bool
+preallocate_file(int fd, const char *filename, pgoff_t offset, pgoff_t len)
+{
+	int			rc;
+
+	/*
+	 * Can be interrupted by a signal on some filesystems where glibc's
+	 * slow fallback kicks in (e.g. NFSv3), so try to handle retries if
+	 * possible.
+	 */
+	do
+	{
+		rc = posix_fallocate(fd, offset, len);
+	} while (rc == EINTR);
+
+	if (rc == 0)
+		return true;
+
+	/* posix_fallocate() returns the error instead of setting errno */
+	errno = rc;
+	if (rc != EINVAL && rc != EOPNOTSUPP && rc != ENOSYS)
+		pg_fatal("could not preallocate file \"%s\": %m", filename);
+
+	return false;
+}
+#endif
 
 /*
  * Wrapper for safely writing chunk of archive. Single write() is not

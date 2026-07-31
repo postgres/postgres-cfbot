@@ -342,6 +342,17 @@ $node->command_ok(
 	],
 	'client-blackhole target in tar format');
 
+# Check --no-fallocate
+$node->command_ok(
+	[
+		@pg_basebackup_defs,
+		'--pgdata' => "$tempdir/backup_nofalloc",
+		'--format' => 'plain',
+		'--no-fallocate'
+	],
+	'--no-fallocate in plain format');
+rmtree("$tempdir/backup_nofalloc");
+
 $node->command_fails_like(
 	[
 		@pg_basebackup_defs,
