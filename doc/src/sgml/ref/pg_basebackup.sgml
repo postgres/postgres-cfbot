@@ -779,6 +779,24 @@ PostgreSQL documentation
      </varlistentry>
 
      <varlistentry>
+      <term><option>--no-fallocate</option></term>
+      <listitem>
+       <para>
+        By default, on platforms that support it,
+        <command>pg_basebackup</command> will try to preallocate disk space
+        for the files it writes to using <function>posix_fallocate()</function>,
+        which usually makes the backup faster.  This option disables the
+        preallocation, so that files grow as data is written to them.  That
+        can be useful on file systems where preallocation is slow or unsupported
+        (e.g. NFSv3, but it works on NFSv4.2) or otherwise undesirable (e.g. on
+        BTRFS where it disarms in-line compression).  The same effect can be
+        achieved by setting the environment variable
+        <envar>PG_BASEBACKUP_NO_FALLOCATE</envar>.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry>
       <term><option>--no-verify-checksums</option></term>
       <listitem>
        <para>

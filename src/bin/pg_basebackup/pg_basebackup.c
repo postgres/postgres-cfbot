@@ -158,6 +158,7 @@ static bool manifest_force_encode = false;
 static char *manifest_checksums = NULL;
 static DataDirSyncMethod sync_method = DATA_DIR_SYNC_METHOD_FSYNC;
 static bool backup_target_clientblackhole = false;
+static bool do_fallocate = true;
 
 static bool success = false;
 static bool made_new_pgdata = false;
@@ -434,6 +435,7 @@ usage(void)
 	printf(_("      --manifest-force-encode\n"
 			 "                         hex encode all file names in manifest\n"));
 	printf(_("      --no-estimate-size do not estimate backup size in server side\n"));
+	printf(_("      --no-fallocate     do not preallocate space when writing files\n"));
 	printf(_("      --no-manifest      suppress generation of backup manifest\n"));
 	printf(_("      --no-slot          prevent creation of temporary replication slot\n"));
 	printf(_("      --no-verify-checksums\n"
@@ -1150,7 +1152,8 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 		streamer = astreamer_extractor_new(directory,
 										   get_tablespace_mapping,
 										   progress_update_filename,
-										   backup_target_clientblackhole);
+										   backup_target_clientblackhole,
+										   do_fallocate);
 	}
 	else
 	{
@@ -2439,6 +2442,7 @@ main(int argc, char **argv)
 		{"manifest-force-encode", no_argument, NULL, 6},
 		{"manifest-checksums", required_argument, NULL, 7},
 		{"sync-method", required_argument, NULL, 8},
+		{"no-fallocate", no_argument, NULL, 9},
 		{NULL, 0, NULL, 0}
 	};
 	int			c;
@@ -2471,6 +2475,9 @@ main(int argc, char **argv)
 	}
 
 	atexit(cleanup_directories_atexit);
+
+	if (getenv("PG_BASEBACKUP_NO_FALLOCATE") != NULL)
+		do_fallocate = false;
 
 	while ((c = getopt_long(argc, argv, "c:Cd:D:F:h:i:l:nNp:Pr:Rs:S:t:T:U:vwWX:zZ:",
 							long_options, &option_index)) != -1)
@@ -2626,6 +2633,9 @@ main(int argc, char **argv)
 			case 8:
 				if (!parse_sync_method(optarg, &sync_method))
 					exit(1);
+				break;
+			case 9:
+				do_fallocate = false;
 				break;
 			default:
 				/* getopt_long already emitted a complaint */
