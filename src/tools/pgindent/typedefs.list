@@ -3714,6 +3714,7 @@ deparse_namespace
 derives_hash
 desigidx_type
 dev_t
+dio_writer
 disassembledLeaf
 dlist_head
 dlist_iter

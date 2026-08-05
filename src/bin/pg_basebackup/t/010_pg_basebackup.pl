@@ -353,6 +353,45 @@ $node->command_ok(
 	'--no-fallocate in plain format');
 rmtree("$tempdir/backup_nofalloc");
 
+# Check the new --transfer-mode
+foreach my $fmt ('plain', 'tar')
+{
+	$node->command_ok(
+		[
+			@pg_basebackup_defs,
+			'--pgdata' => "$tempdir/backup_tmode_$fmt",
+			'--format' => $fmt,
+			'--transfer-mode' => 'no_io_uring'
+		],
+		"--transfer-mode=no_io_uring in $fmt format");
+	rmtree("$tempdir/backup_tmode_$fmt");
+
+	if (check_pg_config("#define USE_LIBURING 1"))
+	{
+		$node->command_ok(
+			[
+				@pg_basebackup_defs,
+				'--pgdata' => "$tempdir/backup_tmode_$fmt",
+				'--format' => $fmt,
+				'--transfer-mode' => 'io_uring'
+			],
+			"--transfer-mode=io_uring in $fmt format");
+		rmtree("$tempdir/backup_tmode_$fmt");
+	}
+	else
+	{
+		$node->command_fails_like(
+			[
+				@pg_basebackup_defs,
+				'--pgdata' => "$tempdir/backup_tmode_$fmt",
+				'--format' => $fmt,
+				'--transfer-mode' => 'io_uring'
+			],
+			qr/transfer mode "io_uring" is not supported by this build/,
+			"--transfer-mode=io_uring fails without liburing ($fmt)");
+	}
+}
+
 $node->command_fails_like(
 	[
 		@pg_basebackup_defs,

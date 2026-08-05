@@ -160,6 +160,12 @@ static DataDirSyncMethod sync_method = DATA_DIR_SYNC_METHOD_FSYNC;
 static bool backup_target_clientblackhole = false;
 static bool do_fallocate = true;
 
+#ifdef USE_LIBURING
+static bool use_io_uring = true;
+#else
+static bool use_io_uring = false;
+#endif
+
 static bool success = false;
 static bool made_new_pgdata = false;
 static bool found_existing_pgdata = false;
@@ -441,6 +447,8 @@ usage(void)
 			 "                         do not verify checksums\n"));
 	printf(_("      --sync-method=METHOD\n"
 			 "                         set method for syncing files to disk\n"));
+	printf(_("      --transfer-mode=io_uring|no_io_uring\n"
+			 "                         set method for writing backup files\n"));
 	printf(_("  -?, --help             show this help, then exit\n"));
 	printf(_("\nConnection options:\n"));
 	printf(_("  -d, --dbname=CONNSTR   connection string\n"));
@@ -1156,7 +1164,8 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 										   get_tablespace_mapping,
 										   progress_update_filename,
 										   backup_target_clientblackhole,
-										   do_fallocate);
+										   do_fallocate,
+										   verbose, use_io_uring);
 	}
 	else
 	{
@@ -1194,7 +1203,8 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 		 */
 		if (compress->algorithm == PG_COMPRESSION_NONE)
 			streamer = astreamer_plain_writer_new(archive_filename,
-												  archive_file);
+												  archive_file, verbose,
+												  use_io_uring);
 		else if (compress->algorithm == PG_COMPRESSION_GZIP)
 		{
 			if (!backup_target_clientblackhole)
@@ -1207,7 +1217,8 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 			if (!backup_target_clientblackhole)
 				strlcat(archive_filename, ".lz4", sizeof(archive_filename));
 			streamer = astreamer_plain_writer_new(archive_filename,
-												  archive_file);
+												  archive_file, verbose,
+												  use_io_uring);
 			streamer = astreamer_lz4_compressor_new(streamer, compress);
 		}
 		else if (compress->algorithm == PG_COMPRESSION_ZSTD)
@@ -1215,7 +1226,8 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 			if (!backup_target_clientblackhole)
 				strlcat(archive_filename, ".zst", sizeof(archive_filename));
 			streamer = astreamer_plain_writer_new(archive_filename,
-												  archive_file);
+												  archive_file, verbose,
+												  use_io_uring);
 			streamer = astreamer_zstd_compressor_new(streamer, compress);
 		}
 		else
@@ -2445,6 +2457,7 @@ main(int argc, char **argv)
 		{"manifest-checksums", required_argument, NULL, 7},
 		{"sync-method", required_argument, NULL, 8},
 		{"no-fallocate", no_argument, NULL, 9},
+		{"transfer-mode", required_argument, NULL, 10},
 		{NULL, 0, NULL, 0}
 	};
 	int			c;
@@ -2638,6 +2651,22 @@ main(int argc, char **argv)
 				break;
 			case 9:
 				do_fallocate = false;
+				break;
+			case 10:
+				if (strcmp(optarg, "io_uring") == 0)
+				{
+#ifdef USE_LIBURING
+					use_io_uring = true;
+#else
+					pg_fatal("transfer mode \"%s\" is not supported by this build",
+							 optarg);
+#endif
+				}
+				else if (strcmp(optarg, "no_io_uring") == 0)
+					use_io_uring = false;
+				else
+					pg_fatal("invalid value \"%s\" for option %s",
+							 optarg, "--transfer-mode");
 				break;
 			default:
 				/* getopt_long already emitted a complaint */
