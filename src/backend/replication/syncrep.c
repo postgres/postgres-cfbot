@@ -84,6 +84,7 @@
 #include "storage/proc.h"
 #include "tcop/tcopprot.h"
 #include "utils/guc_hooks.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/wait_event.h"
@@ -518,30 +519,63 @@ SyncRepReleaseWaiters(void)
 	}
 
 	/*
-	 * We're a potential sync standby. Release waiters if there are enough
-	 * sync standbys and we are considered as sync.
-	 */
-	SyncRepInitWakeList();
-
-	LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
-
-	/*
-	 * Check whether we are a sync standby or not, and calculate the synced
-	 * positions among all sync standbys.  (Note: although this step does not
-	 * of itself require holding SyncRepLock, it seems like a good idea to do
-	 * it after acquiring the lock.  This ensures that the WAL pointers we use
-	 * to release waiters are newer than any previous execution of this
-	 * routine used.)
+	 * We're a potential sync standby.  Check whether we are a sync standby
+	 * and calculate the synced positions among all sync standbys before
+	 * taking the lock: the walk over the walsender slots takes their
+	 * spinlocks, allocates, and possibly sorts, and doing all of it under
+	 * SyncRepLock delays every committer.
+	 *
+	 * Positions gone stale by the time the lock is held cost nothing.  The
+	 * guards further down only ever move lsn[] forward, so a reading older
+	 * than a concurrent walsender's simply releases nobody.
 	 */
 	got_recptr = SyncRepGetSyncRecPtr(&writePtr, &flushPtr, &applyPtr, &am_sync);
 
+	if (got_recptr)
+	{
+		SyncRepInitWakeList();
+
+		LWLockAcquire(SyncRepLock, LW_EXCLUSIVE);
+
+		/*
+		 * Set the lsn first so that when we wake backends they will release
+		 * up to this location.
+		 */
+		if (WalSndCtl->lsn[SYNC_REP_WAIT_WRITE] < writePtr)
+		{
+			WalSndCtl->lsn[SYNC_REP_WAIT_WRITE] = writePtr;
+			numwrite = SyncRepWakeQueue(false, SYNC_REP_WAIT_WRITE);
+		}
+		if (WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH] < flushPtr)
+		{
+			WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH] = flushPtr;
+			numflush = SyncRepWakeQueue(false, SYNC_REP_WAIT_FLUSH);
+		}
+		if (WalSndCtl->lsn[SYNC_REP_WAIT_APPLY] < applyPtr)
+		{
+			WalSndCtl->lsn[SYNC_REP_WAIT_APPLY] = applyPtr;
+			numapply = SyncRepWakeQueue(false, SYNC_REP_WAIT_APPLY);
+		}
+
+		LWLockRelease(SyncRepLock);
+
+		/* wake the released backends now that the lock is down */
+		SyncRepWakeFromList();
+
+		elog(DEBUG3, "released %d procs up to write %X/%08X, %d procs up to flush %X/%08X, %d procs up to apply %X/%08X",
+			 numwrite, LSN_FORMAT_ARGS(writePtr),
+			 numflush, LSN_FORMAT_ARGS(flushPtr),
+			 numapply, LSN_FORMAT_ARGS(applyPtr));
+	}
+
 	/*
-	 * If we are managing a sync standby, though we weren't prior to this,
-	 * then announce we are now a sync standby.
+	 * Reporting a takeover can process interrupts.  Wake all acknowledged
+	 * waiters first, as we may never receive another reply.  Announce the
+	 * change even if there are not yet enough standbys to release anyone.
 	 */
 	if (announce_next_takeover && am_sync)
 	{
-		announce_next_takeover = false;
+		INJECTION_POINT("syncrep-announce", NULL);
 
 		if (SyncRepConfig->syncrep_method == SYNC_REP_PRIORITY)
 			ereport(LOG,
@@ -552,47 +586,7 @@ SyncRepReleaseWaiters(void)
 					(errmsg("standby \"%s\" is now a candidate for quorum synchronous standby",
 							application_name)));
 	}
-
-	/*
-	 * If the number of sync standbys is less than requested or we aren't
-	 * managing a sync standby then just leave.
-	 */
-	if (!got_recptr || !am_sync)
-	{
-		LWLockRelease(SyncRepLock);
-		announce_next_takeover = !am_sync;
-		return;
-	}
-
-	/*
-	 * Set the lsn first so that when we wake backends they will release up to
-	 * this location.
-	 */
-	if (WalSndCtl->lsn[SYNC_REP_WAIT_WRITE] < writePtr)
-	{
-		WalSndCtl->lsn[SYNC_REP_WAIT_WRITE] = writePtr;
-		numwrite = SyncRepWakeQueue(false, SYNC_REP_WAIT_WRITE);
-	}
-	if (WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH] < flushPtr)
-	{
-		WalSndCtl->lsn[SYNC_REP_WAIT_FLUSH] = flushPtr;
-		numflush = SyncRepWakeQueue(false, SYNC_REP_WAIT_FLUSH);
-	}
-	if (WalSndCtl->lsn[SYNC_REP_WAIT_APPLY] < applyPtr)
-	{
-		WalSndCtl->lsn[SYNC_REP_WAIT_APPLY] = applyPtr;
-		numapply = SyncRepWakeQueue(false, SYNC_REP_WAIT_APPLY);
-	}
-
-	LWLockRelease(SyncRepLock);
-
-	/* wake the released backends now that the lock is down */
-	SyncRepWakeFromList();
-
-	elog(DEBUG3, "released %d procs up to write %X/%08X, %d procs up to flush %X/%08X, %d procs up to apply %X/%08X",
-		 numwrite, LSN_FORMAT_ARGS(writePtr),
-		 numflush, LSN_FORMAT_ARGS(flushPtr),
-		 numapply, LSN_FORMAT_ARGS(applyPtr));
+	announce_next_takeover = !am_sync;
 }
 
 /*
