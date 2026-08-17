@@ -2644,25 +2644,26 @@ GetVictimBuffer(BufferAccessStrategy strategy, IOContext io_context)
 	ReservePrivateRefCountEntry();
 	ResourceOwnerEnlarge(CurrentResourceOwner);
 
-	/* we return here if a prospective victim buffer gets used concurrently */
-again:
-
 	/*
 	 * Select a victim buffer. The buffer is returned pinned and owned by this
 	 * backend. If given a strategy object, see whether it can select a
 	 * buffer; otherwise, or if the ring cannot provide one, get a buffer from
-	 * shared buffers using the clock sweep and record it in the ring.
+	 * shared buffers using the clock sweep.
+	 *
+	 * GetBufferFromRing() may examine several slots. If we can't claim the
+	 * selected buffer, use the clock sweep to find a replacement for the same
+	 * slot rather than resuming the ring scan.
 	 */
 	buf_hdr = NULL;
 	if (strategy)
 		buf_hdr = GetBufferFromRing(strategy, &buf_state);
 	from_ring = (buf_hdr != NULL);
+
+	/* we return here if a prospective victim buffer gets used concurrently */
+again:
 	if (!from_ring)
-	{
 		buf_hdr = GetBufferFromClocksweep(&buf_state);
-		if (strategy)
-			AddBufferToRing(strategy, buf_hdr);
-	}
+
 	buf = BufferDescriptorGetBuffer(buf_hdr);
 
 	/*
@@ -2703,6 +2704,7 @@ again:
 			 * to get another one.
 			 */
 			UnpinBuffer(buf_hdr);
+			from_ring = false;
 			goto again;
 		}
 
@@ -2722,8 +2724,12 @@ again:
 	if ((buf_state & BM_TAG_VALID) && !InvalidateVictimBuffer(buf_hdr))
 	{
 		UnpinBuffer(buf_hdr);
+		from_ring = false;
 		goto again;
 	}
+
+	if (strategy && !from_ring)
+		AddBufferToRing(strategy, buf_hdr);
 
 	/* Use the saved buf_state since InvalidateVictimBuffer() clears BM_VALID */
 	if (buf_state & BM_VALID)
