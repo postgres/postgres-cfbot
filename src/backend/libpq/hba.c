@@ -2096,6 +2096,21 @@ parse_hba_auth_opt(char *name, char *val, HbaLine *hbaline,
 		REQUIRE_AUTH_OPTION(uaPAM, "pamservice", "pam");
 		hbaline->pamservice = pstrdup(val);
 	}
+	else if (strcmp(name, "pamconfdir") == 0)
+	{
+		REQUIRE_AUTH_OPTION(uaPAM, "pamconfdir", "pam");
+#ifdef HAVE_PAM_START_CONFDIR
+		hbaline->pamconfdir = pstrdup(val);
+#else
+	    ereport(elevel,
+	    		(errcode(ERRCODE_CONFIG_FILE_ERROR),
+	    		 errmsg("pamconfdir is only valid for builds linked against a libpam library with pam_start_confdir"),
+	    		 errcontext("line %d of configuration file \"%s\"",
+	    				line_num, file_name)));
+	    *err_msg = psprintf("pamconfdir is only valid for builds linked against a libpam library with pam_start_confdir");
+	    return false;
+#endif
+	}
 	else if (strcmp(name, "pam_use_hostname") == 0)
 	{
 		REQUIRE_AUTH_OPTION(uaPAM, "pam_use_hostname", "pam");
