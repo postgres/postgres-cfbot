@@ -406,6 +406,16 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
       </para>
      </listitem>
     </varlistentry>
+
+    <varlistentry>
+     <term><literal>pam</literal></term>
+     <listitem>
+      <para>
+       Runs the test suite under <filename>src/test/pam</filename>.
+       Not enabled by default because it requires a PAM installation.
+      </para>
+     </listitem>
+    </varlistentry>
    </variablelist>
 
    Tests for features that are not supported by the current build
