@@ -81,6 +81,12 @@ get_hba_options(HbaLine *hba)
 		options[noptions++] =
 			CStringGetTextDatum(psprintf("pamservice=%s", hba->pamservice));
 
+#ifdef HAVE_PAM_START_CONFDIR
+	if (hba->pamconfdir)
+		options[noptions++] =
+			CStringGetTextDatum(psprintf("pamconfdir=%s", hba->pamconfdir));
+#endif
+
 	if (hba->auth_method == uaLDAP)
 	{
 		if (hba->ldapserver)
