@@ -62,6 +62,7 @@ AS 'MODULE_PATHNAME' LANGUAGE C;
  */
 CREATE FUNCTION read_stream_for_blocks(rel regclass, blocks int4[],
     use_batching bool DEFAULT false,
+    dedup bool DEFAULT false, evict_before int4 DEFAULT -1,
     OUT blockoff int4, OUT blocknum int4, OUT buf int4)
 RETURNS SETOF record STRICT
 AS 'MODULE_PATHNAME' LANGUAGE C;
