@@ -10697,17 +10697,24 @@ get_rule_expr(Node *node, deparse_context *context,
 					}
 					else if (jexpr->action->op != TRANSFORM_REMOVE)
 					{
-						/*
-						 * Parenthesize a non-constant value: a function call
-						 * followed by "IGNORE ON ..." would otherwise be read
-						 * back as the start of IGNORE NULLS.
-						 */
 						appendStringInfoString(buf, " = ");
-						if (IsA(jexpr->action->value_expr, Const))
+						if (jexpr->action->value_is_path)
+						{
+							appendStringInfoString(buf, "PATH ");
+							get_json_path_spec(jexpr->action->source_pathspec,
+											   context, showimplicit);
+						}
+						else if (IsA(jexpr->action->value_expr, Const))
 							get_rule_expr(jexpr->action->value_expr, context,
 										  showimplicit);
 						else
 						{
+							/*
+							 * Parenthesize a non-constant value: a function
+							 * call followed by "IGNORE ON ..." would
+							 * otherwise be read back as the start of IGNORE
+							 * NULLS.
+							 */
 							appendStringInfoChar(buf, '(');
 							get_rule_expr(jexpr->action->value_expr, context,
 										  showimplicit);
@@ -10724,6 +10731,16 @@ get_rule_expr(Node *node, deparse_context *context,
 					get_json_transform_behavior(buf, jexpr->action->on_null,
 												JSON_TRANSFORM_BEHAVIOR_NULL,
 												"NULL");
+					/* ON EMPTY / ON ERROR apply only to a PATH-valued source */
+					if (jexpr->action->value_is_path)
+					{
+						get_json_transform_behavior(buf, jexpr->action->on_empty,
+													JSON_TRANSFORM_BEHAVIOR_NULL,
+													"EMPTY");
+						get_json_transform_behavior(buf, jexpr->action->on_error,
+													JSON_TRANSFORM_BEHAVIOR_ERROR,
+													"ERROR");
+					}
 				}
 				else
 					get_json_path_spec(jexpr->path_spec, context, showimplicit);

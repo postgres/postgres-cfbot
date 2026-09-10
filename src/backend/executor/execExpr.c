@@ -5094,10 +5094,11 @@ ExecInitJsonExpr(JsonExpr *jsexpr, ExprState *state,
  *   steps[K]   EEOP_JUMP_IF_NULL                     (if doc is NULL, jump to M)
  *   steps[..]  evaluate action->pathspec             -> jtstate->pathspec
  *   steps[L]   EEOP_JUMP_IF_NULL                     (if path is NULL, jump to M)
+ *   steps[..]  evaluate action->source_pathspec      (PATH form only)
+ *   steps[S]   EEOP_JUMP_IF_NULL                     (if NULL, jump to M)
  *   steps[..]  evaluate action->value_expr (if any)  -> jtstate->action_value
  *   steps[..]  evaluate PASSING args                 -> jtstate->args
- *              (nothing references them yet, since the target path cannot
- *              use variables; evaluated for parity with JSON_QUERY)
+ *              (used only by the PATH form)
  *   steps[P]   EEOP_JSON_TRANSFORM                   (handler: do the mutation)
  *   steps[P+1] EEOP_JUMP                             (success: jump past M)
  *   steps[M]   EEOP_CONST(NULL)                      (return-null landing pad)
@@ -5149,9 +5150,26 @@ ExecInitJsonTransformExpr(JsonExpr *jsexpr, ExprState *state,
 	ExprEvalPushStep(state, scratch);
 
 	/*
-	 * Evaluate the action's value_expr, if any.  REMOVE has no value.
+	 * Evaluate the action's source.  For the "= PATH <jsonpath>" form we
+	 * compile the source jsonpath; ExecEvalJsonTransform runs it against the
+	 * input document to derive the value.  Otherwise we compile the value
+	 * expression (RENAME's new key name, or INSERT/REPLACE's value).  REMOVE
+	 * has neither.
 	 */
-	if (action->value_expr != NULL)
+	if (action->value_is_path)
+	{
+		ExecInitExprRec((Expr *) action->source_pathspec, state,
+						&jtstate->source_pathspec.value,
+						&jtstate->source_pathspec.isnull);
+
+		/* JUMP to return-NULL landing pad if the source path is NULL */
+		jumps_return_null = lappend_int(jumps_return_null, state->steps_len);
+		scratch->opcode = EEOP_JUMP_IF_NULL;
+		scratch->resnull = &jtstate->source_pathspec.isnull;
+		scratch->d.jump.jumpdone = -1;	/* patched below */
+		ExprEvalPushStep(state, scratch);
+	}
+	else if (action->value_expr != NULL)
 	{
 		ExecInitExprRec((Expr *) action->value_expr, state,
 						&jtstate->action_value.value,
@@ -5159,11 +5177,12 @@ ExecInitJsonTransformExpr(JsonExpr *jsexpr, ExprState *state,
 	}
 
 	/*
-	 * Steps to compute PASSING args.  These don't feed the mutation functions
-	 * directly, but the jsonpath engine may reference them if in future we
-	 * switch to native jsonpath-aware mutation.  For now we evaluate but
-	 * don't use them; kept for forward compatibility and for parity with how
-	 * JSON_QUERY handles PASSING.
+	 * Steps to compute PASSING args into jtstate->args.
+	 * ExecEvalJsonTransform passes these to JsonPathQuery() when evaluating a
+	 * "= PATH <jsonpath>" source, so a variable referenced there resolves to
+	 * the supplied value.  The target path cannot reference variables (it may
+	 * only contain member and wildcard accessors), so the args do not affect
+	 * it.
 	 */
 	jtstate->args = NIL;
 	forboth(argexprlc, jsexpr->passing_values,

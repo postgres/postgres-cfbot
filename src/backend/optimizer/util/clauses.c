@@ -477,6 +477,15 @@ contain_mutable_functions_walker(Node *node, void *context)
 								 jexpr->path_spec, jexpr))
 			return true;
 
+		/*
+		 * A JSON_TRANSFORM INSERT/REPLACE "= PATH <jsonpath>" source is
+		 * evaluated at run time against the input document, so it must be
+		 * checked too.
+		 */
+		if (jexpr->action && jexpr->action->source_pathspec &&
+			json_path_is_mutable(jexpr->action->source_pathspec, jexpr))
+			return true;
+
 		/* Fall through to check subnodes */
 	}
 
