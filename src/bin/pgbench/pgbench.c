@@ -537,6 +537,10 @@ typedef enum
 	 * CSTATE_WAIT_RESULT waits until we get a result set back from the server
 	 * for the current command.
 	 *
+	 * CSTATE_WAIT_PREPARE_RESULT waits until the current command has been
+	 * prepared, then sends it and moves to CSTATE_WAIT_RESULT.  It is used
+	 * only in QUERY_PREPARED mode, outside pipelines.
+	 *
 	 * CSTATE_SLEEP waits until the end of \sleep.
 	 *
 	 * CSTATE_END_COMMAND records the end-of-command timestamp, increments the
@@ -549,6 +553,7 @@ typedef enum
 	 */
 	CSTATE_START_COMMAND,
 	CSTATE_WAIT_RESULT,
+	CSTATE_WAIT_PREPARE_RESULT,
 	CSTATE_SLEEP,
 	CSTATE_END_COMMAND,
 	CSTATE_SKIP_COMMAND,
@@ -630,6 +635,9 @@ typedef struct
 
 	/* whether client prepared each command of each script */
 	bool	  **prepared;
+
+	/* Prepare result read, but not the NULL after it */
+	bool		prepare_result_consumed;
 
 	/*
 	 * For processing failures and repeating transactions with serialization
@@ -3109,6 +3117,25 @@ prepareCommand(CState *st, int command_num)
 }
 
 /*
+ * Like prepareCommand(), but only send the Prepare.  The prepared flag is set
+ * in CSTATE_WAIT_PREPARE_RESULT, once the Prepare has succeeded.
+ */
+static bool
+sendPrepareCommand(CState *st, int command_num)
+{
+	Command    *command = sql_script[st->use_file].commands[command_num];
+
+	Assert(command->type == SQL_COMMAND);
+	Assert(st->prepared != NULL);
+	Assert(!st->prepared[st->use_file][command_num]);
+	Assert(PQpipelineStatus(st->con) == PQ_PIPELINE_OFF);
+
+	pg_log_debug("client %d preparing %s", st->id, command->prepname);
+	return PQsendPrepare(st->con, command->prepname,
+						 command->argv[0], command->argc - 1, NULL) != 0;
+}
+
+/*
  * Prepare all the commands in the script that come after the \startpipeline
  * that's at position st->command, and the first \endpipeline we find.
  *
@@ -3147,8 +3174,15 @@ prepareCommandsInPipeline(CState *st)
 	st->prepared[st->use_file][st->command] = true;
 }
 
+typedef enum
+{
+	SEND_FAILED,
+	SEND_OK,
+	SEND_PREPARE_PENDING,		/* sent only the Prepare, not the command */
+} SendCommandResult;
+
 /* Send a SQL command, using the chosen querymode */
-static bool
+static SendCommandResult
 sendCommand(CState *st, Command *command)
 {
 	int			r;
@@ -3179,7 +3213,22 @@ sendCommand(CState *st, Command *command)
 	{
 		const char *params[MAX_ARGS];
 
-		prepareCommand(st, st->command);
+		if (!st->prepared)
+			allocCStatePrepared(st);
+
+		/* In a pipeline, \startpipeline has already done the Prepare */
+		if (PQpipelineStatus(st->con) == PQ_PIPELINE_OFF &&
+			!st->prepared[st->use_file][st->command])
+		{
+			if (!sendPrepareCommand(st, st->command))
+			{
+				pg_log_debug("client %d could not send %s",
+							 st->id, command->argv[0]);
+				return SEND_FAILED;
+			}
+			return SEND_PREPARE_PENDING;
+		}
+
 		getQueryParams(&st->variables, command, params);
 
 		pg_log_debug("client %d sending %s", st->id, command->prepname);
@@ -3192,10 +3241,10 @@ sendCommand(CState *st, Command *command)
 	if (r == 0)
 	{
 		pg_log_debug("client %d could not send %s", st->id, command->argv[0]);
-		return false;
+		return SEND_FAILED;
 	}
 	else
-		return true;
+		return SEND_OK;
 }
 
 /*
@@ -3227,15 +3276,12 @@ discardAvailableResults(CState *st)
 }
 
 /*
- * Determine the error status based on the connection status and error code.
+ * Determine the error status based on the error code alone.  Unlike
+ * getSQLErrorStatus(), this never blocks.
  */
 static EStatus
-getSQLErrorStatus(CState *st, const char *sqlState)
+getSQLErrorStatusFromResult(const char *sqlState)
 {
-	discardAvailableResults(st);
-	if (PQstatus(st->con) == CONNECTION_BAD)
-		return ESTATUS_CONN_ERROR;
-
 	if (sqlState != NULL)
 	{
 		if (strcmp(sqlState, ERRCODE_T_R_SERIALIZATION_FAILURE) == 0)
@@ -3245,6 +3291,19 @@ getSQLErrorStatus(CState *st, const char *sqlState)
 	}
 
 	return ESTATUS_OTHER_SQL_ERROR;
+}
+
+/*
+ * Determine the error status based on the connection status and error code.
+ */
+static EStatus
+getSQLErrorStatus(CState *st, const char *sqlState)
+{
+	discardAvailableResults(st);
+	if (PQstatus(st->con) == CONNECTION_BAD)
+		return ESTATUS_CONN_ERROR;
+
+	return getSQLErrorStatusFromResult(sqlState);
 }
 
 /*
@@ -3907,18 +3966,22 @@ advanceConnectionState(TState *thread, CState *st, StatsData *agg)
 						}
 					}
 
-					if (!sendCommand(st, command))
+					switch (sendCommand(st, command))
 					{
-						commandFailed(st, "SQL", "SQL command send failed");
-						st->state = CSTATE_ABORTED;
-					}
-					else
-					{
-						/* Wait for results, unless in pipeline mode */
-						if (PQpipelineStatus(st->con) == PQ_PIPELINE_OFF)
-							st->state = CSTATE_WAIT_RESULT;
-						else
-							st->state = CSTATE_END_COMMAND;
+						case SEND_FAILED:
+							commandFailed(st, "SQL", "SQL command send failed");
+							st->state = CSTATE_ABORTED;
+							break;
+						case SEND_PREPARE_PENDING:
+							st->prepare_result_consumed = false;
+							st->state = CSTATE_WAIT_PREPARE_RESULT;
+							break;
+						case SEND_OK:
+							if (PQpipelineStatus(st->con) == PQ_PIPELINE_OFF)
+								st->state = CSTATE_WAIT_RESULT;
+							else
+								st->state = CSTATE_END_COMMAND;
+							break;
 					}
 				}
 				else if (command->type == META_COMMAND)
@@ -3940,6 +4003,7 @@ advanceConnectionState(TState *thread, CState *st, StatsData *agg)
 				 * something bad happened.
 				 */
 				Assert(st->state == CSTATE_WAIT_RESULT ||
+					   st->state == CSTATE_WAIT_PREPARE_RESULT ||
 					   st->state == CSTATE_END_COMMAND ||
 					   st->state == CSTATE_SLEEP ||
 					   st->state == CSTATE_ABORTED);
@@ -4082,6 +4146,118 @@ advanceConnectionState(TState *thread, CState *st, StatsData *agg)
 				else
 					st->state = CSTATE_ABORTED;
 				break;
+
+				/*
+				 * Wait for the current SQL command to be prepared
+				 */
+			case CSTATE_WAIT_PREPARE_RESULT:
+				{
+					PGresult   *res;
+
+					pg_log_debug("client %d receiving prepare result", st->id);
+
+					if (PQisBusy(st->con) && !PQconsumeInput(st->con))
+					{
+						commandFailed(st, "SQL", "perhaps the backend died while preparing");
+						st->state = CSTATE_ABORTED;
+						break;
+					}
+					if (PQisBusy(st->con))
+						return; /* don't have the whole result yet */
+
+					if (!st->prepare_result_consumed)
+					{
+						st->prepare_result_consumed = true;
+
+						res = PQgetResult(st->con);
+						if (PQresultStatus(res) == PGRES_COMMAND_OK)
+						{
+							PQclear(res);
+							break;
+						}
+
+						if (PQstatus(st->con) == CONNECTION_BAD)
+						{
+							pg_log_error("client %d aborted while receiving the prepare result; %s",
+										 st->id, PQerrorMessage(st->con));
+							st->estatus = ESTATUS_CONN_ERROR;
+							st->state = CSTATE_ABORTED;
+						}
+						else
+						{
+							st->estatus =
+								getSQLErrorStatusFromResult(PQresultErrorField(res,
+																			   PG_DIAG_SQLSTATE));
+							if (canRetryError(st->estatus) ||
+								canContinueOnError(st->estatus))
+							{
+								if (verbose_errors)
+									commandError(st, PQresultErrorMessage(res));
+							}
+							else
+							{
+								pg_log_error("client %d script %d aborted in command %d: %s",
+											 st->id, st->use_file, st->command,
+											 PQresultErrorMessage(res));
+							}
+						}
+						PQclear(res);
+						break;
+					}
+
+					res = PQgetResult(st->con);
+					if (PQstatus(st->con) == CONNECTION_BAD)
+					{
+						pg_log_error("client %d aborted while receiving the prepare result; perhaps the backend died while preparing",
+									 st->id);
+						PQclear(res);
+						st->estatus = ESTATUS_CONN_ERROR;
+						st->state = CSTATE_ABORTED;
+						break;
+					}
+					if (res != NULL)
+					{
+						/* e.g. the backend was terminated after the Prepare */
+						pg_log_error("client %d aborted while receiving the prepare result; %s",
+									 st->id, PQerrorMessage(st->con));
+						PQclear(res);
+						st->estatus = ESTATUS_CONN_ERROR;
+						st->state = CSTATE_ABORTED;
+						break;
+					}
+
+					if (st->estatus == ESTATUS_NO_ERROR)
+					{
+						Command    *cmd = sql_script[st->use_file].commands[st->command];
+
+						st->prepared[st->use_file][st->command] = true;
+
+						switch (sendCommand(st, cmd))
+						{
+							case SEND_FAILED:
+								commandFailed(st, "SQL", "SQL command send failed");
+								st->state = CSTATE_ABORTED;
+								break;
+							case SEND_PREPARE_PENDING:
+								Assert(false);
+								st->state = CSTATE_ABORTED;
+								break;
+							case SEND_OK:
+								Assert(PQpipelineStatus(st->con) == PQ_PIPELINE_OFF);
+								st->state = CSTATE_WAIT_RESULT;
+								break;
+						}
+					}
+					else
+					{
+						if (canRetryError(st->estatus) ||
+							canContinueOnError(st->estatus))
+							st->state = CSTATE_ERROR;
+						else
+							st->state = CSTATE_ABORTED;
+					}
+					break;
+				}
 
 				/*
 				 * Wait until sleep is done. This state is entered after a
@@ -7644,6 +7820,7 @@ threadRun(void *arg)
 					min_usec = this_usec;
 			}
 			else if (st->state == CSTATE_WAIT_RESULT ||
+					 st->state == CSTATE_WAIT_PREPARE_RESULT ||
 					 st->state == CSTATE_WAIT_ROLLBACK_RESULT)
 			{
 				/*
@@ -7734,6 +7911,7 @@ threadRun(void *arg)
 			CState	   *st = &state[i];
 
 			if (st->state == CSTATE_WAIT_RESULT ||
+				st->state == CSTATE_WAIT_PREPARE_RESULT ||
 				st->state == CSTATE_WAIT_ROLLBACK_RESULT)
 			{
 				/* don't call advanceConnectionState unless data is available */
