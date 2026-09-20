@@ -18,6 +18,34 @@
 #include "utils/relcache.h"
 #include "utils/snapshot.h"
 
+/*
+ * Type of blocker that is holding back the xid horizon.
+ *
+ * A blocker whose xid is the horizon is reported in preference to one whose
+ * xmin is, because the latter is merely held back by the former.
+ */
+typedef enum XidHorizonBlockerType
+{
+	XHB_NONE,					/* blocker could not be told */
+	/* xid-match types (horizon == proc's xid) */
+	XHB_TRANSACTION,			/* backend whose xid is the horizon */
+	XHB_PREPARED_TRANSACTION,	/* prepared (two-phase) transaction */
+	/* xmin-match types (horizon == proc's xmin or slot's xmin) */
+	XHB_XMIN_TRANSACTION,		/* backend whose snapshot is at the horizon */
+	XHB_HOT_STANDBY_FEEDBACK,	/* walsender holding a standby's xmin */
+	XHB_REPLICATION_SLOT,		/* physical or logical replication slot */
+} XidHorizonBlockerType;
+
+/*
+ * Information about a blocker that is holding back the xid horizon.
+ */
+typedef struct XidHorizonBlocker
+{
+	XidHorizonBlockerType type;
+	int			pid;			/* backend pid (0 for prepared xacts and
+								 * slots) */
+} XidHorizonBlocker;
+
 
 extern void ProcArrayAdd(PGPROC *proc);
 extern void ProcArrayRemove(PGPROC *proc, TransactionId latestXid);
@@ -51,6 +79,8 @@ extern RunningTransactions GetRunningTransactionData(void);
 
 extern bool TransactionIdIsInProgress(TransactionId xid);
 extern TransactionId GetOldestNonRemovableTransactionId(Relation rel);
+extern TransactionId GetOldestNonRemovableTransactionIdExt(Relation rel,
+														   XidHorizonBlocker *blocker);
 extern TransactionId GetOldestTransactionIdConsideredRunning(void);
 extern TransactionId GetOldestActiveTransactionId(bool inCommitOnly,
 												  bool allDbs);
