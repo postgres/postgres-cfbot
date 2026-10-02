@@ -718,6 +718,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 			if (close(recvFile) != 0)
 				ereport(PANIC,
 						(errcode_for_file_access(),
+						 errnocoredump_on_errno(ENOSPC),
 						 errmsg("could not close WAL segment %s: %m",
 								xlogfname)));
 
@@ -1046,6 +1047,7 @@ XLogWalRcvWrite(char *buf, Size nbytes, XLogRecPtr recptr, TimeLineID tli)
 			errno = save_errno;
 			ereport(PANIC,
 					(errcode_for_file_access(),
+					 errnocoredump_on_errno(ENOSPC),
 					 errmsg("could not write to WAL segment %s "
 							"at offset %d, length %d: %m",
 							xlogfname, startoff, segbytes)));
@@ -1173,6 +1175,7 @@ XLogWalRcvClose(XLogRecPtr recptr, TimeLineID tli)
 	if (close(recvFile) != 0)
 		ereport(PANIC,
 				(errcode_for_file_access(),
+				 errnocoredump_on_errno(ENOSPC),
 				 errmsg("could not close WAL segment %s: %m",
 						xlogfname)));
 
