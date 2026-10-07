@@ -8,7 +8,8 @@ export enable_injection_points
 MODULE_big = test_shmem
 OBJS = \
 	$(WIN32RES) \
-	test_shmem.o
+	test_shmem.o \
+	test_resizable_shmem.o
 
 EXTENSION = test_shmem
 DATA = test_shmem--1.0.sql
