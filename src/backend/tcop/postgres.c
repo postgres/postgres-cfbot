@@ -4252,7 +4252,7 @@ PostgresSingleUserMain(int argc, char *argv[],
 					   const char *username)
 {
 	const char *dbname = NULL;
-	Size		shmem_size;
+	List	   *subsegments;
 
 	Assert(!IsUnderPostmaster);
 
@@ -4334,14 +4334,14 @@ PostgresSingleUserMain(int argc, char *argv[],
 	 * add-ins, a chance to chance to adjust their requested shmem sizes.
 	 */
 	ShmemCallRequestCallbacks();
-	shmem_size = CalculateShmemSize();
+	subsegments = PlanShmemLayout();
 
 	/*
 	 * Now that loadable modules have had their chance to request additional
 	 * shared memory, determine the value of any runtime-computed GUCs that
 	 * depend on the amount of shared memory required.
 	 */
-	InitializeShmemGUCs(shmem_size);
+	InitializeShmemGUCs(subsegments);
 
 	/*
 	 * Now that modules have been loaded, we can process any custom resource
@@ -4353,7 +4353,9 @@ PostgresSingleUserMain(int argc, char *argv[],
 	 * Create shared memory etc.  (Nothing's really "shared" in single-user
 	 * mode, but we must have these data structures anyway.)
 	 */
-	CreateSharedMemoryAndSemaphores(shmem_size);
+	CreateSharedMemoryAndSemaphores(subsegments);
+	list_free_deep(subsegments);
+	subsegments = NIL;
 
 	/*
 	 * Estimate number of openable files.  This must happen after setting up

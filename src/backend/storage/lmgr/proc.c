@@ -170,10 +170,16 @@ ProcGlobalShmemRequest(void *arg)
 					   .ptr = &AllProcsShmemPtr,
 		);
 
+	/*
+	 * The size of the Fast-Path Lock Array is calculated only in the
+	 * postmaster; other backends just attach to what the postmaster already
+	 * created.
+	 */
 	if (!IsUnderPostmaster)
 		size = FastPathLockArrayShmemSize = CalculateFastPathLockShmemSize();
 	else
 		size = SHMEM_ATTACH_UNKNOWN_SIZE;
+
 	ShmemRequestStruct(.name = "Fast-Path Lock Array",
 					   .size = size,
 					   .ptr = &FastPathLockArrayShmemPtr,
@@ -574,6 +580,14 @@ InitProcess(void)
 	if (IsUnderPostmaster)
 		AttachSharedMemoryStructs();
 #endif
+
+	/*
+	 * Update access to the address space occupied by the resizable shared
+	 * structures. We do it here so that the structures can be accessed safely
+	 * by this backend. But we will do this again after ProcSignalInit() for
+	 * the reasons mentioned there.
+	 */
+	ShmemReprotectResizableStructs();
 }
 
 /*
@@ -755,6 +769,14 @@ InitAuxiliaryProcess(void)
 	if (IsUnderPostmaster)
 		AttachSharedMemoryStructs();
 #endif
+
+	/*
+	 * Update access to the address space occupied by the resizable shared
+	 * structures. We do it here so that the structures can be accessed safely
+	 * by this backend. But we will do this again after ProcSignalInit() for
+	 * the reasons mentioned there.
+	 */
+	ShmemReprotectResizableStructs();
 }
 
 /*
