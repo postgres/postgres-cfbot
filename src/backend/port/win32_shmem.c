@@ -198,15 +198,60 @@ EnableLockPagesPrivilege(int elevel)
 }
 
 /*
+ * PGSharedMemoryProcessLayout
+ *
+ * Windows currently supports only a single fixed-size subsegment. Unlike Linux
+ * anonymous memory, this function does not apply given subsegment layouts to a
+ * mapped address; it returns the sizes of the single subsegment rounded to
+ * the page size.
+ *
+ * We need this function here so that the platform specific code does not bleed
+ * into shared memory size calculation in the common code while the memory layout
+ * application and memory calculation logics remain in sync on the platforms
+ * supporting resizable shared memory structures. In future, when we will support
+ * resizable shared memory on Windows, this function will be called from
+ * PGSharedMemoryCreate to apply the given layout for multiple subsegments.
+ */
+bool
+PGSharedMemoryProcessLayout(List *subsegments, Size page_size, void *address,
+							Size *initial, Size *minimum)
+{
+	PGShmemSubsegment *subsegment;
+	Size		size;
+
+	Assert(page_size > 0);
+
+	/* The function should not be called to apply memory layouts currently. */
+	Assert(address == NULL);
+	Assert(list_length(subsegments) == 1);
+
+	subsegment = linitial(subsegments);
+
+	/* A single fixed-size subsegment is expected */
+	Assert(subsegment->start == 0);
+	Assert(subsegment->minimum_end == subsegment->maximum_end &&
+		   subsegment->maximum_end == subsegment->initial_end);
+
+	size = subsegment->initial_end;
+	if (size % page_size != 0)
+		size = add_size(size, page_size - (size % page_size));
+
+	*initial = size;
+	*minimum = size;
+	return true;
+}
+
+/*
  * PGSharedMemoryCreate
  *
- * Create a shared memory segment of the given size and initialize its
- * standard header.
+ * Create a shared memory segment of the given size and initialize its standard
+ * header.
  */
 PGShmemHeader *
-PGSharedMemoryCreate(Size size,
-					 PGShmemHeader **shim)
+PGSharedMemoryCreate(List *subsegments, PGShmemHeader **shim)
 {
+	PGShmemSubsegment *subsegment;
+	Size		size;
 	void	   *memAddress;
 	PGShmemHeader *hdr;
 	HANDLE		hmap,
@@ -216,9 +261,26 @@ PGSharedMemoryCreate(Size size,
 	DWORD		size_high;
 	DWORD		size_low;
 	SIZE_T		largePageSize = 0;
-	Size		orig_size = size;
+	Size		orig_size;
 	DWORD		flProtect = PAGE_READWRITE;
 	DWORD		desiredAccess;
+
+	/*
+	 * On the platforms that support resizable shared memory, the shared
+	 * memory segment is required to be divided into multiple subsegments.
+	 * Windows does not support resizable shared memory, so there's only a
+	 * single undivided segment to be created.
+	 */
+	Assert(list_length(subsegments) == 1);
+
+	subsegment = linitial(subsegments);
+
+	Assert(subsegment->start == 0);
+	Assert(subsegment->minimum_end == subsegment->maximum_end &&
+		   subsegment->maximum_end == subsegment->initial_end);
+
+	size = subsegment->initial_end;
+	orig_size = size;
 
 	ShmemProtectiveRegion = VirtualAlloc(NULL, PROTECTIVE_REGION_SIZE,
 										 MEM_RESERVE, PAGE_NOACCESS);
@@ -656,4 +718,60 @@ check_huge_page_size(int *newval, void **extra, GucSource source)
 		return false;
 	}
 	return true;
+}
+
+/*
+ * Get the page size used by the shared memory.
+ *
+ * The function should be called only after the shared memory has been setup.
+ */
+size_t
+GetOSPageSize(void)
+{
+	SYSTEM_INFO sysinfo;
+	size_t		os_page_size;
+
+	Assert(huge_pages_status != HUGE_PAGES_UNKNOWN);
+
+	GetSystemInfo(&sysinfo);
+	os_page_size = sysinfo.dwPageSize;
+
+	/* If huge pages are actually in use, use huge page size */
+	if (huge_pages_status == HUGE_PAGES_ON)
+		GetHugePageSize(&os_page_size, NULL);
+
+	return os_page_size;
+}
+
+/*
+ * PGSharedMemoryEnsureFreed / PGSharedMemoryEnsureAllocated
+ *
+ * Not supported on Windows.  These are only meaningful on platforms with
+ * resizable shared memory (mmap + madvise).
+ */
+bool
+PGSharedMemoryEnsureFreed(void *addr, Size size)
+{
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+	return false;				/* keep compiler quiet */
+}
+
+bool
+PGSharedMemoryEnsureAllocated(void *addr, Size size)
+{
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+	return false;				/* keep compiler quiet */
+}
+
+bool
+PGSharedMemoryProtect(void *rw_start, void *rw_end, void *prot_end)
+{
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+	return false;				/* keep compiler quiet */
 }

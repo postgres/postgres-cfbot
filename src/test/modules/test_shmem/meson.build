@@ -2,6 +2,7 @@
 
 test_shmem_sources = files(
   'test_shmem.c',
+  'test_resizable_shmem.c',
 )
 
 if host_system == 'windows'
@@ -31,6 +32,7 @@ tests += {
     },
     'tests': [
       't/001_late_shmem_alloc.pl',
+      't/002_resizable_shmem_struct.pl',
     ],
   },
 }

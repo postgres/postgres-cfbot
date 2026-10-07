@@ -423,7 +423,11 @@ LWLockShmemRequest(void *arg)
 					   .ptr = (void **) &LWLockTranches,
 		);
 
-	/* Space for the LWLock array */
+	/*
+	 * The size of the LWLock array is calculated only in the postmaster which
+	 * allocates the array. Other backends just attach to what the postmaster
+	 * already created.
+	 */
 	if (!IsUnderPostmaster)
 	{
 		num_main_array_locks = NUM_FIXED_LWLOCKS + NumLWLocksForNamedTranches();
