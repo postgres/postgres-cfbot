@@ -387,6 +387,21 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
     </varlistentry>
 
     <varlistentry>
+     <term><literal>stress_concurrently</literal><optional>=<replaceable>N</replaceable></optional></term>
+     <listitem>
+      <para>
+       Controls stress tests for commands run with
+       <literal>CONCURRENTLY</literal>.  The optional nonnegative integer
+       <replaceable>N</replaceable> scales the duration of the tests and
+       the amount of data they use.  The default is <literal>1</literal>
+       if <literal>stress_concurrently</literal> or its value is omitted.
+       Set <replaceable>N</replaceable> to <literal>0</literal> to skip
+       these tests.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
      <term><literal>wal_consistency_checking</literal></term>
      <listitem>
       <para>
