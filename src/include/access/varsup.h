@@ -68,6 +68,9 @@ typedef struct TransamVariablesData
 	 * the server. This currently is solely used to check whether
 	 * GetSnapshotData() needs to recompute the contents of the snapshot, or
 	 * not. There are likely other users of this.  Always above 1.
+	 *
+	 * The atomic type is primarily used to avoid torn reads; updates rely
+	 * on ProcArrayLock's barriers for correctness.
 	 */
 	pg_atomic_uint64 xactCompletionCount;
 
@@ -81,11 +84,25 @@ typedef struct TransamVariablesData
 
 extern PGDLLIMPORT TransamVariablesData *TransamVariables;
 
+/*
+ * Increment xact completion count without issuing our own memory barriers.
+ * We rely on the ProcArrayLock's memory barriers instead.
+ */
 static inline void
 IncrementXactCompletionCount(void)
 {
 	uint64	xcc;
 
+	/*
+	 * We rely on the memory barrier of the ProcArray unlock to publish
+	 * the xact completion count change; any earlier is still valid but
+	 * not strictly necessary:  The value stored in SnapshotData is
+	 * pulled from memory under ProcArrayLock, too.  Reuse uses unlocked
+	 * reads for performance in most cases, but needs to use barrier
+	 * reads if it needs to install an xmin to make sure the value didn't
+	 * change by the time we installed that xmin (and so invalidated the
+	 * snapshot we're reusing).
+	 */
 	Assert(LWLockHeldByMeInMode(ProcArrayLock, LW_EXCLUSIVE));
 
 	xcc = pg_atomic_read_u64(&TransamVariables->xactCompletionCount);
