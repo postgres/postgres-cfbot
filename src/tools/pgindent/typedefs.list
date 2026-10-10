@@ -3994,6 +3994,7 @@ output_type
 overexplain_options
 pagetable_hash
 pagetable_iterator
+pg_pair128
 pairingheap
 pairingheap_comparator
 pairingheap_node
@@ -4008,6 +4009,8 @@ pendingPosition
 pending_label
 pgParameterStatus
 pg_atomic_flag
+pg_atomic_pair128
+pg_atomic_uint128
 pg_atomic_uint32
 pg_atomic_uint64
 pg_be_sasl_mech

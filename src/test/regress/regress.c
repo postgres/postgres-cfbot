@@ -40,6 +40,7 @@
 #include "optimizer/plancat.h"
 #include "parser/parse_coerce.h"
 #include "port/atomics.h"
+#include "port/atomics128.h"
 #include "portability/instr_time.h"
 #include "postmaster/postmaster.h"	/* for MAX_BACKENDS */
 #include "storage/spin.h"
@@ -750,6 +751,75 @@ test_atomic_uint64(void)
 	EXPECT_EQ_U64(pg_atomic_fetch_and_u64(&var, ~0), 0);
 }
 
+static void
+test_atomic_pair128(void)
+{
+	pg_atomic_pair128 var;
+	pg_pair128		original;
+	pg_pair128		changed;
+	pg_pair128		expected;
+	pg_pair128		loaded;
+	int			i;
+
+	original.first = UINT64CONST(0x0123456789abcdef);
+	original.second = UINT64CONST(0xfedcba9876543210);
+	changed.first = PG_UINT64_MAX;
+	changed.second = PG_UINT64_MAX;
+
+	pg_atomic_pair128_init(&var, original);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_first(&var), original.first);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_second(&var), original.second);
+
+	/* A failed exchange must return the complete current value. */
+	expected = original;
+	expected.second ^= UINT64CONST(0x8000000000000000);
+	EXPECT_TRUE(!pg_atomic_pair128_compare_exchange(&var, &expected, changed));
+	EXPECT_TRUE(expected.first == original.first);
+	EXPECT_TRUE(expected.second == original.second);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_first(&var), original.first);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_second(&var), original.second);
+
+	/* Allow for spurious failures, as with the other CAS operations. */
+	for (i = 0; i < 100; i++)
+	{
+		expected = original;
+		if (pg_atomic_pair128_compare_exchange(&var, &expected, changed))
+			break;
+	}
+	if (i == 100)
+		elog(ERROR, "atomic_pair128_compare_exchange() never succeeded");
+	EXPECT_TRUE(expected.first == original.first);
+	EXPECT_TRUE(expected.second == original.second);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_first(&var), PG_UINT64_MAX);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_second(&var), PG_UINT64_MAX);
+
+	/* Neither half may change when the comparison fails. */
+	expected = original;
+	EXPECT_TRUE(!pg_atomic_pair128_compare_exchange(&var, &expected, original));
+	EXPECT_TRUE(expected.first == changed.first);
+	EXPECT_TRUE(expected.second == changed.second);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_first(&var), PG_UINT64_MAX);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_second(&var), PG_UINT64_MAX);
+
+	/*
+	 * The same exchange, split into prepare/perform steps.  prepare loads the
+	 * current value for perform to compare against, so with nothing else
+	 * touching var the exchange cannot fail.  Note that no check is made
+	 * while the spinlock is held by prepare.
+	 */
+	pg_atomic_pair128_prepare_compare_exchange(&var, &expected);
+	loaded = expected;
+	pg_atomic_pair128_cancel_compare_exchange(&var);
+	EXPECT_EQ_U64(loaded.first, PG_UINT64_MAX);
+	EXPECT_EQ_U64(loaded.second, PG_UINT64_MAX);
+
+	pg_atomic_pair128_prepare_compare_exchange(&var, &expected);
+	EXPECT_TRUE(pg_atomic_pair128_perform_compare_exchange(&var, &expected,
+														   original));
+	EXPECT_EQ_U64(pg_atomic_pair128_read_first(&var), original.first);
+	EXPECT_EQ_U64(pg_atomic_pair128_read_second(&var), original.second);
+}
+
 /*
  * Perform, fairly minimal, testing of the spinlock implementation.
  *
@@ -828,6 +898,8 @@ test_atomic_ops(PG_FUNCTION_ARGS)
 	test_atomic_uint32();
 
 	test_atomic_uint64();
+
+	test_atomic_pair128();
 
 	/*
 	 * Arguably this shouldn't be tested as part of this function, but it's
