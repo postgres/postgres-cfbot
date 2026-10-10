@@ -751,6 +751,89 @@ test_atomic_uint64(void)
 }
 
 /*
+ * Exercise the raw 128-bit compare-exchange primitive that the xlog.c WAL
+ * reservation is built on.  The pair abstraction itself is private to xlog.c
+ * now, and its lock-bit fallback is covered end-to-end by the
+ * 062_wal_reservation.pl recovery test.
+ */
+static void
+test_atomic_pair128(void)
+{
+#ifdef PG_HAVE_ATOMIC_PAIR128_SUPPORT
+	pg_atomic_pair128 var;
+	uint64		expected_first;
+	uint64		expected_second;
+	int			i;
+	const uint64 original_first = UINT64CONST(0x0123456789abcdef);
+	const uint64 original_second = UINT64CONST(0xfedcba9876543210);
+
+	pg_atomic_init_pair128_impl(&var, original_first, original_second);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_first_impl(&var), original_first);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_second_impl(&var), original_second);
+
+	/* A failed exchange must return the complete current value. */
+	expected_first = original_first;
+	expected_second = original_second ^ UINT64CONST(0x8000000000000000);
+	EXPECT_TRUE(!pg_atomic_compare_exchange_pair128_impl(&var, &expected_first,
+														 &expected_second,
+														 PG_UINT64_MAX,
+														 PG_UINT64_MAX));
+	EXPECT_EQ_U64(expected_first, original_first);
+	EXPECT_EQ_U64(expected_second, original_second);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_first_impl(&var), original_first);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_second_impl(&var), original_second);
+
+	/* Allow for spurious failures, as with the other CAS operations. */
+	for (i = 0; i < 100; i++)
+	{
+		expected_first = original_first;
+		expected_second = original_second;
+		if (pg_atomic_compare_exchange_pair128_impl(&var, &expected_first,
+													&expected_second,
+													PG_UINT64_MAX,
+													PG_UINT64_MAX))
+			break;
+	}
+	if (i == 100)
+		elog(ERROR, "compare_exchange_pair128 never succeeded");
+	EXPECT_EQ_U64(pg_atomic_read_pair128_first_impl(&var), PG_UINT64_MAX);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_second_impl(&var), PG_UINT64_MAX);
+
+	/*
+	 * A failed exchange leaves both halves of the variable alone and reports
+	 * the current value back through the expected arguments, which is what
+	 * lets the retry loop in xlog.c re-read by way of the failed exchange.
+	 */
+	expected_first = PG_UINT64_MAX;
+	expected_second = PG_UINT64_MAX ^ UINT64CONST(0x8000000000000000);
+	EXPECT_TRUE(!pg_atomic_compare_exchange_pair128_impl(&var, &expected_first,
+														 &expected_second,
+														 original_first,
+														 original_second));
+	EXPECT_EQ_U64(expected_first, PG_UINT64_MAX);
+	EXPECT_EQ_U64(expected_second, PG_UINT64_MAX);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_first_impl(&var), PG_UINT64_MAX);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_second_impl(&var), PG_UINT64_MAX);
+
+	/* Exchange back to the original value and read the halves again. */
+	for (i = 0; i < 100; i++)
+	{
+		expected_first = PG_UINT64_MAX;
+		expected_second = PG_UINT64_MAX;
+		if (pg_atomic_compare_exchange_pair128_impl(&var, &expected_first,
+													&expected_second,
+													original_first,
+													original_second))
+			break;
+	}
+	if (i == 100)
+		elog(ERROR, "compare_exchange_pair128 never succeeded");
+	EXPECT_EQ_U64(pg_atomic_read_pair128_first_impl(&var), original_first);
+	EXPECT_EQ_U64(pg_atomic_read_pair128_second_impl(&var), original_second);
+#endif
+}
+
+/*
  * Perform, fairly minimal, testing of the spinlock implementation.
  *
  * It's likely worth expanding these to actually test concurrency etc, but
@@ -828,6 +911,8 @@ test_atomic_ops(PG_FUNCTION_ARGS)
 	test_atomic_uint32();
 
 	test_atomic_uint64();
+
+	test_atomic_pair128();
 
 	/*
 	 * Arguably this shouldn't be tested as part of this function, but it's

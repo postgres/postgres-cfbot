@@ -107,6 +107,37 @@ typedef struct pg_atomic_uint64
 
 #endif /* defined(HAVE_GCC__ATOMIC_INT64_CAS) || defined(HAVE_GCC__SYNC_INT64_CAS) */
 
+/*
+ * Optional native 128-bit atomics, with independently readable 64-bit words.
+ *
+ * PG_HAVE_8BYTE_SINGLE_COPY_ATOMICITY is required so that reading either word
+ * on its own is a plain load: without it pg_atomic_read_u64() is emulated as a
+ * 64-bit compare-exchange, which would turn every word-read into an atomic
+ * read-modify-write (see pg_atomic_read_u64_impl() in generic.h).
+ */
+#if !defined(PG_HAVE_ATOMIC_PAIR128_SUPPORT) && defined(HAVE_INT128) && \
+	defined(HAVE_GCC__SYNC_INT128_CAS) && \
+	defined(PG_HAVE_ATOMIC_U64_SUPPORT) && \
+	defined(PG_HAVE_8BYTE_SINGLE_COPY_ATOMICITY) && \
+	!defined(PG_DISABLE_64_BIT_ATOMICS)
+#define PG_HAVE_ATOMIC_PAIR128_SUPPORT
+/*
+ * The words are laid out in address order, as on every other implementation.
+ * The value member exists only for the compare-exchange below to operate on,
+ * and pg_atomic_compare_exchange_pair128_impl() is the only place that knows
+ * which of the two words is the high half of that integer.
+ */
+typedef union pg_atomic_pair128
+{
+	alignas(16) volatile uint128 value;
+	struct
+	{
+		pg_atomic_uint64 first;
+		pg_atomic_uint64 second;
+	}			parts;
+} pg_atomic_pair128;
+#endif
+
 #ifdef PG_HAVE_ATOMIC_FLAG_SUPPORT
 
 #if defined(HAVE_GCC__SYNC_CHAR_TAS) || defined(HAVE_GCC__SYNC_INT32_TAS)
@@ -324,3 +355,47 @@ pg_atomic_fetch_or_u64_impl(volatile pg_atomic_uint64 *ptr, uint64 or_)
 #endif
 
 #endif /* !defined(PG_DISABLE_64_BIT_ATOMICS) */
+
+#if !defined(PG_HAVE_ATOMIC_COMPARE_EXCHANGE_PAIR128) && \
+	defined(PG_HAVE_ATOMIC_PAIR128_SUPPORT) && defined(HAVE_GCC__SYNC_INT128_CAS)
+#define PG_HAVE_ATOMIC_COMPARE_EXCHANGE_PAIR128
+static inline bool
+pg_atomic_compare_exchange_pair128_impl(volatile pg_atomic_pair128 *ptr,
+										uint64 *expected_first,
+										uint64 *expected_second,
+										uint64 new_first, uint64 new_second)
+{
+	uint128		expected;
+	uint128		newval;
+	uint128		current;
+	bool		ret;
+
+	/*
+	 * The two words are addressed in order, so which of them the
+	 * compare-exchange sees as the high half of the integer depends on the
+	 * byte order.
+	 */
+#ifdef WORDS_BIGENDIAN
+	const		int first_shift = 64;
+#else
+	const		int first_shift = 0;
+#endif
+
+	expected = ((uint128) *expected_first << first_shift) |
+		((uint128) *expected_second << (64 - first_shift));
+	newval = ((uint128) new_first << first_shift) |
+		((uint128) new_second << (64 - first_shift));
+
+	current = __sync_val_compare_and_swap(&ptr->value, expected, newval);
+	ret = current == expected;
+
+	/*
+	 * On failure the caller retries against the value the pair holds now, so
+	 * split it back into the two words.
+	 */
+	*expected_first = (uint64) (current >> first_shift);
+	*expected_second = (uint64) (current >> (64 - first_shift));
+
+	return ret;
+}
+#endif
