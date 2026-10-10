@@ -177,6 +177,55 @@ pg_atomic_fetch_add_u64_impl(volatile pg_atomic_uint64 *ptr, int64 add_)
 	return res;
 }
 
+#if defined(HAVE_GCC__SYNC_INT128_CAS)
+
+#define PG_HAVE_ATOMIC_PAIR128_SUPPORT
+typedef struct pg_atomic_pair128
+{
+	alignas(16) pg_atomic_uint64 first;
+	pg_atomic_uint64 second;
+} pg_atomic_pair128;
+
+#define PG_HAVE_ATOMIC_COMPARE_EXCHANGE_PAIR128
+/*
+ * cmpxchg16b exchanges a 128-bit value in a single instruction.  It is
+ * compiled only where the configure probe found native 128-bit CAS support:
+ * a CPU without CX16 faults on the instruction instead of failing the
+ * exchange, and the assembler accepts it whether or not -mcx16 was given.
+ *
+ * The pair is exchanged in place, so that no 128-bit integer arithmetic is
+ * needed to build the operands: cmpxchg16b takes the expected value in rax
+ * and rdx and the new one in rbx and rcx, holding the word that comes first
+ * in memory in the first register of each pair.  On failure it loads the
+ * current value back into rax and rdx.
+ */
+static inline bool
+pg_atomic_compare_exchange_pair128_impl(volatile pg_atomic_pair128 *ptr,
+										uint64 *expected_first,
+										uint64 *expected_second,
+										uint64 new_first, uint64 new_second)
+{
+	char		ret;
+
+	AssertPointerAlignment(ptr, 16);
+
+	/*
+	 * Perform cmpxchg16b and use the zero flag which it implicitly sets when
+	 * equal to measure the success.  The explicit lock prefix below is what
+	 * makes the compare-and-exchange atomic across processors.
+	 */
+	__asm__ __volatile__(
+		"	lock					\n"
+		"	cmpxchg16b %1			\n"
+		"	setz	%0				\n"
+:		"=q" (ret), "+m" (*ptr), "+a" (*expected_first), "+d" (*expected_second)
+:		"b" (new_first), "c" (new_second)
+:		"memory", "cc");
+
+	return (bool) ret;
+}
+#endif				/* HAVE_GCC__SYNC_INT128_CAS */
+
 #endif /* __x86_64__ */
 
 #endif /* defined(__GNUC__) || defined(__INTEL_COMPILER) */

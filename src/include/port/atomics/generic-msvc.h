@@ -112,4 +112,50 @@ pg_atomic_fetch_add_u64_impl(volatile pg_atomic_uint64 *ptr, int64 add_)
 	return _InterlockedExchangeAdd64(&ptr->value, add_);
 }
 
+/*
+ * Native 128-bit compare-exchange.  Only the two words are exposed: the
+ * generic.h helpers read and initialize them, and the intrinsic exchanges the
+ * pair as one 128-bit field.  _InterlockedCompareExchange128 is available on
+ * x64 and ARM64, both of which define _WIN64.
+ */
+#define PG_HAVE_ATOMIC_PAIR128_SUPPORT
+typedef struct pg_atomic_pair128
+{
+	alignas(16) pg_atomic_uint64 first;
+	pg_atomic_uint64 second;
+} pg_atomic_pair128;
+
+#pragma intrinsic(_InterlockedCompareExchange128)
+
+#define PG_HAVE_ATOMIC_COMPARE_EXCHANGE_PAIR128
+static inline bool
+pg_atomic_compare_exchange_pair128_impl(volatile pg_atomic_pair128 *ptr,
+										uint64 *expected_first,
+										uint64 *expected_second,
+										uint64 new_first, uint64 new_second)
+{
+	__int64		comparand[2];
+	unsigned char ret;
+
+	AssertPointerAlignment(ptr, 16);
+
+	/*
+	 * The intrinsic compares the two-word comparand against the destination
+	 * and, on return, overwrites the comparand with the destination's original
+	 * value, which is what the caller needs in order to retry.  The halves are
+	 * laid out low word first, matching the destination.
+	 */
+	comparand[0] = (__int64) *expected_first;
+	comparand[1] = (__int64) *expected_second;
+
+	ret = _InterlockedCompareExchange128((volatile __int64 *) ptr,
+										 (__int64) new_second,
+										 (__int64) new_first, comparand);
+
+	*expected_first = (uint64) comparand[0];
+	*expected_second = (uint64) comparand[1];
+
+	return ret != 0;
+}
+
 #endif /* _WIN64 */
