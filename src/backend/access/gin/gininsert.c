@@ -506,9 +506,12 @@ ginBuildCallback(Relation index, ItemPointer tid, Datum *values,
  * We don't need to worry about overflowing maintenance_work_mem. We can't
  * build chunks larger than work_mem, and that limit was set so that workers
  * produce sufficiently small chunks.
+ *
+ * Pass NULL for indexInfo while the heap scan is open.
  */
 static void
-ginFlushBuildState(GinBuildState *buildstate, Relation index)
+ginFlushBuildState(GinBuildState *buildstate, Relation index,
+				   IndexInfo *indexInfo)
 {
 	ItemPointerData *list;
 	Datum		key;
@@ -531,6 +534,9 @@ ginFlushBuildState(GinBuildState *buildstate, Relation index)
 
 		/* start of the chunk */
 		uint32		offset = 0;
+
+		if (indexInfo)
+			index_build_rotate_snapshot(indexInfo);
 
 		/* split the entry into smaller chunk with up to maxlen items */
 		while (offset < nlist)
@@ -600,7 +606,7 @@ ginBuildCallbackParallel(Relation index, ItemPointer tid, Datum *values,
 	 * must have wrapped around.
 	 */
 	if (ItemPointerCompare(tid, &buildstate->tid) < 0)
-		ginFlushBuildState(buildstate, index);
+		ginFlushBuildState(buildstate, index, NULL);
 
 	/* remember the TID we're about to process */
 	buildstate->tid = *tid;
@@ -615,7 +621,7 @@ ginBuildCallbackParallel(Relation index, ItemPointer tid, Datum *values,
 	 * the other half is used for the tuplesort.
 	 */
 	if (buildstate->accum.allocatedMemory >= buildstate->work_mem * (Size) 1024)
-		ginFlushBuildState(buildstate, index);
+		ginFlushBuildState(buildstate, index, NULL);
 
 	MemoryContextSwitchTo(oldCtx);
 }
@@ -776,6 +782,7 @@ ginbuild(Relation heap, Relation index, IndexInfo *indexInfo)
 		{
 			/* there could be many entries, so be willing to abort here */
 			CHECK_FOR_INTERRUPTS();
+			index_build_rotate_snapshot(indexInfo);
 			ginEntryInsert(&buildstate.ginstate, attnum, key, category,
 						   list, nlist, &buildstate.buildStats);
 		}
@@ -1716,6 +1723,8 @@ _gin_parallel_merge(GinBuildState *state, IndexInfo *indexInfo)
 	{
 		MemoryContext oldCtx;
 
+		index_build_rotate_snapshot(indexInfo);
+
 		CHECK_FOR_INTERRUPTS();
 
 		/*
@@ -1858,7 +1867,7 @@ _gin_leader_participate_as_worker(GinBuildState *buildstate, Relation heap, Rela
  */
 static void
 _gin_process_worker_data(GinBuildState *state, Tuplesortstate *worker_sort,
-						 bool progress)
+						 IndexInfo *indexInfo, bool progress)
 {
 	GinTuple   *tup;
 	Size		tuplen;
@@ -1893,6 +1902,7 @@ _gin_process_worker_data(GinBuildState *state, Tuplesortstate *worker_sort,
 	{
 
 		CHECK_FOR_INTERRUPTS();
+		index_build_rotate_snapshot(indexInfo);
 
 		/*
 		 * If the buffer can accept the new GIN tuple, just store it there and
@@ -2082,14 +2092,14 @@ _gin_parallel_scan_and_build(GinBuildState *state,
 									   ginBuildCallbackParallel, state, scan);
 
 	/* write remaining accumulated entries */
-	ginFlushBuildState(state, index);
+	ginFlushBuildState(state, index, indexInfo);
 
 	/*
 	 * Do the first phase of in-worker processing - sort the data produced by
 	 * the callback, and combine them into much larger chunks and place that
 	 * into the shared tuplestore for leader to process.
 	 */
-	_gin_process_worker_data(state, state->bs_worker_sort, progress);
+	_gin_process_worker_data(state, state->bs_worker_sort, indexInfo, progress);
 
 	/* sort the GIN tuples built by this worker */
 	tuplesort_performsort(state->bs_sortstate);
