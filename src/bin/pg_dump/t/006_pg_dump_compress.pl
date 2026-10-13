@@ -746,6 +746,45 @@ for my $method (qw(lz4 zstd))
 
 SKIP:
 {
+	# A failed gzip line read must let the caller distinguish error from EOF.
+	my $dir = "$tempdir/compression_gzip_dir";
+	my ($toc) = glob("$dir/blobs_*.toc.gz");
+	skip "compressed large object TOC not available", 2
+	  if !$supports_gzip || !$ENV{GZIP_PROGRAM};
+	die "could not find compressed large object TOC" if !defined($toc);
+
+	copy($toc, "$toc.save") or die "could not copy $toc: $!";
+	truncate($toc, (-s $toc) - 1) or die "could not truncate $toc: $!";
+	$node->command_fails_like(
+		['pg_restore', '--file' => "$tempdir/gzip_bad_lo.sql", $dir],
+		qr/error reading large object TOC file ".*blobs_\d+\.toc"/,
+		'report a read error for a truncated gzip large object TOC');
+	copy("$toc.save", $toc) or die "could not restore $toc: $!";
+}
+
+SKIP:
+{
+	my ($directory_path) = grep { -s $_ }
+	  glob("$tempdir/compression_gzip_dir/*.dat.gz");
+
+	skip "gzip compression not supported by this build", 2 if !$supports_gzip;
+	die "could not find compressed data file for gzip"
+	  if !defined($directory_path);
+	my $directory_size = -s $directory_path;
+	truncate($directory_path, $directory_size - 1)
+	  or die "could not truncate $directory_path: $!";
+	$node->command_fails_like(
+		[
+			'pg_restore',
+			'--file' => "$tempdir/gzip_directory_bad.sql",
+			"$tempdir/compression_gzip_dir"
+		],
+		qr/\.dat\.gz": compressed stream is incomplete/,
+		"gzip directory archive with truncated compressed data fails");
+}
+
+SKIP:
+{
 	# Zstd needs empty-input processing at end-of-input to flush buffered
 	# output.  LZ4 has no equivalent processing; its completion state remains
 	# false for an empty stream.
