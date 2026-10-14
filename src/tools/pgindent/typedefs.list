@@ -3176,6 +3176,7 @@ TestDSMRegistryStruct
 TestDecodingData
 TestDecodingTxnData
 TestExtNode
+TestExtendPlanTag
 TestShmemData
 TestSpec
 TestValueType
