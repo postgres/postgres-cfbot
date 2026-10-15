@@ -23,6 +23,7 @@
 #include "postgres.h"
 
 #include "access/detoast.h"
+#include "access/toast_compression.h"
 #include "access/tupconvert.h"
 #include "executor/tstoreReceiver.h"
 #include "varatt.h"
