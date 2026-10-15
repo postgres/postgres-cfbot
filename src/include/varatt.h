@@ -476,23 +476,6 @@ VARATT_IS_OUT_OF_LINE(const void *PTR)
 	return VARATT_IS_1B_E(PTR);
 }
 
-/*
- * Does the content of this varlena datum depend on storage or state outside
- * the datum itself?  If so, it must be made self-contained, with
- * detoast_external_attr(), before it can outlive its source: before it is
- * stored into a composite, a tuplestore, an index tuple, or a variable that
- * may live longer than the tuple it came from.
- *
- * Every TOAST pointer depends on outside state, so this is true whenever
- * VARATT_IS_OUT_OF_LINE() is.  It may be true for other datums too: callers
- * asking "may I keep this value as is?" must use this test, and callers
- * asking "is this datum a pointer?" must use VARATT_IS_OUT_OF_LINE().
- */
-static inline bool
-VARATT_HAS_EXTERNAL_REFS(const void *PTR)
-{
-	return VARATT_IS_1B_E(PTR);
-}
 
 /* Is varlena datum a pointer to on-disk toasted data? */
 static inline bool
@@ -666,6 +649,43 @@ VARDATA_COMPRESSED_GET_COMPRESS_METHOD(const void *PTR)
 	if (method == VARLENA_COMPRESS_METHOD_LONG)
 		method = ((const varattrib_4b_long *) PTR)->va_cmid;
 	return method;
+}
+
+/*
+ * Compression methods whose compressed-in-line datums can be decoded only
+ * with a compression dictionary kept in a catalog.  A bit per long-form
+ * method ID (see toast_compression.h, which checks this against its list).
+ */
+#define VARLENA_DICT_METHODS_MASK	(1U << 4)
+
+/*
+ * Does the content of this varlena datum depend on storage or state outside
+ * the datum itself?  If so, it must be made self-contained, with
+ * detoast_external_attr(), before it can outlive its source: before it is
+ * stored into a composite, a tuplestore, an index tuple, or a variable that
+ * may live longer than the tuple it came from.
+ *
+ * That is true of every TOAST pointer, and of a datum compressed with a
+ * dictionary, which can be read only while its dictionary exists.  Callers
+ * asking "may I keep this value as is?" must use this test, and callers
+ * asking "is this datum a pointer?" must use VARATT_IS_OUT_OF_LINE().
+ *
+ * A corrupt datum too short for the long form it claims is not taken to
+ * have a dictionary; decoding it reports the corruption.
+ */
+static inline bool
+VARATT_HAS_EXTERNAL_REFS(const void *PTR)
+{
+	uint8		cmid;
+
+	if (VARATT_IS_1B_E(PTR))
+		return true;
+	if (!VARATT_IS_4B_C(PTR) ||
+		VARSIZE_4B(PTR) < VARHDRSZ_COMPRESSED_LONG ||
+		VARDATA_COMPRESSED_GET_RAW_METHOD(PTR) != VARLENA_COMPRESS_METHOD_LONG)
+		return false;
+	cmid = ((const varattrib_4b_long *) PTR)->va_cmid;
+	return cmid < 32 && (VARLENA_DICT_METHODS_MASK & (1U << cmid)) != 0;
 }
 
 /*
