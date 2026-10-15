@@ -185,6 +185,15 @@ extern Size toast_raw_datum_size(Datum value);
 extern Size toast_datum_size(Datum value);
 
 /* ----------
+ * toast_get_dictionary_id -
+ *
+ *	Return the OID of the compression dictionary of a varlena datum, or
+ *	InvalidOid
+ * ----------
+ */
+extern Oid	toast_get_dictionary_id(varlena *attr);
+
+/* ----------
  * toast_check_external_form -
  *
  *	Error out if a decoded TOAST pointer is in the long form but says the

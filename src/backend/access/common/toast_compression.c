@@ -93,7 +93,8 @@ zstd_get_dctx(void)
  * sized to the input, from about 90kB for a 4kB value up to about 1.3MB for
  * values of 1MB or more; for a bulk load that dominates.  The context keeps
  * the size of the largest value compressed so far, outside any memory
- * context like the decompression context.
+ * context like the decompression context.  The dictionary path keeps its
+ * own context (dict_cctx in toast_dictionary.c).
  */
 static ZSTD_CCtx *zstd_cctx = NULL;
 
@@ -661,6 +662,13 @@ CompressionNameToMethod(const char *compression)
 #endif
 		return TOAST_ZSTD_COMPRESSION;
 	}
+	else if (strcmp(compression, "zstd_dict") == 0)
+	{
+#ifndef USE_ZSTD
+		NO_COMPRESSION_SUPPORT("zstd");
+#endif
+		return TOAST_ZSTD_DICT_COMPRESSION;
+	}
 
 	return InvalidCompressionMethod;
 }
@@ -679,6 +687,8 @@ GetCompressionMethodName(char method)
 			return "lz4";
 		case TOAST_ZSTD_COMPRESSION:
 			return "zstd";
+		case TOAST_ZSTD_DICT_COMPRESSION:
+			return "zstd_dict";
 		default:
 			elog(ERROR, "invalid compression method %c", method);
 			return NULL;		/* keep compiler quiet */
