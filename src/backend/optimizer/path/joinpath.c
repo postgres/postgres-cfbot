@@ -31,20 +31,6 @@
 set_join_pathlist_hook_type set_join_pathlist_hook = NULL;
 join_path_setup_hook_type join_path_setup_hook = NULL;
 
-/*
- * Paths parameterized by a parent rel can be considered to be parameterized
- * by any of its children, when we are performing partitionwise joins.  These
- * macros simplify checking for such cases.  Beware multiple eval of args.
- */
-#define PATH_PARAM_BY_PARENT(path, rel)	\
-	((path)->param_info && bms_overlap(PATH_REQ_OUTER(path),	\
-									   (rel)->top_parent_relids))
-#define PATH_PARAM_BY_REL_SELF(path, rel)  \
-	((path)->param_info && bms_overlap(PATH_REQ_OUTER(path), (rel)->relids))
-
-#define PATH_PARAM_BY_REL(path, rel)	\
-	(PATH_PARAM_BY_REL_SELF(path, rel) || PATH_PARAM_BY_PARENT(path, rel))
-
 static void try_partial_mergejoin_path(PlannerInfo *root,
 									   RelOptInfo *joinrel,
 									   Path *outer_path,
