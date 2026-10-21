@@ -473,6 +473,12 @@ flagInhIndexes(Archive *fout, TableInfo tblinfo[], int numTables)
  *   we are in binary upgrade mode, we dump such expressions anyway because
  *   in those cases inherited tables are recreated standalone first and then
  *   reattached to the parent.  (See also the logic in dumpTableSchema().)
+ *   A child's expression that differs from the parent's is dumped, either
+ *   as part of the column definition or, if the column is inherited without
+ *   a local definition, as ALTER TABLE ... SET EXPRESSION right after the
+ *   child's CREATE TABLE.  A suppressed expression may still have to be
+ *   dumped if the parent's own expression is not yet in place when the child
+ *   is created; that is decided after sorting, by flagInhGenerationExprs().
  *
  * modifies tblinfo
  */
@@ -643,6 +649,76 @@ flagInhAttrs(Archive *fout, DumpOptions *dopt, TableInfo *tblinfo, int numTables
 			if (foundSameGenerated && !foundDiffGenerated &&
 				!tbinfo->ispartition && !dopt->binary_upgrade)
 				tbinfo->attrdefs[j]->dobj.dump = DUMP_COMPONENT_NONE;
+		}
+	}
+}
+
+/*
+ * flagInhGenerationExprs -
+ *	 dump generation expressions that cannot be inherited after all
+ *
+ * flagInhAttrs() suppresses a child's generation expression if it is the
+ * same as its parents', relying on CREATE TABLE ... INHERITS to copy it.
+ * That only works if each parent has its final expression when the child is
+ * created, which is not the case if the parent's own expression is dumped as
+ * a separate archive entry.  That only happens to break a dependency loop, so
+ * it is only settled by the dependency sort.  For each such child, dump its
+ * own expression instead.  The suppressed expressions have already been
+ * sorted like all other objects, so they will be emitted in a valid position.
+ *
+ * We don't need to know which expressions flagInhAttrs() suppressed:
+ * marking an expression that is dumped anyway as to be dumped changes
+ * nothing.  This relies on flagInhAttrs() being the only code that stops a
+ * generation expression of a dumped table from being dumped.
+ *
+ * This must be called after sortDumpableObjects(), with the sorted array, and
+ * before dumping.  In that order, each table comes after its parents, since a
+ * child table depends on them, so a parent's expression has been dealt with
+ * before its children are looked at.
+ */
+void
+flagInhGenerationExprs(DumpableObject **dobjs, int numObjs)
+{
+	for (int i = 0; i < numObjs; i++)
+	{
+		TableInfo  *tbinfo;
+
+		if (dobjs[i]->objType != DO_TABLE)
+			continue;
+		tbinfo = (TableInfo *) dobjs[i];
+
+		if (!tbinfo->dobj.dump || tbinfo->numParents == 0 ||
+			tbinfo->attrdefs == NULL)
+			continue;
+
+		for (int j = 0; j < tbinfo->numatts; j++)
+		{
+			AttrDefInfo *attrDef = tbinfo->attrdefs[j];
+
+			if (attrDef == NULL || !tbinfo->attgenerated[j])
+				continue;
+
+			for (int k = 0; k < tbinfo->numParents; k++)
+			{
+				TableInfo  *parent = tbinfo->parents[k];
+				int			inhAttrInd;
+				AttrDefInfo *parentDef;
+
+				inhAttrInd = strInArray(tbinfo->attnames[j],
+										parent->attnames,
+										parent->numatts);
+				if (inhAttrInd < 0 || parent->attrdefs == NULL)
+					continue;
+				parentDef = parent->attrdefs[inhAttrInd];
+
+				if (parentDef != NULL && parentDef->separate &&
+					(parentDef->dobj.dump & DUMP_COMPONENT_DEFINITION))
+				{
+					/* dump the child's own expression after all */
+					attrDef->dobj.dump = tbinfo->dobj.dump;
+					break;
+				}
+			}
 		}
 	}
 }
