@@ -1201,6 +1201,13 @@ main(int argc, char **argv)
 						boundaryObjs[0].dumpId, boundaryObjs[1].dumpId);
 
 	/*
+	 * Now that the sort has settled which generation expressions are dumped
+	 * as separate commands, decide which inherited ones must be dumped after
+	 * all.
+	 */
+	flagInhGenerationExprs(dobjs, numObjs);
+
+	/*
 	 * Create archive TOC entries for all the objects to be dumped, in a safe
 	 * order.
 	 */
@@ -9738,12 +9745,15 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 			if (tbinfo->attgenerated[adnum - 1])
 			{
 				/*
-				 * Column generation expressions cannot be dumped separately,
-				 * because there is no syntax for it.  By setting separate to
-				 * false here we prevent the "default" from being processed as
-				 * its own dumpable object.  Later, flagInhAttrs() will mark
-				 * it as not to be dumped at all, if possible (that is, if it
-				 * can be inherited from a parent).
+				 * Column generation expressions are dumped as part of the
+				 * table's definition: in the column definition, or, if the
+				 * column is not printed because it is inherited, by an ALTER
+				 * TABLE ... SET EXPRESSION in the same archive entry (see
+				 * dumpTableSchema()).  By setting separate to false here we
+				 * prevent the "default" from being processed as its own
+				 * dumpable object.  Later, flagInhAttrs() will mark it as not
+				 * to be dumped at all, if possible (that is, if it can be
+				 * inherited from a parent).
 				 */
 				attrdefs[j].separate = false;
 			}
@@ -17954,6 +17964,31 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 				continue;
 
 			/*
+			 * If we didn't dump the column definition explicitly above, and
+			 * it has a generation expression that it won't inherit from its
+			 * parents (see flagInhAttrs()), set it right after CREATE TABLE,
+			 * in this same archive entry.  That way the expression is in
+			 * place before anything else refers to the table: tables
+			 * inheriting from it are created with the right expression, and,
+			 * for a stored column, SET EXPRESSION rewrites the table, which
+			 * is not allowed once something uses the table's row type.  (If
+			 * the expression had to be made separate to break a dependency
+			 * loop, dumpAttrDef() emits it instead.)
+			 */
+			if (!shouldPrintColumn(dopt, tbinfo, j) &&
+				tbinfo->attrdefs[j] != NULL &&
+				tbinfo->attrdefs[j]->dobj.dump &&
+				!tbinfo->attrdefs[j]->separate)
+			{
+				/* defaults of unprinted columns are always separate */
+				Assert(tbinfo->attgenerated[j]);
+				appendPQExpBuffer(q, "ALTER %sTABLE ONLY %s ALTER COLUMN %s SET EXPRESSION AS (%s);\n",
+								  foreign, qualrelname,
+								  fmtId(tbinfo->attnames[j]),
+								  tbinfo->attrdefs[j]->adef_expr);
+			}
+
+			/*
 			 * Dump per-column statistics information. We only issue an ALTER
 			 * TABLE statement if the attstattarget entry for this column is
 			 * not the default value.
@@ -18288,6 +18323,10 @@ dumpTableAttach(Archive *fout, const TableAttachInfo *attachinfo)
 
 /*
  * dumpAttrDef --- dump an attribute's default-value declaration
+ *
+ * For a generated column, this emits ALTER TABLE ... SET EXPRESSION rather
+ * than SET DEFAULT.  We get here for such a column only if the expression
+ * had to be dumped separately to break a dependency loop.
  */
 static void
 dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo)
@@ -18316,17 +18355,33 @@ dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo)
 
 	foreign = tbinfo->relkind == RELKIND_FOREIGN_TABLE ? "FOREIGN " : "";
 
-	appendPQExpBuffer(q,
-					  "ALTER %sTABLE ONLY %s ALTER COLUMN %s SET DEFAULT %s;\n",
-					  foreign, qualrelname, fmtId(tbinfo->attnames[adnum - 1]),
-					  adinfo->adef_expr);
+	if (tbinfo->attgenerated[adnum - 1])
+	{
+		/*
+		 * No drop statement: DROP EXPRESSION would turn the column into a
+		 * regular column (and isn't allowed on an inherited column anyway).
+		 * The expression goes away with the table.
+		 */
+		appendPQExpBuffer(q,
+						  "ALTER %sTABLE ONLY %s ALTER COLUMN %s SET EXPRESSION AS (%s);\n",
+						  foreign, qualrelname, fmtId(tbinfo->attnames[adnum - 1]),
+						  adinfo->adef_expr);
+	}
+	else
+	{
+		appendPQExpBuffer(q,
+						  "ALTER %sTABLE ONLY %s ALTER COLUMN %s SET DEFAULT %s;\n",
+						  foreign, qualrelname, fmtId(tbinfo->attnames[adnum - 1]),
+						  adinfo->adef_expr);
 
-	appendPQExpBuffer(delq, "ALTER %sTABLE %s ALTER COLUMN %s DROP DEFAULT;\n",
-					  foreign, qualrelname,
-					  fmtId(tbinfo->attnames[adnum - 1]));
+		appendPQExpBuffer(delq, "ALTER %sTABLE %s ALTER COLUMN %s DROP DEFAULT;\n",
+						  foreign, qualrelname,
+						  fmtId(tbinfo->attnames[adnum - 1]));
+	}
 
 	tag = psprintf("%s %s", tbinfo->dobj.name, tbinfo->attnames[adnum - 1]);
 
+	/* delq is empty for a generated column (see above): no drop statement */
 	if (adinfo->dobj.dump & DUMP_COMPONENT_DEFINITION)
 		ArchiveEntry(fout, adinfo->dobj.catId, adinfo->dobj.dumpId,
 					 ARCHIVE_OPTS(.tag = tag,
@@ -18335,7 +18390,7 @@ dumpAttrDef(Archive *fout, const AttrDefInfo *adinfo)
 								  .description = "DEFAULT",
 								  .section = SECTION_PRE_DATA,
 								  .createStmt = q->data,
-								  .dropStmt = delq->data));
+								  .dropStmt = delq->len > 0 ? delq->data : NULL));
 
 	pfree(tag);
 	destroyPQExpBuffer(q);
