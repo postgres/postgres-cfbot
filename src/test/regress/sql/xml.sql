@@ -727,7 +727,7 @@ SELECT xmltext('x'|| '<P>73</P>'::xml || .42 || true || 'j'::char);
 
 -- Test XMLTABLE() column alias list deparsing, and the alias of an
 -- XMLTABLE() that is renamed to avoid a conflict with another one in an
--- outer query level
+-- outer query level; leave the views around for the pg_upgrade test
 CREATE VIEW xmltableview_alias AS
 SELECT t.p
 FROM xmldata, XMLTABLE('/ROWS/ROW' PASSING data
@@ -747,4 +747,3 @@ FULL JOIN XMLTABLE('/ROWS/ROW' PASSING data
 	COLUMNS a int PATH '@id') t2 USING (a),
 XMLTABLE('/ROWS/ROW' PASSING data COLUMNS a int PATH '@id') t3;
 \sv xmltableview_rename
-DROP VIEW xmltableview_alias, xmltableview_conflict, xmltableview_rename;
