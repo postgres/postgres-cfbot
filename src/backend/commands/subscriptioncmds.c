@@ -15,6 +15,7 @@
 #include "postgres.h"
 
 #include "access/commit_ts.h"
+#include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "access/twophase.h"
@@ -54,11 +55,13 @@
 #include "storage/lock.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
+#include "utils/rel.h"
 #include "utils/syscache.h"
 
 /*
@@ -1608,6 +1611,341 @@ AlterSubscription_refresh_seq(Subscription *sub, char *conninfo)
 }
 
 /*
+ * Raise an error if another subscription also replicates into any of the
+ * given relations.
+ *
+ * REFRESH TABLE truncates a relation and relies on this subscription's table
+ * synchronization to copy it again.  Rows that another subscription
+ * replicated into the relation would be lost, because that subscription's
+ * state is not reset, so it would not copy them again.
+ */
+static void
+CheckRefreshTableNotInOtherSubscriptions(Relation pgsubrel, Subscription *sub,
+										 List *relids)
+{
+	foreach_oid(relid, relids)
+	{
+		ScanKeyData skey;
+		SysScanDesc scan;
+		HeapTuple	tup;
+
+		ScanKeyInit(&skey, Anum_pg_subscription_rel_srrelid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(relid));
+
+		scan = systable_beginscan(pgsubrel,
+								  SubscriptionRelSrrelidSrsubidIndexId,
+								  true, NULL, 1, &skey);
+
+		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Form_pg_subscription_rel subrel;
+			char	   *othername;
+
+			subrel = (Form_pg_subscription_rel) GETSTRUCT(tup);
+
+			if (subrel->srsubid == sub->oid)
+				continue;
+
+			othername = get_subscription_name(subrel->srsubid, false);
+
+			ereport(ERROR,
+					errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					errmsg("cannot refresh table \"%s\"", get_rel_name(relid)),
+					errdetail("Subscription \"%s\" also replicates into the table and would not copy its rows again.",
+							  othername));
+		}
+
+		systable_endscan(scan);
+	}
+}
+
+/*
+ * Resynchronize one or more already-subscribed tables.
+ *
+ * Truncates the local copy of each named table and resets its
+ * pg_subscription_rel state back to INIT so that, once the subscription is
+ * enabled, a tablesync worker re-copies just those tables.  This is
+ * subscriber-local and does not touch publication membership, so sibling
+ * subscribers are unaffected.
+ *
+ * Every named relation is validated before any of them is reset, so the
+ * command is all-or-nothing: a bad table name aborts the whole command
+ * without touching the others.  The tables are truncated together, which lets
+ * a set connected by foreign keys be re-seeded as a unit.
+ *
+ * The caller must ensure the subscription is disabled and has no workers.
+ *
+ * First validate the named relations and check for other subscriptions using
+ * AccessShareLock.  This avoids waiting behind another subscription's
+ * tablesync worker just to reject the command.  Release pg_subscription_rel
+ * before acquiring AccessExclusiveLock on the user relations, to preserve
+ * the lock order used by AlterSubscription_refresh().
+ *
+ * With all user relations locked, recheck for other subscriptions and
+ * TRUNCATE privileges before truncating or resetting any relation.  These
+ * checks are conclusive: the locks prevent another subscription from adding
+ * the relations, or a concurrent REVOKE from changing their privileges.
+ */
+static void
+AlterSubscription_refresh_table(Subscription *sub, List *relations)
+{
+	Relation	pgsubrel;
+	ListCell   *lc;
+	List	   *subrelids = NIL;
+	List	   *rels = NIL;
+	List	   *relids = NIL;
+	List	   *relids_logged = NIL;
+	List	   *originrelids = NIL;
+	List	   *slotrelids = NIL;
+	char		originname[NAMEDATALEN];
+	bool		origin_none;
+
+	foreach(lc, relations)
+	{
+		RangeVar   *rv = lfirst_node(RangeVar, lc);
+		Oid			relid;
+		char		relstate;
+		XLogRecPtr	relstatelsn;
+		Relation	userrel;
+
+		relid = RangeVarGetRelid(rv, AccessShareLock, false);
+
+		if (list_member_oid(subrelids, relid))
+			continue;
+
+		if (get_rel_relkind(relid) == RELKIND_SEQUENCE)
+			ereport(ERROR,
+					errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					errmsg("cannot refresh sequence \"%s\"",
+						   rv->relname),
+					errhint("Use ALTER SUBSCRIPTION ... REFRESH SEQUENCES instead."));
+
+		if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("cannot refresh partitioned table \"%s\"",
+						   rv->relname));
+
+		if (get_rel_relispartition(relid))
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("cannot refresh partition \"%s\"",
+						   rv->relname));
+
+		/* The relation must already be part of the subscription. */
+		relstate = GetSubscriptionRelState(sub->oid, relid, &relstatelsn);
+		if (relstate == SUBREL_STATE_UNKNOWN)
+			ereport(ERROR,
+					errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					errmsg("cannot refresh table \"%s\"", rv->relname),
+					errdetail("The table is not part of subscription \"%s\".",
+							  sub->name));
+
+		/*
+		 * Reject missing TRUNCATE privileges before waiting for stronger
+		 * locks.  Recheck after locking, since a concurrent REVOKE can still
+		 * change the privileges.
+		 */
+		userrel = table_open(relid, NoLock);
+		truncate_check_perms(relid, userrel->rd_rel);
+		table_close(userrel, NoLock);
+
+		subrelids = lappend_oid(subrelids, relid);
+
+		/*
+		 * A relation that never reached READY may have left a tablesync
+		 * origin behind; for READY the tablesync worker already dropped it.
+		 */
+		if (relstate != SUBREL_STATE_READY)
+			originrelids = lappend_oid(originrelids, relid);
+
+		/*
+		 * Only a relation caught mid-sync has a tablesync slot on the
+		 * publisher; for READY and SYNCDONE the tablesync worker already
+		 * dropped it.
+		 */
+		if (relstate != SUBREL_STATE_READY && relstate != SUBREL_STATE_SYNCDONE)
+			slotrelids = lappend_oid(slotrelids, relid);
+	}
+
+	relids = subrelids;
+
+	/* Release the catalog lock before locking the user relations. */
+	pgsubrel = table_open(SubscriptionRelRelationId, AccessShareLock);
+	CheckRefreshTableNotInOtherSubscriptions(pgsubrel, sub, relids);
+	table_close(pgsubrel, AccessShareLock);
+
+	foreach_oid(relid, relids)
+		LockRelationOid(relid, AccessExclusiveLock);
+
+	pgsubrel = table_open(SubscriptionRelRelationId, RowExclusiveLock);
+
+	CheckRefreshTableNotInOtherSubscriptions(pgsubrel, sub, relids);
+
+	foreach_oid(relid, relids)
+	{
+		Relation	userrel = table_open(relid, NoLock);
+
+		rels = lappend(rels, userrel);
+		if (RelationIsLogicallyLogged(userrel))
+			relids_logged = lappend_oid(relids_logged, relid);
+
+		/*
+		 * ExecuteTruncateGuts() applies these only to the relations it adds
+		 * itself through CASCADE, leaving the ones passed in to the caller,
+		 * as ExecuteTruncate() does.  truncate_check_rel() is also what
+		 * invokes the truncate object access hook, which an audit or label
+		 * provider needs to see for a command that discards a table's
+		 * contents.
+		 */
+		truncate_check_rel(relid, userrel->rd_rel);
+		truncate_check_activity(userrel);
+
+		/*
+		 * Unlike ExecuteTruncate(), relation lookup here has no permission
+		 * callback, so repeat the privilege check with the lock held.
+		 */
+		truncate_check_perms(relid, userrel->rd_rel);
+	}
+
+	/*
+	 * Clear the local copies so the re-copy starts from empty.  Truncating
+	 * the tables together lets a set connected by foreign keys be re-seeded
+	 * as a unit.
+	 *
+	 * Attribute the truncate to the subscription's own origin.  The rows that
+	 * replace what it discards arrive under an origin as well, so without
+	 * this a downstream subscription with origin = NONE would receive the
+	 * truncate but not the copied rows, and would be left empty.
+	 *
+	 * Only the truncate itself is tagged.  Triggers on these tables fire as
+	 * they would for TRUNCATE, and what they write is an ordinary local
+	 * change.
+	 */
+	ReplicationOriginNameForLogicalRep(sub->oid, InvalidOid, originname,
+									   sizeof(originname));
+	ExecuteTruncateGuts(rels, relids, relids_logged, DROP_RESTRICT, false,
+						false, replorigin_by_name(originname, false));
+
+	foreach(lc, rels)
+		table_close((Relation) lfirst(lc), NoLock);
+
+	/*
+	 * Reset each relation to INIT so that a tablesync worker re-copies it
+	 * once the subscription is enabled.
+	 */
+	foreach_oid(relid, subrelids)
+	{
+		UpdateSubscriptionRelState(sub->oid, relid, SUBREL_STATE_INIT,
+								   InvalidXLogRecPtr, false);
+
+		ereport(DEBUG1,
+				errmsg_internal("table \"%s.%s\" of subscription \"%s\" reset for resync",
+								get_namespace_name(get_rel_namespace(relid)),
+								get_rel_name(relid), sub->name));
+	}
+
+	/*
+	 * Connect to the publisher and check origins before dropping tablesync
+	 * slots or origins, since those drops cannot be fully rolled back.
+	 *
+	 * A subscription with origin = none is asking not to take in rows that
+	 * originated elsewhere, but their origins are not available during COPY.
+	 * Check the relations being re-copied, unlike REFRESH PUBLICATION, which
+	 * skips existing subscription relations because they are updated via WAL.
+	 *
+	 * One connection serves that check and the slot drops, and re-seeding
+	 * relations that are all in READY state under origin = any needs no
+	 * publisher connection at all.
+	 */
+	origin_none = sub->origin &&
+		pg_strcasecmp(sub->origin, LOGICALREP_ORIGIN_NONE) == 0;
+
+	if (slotrelids != NIL || origin_none)
+	{
+		WalReceiverConn *wrconn;
+		char	   *err = NULL;
+		bool		must_use_password;
+
+		/* Load the library providing us libpq calls. */
+		load_file("libpqwalreceiver", false);
+
+		must_use_password = sub->passwordrequired && !sub->ownersuperuser;
+		wrconn = walrcv_connect(SubscriptionConninfo(sub), true, true,
+								must_use_password, sub->name, &err);
+		if (!wrconn)
+			ereport(ERROR,
+					errcode(ERRCODE_CONNECTION_FAILURE),
+					errmsg("subscription \"%s\" could not connect to the publisher: %s",
+						   sub->name, err));
+
+		PG_TRY();
+		{
+			if (origin_none)
+			{
+				List	   *subrel_states;
+				Oid		   *skip_oids;
+				int			nskip = 0;
+
+				subrel_states = GetSubscriptionRelations(sub->oid, true, false,
+														 false);
+				skip_oids = palloc_array(Oid, list_length(subrel_states));
+
+				foreach(lc, subrel_states)
+				{
+					SubscriptionRelState *relstate = (SubscriptionRelState *) lfirst(lc);
+
+					if (!list_member_oid(subrelids, relstate->relid))
+						skip_oids[nskip++] = relstate->relid;
+				}
+
+				qsort(skip_oids, nskip, sizeof(Oid), oid_cmp);
+				check_publications_origin_tables(wrconn, sub->publications,
+												 true, sub->retaindeadtuples,
+												 sub->origin, skip_oids,
+												 nskip, sub->name);
+			}
+
+			/*
+			 * Drop slots before origins, as explained below.  missing_ok
+			 * allows a retry after a partial failure.
+			 */
+			foreach_oid(relid, slotrelids)
+			{
+				char		syncslotname[NAMEDATALEN] = {0};
+
+				ReplicationSlotNameForTablesync(sub->oid, relid, syncslotname,
+												sizeof(syncslotname));
+				ReplicationSlotDropAtPubNode(wrconn, syncslotname, true);
+			}
+		}
+		PG_FINALLY();
+		{
+			walrcv_disconnect(wrconn);
+		}
+		PG_END_TRY();
+	}
+
+	/*
+	 * Dropping an origin clears its in-memory progress nontransactionally.
+	 * A failure could otherwise leave a FINISHEDCOPY relation able to resume
+	 * from its slot without that progress and replay already-applied changes.
+	 * Drop origins after slots, as the tablesync worker does, so such a
+	 * relation cannot resume until REFRESH TABLE is retried.  The origin may
+	 * not exist yet, so use missing_ok.
+	 */
+	foreach_oid(relid, originrelids)
+	{
+		ReplicationOriginNameForLogicalRep(sub->oid, relid, originname,
+										   sizeof(originname));
+		replorigin_drop_by_name(originname, true, false);
+	}
+
+	table_close(pgsubrel, NoLock);
+}
+
+/*
  * Common checks for altering failover, two_phase, retain_dead_tuples, and
  * conflict_log_destination options.
  */
@@ -2586,6 +2924,55 @@ AlterSubscription(ParseState *pstate, AlterSubscriptionStmt *stmt,
 								   "ALTER SUBSCRIPTION ... REFRESH SEQUENCES"));
 
 				AlterSubscription_refresh_seq(sub, orig_conninfo);
+
+				break;
+			}
+
+		case ALTER_SUBSCRIPTION_REFRESH_TABLE:
+			{
+				/*
+				 * Disabling prevents new workers from starting while relation
+				 * states are reset.
+				 */
+				if (sub->enabled)
+					ereport(ERROR,
+							errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("%s is not allowed for enabled subscriptions",
+								   "ALTER SUBSCRIPTION ... REFRESH TABLE"),
+							errhint("Disable the subscription with ALTER SUBSCRIPTION ... DISABLE first."));
+
+				/*
+				 * Two-phase commit requires initial table synchronization to
+				 * finish before it is enabled, and no subsequent table
+				 * initialization is allowed.  Unlike REFRESH PUBLICATION,
+				 * this command always copies data.  See comments atop worker.c.
+				 */
+				if (sub->twophasestate == LOGICALREP_TWOPHASE_STATE_ENABLED)
+					ereport(ERROR,
+							errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("%s is not allowed when two_phase is enabled",
+								   "ALTER SUBSCRIPTION ... REFRESH TABLE"),
+							errhint("Use ALTER SUBSCRIPTION ... SET (two_phase = false), or use DROP/CREATE SUBSCRIPTION."));
+
+				/*
+				 * DISABLE does not wait for this subscription's workers to
+				 * stop.  Rather than stopping them here, refuse to proceed
+				 * while any of them exists.
+				 *
+				 * Use only_running = false to include workers that have been
+				 * registered but have not attached yet.
+				 */
+				if (logicalrep_workers_find(subid, false, true))
+					ereport(ERROR,
+							errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("%s is not allowed when logical replication worker is still running",
+								   "ALTER SUBSCRIPTION ... REFRESH TABLE"),
+							errhint("Try again after some time."));
+
+				PreventInTransactionBlock(isTopLevel,
+										  "ALTER SUBSCRIPTION ... REFRESH TABLE");
+
+				AlterSubscription_refresh_table(sub, stmt->relations);
 
 				break;
 			}
