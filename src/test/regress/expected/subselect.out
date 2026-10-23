@@ -2396,7 +2396,7 @@ select * from explain_sq_limit();
    ->  Subquery Scan on x (actual rows=3.00 loops=1)
          ->  Sort (actual rows=3.00 loops=1)
                Sort Key: sq_limit.c1, sq_limit.pk
-               Sort Method: top-N heapsort  Memory: xxx
+               Sort Method: top-N quickselect  Memory: xxx
                ->  Seq Scan on sq_limit (actual rows=8.00 loops=1)
 (6 rows)
 

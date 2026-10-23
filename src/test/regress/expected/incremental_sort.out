@@ -520,13 +520,13 @@ select * from (select * from t order by a) s order by a, b limit 55;
 
 -- Test EXPLAIN ANALYZE with only a fullsort group.
 select explain_analyze_without_memory('select * from (select * from t order by a) s order by a, b limit 55');
-                                        explain_analyze_without_memory                                         
----------------------------------------------------------------------------------------------------------------
+                                          explain_analyze_without_memory                                          
+------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=55.00 loops=1)
    ->  Incremental Sort (actual rows=55.00 loops=1)
          Sort Key: t.a, t.b
          Presorted Key: t.a
-         Full-sort Groups: 2  Sort Methods: top-N heapsort, quicksort  Average Memory: NNkB  Peak Memory: NNkB
+         Full-sort Groups: 2  Sort Methods: quicksort, top-N quickselect  Average Memory: NNkB  Peak Memory: NNkB
          ->  Sort (actual rows=101.00 loops=1)
                Sort Key: t.a
                Sort Method: quicksort  Memory: NNkB
@@ -554,8 +554,8 @@ select jsonb_pretty(explain_analyze_inc_sort_nodes_without_memory('select * from
          "Full-sort Groups": {                  +
              "Group Count": 2,                  +
              "Sort Methods Used": [             +
-                 "top-N heapsort",              +
-                 "quicksort"                    +
+                 "quicksort",                   +
+                 "top-N quickselect"            +
              ],                                 +
              "Sort Space Memory": {             +
                  "Peak Sort Space Used": "NN",  +
@@ -761,14 +761,14 @@ order by v.n;
 
 -- Test EXPLAIN ANALYZE with both fullsort and presorted groups.
 select explain_analyze_without_memory('select * from (select * from t order by a) s order by a, b limit 70');
-                                         explain_analyze_without_memory                                         
-----------------------------------------------------------------------------------------------------------------
+                                          explain_analyze_without_memory                                           
+-------------------------------------------------------------------------------------------------------------------
  Limit (actual rows=70.00 loops=1)
    ->  Incremental Sort (actual rows=70.00 loops=1)
          Sort Key: t.a, t.b
          Presorted Key: t.a
          Full-sort Groups: 1  Sort Method: quicksort  Average Memory: NNkB  Peak Memory: NNkB
-         Pre-sorted Groups: 5  Sort Methods: top-N heapsort, quicksort  Average Memory: NNkB  Peak Memory: NNkB
+         Pre-sorted Groups: 5  Sort Methods: quicksort, top-N quickselect  Average Memory: NNkB  Peak Memory: NNkB
          ->  Sort (actual rows=1000.00 loops=1)
                Sort Key: t.a
                Sort Method: quicksort  Memory: NNkB
@@ -806,8 +806,8 @@ select jsonb_pretty(explain_analyze_inc_sort_nodes_without_memory('select * from
          "Pre-sorted Groups": {                 +
              "Group Count": 5,                  +
              "Sort Methods Used": [             +
-                 "top-N heapsort",              +
-                 "quicksort"                    +
+                 "quicksort",                   +
+                 "top-N quickselect"            +
              ],                                 +
              "Sort Space Memory": {             +
                  "Peak Sort Space Used": "NN",  +

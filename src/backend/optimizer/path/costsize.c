@@ -1932,8 +1932,12 @@ cost_recursive_union(Path *runion, Path *nrterm, Path *rterm)
  *		cpu = comparison_cost * t * log2(t)
  *
  * If the sort is bounded (i.e., only the first k result tuples are needed)
- * and k tuples can fit into sort_mem, we use a heap method that keeps only
- * k tuples in the heap; this will require about t*log2(k) tuple comparisons.
+ * and k tuples can fit into sort_mem, we keep a buffer of O(k) tuples and
+ * prune it back to k with quickselect whenever it fills.  Each input tuple
+ * costs about one comparison to accept or reject, and the pruning adds a
+ * linear amount of work amortized across the input, so the whole selection
+ * runs in about t comparisons; a final sort of the k survivors adds
+ * k*log2(k).
  *
  * The disk traffic is assumed to be 3/4ths sequential and 1/4th random
  * accesses (XXX can't we refine that guess?)
@@ -2015,12 +2019,16 @@ cost_tuplesort(Cost *startup_cost, Cost *run_cost,
 	else if (tuples > 2 * output_tuples || input_bytes > sort_mem_bytes)
 	{
 		/*
-		 * We'll use a bounded heap-sort keeping just K tuples in memory, for
-		 * a total number of tuple comparisons of N log2 K; but the constant
-		 * factor is a bit higher than for quicksort.  Tweak it so that the
-		 * cost curve is continuous at the crossover point.
+		 * We'll use a bounded quickselect, keeping a buffer of O(K) tuples in
+		 * memory.  Every input tuple pays about one comparison to be accepted
+		 * or rejected, and the prune passes add a linear amount of work
+		 * amortized over the input; the K survivors are then sorted for a
+		 * further K*log2(K) comparisons.  This is strictly below the old
+		 * heap estimate of N*log2(2K), which is correct: quickselect replaced
+		 * the heap here precisely because it does less work.
 		 */
-		*startup_cost = comparison_cost * tuples * LOG2(2.0 * output_tuples);
+		*startup_cost = comparison_cost *
+			(tuples + output_tuples * LOG2(2.0 * output_tuples));
 	}
 	else
 	{
