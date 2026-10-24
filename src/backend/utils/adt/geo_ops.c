@@ -2951,13 +2951,11 @@ close_lseg(PG_FUNCTION_ARGS)
 
 
 /*
- * Closest point on or in box to specified point.
- *
- * If *result is not NULL, set it to the closest point on the box to the
- * given point, and return the distance of the two points.
+ * The closest point of 'box' to 'pt' found edge by edge, for coordinates
+ * that box_closept_point() cannot clamp.  See box_closept_point().
  */
 static float8
-box_closept_point(Point *result, BOX *box, Point *pt)
+box_closept_point_edges(Point *result, BOX *box, Point *pt)
 {
 	float8		dist,
 				d;
@@ -3009,6 +3007,76 @@ box_closept_point(Point *result, BOX *box, Point *pt)
 	}
 
 	return dist;
+}
+
+/*
+ * Closest point on or in box to specified point.
+ *
+ * If *result is not NULL, set it to the closest point on the box to the
+ * given point, and return the distance of the two points.
+ *
+ * A box's edges are parallel to the axes, so the closest point is the point
+ * clamped to the box, and the distance follows with no line arithmetic.
+ * This is how the GiST and SP-GiST box opclasses compute the distance to a
+ * box, so a kNN index scan returns rows in the operator's order.
+ */
+static float8
+box_closept_point(Point *result, BOX *box, Point *pt)
+{
+	Point		closept;
+	float8		dx,
+				dy;
+
+	/*
+	 * NaN coordinates have no position to clamp to.  Keep the edge-by-edge
+	 * answer they have always had rather than define a new one here.
+	 */
+	if (isnan(pt->x) || isnan(pt->y) ||
+		isnan(box->low.x) || isnan(box->low.y) ||
+		isnan(box->high.x) || isnan(box->high.y))
+		return box_closept_point_edges(result, box, pt);
+
+	/*
+	 * Take the distance along each axis directly rather than subtracting the
+	 * clamped point: a coordinate within the box's range, even an infinite
+	 * one, contributes nothing, where Infinity - Infinity would be NaN.
+	 */
+	if (pt->x < box->low.x)
+	{
+		closept.x = box->low.x;
+		dx = float8_mi(box->low.x, pt->x);
+	}
+	else if (pt->x > box->high.x)
+	{
+		closept.x = box->high.x;
+		dx = float8_mi(pt->x, box->high.x);
+	}
+	else
+	{
+		closept.x = pt->x;
+		dx = 0.0;
+	}
+
+	if (pt->y < box->low.y)
+	{
+		closept.y = box->low.y;
+		dy = float8_mi(box->low.y, pt->y);
+	}
+	else if (pt->y > box->high.y)
+	{
+		closept.y = box->high.y;
+		dy = float8_mi(pt->y, box->high.y);
+	}
+	else
+	{
+		closept.y = pt->y;
+		dy = 0.0;
+	}
+
+	if (result != NULL)
+		*result = closept;
+
+	return hypot(dx, dy);
 }
 
 Datum
