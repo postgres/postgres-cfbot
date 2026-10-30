@@ -41,6 +41,14 @@ typedef struct LogicalRepRelMapEntry
 	/* Sync state. */
 	char		state;
 	XLogRecPtr	statelsn;
+
+	/*
+	 * Sync state for which report_unapplied_change() last reported, or
+	 * SUBREL_STATE_LAST_UNAPPLIED_NONE if nothing has been reported since
+	 * changes were last applied.  This must be set whenever the entry is
+	 * zeroed, as zero is SUBREL_STATE_UNKNOWN.
+	 */
+	char		last_unapplied_state;
 } LogicalRepRelMapEntry;
 
 extern void logicalrep_relmap_update(LogicalRepRelation *remoterel);
