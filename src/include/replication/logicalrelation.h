@@ -16,6 +16,14 @@
 #include "catalog/index.h"
 #include "replication/logicalproto.h"
 
+/*
+ * Value of LogicalRepRelMapEntry.last_unapplied_state when nothing has been
+ * reported.  It is compared with the entry's sync state, so it must differ
+ * from every SUBREL_STATE_* value in pg_subscription_rel.h, including
+ * SUBREL_STATE_UNKNOWN ('\0').
+ */
+#define SUBREL_STATE_UNAPPLIED_NOT_REPORTED	'?'
+
 typedef struct LogicalRepRelMapEntry
 {
 	LogicalRepRelation remoterel;	/* key is remoterel.remoteid */
@@ -41,6 +49,23 @@ typedef struct LogicalRepRelMapEntry
 	/* Sync state. */
 	char		state;
 	XLogRecPtr	statelsn;
+
+	/*
+	 * Used by report_unapplied_change() to report skipped changes only once.
+	 * When a skip is reported, these remember the sync state, the local
+	 * relation and the hash value of its SUBSCRIPTIONRELMAP entry; later
+	 * skips stay quiet while the state and the local relation do not change.
+	 *
+	 * last_unapplied_state is SUBREL_STATE_UNAPPLIED_NOT_REPORTED until a
+	 * skip is reported, and again after a change is applied or the
+	 * pg_subscription_rel row changes.  It is set explicitly when the entry
+	 * is built, as zero is SUBREL_STATE_UNKNOWN, the state remembered after a
+	 * skip is reported for a relation not in the subscription.  The fields
+	 * are kept when the entry is rebuilt under the same name.
+	 */
+	char		last_unapplied_state;
+	Oid			last_unapplied_relid;
+	uint32		last_unapplied_hashvalue;
 } LogicalRepRelMapEntry;
 
 extern void logicalrep_relmap_update(LogicalRepRelation *remoterel);
