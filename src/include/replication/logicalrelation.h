@@ -16,6 +16,14 @@
 #include "catalog/index.h"
 #include "replication/logicalproto.h"
 
+/*
+ * Value of LogicalRepRelMapEntry.last_unapplied_state when nothing has been
+ * reported.  It is compared with the entry's sync state, so it must differ
+ * from every SUBREL_STATE_* value in pg_subscription_rel.h, including
+ * SUBREL_STATE_UNKNOWN ('\0').
+ */
+#define SUBREL_STATE_LAST_UNAPPLIED_NONE	'?'
+
 typedef struct LogicalRepRelMapEntry
 {
 	LogicalRepRelation remoterel;	/* key is remoterel.remoteid */
@@ -41,6 +49,17 @@ typedef struct LogicalRepRelMapEntry
 	/* Sync state. */
 	char		state;
 	XLogRecPtr	statelsn;
+
+	/*
+	 * Sync state for which report_unapplied_change() last reported, or
+	 * SUBREL_STATE_LAST_UNAPPLIED_NONE if nothing has been reported since
+	 * changes were last applied.  This must be set whenever the entry is
+	 * zeroed, as zero is SUBREL_STATE_UNKNOWN.  It is kept when the entry is
+	 * rebuilt for the same relation under the same name, and reset when
+	 * changes for the relation are applied, so a later skip is reported
+	 * again.
+	 */
+	char		last_unapplied_state;
 } LogicalRepRelMapEntry;
 
 extern void logicalrep_relmap_update(LogicalRepRelation *remoterel);
