@@ -100,6 +100,35 @@ logicalrep_relmap_invalidate_cb(Datum arg, Oid reloid)
 }
 
 /*
+ * Syscache invalidation callback for pg_subscription_rel.
+ *
+ * Forget what report_unapplied_change() last reported for the relation whose
+ * row changed, so that it is reported again if its changes are still skipped.
+ * This can run outside a transaction, so compare with the hash value saved by
+ * report_unapplied_change() rather than computing it here.
+ */
+static void
+logicalrep_relmap_subrel_cb(Datum arg, SysCacheIdentifier cacheid,
+							uint32 hashvalue)
+{
+	HASH_SEQ_STATUS status;
+	LogicalRepRelMapEntry *entry;
+
+	/* Just to be sure. */
+	if (LogicalRepRelMap == NULL)
+		return;
+
+	hash_seq_init(&status, LogicalRepRelMap);
+
+	while ((entry = (LogicalRepRelMapEntry *) hash_seq_search(&status)) != NULL)
+	{
+		/* hashvalue == 0 means a cache reset, must clear all state */
+		if (hashvalue == 0 || entry->last_unapplied_hashvalue == hashvalue)
+			entry->last_unapplied_state = SUBREL_STATE_LAST_UNAPPLIED_NONE;
+	}
+}
+
+/*
  * Initialize the relation map cache.
  */
 static void
@@ -123,6 +152,9 @@ logicalrep_relmap_init(void)
 
 	/* Watch for invalidation events. */
 	CacheRegisterRelcacheCallback(logicalrep_relmap_invalidate_cb,
+								  (Datum) 0);
+	CacheRegisterSyscacheCallback(SUBSCRIPTIONRELMAP,
+								  logicalrep_relmap_subrel_cb,
 								  (Datum) 0);
 }
 
@@ -168,6 +200,9 @@ logicalrep_relmap_update(LogicalRepRelation *remoterel)
 	LogicalRepRelMapEntry *entry;
 	bool		found;
 	int			i;
+	char		last_unapplied_state = SUBREL_STATE_LAST_UNAPPLIED_NONE;
+	Oid			last_unapplied_relid = InvalidOid;
+	uint32		last_unapplied_hashvalue = 0;
 
 	if (LogicalRepRelMap == NULL)
 		logicalrep_relmap_init();
@@ -179,9 +214,30 @@ logicalrep_relmap_update(LogicalRepRelation *remoterel)
 						HASH_ENTER, &found);
 
 	if (found)
+	{
+		/*
+		 * The publisher sends the relation again after DDL and for each
+		 * streamed transaction.  If it still has the same name, keep what has
+		 * already been reported about skipped changes (see
+		 * report_unapplied_change()), so the same relation is not reported
+		 * again.  Otherwise it was renamed, and a report would name a
+		 * different relation, so start over.
+		 */
+		if (strcmp(entry->remoterel.nspname, remoterel->nspname) == 0 &&
+			strcmp(entry->remoterel.relname, remoterel->relname) == 0)
+		{
+			last_unapplied_state = entry->last_unapplied_state;
+			last_unapplied_relid = entry->last_unapplied_relid;
+			last_unapplied_hashvalue = entry->last_unapplied_hashvalue;
+		}
+
 		logicalrep_relmap_free_entry(entry);
+	}
 
 	memset(entry, 0, sizeof(LogicalRepRelMapEntry));
+	entry->last_unapplied_state = last_unapplied_state;
+	entry->last_unapplied_relid = last_unapplied_relid;
+	entry->last_unapplied_hashvalue = last_unapplied_hashvalue;
 
 	/* Make cached copy of the data */
 	oldctx = MemoryContextSwitchTo(LogicalRepRelMapContext);
