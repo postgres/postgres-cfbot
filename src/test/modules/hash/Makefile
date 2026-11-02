@@ -2,7 +2,7 @@
 
 EXTRA_INSTALL = src/test/modules/injection_points contrib/pageinspect
 
-REGRESS = hash_incomplete_splits hash_overflow_split
+REGRESS = hash_incomplete_splits hash_overflow_split hash_overflow_pages
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config
