@@ -30,6 +30,8 @@
 #include "catalog/pg_authid_d.h"
 #include "catalog/pg_database_d.h"
 #include "catalog/pg_foreign_server.h"
+#include "catalog/partition.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_subscription_rel.h"
@@ -1618,46 +1620,221 @@ AlterSubscription_refresh_seq(Subscription *sub, char *conninfo)
  * synchronization to copy it again.  Rows that another subscription
  * replicated into the relation would be lost, because that subscription's
  * state is not reset, so it would not copy them again.
+ *
+ * A partition can also receive rows through a subscription that tracks a
+ * partitioned ancestor.  Check those ancestors as well.
+ *
+ * subrelids contains the named relations; relids also includes the
+ * partitions of named partitioned tables.
  */
 static void
 CheckRefreshTableNotInOtherSubscriptions(Relation pgsubrel, Subscription *sub,
-										 List *relids)
+										 List *subrelids, List *relids)
 {
 	foreach_oid(relid, relids)
 	{
-		ScanKeyData skey;
-		SysScanDesc scan;
-		HeapTuple	tup;
+		List	   *feeders;
 
-		ScanKeyInit(&skey, Anum_pg_subscription_rel_srrelid,
-					BTEqualStrategyNumber, F_OIDEQ,
-					ObjectIdGetDatum(relid));
+		/*
+		 * get_partition_ancestors() also returns inheritance parents, but
+		 * only partitioned ancestors route rows into this relation.
+		 */
+		if (get_rel_relispartition(relid))
+			feeders = lappend_oid(get_partition_ancestors(relid), relid);
+		else
+			feeders = list_make1_oid(relid);
 
-		scan = systable_beginscan(pgsubrel,
-								  SubscriptionRelSrrelidSrsubidIndexId,
-								  true, NULL, 1, &skey);
-
-		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		foreach_oid(feederid, feeders)
 		{
-			Form_pg_subscription_rel subrel;
-			char	   *othername;
+			ScanKeyData skey;
+			SysScanDesc scan;
+			HeapTuple	tup;
 
-			subrel = (Form_pg_subscription_rel) GETSTRUCT(tup);
+			ScanKeyInit(&skey, Anum_pg_subscription_rel_srrelid,
+						BTEqualStrategyNumber, F_OIDEQ,
+						ObjectIdGetDatum(feederid));
 
-			if (subrel->srsubid == sub->oid)
-				continue;
+			scan = systable_beginscan(pgsubrel,
+									  SubscriptionRelSrrelidSrsubidIndexId,
+									  true, NULL, 1, &skey);
 
-			othername = get_subscription_name(subrel->srsubid, false);
+			while (HeapTupleIsValid(tup = systable_getnext(scan)))
+			{
+				Form_pg_subscription_rel subrel;
+				char	   *othername;
 
-			ereport(ERROR,
-					errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					errmsg("cannot refresh table \"%s\"", get_rel_name(relid)),
-					errdetail("Subscription \"%s\" also replicates into the table and would not copy its rows again.",
-							  othername));
+				subrel = (Form_pg_subscription_rel) GETSTRUCT(tup);
+
+				if (subrel->srsubid == sub->oid)
+					continue;
+
+				othername = get_subscription_name(subrel->srsubid, false);
+
+				/*
+				 * The shared relation may be an unnamed partition.
+				 */
+				if (feederid != relid)
+					ereport(ERROR,
+							errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("cannot refresh table \"%s\"", get_rel_name(relid)),
+							errdetail("Subscription \"%s\" replicates into the partition through ancestor \"%s\" and would not copy its rows again.",
+									  othername, get_rel_name(feederid)));
+				else if (list_member_oid(subrelids, relid))
+					ereport(ERROR,
+							errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("cannot refresh table \"%s\"", get_rel_name(relid)),
+							errdetail("Subscription \"%s\" also replicates into the table and would not copy its rows again.",
+									  othername));
+				else
+					ereport(ERROR,
+							errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("cannot refresh table \"%s\"", get_rel_name(relid)),
+							errdetail("Subscription \"%s\" also replicates into the partition and would not copy its rows again.",
+									  othername));
+			}
+
+			systable_endscan(scan);
 		}
 
-		systable_endscan(scan);
+		list_free(feeders);
 	}
+}
+
+/*
+ * Order the relations named in REFRESH TABLE so that a partitioned ancestor
+ * comes before its descendants.
+ *
+ * This avoids deadlocks with operations that lock partition hierarchies from
+ * the root down, such as INSERT.  Both a root and a partition may be named.
+ * find_all_inheritors() already returns descendants after their root.
+ */
+static List *
+SortRefreshTableRelations(List *subrelids)
+{
+	List	   *result = NIL;
+	int			nrels = list_length(subrelids);
+	int		   *depth;
+	int			maxdepth = 0;
+	int			i;
+
+	if (nrels < 2)
+		return subrelids;
+
+	depth = palloc(nrels * sizeof(int));
+
+	i = 0;
+	foreach_oid(relid, subrelids)
+	{
+		List	   *ancestors = get_partition_ancestors(relid);
+
+		depth[i] = list_length(ancestors);
+		maxdepth = Max(maxdepth, depth[i]);
+		list_free(ancestors);
+		i++;
+	}
+
+	for (int d = 0; d <= maxdepth; d++)
+	{
+		i = 0;
+		foreach_oid(relid, subrelids)
+		{
+			if (depth[i] == d)
+				result = lappend_oid(result, relid);
+			i++;
+		}
+	}
+
+	pfree(depth);
+	list_free(subrelids);
+
+	return result;
+}
+
+/*
+ * Lock the relations that CheckRefreshTableNotInOtherSubscriptions() consults
+ * but that are not themselves truncated.
+ *
+ * Lock partitioned ancestors from the root down.  The caller locks ancestors
+ * that are in the truncation set, which SortRefreshTableRelations() has
+ * ordered before their descendants.  See AlterSubscription_refresh_table()
+ * for the locking protocol.
+ */
+static void
+LockRefreshTableFeeders(List *relids)
+{
+	foreach_oid(relid, relids)
+	{
+		List	   *ancestors;
+
+		/* Only a partition has ancestors that route rows into it. */
+		if (!get_rel_relispartition(relid))
+			continue;
+
+		ancestors = get_partition_ancestors(relid);
+
+		/* get_partition_ancestors() returns the closest parent first. */
+		for (int i = list_length(ancestors) - 1; i >= 0; i--)
+		{
+			Oid			ancestorid = list_nth_oid(ancestors, i);
+
+			if (!list_member_oid(relids, ancestorid))
+				LockRelationOid(ancestorid, AccessExclusiveLock);
+		}
+
+		list_free(ancestors);
+	}
+}
+
+/*
+ * Expand the relations named in REFRESH TABLE into the set that has to be
+ * truncated: each of them, plus the partitions of any that are partitioned.
+ *
+ * Only partitions are followed, as in apply_handle_truncate().  A named root's
+ * copy refills its partitions through tuple routing; inheritance children
+ * need their own synchronization and must be named separately.
+ */
+static List *
+RefreshTableTruncationSet(List *subrelids, LOCKMODE lockmode)
+{
+	List	   *result = NIL;
+
+	foreach_oid(relid, subrelids)
+	{
+		/* It may already be in the set as another named table's partition. */
+		if (list_member_oid(result, relid))
+			continue;
+
+		result = lappend_oid(result, relid);
+
+		if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+			continue;
+
+		foreach_oid(childrelid, find_all_inheritors(relid, lockmode, NULL))
+		{
+			Relation	childrel;
+
+			if (list_member_oid(result, childrelid))
+				continue;
+
+			/* find_all_inheritors() already took the lock */
+			childrel = table_open(childrelid, NoLock);
+
+			/*
+			 * Ignore temp tables of other backends, as ExecuteTruncate()
+			 * does.
+			 */
+			if (RELATION_IS_OTHER_TEMP(childrel))
+			{
+				table_close(childrel, lockmode);
+				continue;
+			}
+
+			table_close(childrel, NoLock);
+			result = lappend_oid(result, childrelid);
+		}
+	}
+
+	return result;
 }
 
 /*
@@ -1686,6 +1863,15 @@ CheckRefreshTableNotInOtherSubscriptions(Relation pgsubrel, Subscription *sub,
  * TRUNCATE privileges before truncating or resetting any relation.  These
  * checks are conclusive: the locks prevent another subscription from adding
  * the relations, or a concurrent REVOKE from changing their privileges.
+ *
+ * For partitioned tables, collect the truncation set under AccessShareLock,
+ * then lock it and its partitioned ancestors with AccessExclusiveLock in
+ * top-down order.  Ancestor locks prevent subscriptions from registering
+ * relations that route rows into the partitions being truncated.
+ *
+ * Rebuild the truncation set after locking, since ATTACH PARTITION and
+ * DETACH PARTITION CONCURRENTLY can change it under AccessShareLock.  The
+ * final locks prevent further changes and include newly attached partitions.
  */
 static void
 AlterSubscription_refresh_table(Subscription *sub, List *relations)
@@ -1721,31 +1907,32 @@ AlterSubscription_refresh_table(Subscription *sub, List *relations)
 						   rv->relname),
 					errhint("Use ALTER SUBSCRIPTION ... REFRESH SEQUENCES instead."));
 
-		if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
-			ereport(ERROR,
-					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					errmsg("cannot refresh partitioned table \"%s\"",
-						   rv->relname));
-
-		if (get_rel_relispartition(relid))
-			ereport(ERROR,
-					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					errmsg("cannot refresh partition \"%s\"",
-						   rv->relname));
-
 		/* The relation must already be part of the subscription. */
 		relstate = GetSubscriptionRelState(sub->oid, relid, &relstatelsn);
 		if (relstate == SUBREL_STATE_UNKNOWN)
+		{
+			/*
+			 * Without publish_via_partition_root, the subscription tracks
+			 * individual partitions instead of their root.
+			 */
+			if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+				ereport(ERROR,
+						errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						errmsg("cannot refresh table \"%s\"", rv->relname),
+						errdetail("The table is not part of subscription \"%s\".",
+								  sub->name),
+						errhint("The publication may publish its partitions individually; refresh those instead."));
+
 			ereport(ERROR,
 					errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					errmsg("cannot refresh table \"%s\"", rv->relname),
 					errdetail("The table is not part of subscription \"%s\".",
 							  sub->name));
+		}
 
 		/*
-		 * Reject missing TRUNCATE privileges before waiting for stronger
-		 * locks.  Recheck after locking, since a concurrent REVOKE can still
-		 * change the privileges.
+		 * Check privileges only on named relations, as TRUNCATE does, and
+		 * repeat the check after acquiring the stronger locks.
 		 */
 		userrel = table_open(relid, NoLock);
 		truncate_check_perms(relid, userrel->rd_rel);
@@ -1769,19 +1956,28 @@ AlterSubscription_refresh_table(Subscription *sub, List *relations)
 			slotrelids = lappend_oid(slotrelids, relid);
 	}
 
-	relids = subrelids;
+	subrelids = SortRefreshTableRelations(subrelids);
+
+	relids = RefreshTableTruncationSet(subrelids, AccessShareLock);
 
 	/* Release the catalog lock before locking the user relations. */
 	pgsubrel = table_open(SubscriptionRelRelationId, AccessShareLock);
-	CheckRefreshTableNotInOtherSubscriptions(pgsubrel, sub, relids);
+	CheckRefreshTableNotInOtherSubscriptions(pgsubrel, sub, subrelids, relids);
 	table_close(pgsubrel, AccessShareLock);
+
+	LockRefreshTableFeeders(relids);
 
 	foreach_oid(relid, relids)
 		LockRelationOid(relid, AccessExclusiveLock);
 
+	/* Include attached partitions and exclude detached ones. */
+	relids = RefreshTableTruncationSet(subrelids, AccessExclusiveLock);
+
 	pgsubrel = table_open(SubscriptionRelRelationId, RowExclusiveLock);
 
-	CheckRefreshTableNotInOtherSubscriptions(pgsubrel, sub, relids);
+	CheckRefreshTableNotInOtherSubscriptions(pgsubrel, sub, subrelids, relids);
+
+	INJECTION_POINT("subscription-refresh-table-after-subscription-check", NULL);
 
 	foreach_oid(relid, relids)
 	{
@@ -1806,7 +2002,8 @@ AlterSubscription_refresh_table(Subscription *sub, List *relations)
 		 * Unlike ExecuteTruncate(), relation lookup here has no permission
 		 * callback, so repeat the privilege check with the lock held.
 		 */
-		truncate_check_perms(relid, userrel->rd_rel);
+		if (list_member_oid(subrelids, relid))
+			truncate_check_perms(relid, userrel->rd_rel);
 	}
 
 	/*

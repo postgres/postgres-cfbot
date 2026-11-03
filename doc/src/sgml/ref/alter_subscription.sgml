@@ -514,9 +514,12 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
   <para>
    <command>ALTER SUBSCRIPTION ... REFRESH TABLE</command> truncates all of
    the named tables in a single command, so a set of tables connected by
-   foreign keys can be re-seeded together.  Inheritance children are not
-   truncated along with their parent; name them as well to refresh them.
-   The truncate fires the tables'
+   foreign keys can be re-seeded together.  Re-synchronizing a partitioned
+   table truncates every one of its partitions, as replicating a
+   <command>TRUNCATE</command> of that table does, including a partition
+   that exists only on the subscriber.  Inheritance children, unlike
+   partitions, are not truncated along with their parent; name them as well
+   to refresh them.  The truncate fires the tables'
    <literal>TRUNCATE</literal> triggers as a <command>TRUNCATE</command> run
    in the same session would, while the rows copied back are inserted by a
    table synchronization worker, which runs with
@@ -525,8 +528,13 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
   </para>
 
   <para>
-   An error is raised if a named table is a partitioned table or a partition,
-   or if another subscription also replicates into it.
+   Which tables can be named depends on what the subscription tracks.  For a
+   partitioned table published with
+   <link linkend="sql-createpublication-params-with-publish-via-partition-root"><literal>publish_via_partition_root</literal></link>,
+   the partitioned table itself is tracked and refreshing it re-copies the
+   whole hierarchy; otherwise its partitions are tracked and are refreshed
+   individually.  An error is raised if another subscription also replicates
+   into a table that would be truncated.
   </para>
 
   <para>
