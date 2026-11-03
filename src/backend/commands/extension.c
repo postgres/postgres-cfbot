@@ -511,9 +511,11 @@ is_extension_script_filename(const char *filename)
 
 /*
  * Return a list of directories declared in the extension_control_path GUC.
+ * Report empty elements at elevel.  If elevel is less than ERROR, skip them
+ * and continue searching the remaining directories.
  */
 static List *
-get_extension_control_directories(void)
+get_extension_control_directories(int elevel)
 {
 #define EXTENSION_SYSTEM_MACRO  "$system"
 	char		sharepath[MAXPGPATH];
@@ -541,9 +543,7 @@ get_extension_control_directories(void)
 		for (;;)
 		{
 			int			len;
-			char	   *mangled;
 			char	   *piece = first_path_var_separator(ecp);
-			ExtensionLocation *location = palloc_object(ExtensionLocation);
 
 			/* Get the length of the next path on ecp */
 			if (piece == NULL)
@@ -551,30 +551,41 @@ get_extension_control_directories(void)
 			else
 				len = piece - ecp;
 
-			/* Copy the next path found on ecp */
-			piece = palloc(len + 1);
-			strlcpy(piece, ecp, len + 1);
-
-			/*
-			 * Substitute the path macro if needed or append "extension"
-			 * suffix if it is a custom extension control path.
-			 */
-			if (strcmp(piece, EXTENSION_SYSTEM_MACRO) == 0)
-			{
-				location->macro = pstrdup(piece);
-				mangled = substitute_path_macro(piece, EXTENSION_SYSTEM_MACRO, system_dir);
-			}
+			if (len == 0)
+				ereport(elevel,
+						errcode(ERRCODE_INVALID_NAME),
+						errmsg("zero-length component in parameter \"%s\"",
+							   "extension_control_path"));
 			else
 			{
-				location->macro = NULL;
-				mangled = psprintf("%s/extension", piece);
-			}
-			pfree(piece);
+				char	   *mangled;
+				ExtensionLocation *location = palloc_object(ExtensionLocation);
 
-			/* Canonicalize the path based on the OS and add to the list */
-			canonicalize_path(mangled);
-			location->loc = mangled;
-			paths = lappend(paths, location);
+				/* Copy the next path found on ecp */
+				piece = palloc(len + 1);
+				strlcpy(piece, ecp, len + 1);
+
+				/*
+				 * Substitute the path macro if needed or append "extension"
+				 * suffix if it is a custom extension control path.
+				 */
+				if (strcmp(piece, EXTENSION_SYSTEM_MACRO) == 0)
+				{
+					location->macro = pstrdup(piece);
+					mangled = substitute_path_macro(piece, EXTENSION_SYSTEM_MACRO, system_dir);
+				}
+				else
+				{
+					location->macro = NULL;
+					mangled = psprintf("%s/extension", piece);
+				}
+				pfree(piece);
+
+				/* Canonicalize the path based on the OS and add to the list */
+				canonicalize_path(mangled);
+				location->loc = mangled;
+				paths = lappend(paths, location);
+			}
 
 			/* Break if ecp is empty or move to the next path on ecp */
 			if (ecp[len] == '\0')
@@ -604,7 +615,7 @@ find_extension_control_filename(ExtensionControlFile *control)
 
 	basename = psprintf("%s.control", control->name);
 
-	paths = get_extension_control_directories();
+	paths = get_extension_control_directories(ERROR);
 	result = find_in_paths(basename, paths);
 
 	if (result)
@@ -2527,7 +2538,7 @@ pg_available_extensions(PG_FUNCTION_ARGS)
 	/* Build tuplestore to hold the result rows */
 	InitMaterializedSRF(fcinfo, 0);
 
-	locations = get_extension_control_directories();
+	locations = get_extension_control_directories(ERROR);
 
 	foreach_ptr(ExtensionLocation, location, locations)
 	{
@@ -2629,7 +2640,7 @@ pg_available_extension_versions(PG_FUNCTION_ARGS)
 	/* Build tuplestore to hold the result rows */
 	InitMaterializedSRF(fcinfo, 0);
 
-	locations = get_extension_control_directories();
+	locations = get_extension_control_directories(ERROR);
 
 	foreach_ptr(ExtensionLocation, location, locations)
 	{
@@ -2821,7 +2832,8 @@ extension_file_exists(const char *extensionName)
 	DIR		   *dir;
 	struct dirent *de;
 
-	locations = get_extension_control_directories();
+	/* Empty path elements must not replace the original error. */
+	locations = get_extension_control_directories(WARNING);
 
 	foreach_ptr(ExtensionLocation, location, locations)
 	{
