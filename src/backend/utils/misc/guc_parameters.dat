@@ -1080,6 +1080,7 @@
   flags => 'GUC_SUPERUSER_ONLY',
   variable => 'Extension_control_path',
   boot_val => '"$system"',
+  check_hook => 'check_extension_control_path',
 },
 
 { name => 'external_pid_file', type => 'string', context => 'PGC_POSTMASTER', group => 'FILE_LOCATIONS',
