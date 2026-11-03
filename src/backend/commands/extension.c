@@ -65,6 +65,7 @@
 #include "utils/builtins.h"
 #include "utils/conffiles.h"
 #include "utils/fmgroids.h"
+#include "utils/guc_hooks.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -509,6 +510,39 @@ is_extension_script_filename(const char *filename)
 	return (extension != NULL) && (strcmp(extension, ".sql") == 0);
 }
 
+/* GUC check_hook for extension_control_path */
+bool
+check_extension_control_path(char **newval, void **extra, GucSource source)
+{
+	char	   *rawpath;
+	char	   *separator;
+	bool		result = true;
+
+	/* An entirely empty setting means $system. */
+	if (**newval == '\0')
+		return true;
+
+	rawpath = pstrdup(*newval);
+	for (char *piece = rawpath; piece != NULL;
+		 piece = separator ? separator + 1 : NULL)
+	{
+		separator = first_path_var_separator(piece);
+
+		if (separator)
+			*separator = '\0';
+
+		if (*piece == '\0')
+		{
+			GUC_check_errdetail("Path list contains an empty element.");
+			result = false;
+			break;
+		}
+	}
+	pfree(rawpath);
+
+	return result;
+}
+
 /*
  * Return a list of directories declared in the extension_control_path GUC.
  */
@@ -550,6 +584,9 @@ get_extension_control_directories(void)
 				len = strlen(ecp);
 			else
 				len = piece - ecp;
+
+			/* The check hook rejects empty elements. */
+			Assert(len > 0);
 
 			/* Copy the next path found on ecp */
 			piece = palloc(len + 1);

@@ -115,6 +115,22 @@ is($ret, "\$system",
 	"\$system location is shown correctly in pg_available_extensions with empty extension_control_path"
 );
 
+# Empty path elements are rejected when setting the parameter.
+for my $path (
+	"$sep$ext_dir_canonicalized",
+	"$ext_dir_canonicalized$sep",
+	$sep)
+{
+	my ($code, $stdout, $stderr) = $node->psql('postgres',
+		"set extension_control_path = '$path'");
+	is($code, 3, "SET rejects an empty element in path '$path'");
+	like($stderr,
+		qr/ERROR:  invalid value for parameter "extension_control_path"/,
+		'error identifies the invalid setting');
+	like($stderr, qr/DETAIL:  Path list contains an empty element\./,
+		'detail identifies the empty element');
+}
+
 # Test with an extension that does not exists
 my ($code, $stdout, $stderr) =
   $node->psql('postgres', "CREATE EXTENSION invalid");
