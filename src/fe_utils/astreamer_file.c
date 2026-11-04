@@ -39,6 +39,7 @@
 #define DIO_MIN_SIZE	DIO_BUFSZ	/* fsize threshold for activating O_DIRECT
 									 * writes */
 #define DIO_SUBMIT_BATCH	8	/* how many SQEs to batch */
+#define DIO_PREALLOC_CHUNK	(128 * 1024 * 1024) /* grow step, unknown size */
 
 /*
  * State for the dio/io_uring writer. Used by plain(file) and tar extractors.
@@ -59,10 +60,13 @@ typedef struct dio_writer
 	const char *filename;		/* for error handling */
 	pgoff_t		offset;			/* offset of the next write */
 	pgoff_t		written;		/* bytes written */
+	pgoff_t		allocated;		/* file size space preallocated so far */
 	int			curidx;			/* buffer being filled, or -1 */
 	int			curlen;			/* bytes filled in current buffer */
 	int			inflight;		/* prepared writes not yet reaped */
 	int			unsubmitted;	/* SQEs prepared but not yet submitted */
+	bool		use_fallocate;	/* preallocate space ahead of the writes? */
+	bool		size_known;		/* final file size known when starting? */
 	bool		notified;		/* already logged a fall-back-to-buffered? */
 } dio_writer;
 #endif
@@ -128,7 +132,7 @@ static bool preallocate_file(int fd, const char *filename,
 #ifdef USE_LIBURING
 static bool dio_writer_start(dio_writer *dw, const char *filename,
 							 mode_t mode, pgoff_t prealloc_size,
-							 bool verbose);
+							 bool use_fallocate, bool verbose);
 static void dio_writer_write(dio_writer *dw, const char *data, int len);
 static void dio_writer_finish(dio_writer *dw);
 static void dio_writer_destroy(dio_writer *dw);
@@ -156,7 +160,7 @@ static const astreamer_ops astreamer_extractor_ops = {
  */
 astreamer *
 astreamer_plain_writer_new(char *pathname, FILE *file, bool verbose,
-						   bool use_io_uring)
+						   bool use_io_uring, bool use_fallocate)
 {
 	astreamer_plain_writer *streamer;
 
@@ -184,7 +188,7 @@ astreamer_plain_writer_new(char *pathname, FILE *file, bool verbose,
 		 */
 		if (use_io_uring &&
 			dio_writer_start(&streamer->dio, streamer->pathname, 0, 0,
-							 verbose) == true)
+							 use_fallocate, verbose) == true)
 		{
 			/* do not use buffered writes, as the dio.fd is going to be used */
 			streamer->file = NULL;
@@ -385,6 +389,7 @@ astreamer_extractor_content(astreamer *streamer, astreamer_member *member,
 					mystreamer->use_io_uring &&
 					dio_writer_start(&mystreamer->dio, mystreamer->filename,
 									 member->mode, member->size,
+									 mystreamer->use_fallocate,
 									 mystreamer->verbose))
 				{
 					/*
@@ -847,6 +852,53 @@ dio_get_free_buf(dio_writer *dw)
 }
 
 /*
+ * Ensure the file has some space ahead allocated to avoid perofrmance issues
+ * with O_DIRECT writes. Returns false if space cannot be allocated and in such
+ * scenario DIO writes should not be used as the are *slower* than buffered
+ * writes (outcome of many performance runs). The reason is that at least on
+ * Linux, async O_DIRECT writes that extend current file size and may end up
+ * allocating space, are queued and the depth drops to 1 due to file extension
+ * /space allocation happening for 1 file.
+ *
+ * This is used from dio_writer_start() and from regular dio_submit().
+ *
+ * If preallocation was disabled by the user (dw->use_fallocate is false), we
+ * do nothing and report success, so DIO writes are still used even though they
+ * are going to be slow.
+ */
+static bool
+dio_fallocate(dio_writer *dw, pgoff_t end)
+{
+#ifdef HAVE_POSIX_FALLOCATE
+	pgoff_t		want;
+
+	if (!dw->use_fallocate || end <= dw->allocated)
+		return true;
+
+	/*
+	 * In case of plain files, target file size is known in advance, but in
+	 * tar writing mode, we do not know, so we preallocate using
+	 * DIO_PREALLOC_CHUNK from time to time and then truncate() it back to
+	 * proper size at the end.
+	 */
+	if (dw->size_known)
+		want = end;
+	else
+		want = Max(end, dw->allocated + DIO_PREALLOC_CHUNK);
+
+	/* fails on anything else than preallocation being unsupported */
+	if (!preallocate_file(dw->fd, dw->filename, dw->allocated,
+						  want - dw->allocated))
+		return false;
+
+	dw->allocated = want;
+	return true;
+#else
+	return false;
+#endif
+}
+
+/*
  * Prepare the SQE from the buffer with full O_DIRECT write. We really
  * submit the SQEs to the kernel only (flush them) only once every
  * couple of times to avoid constant syscall tax (AKA io_uring batching).
@@ -857,6 +909,13 @@ dio_get_free_buf(dio_writer *dw)
 static void
 dio_submit(dio_writer *dw, int idx, size_t len)
 {
+	/*
+	 * Keep the allocation ahead of the write cursor.  This is no-op when the
+	 * file was already preallocated to its final size at open() time (plain
+	 * format).
+	 */
+	dio_fallocate(dw, dw->offset + len);
+
 	dw->buflen[idx] = len;
 	dw->bufoff[idx] = dw->offset;
 	dw->bufdone[idx] = 0; /* first write, so not short write */
@@ -877,15 +936,20 @@ dio_submit(dio_writer *dw, int idx, size_t len)
  * create_file_for_extract(). Use 0 to stick to the pg_file_create_mode.
  *
  * If prealloc_size is known it can be used to preallocate file which helps
- * greatly to avoid slow writes with O_DIRECT on some filesystems.
+ * greatly to avoid slow writes with O_DIRECT on some filesystems, unless
+ * use_fallocate is false.
  */
 static bool
 dio_writer_start(dio_writer *dw, const char *filename, mode_t mode,
-				 pgoff_t prealloc_size, bool verbose)
+				 pgoff_t prealloc_size, bool use_fallocate, bool verbose)
 {
 	int			fd;
 	int			ret;
 	struct stat st;
+
+	/* preallocation in case of DIO also have to be aligned to DIO size */
+	pgoff_t		prealloc_size_aligned = TYPEALIGN64(DIO_ALIGN, prealloc_size);
+	pgoff_t		prealloc_len = prealloc_size > 0 ? prealloc_size_aligned : DIO_PREALLOC_CHUNK;
 
 	fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT | PG_BINARY,
 			  pg_file_create_mode);
@@ -950,18 +1014,32 @@ dio_writer_start(dio_writer *dw, const char *filename, mode_t mode,
 			pg_log_info("using O_DIRECT with io_uring for large file writes");
 	}
 
-	/* If size is known (in plain mode), preallocate the space */
-#ifdef HAVE_POSIX_FALLOCATE
-	if (prealloc_size > 0)
-		(void) preallocate_file(fd, filename, 0, prealloc_size);
-#endif
-
 	dw->fd = fd;
 	dw->filename = filename;
 	dw->offset = 0;
 	dw->written = 0;
+	dw->allocated = 0;
+	dw->use_fallocate = use_fallocate;
+	dw->size_known = (prealloc_size > 0);
 	dw->curidx = -1;
 	dw->curlen = 0;
+
+	/* Preallocate file to avoid O_DIRECT performance woes */
+	if (!dio_fallocate(dw, prealloc_len))
+	{
+		if (verbose && !dw->notified)
+		{
+			pg_log_info("could not preallocate \"%s\", using buffered I/O instead: %m",
+						filename);
+			dw->notified = true;
+		}
+		dw->fd = -1;
+		close(fd);
+		return false;
+	}
+
+	Assert(dw->inflight == 0);
+	Assert(dw->unsubmitted == 0);
 	return true;
 }
 

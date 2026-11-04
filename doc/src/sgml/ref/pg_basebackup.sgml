@@ -823,7 +823,9 @@ PostgreSQL documentation
         preallocation, so that files grow as data is written to them.  That
         can be useful on file systems where preallocation is slow or unsupported
         (e.g. NFSv3, but it works on NFSv4.2) or otherwise undesirable (e.g. on
-        BTRFS where it disarms in-line compression).  The same effect can be
+        BTRFS where it disarms in-line compression).  Note that
+        <option>--transfer-mode=io_uring</option> can be considerably slower without
+        preallocation.  The same effect can be
         achieved by setting the environment variable
         <envar>PG_BASEBACKUP_NO_FALLOCATE</envar>.
        </para>
