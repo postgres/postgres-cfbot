@@ -225,7 +225,8 @@ astreamer_buffer_until(astreamer *streamer, const char **data, int *len,
  * comments for each of these functions for details.
  */
 extern astreamer *astreamer_plain_writer_new(char *pathname, FILE *file,
-											 bool verbose, bool use_io_uring);
+											 bool verbose, bool use_io_uring,
+											 bool use_fallocate);
 extern astreamer *astreamer_gzip_writer_new(char *pathname, FILE *file,
 											pg_compress_specification *compress);
 extern astreamer *astreamer_extractor_new(const char *basepath,

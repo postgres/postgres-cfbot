@@ -356,6 +356,17 @@ rmtree("$tempdir/backup_nofalloc");
 # Check the new --transfer-mode
 foreach my $fmt ('plain', 'tar')
 {
+	# --no-fallocate should work with any available transfer mode
+	$node->command_ok(
+		[
+			@pg_basebackup_defs,
+			'--pgdata' => "$tempdir/backup_tmode_$fmt",
+			'--format' => $fmt,
+			'--no-fallocate'
+		],
+		"--no-fallocate with default transfer mode in $fmt format");
+	rmtree("$tempdir/backup_tmode_$fmt");
+
 	$node->command_ok(
 		[
 			@pg_basebackup_defs,

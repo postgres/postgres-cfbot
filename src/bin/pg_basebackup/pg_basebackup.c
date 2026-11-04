@@ -1205,7 +1205,7 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 		if (compress->algorithm == PG_COMPRESSION_NONE)
 			streamer = astreamer_plain_writer_new(archive_filename,
 												  archive_file, verbose,
-												  use_io_uring);
+												  use_io_uring, do_fallocate);
 		else if (compress->algorithm == PG_COMPRESSION_GZIP)
 		{
 			if (!backup_target_clientblackhole)
@@ -1219,7 +1219,7 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 				strlcat(archive_filename, ".lz4", sizeof(archive_filename));
 			streamer = astreamer_plain_writer_new(archive_filename,
 												  archive_file, verbose,
-												  use_io_uring);
+												  use_io_uring, do_fallocate);
 			streamer = astreamer_lz4_compressor_new(streamer, compress);
 		}
 		else if (compress->algorithm == PG_COMPRESSION_ZSTD)
@@ -1228,7 +1228,7 @@ CreateBackupStreamer(char *archive_name, char *spclocation,
 				strlcat(archive_filename, ".zst", sizeof(archive_filename));
 			streamer = astreamer_plain_writer_new(archive_filename,
 												  archive_file, verbose,
-												  use_io_uring);
+												  use_io_uring, do_fallocate);
 			streamer = astreamer_zstd_compressor_new(streamer, compress);
 		}
 		else
