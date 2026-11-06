@@ -1514,6 +1514,46 @@ pgstat_delete_pending_entry(PgStat_EntryRef *entry_ref)
 }
 
 /*
+ * Flush the pending statistics of an entry, if possible.  The caller resets
+ * pgStatCurrentFlushEntry if this errors out.
+ */
+static PgStat_FlushResult
+pgstat_flush_entry_ref(PgStat_EntryRef *entry_ref, bool nowait,
+					   bool xact_boundary)
+{
+	const PgStat_KindInfo *kind_info =
+		pgstat_get_kind_info(entry_ref->shared_entry->key.kind);
+	PgStat_FlushResult result;
+
+	Assert(!kind_info->fixed_amount);
+	Assert(kind_info->flush_pending_cb != NULL);
+
+	pgStatCurrentFlushEntry = entry_ref;
+	result = kind_info->flush_pending_cb(entry_ref, nowait, xact_boundary);
+	pgStatCurrentFlushEntry = NULL;
+
+	/*
+	 * A lock conflict can only happen when we allowed the callback to give up
+	 * without waiting for a lock, and a partial flush can only happen inside
+	 * a transaction.
+	 */
+	Assert(result == PGSTAT_FLUSH_DONE ||
+		   (result == PGSTAT_FLUSH_LOCK_CONFLICT && nowait) ||
+		   (result == PGSTAT_FLUSH_PARTIAL && !xact_boundary));
+
+	/*
+	 * Mark the entry visited, unless we could not flush it at all. If a later
+	 * callback adds more data to this entry in the same pass,
+	 * pgstat_prep_pending_from_entry_ref() then re-queues it to the tail so
+	 * the new data is flushed again before the pass ends.
+	 */
+	if (result != PGSTAT_FLUSH_LOCK_CONFLICT)
+		entry_ref->flushed_generation = pgStatFlushGeneration;
+
+	return result;
+}
+
+/*
  * Prepare the given entry to receive pending stats, if not already done.
  */
 void
@@ -1591,9 +1631,6 @@ pgstat_flush_pending_entries(bool nowait)
 	{
 		PgStat_EntryRef *entry_ref =
 			dlist_container(PgStat_EntryRef, pending_node, cur);
-		PgStat_HashKey key = entry_ref->shared_entry->key;
-		PgStat_Kind kind = key.kind;
-		const PgStat_KindInfo *kind_info = pgstat_get_kind_info(kind);
 		PgStat_FlushResult result;
 		bool		xact_boundary;
 		dlist_node *next;
@@ -1606,31 +1643,8 @@ pgstat_flush_pending_entries(bool nowait)
 		if (!xact_boundary)
 			CHECK_FOR_INTERRUPTS();
 
-		Assert(!kind_info->fixed_amount);
-		Assert(kind_info->flush_pending_cb != NULL);
-
 		/* flush the stats, if possible */
-		pgStatCurrentFlushEntry = entry_ref;
-		result = kind_info->flush_pending_cb(entry_ref, nowait, xact_boundary);
-		pgStatCurrentFlushEntry = NULL;
-
-		/*
-		 * A lock conflict can only happen when we allowed the callback to
-		 * give up without waiting for a lock, and a partial flush can only
-		 * happen inside a transaction.
-		 */
-		Assert(result == PGSTAT_FLUSH_DONE ||
-			   (result == PGSTAT_FLUSH_LOCK_CONFLICT && nowait) ||
-			   (result == PGSTAT_FLUSH_PARTIAL && !xact_boundary));
-
-		/*
-		 * Mark the entry visited, unless we could not flush it at all. If a
-		 * later callback adds more data to this entry in the same pass,
-		 * pgstat_prep_pending_from_entry_ref() then re-queues it to the tail
-		 * so the new data is flushed again before the pass ends.
-		 */
-		if (result != PGSTAT_FLUSH_LOCK_CONFLICT)
-			entry_ref->flushed_generation = pgStatFlushGeneration;
+		result = pgstat_flush_entry_ref(entry_ref, nowait, xact_boundary);
 
 		/*
 		 * Determine the next entry after the callback ran (it may have

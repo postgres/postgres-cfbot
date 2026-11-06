@@ -50,6 +50,7 @@ static void pgstat_drop_database_and_contents(Oid dboid);
 static void pgstat_free_entry(PgStatShared_HashEntry *shent, dshash_seq_status *hstat);
 
 static void pgstat_release_entry_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref, bool discard_pending);
+static void pgstat_release_shared_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref, bool discard_pending);
 static bool pgstat_need_entry_refs_gc(void);
 static void pgstat_gc_entry_refs(void);
 static void pgstat_release_all_entry_refs(bool discard_pending);
@@ -773,9 +774,13 @@ pgstat_get_entry_ref(PgStat_Kind kind, Oid dboid, uint64 objid, bool create,
 	}
 }
 
+/*
+ * Release the pending statistics of a reference and its reference to the
+ * shared entry, keeping it in the cache as a placeholder.
+ */
 static void
-pgstat_release_entry_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref,
-						 bool discard_pending)
+pgstat_release_shared_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref,
+						  bool discard_pending)
 {
 	if (entry_ref && entry_ref->pending)
 	{
@@ -822,6 +827,19 @@ pgstat_release_entry_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref,
 			}
 		}
 	}
+
+	if (entry_ref)
+	{
+		entry_ref->shared_stats = NULL;
+		entry_ref->shared_entry = NULL;
+	}
+}
+
+static void
+pgstat_release_entry_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref,
+						 bool discard_pending)
+{
+	pgstat_release_shared_ref(key, entry_ref, discard_pending);
 
 	if (!pgstat_entry_ref_hash_delete(pgStatEntryRefHash, key))
 		elog(ERROR, "entry ref vanished before deletion");
@@ -949,9 +967,7 @@ pgstat_gc_entry_refs(void)
 		 * "generation" checks for the case of entries being reinitialized,
 		 * and "dropped" for the case where these are..  dropped.
 		 */
-		if (!entry_ref->shared_entry->dropped &&
-			pg_atomic_read_u32(&entry_ref->shared_entry->generation) ==
-			entry_ref->generation)
+		if (!pgstat_entry_ref_is_stale(entry_ref))
 			continue;
 
 		/* cannot gc shared ref that has pending data */

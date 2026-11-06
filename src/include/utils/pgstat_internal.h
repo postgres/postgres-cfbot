@@ -737,6 +737,7 @@ static inline size_t pgstat_get_entry_len(PgStat_Kind kind);
 static inline void *pgstat_get_entry_data(PgStat_Kind kind, PgStatShared_Common *entry);
 static inline void *pgstat_get_custom_shmem_data(PgStat_Kind kind);
 static inline void *pgstat_get_custom_snapshot_data(PgStat_Kind kind);
+static inline bool pgstat_entry_ref_is_stale(PgStat_EntryRef *entry_ref);
 
 
 /*
@@ -1090,6 +1091,18 @@ static inline size_t
 pgstat_get_entry_len(PgStat_Kind kind)
 {
 	return pgstat_get_kind_info(kind)->shared_data_len;
+}
+
+/*
+ * Has the entry of a reference been dropped, or reinitialized, since the
+ * reference was obtained?
+ */
+static inline bool
+pgstat_entry_ref_is_stale(PgStat_EntryRef *entry_ref)
+{
+	return entry_ref->shared_entry->dropped ||
+		pg_atomic_read_u32(&entry_ref->shared_entry->generation) !=
+		entry_ref->generation;
 }
 
 /*
