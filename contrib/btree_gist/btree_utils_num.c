@@ -356,10 +356,10 @@ gbt_num_distance(const GBT_NUMKEY_R *key,
 	if (tinfo->f_dist == NULL)
 		elog(ERROR, "KNN search is not supported for btree_gist type %d",
 			 (int) tinfo->t);
-	if (tinfo->f_le(query, key->lower, flinfo))
-		retval = tinfo->f_dist(query, key->lower, flinfo);
-	else if (tinfo->f_ge(query, key->upper, flinfo))
-		retval = tinfo->f_dist(query, key->upper, flinfo);
+	if (tinfo->f_ge(key->lower, query, flinfo))
+		retval = tinfo->f_dist(key->lower, query, flinfo);
+	else if (tinfo->f_le(key->upper, query, flinfo))
+		retval = tinfo->f_dist(key->upper, query, flinfo);
 	else
 		retval = 0.0;
 
