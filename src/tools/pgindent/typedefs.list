@@ -804,9 +804,11 @@ ExplainExtensionOption
 ExplainForeignModify_function
 ExplainForeignScan_function
 ExplainFormat
+ExplainNodeInstrumentation
 ExplainOneQuery_hook_type
 ExplainOptionGUCCheckHandler
 ExplainOptionHandler
+ExplainPreScanContext
 ExplainSerializeOption
 ExplainState
 ExplainStmt

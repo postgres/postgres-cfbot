@@ -64,6 +64,13 @@ explain_per_node_hook_type explain_per_node_hook = NULL;
  */
 #define BYTES_TO_KILOBYTES(b) (((b) + 1023) / 1024)
 
+/* What ExplainPreScanNode collects about a planstate tree */
+typedef struct ExplainPreScanContext
+{
+	Bitmapset  *rels_used;		/* RTEs referenced by the plan */
+	int			max_plan_node_id;	/* highest plan_node_id in the tree */
+} ExplainPreScanContext;
+
 static void ExplainOneQuery(Query *query, int cursorOptions,
 							IntoClause *into, ExplainState *es,
 							ParseState *pstate, ParamListInfo params);
@@ -74,7 +81,7 @@ static void ExplainPrintSerialize(ExplainState *es,
 static void report_triggers(ResultRelInfo *rInfo, bool show_relname,
 							ExplainState *es);
 static double elapsed_time(instr_time *starttime);
-static bool ExplainPreScanNode(PlanState *planstate, Bitmapset **rels_used);
+static bool ExplainPreScanNode(PlanState *planstate, void *context);
 static void ExplainNode(PlanState *planstate, List *ancestors,
 						const char *relationship, const char *plan_name,
 						ExplainState *es);
@@ -168,6 +175,13 @@ static void ExplainSubPlans(List *plans, List *ancestors,
 							const char *relationship, ExplainState *es);
 static void ExplainCustomChildren(CustomScanState *css,
 								  List *ancestors, ExplainState *es);
+static void ExplainComputeNodeInstr(ExplainState *es, PlanState *planstate,
+									ExplainPreScanContext *prescan);
+static bool ExplainComputeNodeInstr_walker(PlanState *planstate, void *context);
+static ExplainNodeInstrumentation *ExplainGetNodeInstr(ExplainState *es,
+													   PlanState *planstate);
+static NodeInstrumentation *ExplainGetCombinedInstr(ExplainState *es,
+													PlanState *planstate);
 static ExplainWorkersState *ExplainCreateWorkersState(int num_workers);
 static void ExplainOpenWorker(int n, ExplainState *es);
 static void ExplainCloseWorker(int n, ExplainState *es);
@@ -763,7 +777,7 @@ ExplainPrintSettings(ExplainState *es)
 void
 ExplainPrintPlan(ExplainState *es, QueryDesc *queryDesc)
 {
-	Bitmapset  *rels_used = NULL;
+	ExplainPreScanContext prescan = {.max_plan_node_id = -1};
 	PlanState  *ps;
 	ListCell   *lc;
 
@@ -771,11 +785,14 @@ ExplainPrintPlan(ExplainState *es, QueryDesc *queryDesc)
 	Assert(queryDesc->plannedstmt != NULL);
 	es->pstmt = queryDesc->plannedstmt;
 	es->rtable = queryDesc->plannedstmt->rtable;
-	ExplainPreScanNode(queryDesc->planstate, &rels_used);
-	es->rtable_names = select_rtable_names_for_explain(es->rtable, rels_used);
+	ExplainPreScanNode(queryDesc->planstate, &prescan);
+	es->rtable_names = select_rtable_names_for_explain(es->rtable,
+													   prescan.rels_used);
 	es->deparse_cxt = deparse_context_for_plan_tree(queryDesc->plannedstmt,
 													es->rtable_names);
 	es->printed_subplans = NULL;
+	es->node_instr = NULL;
+	es->node_instr_size = 0;
 	es->rtable_size = list_length(es->rtable);
 	foreach(lc, es->rtable)
 	{
@@ -803,6 +820,18 @@ ExplainPrintPlan(ExplainState *es, QueryDesc *queryDesc)
 		ps = outerPlanState(ps);
 		es->hide_workers = true;
 	}
+
+	/*
+	 * The executor keeps leader and worker stats apart, while EXPLAIN shows
+	 * every node with both combined.  Compute that up front, as ExplainNode
+	 * prints a node before recursing into its children.  This also ends each
+	 * node's current loop, which we have to do as we haven't done ExecutorEnd
+	 * yet.
+	 */
+	if (queryDesc->planstate->instrument &&
+		(es->analyze || es->buffers || es->wal))
+		ExplainComputeNodeInstr(es, queryDesc->planstate, &prescan);
+
 	ExplainNode(ps, NIL, NULL, NULL, es);
 
 	/*
@@ -1176,17 +1205,28 @@ elapsed_time(instr_time *starttime)
 
 /*
  * ExplainPreScanNode -
- *	  Prescan the planstate tree to identify which RTEs are referenced
+ *	  Prescan the planstate tree to collect what EXPLAIN needs to know
+ *	  before printing it
  *
- * Adds the relid of each referenced RTE to *rels_used.  The result controls
- * which RTEs are assigned aliases by select_rtable_names_for_explain.
- * This ensures that we don't confusingly assign un-suffixed aliases to RTEs
- * that never appear in the EXPLAIN output (such as inheritance parents).
+ * The results are returned in the ExplainPreScanContext passed as context:
+ *
+ * rels_used gets the relid of each RTE referenced by the plan.  This controls
+ * which RTEs are assigned aliases by select_rtable_names_for_explain, and
+ * ensures that we don't confusingly assign un-suffixed aliases to RTEs that
+ * never appear in the EXPLAIN output (such as inheritance parents).
+ *
+ * max_plan_node_id is set to the highest plan_node_id in the tree, which
+ * ExplainComputeNodeInstr uses to size its per-node array.
  */
 static bool
-ExplainPreScanNode(PlanState *planstate, Bitmapset **rels_used)
+ExplainPreScanNode(PlanState *planstate, void *context)
 {
+	ExplainPreScanContext *prescan = (ExplainPreScanContext *) context;
+	Bitmapset **rels_used = &prescan->rels_used;
 	Plan	   *plan = planstate->plan;
+
+	prescan->max_plan_node_id = Max(prescan->max_plan_node_id,
+									plan->plan_node_id);
 
 	switch (nodeTag(plan))
 	{
@@ -1242,7 +1282,7 @@ ExplainPreScanNode(PlanState *planstate, Bitmapset **rels_used)
 			break;
 	}
 
-	return planstate_tree_walker(planstate, ExplainPreScanNode, rels_used);
+	return planstate_tree_walker(planstate, ExplainPreScanNode, context);
 }
 
 /*
@@ -1372,6 +1412,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 	int			save_indent = es->indent;
 	bool		haschildren;
 	bool		isdisabled;
+	ExplainNodeInstrumentation *einstr = NULL;
 
 	/*
 	 * Prepare per-worker output buffers, if needed.  We'll append the data in
@@ -1823,22 +1864,19 @@ ExplainNode(PlanState *planstate, List *ancestors,
 	}
 
 	/*
-	 * We have to forcibly clean up the instrumentation state because we
-	 * haven't done ExecutorEnd yet.  This is pretty grotty ...
-	 *
 	 * Note: contrib/auto_explain could cause instrumentation to be set up
 	 * even though we didn't ask for it here.  Be careful not to print any
-	 * instrumentation results the user didn't ask for.  But we do the
-	 * InstrEndLoop call anyway, if possible, to reduce the number of cases
-	 * auto_explain has to contend with.
+	 * instrumentation results the user didn't ask for.
 	 */
-	if (planstate->instrument)
-		InstrEndLoop(planstate->instrument);
-
-	if (es->analyze &&
-		planstate->instrument && planstate->instrument->nloops > 0)
+	if (planstate->instrument && (es->analyze || es->buffers || es->wal))
 	{
-		NodeInstrumentation *instr = planstate->instrument;
+		einstr = ExplainGetNodeInstr(es, planstate);
+		Assert(einstr != NULL);
+	}
+
+	if (es->analyze && einstr != NULL && einstr->combined.nloops > 0)
+	{
+		NodeInstrumentation *instr = &einstr->combined;
 		double		nloops = instr->nloops;
 		double		startup_ms = INSTR_TIME_GET_MILLISEC(instr->startup) / nloops;
 		double		total_ms = INSTR_TIME_GET_MILLISEC(instr->instr.total) / nloops;
@@ -2293,11 +2331,11 @@ ExplainNode(PlanState *planstate, List *ancestors,
 		}
 	}
 
-	/* Show buffer/WAL usage */
-	if (es->buffers && planstate->instrument)
-		show_buffer_usage(es, &planstate->instrument->instr.bufusage);
-	if (es->wal && planstate->instrument)
-		show_wal_usage(es, &planstate->instrument->instr.walusage);
+	/* Show buffer/WAL usage, leader and workers combined */
+	if (es->buffers && einstr)
+		show_buffer_usage(es, &einstr->combined.instr.bufusage);
+	if (es->wal && einstr)
+		show_wal_usage(es, &einstr->combined.instr.walusage);
 
 	/* Prepare per-worker buffer/WAL usage */
 	if (es->workers_state && (es->buffers || es->wal) && es->verbose)
@@ -4280,15 +4318,17 @@ show_instrumentation_count(const char *qlabel, int which,
 {
 	double		nfiltered;
 	double		nloops;
+	NodeInstrumentation *instr;
 
 	if (!es->analyze || !planstate->instrument)
 		return;
 
+	instr = ExplainGetCombinedInstr(es, planstate);
 	if (which == 2)
-		nfiltered = planstate->instrument->nfiltered2;
+		nfiltered = instr->nfiltered2;
 	else
-		nfiltered = planstate->instrument->nfiltered1;
-	nloops = planstate->instrument->nloops;
+		nfiltered = instr->nfiltered1;
+	nloops = instr->nloops;
 
 	/* In text mode, suppress zero counts; they're not interesting enough */
 	if (nfiltered > 0 || es->format != EXPLAIN_FORMAT_TEXT)
@@ -5011,11 +5051,9 @@ show_modifytable_info(ModifyTableState *mtstate, List *ancestors,
 			double		insert_path;
 			double		other_path;
 
-			InstrEndLoop(outerPlanState(mtstate)->instrument);
-
 			/* count the number of source rows */
-			total = outerPlanState(mtstate)->instrument->ntuples;
-			other_path = mtstate->ps.instrument->ntuples2;
+			total = ExplainGetCombinedInstr(es, outerPlanState(mtstate))->ntuples;
+			other_path = ExplainGetCombinedInstr(es, &mtstate->ps)->ntuples2;
 			insert_path = total - other_path;
 
 			ExplainPropertyFloat("Tuples Inserted", NULL,
@@ -5035,10 +5073,8 @@ show_modifytable_info(ModifyTableState *mtstate, List *ancestors,
 			double		delete_path;
 			double		skipped_path;
 
-			InstrEndLoop(outerPlanState(mtstate)->instrument);
-
 			/* count the number of source rows */
-			total = outerPlanState(mtstate)->instrument->ntuples;
+			total = ExplainGetCombinedInstr(es, outerPlanState(mtstate))->ntuples;
 			insert_path = mtstate->mt_merge_inserted;
 			update_path = mtstate->mt_merge_updated;
 			delete_path = mtstate->mt_merge_deleted;
@@ -5276,6 +5312,87 @@ ExplainCustomChildren(CustomScanState *css, List *ancestors, ExplainState *es)
 
 	foreach(cell, css->custom_ps)
 		ExplainNode((PlanState *) lfirst(cell), ancestors, label, NULL, es);
+}
+
+/*
+ * Compute the combined instrumentation EXPLAIN shows for every plan node.
+ */
+static void
+ExplainComputeNodeInstr(ExplainState *es, PlanState *planstate,
+						ExplainPreScanContext *prescan)
+{
+	Assert(prescan->max_plan_node_id >= 0);
+
+	es->node_instr_size = prescan->max_plan_node_id + 1;
+	es->node_instr = palloc0_array(ExplainNodeInstrumentation, es->node_instr_size);
+
+	(void) ExplainComputeNodeInstr_walker(planstate, es);
+}
+
+static bool
+ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
+{
+	ExplainState *es = (ExplainState *) context;
+	ExplainNodeInstrumentation *einstr;
+
+	if (planstate == NULL)
+		return false;
+
+	/* The entries are indexed by plan_node_id, which is assumed unique */
+	einstr = &es->node_instr[planstate->plan->plan_node_id];
+
+	/*
+	 * Several SubPlan expressions can reference the same physical subplan,
+	 * and thus share one PlanState.  Compute its entry only once.
+	 */
+	if (einstr->valid)
+		return false;
+	einstr->valid = true;
+
+	/*
+	 * Get the node's stats, including what parallel workers reported for it.
+	 * A node without instrumentation gets an all-zero entry, which is never
+	 * looked up (see ExplainGetNodeInstr).
+	 */
+	(void) ExecGetNodeInstr(planstate, &einstr->combined, true);
+
+	return planstate_tree_walker(planstate, ExplainComputeNodeInstr_walker,
+								 context);
+}
+
+/*
+ * Look up the instrumentation computed for a plan node, or return NULL if
+ * there is none: the plan was not instrumented, or the node was not.
+ */
+static ExplainNodeInstrumentation *
+ExplainGetNodeInstr(ExplainState *es, PlanState *planstate)
+{
+	int			plan_node_id = planstate->plan->plan_node_id;
+	ExplainNodeInstrumentation *einstr;
+
+	if (es->node_instr == NULL || planstate->instrument == NULL)
+		return NULL;
+	if (plan_node_id < 0 || plan_node_id >= es->node_instr_size)
+		return NULL;
+
+	einstr = &es->node_instr[plan_node_id];
+	if (!einstr->valid)
+		return NULL;
+
+	return einstr;
+}
+
+/*
+ * Get the statistics EXPLAIN shows for a plan node, leader and parallel
+ * workers combined.  The node must be instrumented.
+ */
+static NodeInstrumentation *
+ExplainGetCombinedInstr(ExplainState *es, PlanState *planstate)
+{
+	ExplainNodeInstrumentation *einstr = ExplainGetNodeInstr(es, planstate);
+
+	Assert(einstr != NULL);
+	return &einstr->combined;
 }
 
 /*

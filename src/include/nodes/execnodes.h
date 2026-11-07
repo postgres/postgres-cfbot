@@ -1187,10 +1187,14 @@ typedef struct PlanState
 	ExecProcNodeMtd ExecProcNodeReal;	/* actual function, if above is a
 										 * wrapper */
 
-	NodeInstrumentation *instrument;	/* Optional runtime stats for this
-										 * node */
-	WorkerNodeInstrumentation *worker_instrument;	/* per-worker
-													 * instrumentation */
+	/*
+	 * Optional runtime stats for this node.  'instrument' does not include
+	 * what the query's parallel workers reported for this node: that is kept
+	 * separately, in the leader's 'worker_instrument'.  ExecGetNodeInstr()
+	 * returns the two combined.
+	 */
+	NodeInstrumentation *instrument;
+	WorkerNodeInstrumentation *worker_instrument;
 
 	/* Per-worker JIT instrumentation */
 	struct SharedJitInstrumentation *worker_jit_instrument;

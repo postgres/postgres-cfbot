@@ -966,3 +966,50 @@ ExecSetTupleBound(int64 tuples_needed, PlanState *child_node)
 	 * it's unclear that any other cases are worth checking here.
 	 */
 }
+
+/*
+ * ExecGetNodeInstr
+ *
+ * Get a plan node's statistics, optionally including what the query's
+ * parallel workers reported for it, which planstate->instrument itself does
+ * not contain.  Returns false, with *result zeroed, if the node is not
+ * instrumented.
+ *
+ * The workers' share is only available once the Gather or Gather Merge node
+ * above this node has been shut down: normally at the end of ExecutorRun,
+ * otherwise in ExecutorEnd.
+ *
+ * This ends the node's current loop (see InstrEndLoop), so it must not be
+ * called while the plan is still being run.
+ */
+bool
+ExecGetNodeInstr(PlanState *planstate, NodeInstrumentation *result,
+				 bool include_workers)
+{
+	if (planstate->instrument == NULL)
+	{
+		memset(result, 0, sizeof(NodeInstrumentation));
+		return false;
+	}
+
+	/* The node's current loop is ended here, so the plan must be done */
+	Assert(planstate->state->es_finished ||
+		   (planstate->state->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY));
+
+	InstrEndLoop(planstate->instrument);
+	*result = *planstate->instrument;
+
+	/*
+	 * The per-worker copies have had their loops ended by the worker before
+	 * being reported.
+	 */
+	if (include_workers && planstate->worker_instrument)
+	{
+		WorkerNodeInstrumentation *w = planstate->worker_instrument;
+
+		for (int n = 0; n < w->num_workers; n++)
+			InstrAggNode(result, &w->instrument[n]);
+	}
+
+	return true;
+}
