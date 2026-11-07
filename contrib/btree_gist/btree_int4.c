@@ -4,6 +4,7 @@
 #include "postgres.h"
 #include "btree_gist.h"
 #include "btree_utils_num.h"
+#include "catalog/pg_type.h"
 #include "common/int.h"
 #include "utils/rel.h"
 #include "utils/sortsupport.h"
@@ -89,6 +90,76 @@ static const gbtree_ninfo tinfo =
 	gbt_int4_dist
 };
 
+/*
+ * Cross-type GiST callbacks: the indexed key is int4, the query value is int2
+ * or int8.  These tinfos let the cross-type cases reuse gbt_num_consistent()
+ * and gbt_num_distance(); their callbacks read the key (left argument) and the
+ * query value (right argument) each at its own width.  f_cmp is not used on
+ * these paths and is left NULL.
+ */
+GBT_INT_CMP_FNS(gbt_int4_int2_, int32, int16)
+GBT_INT_CMP_FNS(gbt_int4_int8_, int32, int64)
+
+static const gbtree_ninfo tinfo_int4_int2 =
+{
+	gbt_t_int4,
+	sizeof(int32),
+	8,
+	gbt_int4_int2_gt,
+	gbt_int4_int2_ge,
+	gbt_int4_int2_eq,
+	gbt_int4_int2_le,
+	gbt_int4_int2_lt,
+	NULL,
+	gbt_int4_int2_dist
+};
+
+static const gbtree_ninfo tinfo_int4_int8 =
+{
+	gbt_t_int4,
+	sizeof(int32),
+	8,
+	gbt_int4_int8_gt,
+	gbt_int4_int8_ge,
+	gbt_int4_int8_eq,
+	gbt_int4_int8_le,
+	gbt_int4_int8_lt,
+	NULL,
+	gbt_int4_int8_dist
+};
+
+/*
+ * Cross-type dispatch shared by gbt_int4_consistent and gbt_int4_distance:
+ * select the tinfo for the query subtype, read the query value at its own
+ * width into the caller's buffer, and point *query at it.
+ */
+static const gbtree_ninfo *
+gbt_int4_crosstype(Oid subtype, Datum querydatum, gbt_intquery *buf,
+				   const void **query)
+{
+	switch (subtype)
+	{
+		case INT2OID:
+			buf->i2 = DatumGetInt16(querydatum);
+			*query = &buf->i2;
+			return &tinfo_int4_int2;
+		case InvalidOid:		/* same-type: exclusion/temporal constraint
+								 * checks pass the native type with subtype 0 */
+		case INT4OID:
+			buf->i4 = DatumGetInt32(querydatum);
+			*query = &buf->i4;
+			return &tinfo;
+		case INT8OID:
+			buf->i8 = DatumGetInt64(querydatum);
+			*query = &buf->i8;
+			return &tinfo_int4_int8;
+		default:
+			elog(ERROR, "unrecognized subtype %u for btree_gist int4 cross-type comparison",
+				 subtype);
+			return NULL;		/* keep compiler quiet */
+	}
+}
+
 
 PG_FUNCTION_INFO_V1(int4_dist);
 Datum
@@ -108,6 +179,40 @@ int4_dist(PG_FUNCTION_ARGS)
 	ra = abs(r);
 
 	PG_RETURN_INT32(ra);
+}
+
+PG_FUNCTION_INFO_V1(int4_int2_dist);
+Datum
+int4_int2_dist(PG_FUNCTION_ARGS)
+{
+	int32		a = PG_GETARG_INT32(0);
+	int32		b = (int32) PG_GETARG_INT16(1);
+	int32		r;
+
+	if (pg_sub_s32_overflow(a, b, &r) ||
+		r == PG_INT32_MIN)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("integer out of range")));
+
+	PG_RETURN_INT32(abs(r));
+}
+
+PG_FUNCTION_INFO_V1(int4_int8_dist);
+Datum
+int4_int8_dist(PG_FUNCTION_ARGS)
+{
+	int64		a = (int64) PG_GETARG_INT32(0);
+	int64		b = PG_GETARG_INT64(1);
+	int64		r;
+
+	if (pg_sub_s64_overflow(a, b, &r) ||
+		r == PG_INT64_MIN)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("bigint out of range")));
+
+	PG_RETURN_INT64(i64abs(r));
 }
 
 
@@ -135,13 +240,14 @@ Datum
 gbt_int4_consistent(PG_FUNCTION_ARGS)
 {
 	GISTENTRY  *entry = (GISTENTRY *) PG_GETARG_POINTER(0);
-	int32		query = PG_GETARG_INT32(1);
+	Datum		queryDatum = PG_GETARG_DATUM(1);
 	StrategyNumber strategy = (StrategyNumber) PG_GETARG_UINT16(2);
-#ifdef NOT_USED
 	Oid			subtype = PG_GETARG_OID(3);
-#endif
 	bool	   *recheck = (bool *) PG_GETARG_POINTER(4);
 	int32KEY   *kkk = (int32KEY *) DatumGetPointer(entry->key);
+	const gbtree_ninfo *ti;
+	gbt_intquery querybuf;
+	const void *query;
 	GBT_NUMKEY_R key;
 
 	/* All cases served by this function are exact */
@@ -150,26 +256,31 @@ gbt_int4_consistent(PG_FUNCTION_ARGS)
 	key.lower = (GBT_NUMKEY *) &kkk->lower;
 	key.upper = (GBT_NUMKEY *) &kkk->upper;
 
-	PG_RETURN_BOOL(gbt_num_consistent(&key, &query, strategy,
-									  GIST_LEAF(entry), &tinfo, fcinfo->flinfo));
+	ti = gbt_int4_crosstype(subtype, queryDatum, &querybuf, &query);
+
+	PG_RETURN_BOOL(gbt_num_consistent(&key, query, strategy,
+									  GIST_LEAF(entry), ti, fcinfo->flinfo));
 }
 
 Datum
 gbt_int4_distance(PG_FUNCTION_ARGS)
 {
 	GISTENTRY  *entry = (GISTENTRY *) PG_GETARG_POINTER(0);
-	int32		query = PG_GETARG_INT32(1);
-#ifdef NOT_USED
+	Datum		queryDatum = PG_GETARG_DATUM(1);
 	Oid			subtype = PG_GETARG_OID(3);
-#endif
 	int32KEY   *kkk = (int32KEY *) DatumGetPointer(entry->key);
+	const gbtree_ninfo *ti;
+	gbt_intquery querybuf;
+	const void *query;
 	GBT_NUMKEY_R key;
 
 	key.lower = (GBT_NUMKEY *) &kkk->lower;
 	key.upper = (GBT_NUMKEY *) &kkk->upper;
 
-	PG_RETURN_FLOAT8(gbt_num_distance(&key, &query, GIST_LEAF(entry),
-									  &tinfo, fcinfo->flinfo));
+	ti = gbt_int4_crosstype(subtype, queryDatum, &querybuf, &query);
+
+	PG_RETURN_FLOAT8(gbt_num_distance(&key, query, GIST_LEAF(entry),
+									  ti, fcinfo->flinfo));
 }
 
 Datum
