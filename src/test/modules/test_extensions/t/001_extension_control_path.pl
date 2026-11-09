@@ -131,6 +131,26 @@ for my $path (
 		'detail identifies the empty element');
 }
 
+# Relative elements are rejected regardless of their position in the list.
+# $system/foo is not expanded, so it is also rejected as a relative path.
+for my $element ('relative', '$system/foo')
+{
+	for my $path (
+		"$element$sep$ext_dir_canonicalized",
+		"$ext_dir_canonicalized$sep$element")
+	{
+		my ($code, $stdout, $stderr) = $node->psql('postgres',
+			"set extension_control_path = '$path'");
+		is($code, 3, "SET rejects a relative element in path '$path'");
+		like($stderr,
+			qr/ERROR:  invalid value for parameter "extension_control_path"/,
+			'error identifies the invalid setting');
+		like($stderr,
+			qr/DETAIL:  Path element "\Q$element\E" is not absolute\./,
+			'detail identifies the relative element');
+	}
+}
+
 # Test with an extension that does not exists
 my ($code, $stdout, $stderr) =
   $node->psql('postgres', "CREATE EXTENSION invalid");
