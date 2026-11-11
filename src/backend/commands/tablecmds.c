@@ -707,6 +707,7 @@ static void ATPrepSetAccessMethod(AlteredTableInfo *tab, Relation rel, const cha
 static void ATExecSetAccessMethodNoStorage(Relation rel, Oid newAccessMethodId);
 static void ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel,
 									bool toLogged);
+static void ATCheckTableRewrite(Relation rel);
 static void ATCheckPersistenceForeignKeys(AlteredTableInfo *tab, bool lock_only);
 static void ATPrepSetTableSpace(AlteredTableInfo *tab, Relation rel,
 								const char *tablespacename, LOCKMODE lockmode);
@@ -5990,34 +5991,29 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 			char		persistence;
 
 			OldHeap = table_open(tab->relid, NoLock);
+			ATCheckTableRewrite(OldHeap);
+			table_close(OldHeap, NoLock);
 
 			/*
-			 * We don't support rewriting of system catalogs; there are too
-			 * many corner cases and too little benefit.  In particular this
-			 * is certainly not going to work for mapped catalogs.
+			 * Fire off an Event Trigger now, before actually rewriting the
+			 * table.  This must happen before we look at the relation below,
+			 * as the trigger can run commands that change it, such as its
+			 * persistence, and we must not undo those changes.
+			 *
+			 * We don't support Event Trigger for nested commands anywhere,
+			 * here included, and parsetree is given NULL when coming from
+			 * AlterTableInternal.
+			 *
+			 * And fire it only once.
 			 */
-			if (IsSystemRelation(OldHeap))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot rewrite system relation \"%s\"",
-								RelationGetRelationName(OldHeap))));
+			if (parsetree)
+				EventTriggerTableRewrite((Node *) parsetree,
+										 tab->relid,
+										 tab->rewrite);
 
-			if (RelationIsUsedAsCatalogTable(OldHeap))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot rewrite table \"%s\" used as a catalog table",
-								RelationGetRelationName(OldHeap))));
+			OldHeap = table_open(tab->relid, NoLock);
 
-			/*
-			 * Don't allow rewrite on temp tables of other backends ... their
-			 * local buffer manager is not going to cope.  (This is redundant
-			 * with the check in CheckAlterTableIsSafe, but for safety we'll
-			 * check here too.)
-			 */
-			if (RELATION_IS_OTHER_TEMP(OldHeap))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot rewrite temporary tables of other sessions")));
+			ATCheckTableRewrite(OldHeap);
 
 			/*
 			 * Select destination tablespace (same as original unless user
@@ -6045,21 +6041,6 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 				tab->newrelpersistence : OldHeap->rd_rel->relpersistence;
 
 			table_close(OldHeap, NoLock);
-
-			/*
-			 * Fire off an Event Trigger now, before actually rewriting the
-			 * table.
-			 *
-			 * We don't support Event Trigger for nested commands anywhere,
-			 * here included, and parsetree is given NULL when coming from
-			 * AlterTableInternal.
-			 *
-			 * And fire it only once.
-			 */
-			if (parsetree)
-				EventTriggerTableRewrite((Node *) parsetree,
-										 tab->relid,
-										 tab->rewrite);
 
 			/*
 			 * Create transient table that will receive the modified data.
@@ -6228,6 +6209,39 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 		if (tab->chgPersistence)
 			ATCheckPersistenceForeignKeys(tab, false);
 	}
+}
+
+/* Check before firing the event, and again in case it changed the relation. */
+static void
+ATCheckTableRewrite(Relation rel)
+{
+	/*
+	 * We don't support rewriting of system catalogs; there are too
+	 * many corner cases and too little benefit.  In particular this
+	 * is certainly not going to work for mapped catalogs.
+	 */
+	if (IsSystemRelation(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot rewrite system relation \"%s\"",
+						RelationGetRelationName(rel))));
+
+	if (RelationIsUsedAsCatalogTable(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot rewrite table \"%s\" used as a catalog table",
+						RelationGetRelationName(rel))));
+
+	/*
+	 * Don't allow rewrite on temp tables of other backends ... their
+	 * local buffer manager is not going to cope.  (This is redundant
+	 * with the check in CheckAlterTableIsSafe, but for safety we'll
+	 * check here too.)
+	 */
+	if (RELATION_IS_OTHER_TEMP(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot rewrite temporary tables of other sessions")));
 }
 
 /*
