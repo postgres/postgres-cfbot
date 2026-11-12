@@ -857,6 +857,129 @@ select pg_get_viewdef('v_cycle2');
 select * from v_cycle1;
 select * from v_cycle2;
 
+-- CYCLE marks must be Consts of exactly the same type and typmod.  An
+-- undecorated literal takes the type of the other mark, or text if both are
+-- undecorated.  Check that representative marks survive view recreation.
+do $test$
+declare
+  marks text;
+  pretty boolean;
+begin
+  foreach marks in array array[
+    $$'Y' default 'N'$$,
+    $$('Y')::text default ('N')$$,
+    $$'Y'::name default 'N'$$,
+    $$CAST('1' AS bigint) default '0'$$,
+    $$('-1'::integer) default 0$$,
+    $$1.5 default '-0.5'$$,
+    $$interval '1.234' second(2) default interval '0' second(2)$$,
+    $$'{YES}'::text[] default '{NO}'$$,
+    $$false default true$$,
+    $$true default false$$
+  ] loop
+    execute 'create temp view cycle_mark_original as '
+      'with recursive s(n) as (values (1) union all select 3 - n from s) '
+      'cycle n set c to ' || marks || ' using p select n, c from s';
+    foreach pretty in array array[false, true] loop
+      execute 'create temp view cycle_mark_copy as ' ||
+        pg_get_viewdef('cycle_mark_original'::regclass, pretty);
+      if exists (
+        select from pg_attribute a join pg_attribute b using (attnum)
+        where a.attrelid = 'cycle_mark_original'::regclass
+          and b.attrelid = 'cycle_mark_copy'::regclass and a.attnum > 0
+          and (a.atttypid, a.atttypmod, a.attcollation) is distinct from
+              (b.atttypid, b.atttypmod, b.attcollation)
+      ) or exists (
+        (table cycle_mark_original except all table cycle_mark_copy)
+        union all
+        (table cycle_mark_copy except all table cycle_mark_original)
+      ) then
+        raise exception 'CYCLE mark types or values changed: %', marks;
+      end if;
+      drop view cycle_mark_copy;
+    end loop;
+    drop view cycle_mark_original;
+  end loop;
+end
+$test$;
+
+-- Leave this view in place so that dump/restore and pg_upgrade tests see it.
+create view cycle_mark_view as
+with recursive
+  s1(n) as (values (1) union all select 3 - n from s1)
+    cycle n set c to 'Y' default 'N' using p,
+  s2(n) as (values (1) union all select 3 - n from s2)
+    cycle n set c to '-1'::integer default 0 using p,
+  s3(n) as (values (1) union all select 3 - n from s3)
+    cycle n set c to '1'::bigint default '0' using p,
+  s4(n) as (values (1) union all select 3 - n from s4)
+    cycle n set c to interval '1.234' second(2) default interval '0' second(2) using p
+select s1.c as c1, s2.c as c2, s3.c as c3, s4.c as c4
+from s1, s2, s3, s4 where s1.n = 1 and s2.n = 1 and s3.n = 1 and s4.n = 1;
+select pg_get_viewdef('cycle_mark_view');
+select * from cycle_mark_view order by 1, 2, 3, 4;
+\d cycle_mark_view
+
+-- Marks of different types or typmods are rejected, even if coercible.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 1 default 0.5 using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y'::varchar default 'N'::text using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to interval '1' second(2) default interval '0' second(3) using p
+select n from s limit 0;
+-- An undecorated literal takes the other mark's type but not its typmod, which
+-- could round '1.234' to equal the mark value; the typmods then differ.
+with recursive s(n) as (values (1) union all select n + 1 from s where n < 3)
+cycle n set c to interval '1.23' second(2) default '1.234' using p
+select n, c from s;
+with recursive s(n) as (values (1) union all select n + 1 from s where n < 3)
+cycle n set c to interval '1.23' second(2) default interval '5.678' second(2)
+using p select n, c from s;
+
+-- Casts that do not reduce to a Const are rejected.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 1::bigint default '0' using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default CAST('N' AS varchar(1)) using p
+select n from s limit 0;
+
+-- Null marks are rejected: the recursion continues only for rows whose
+-- cycle mark column is <> the mark value, which is never true with a null.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to NULL default 'N' using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default NULL::text using p select n from s limit 0;
+
+-- Equal marks are rejected, as the SQL standard requires: no row would
+-- then satisfy <> the mark value.  Equality is per the type's operator.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default 'Y' using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 1.0 default 1.00 using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to interval '1.23' second(2) default interval '1.234' second(2)
+using p select n from s limit 0;
+
+-- Domains are rejected.
+create domain cycle_mark_domain as text;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to cycle_mark_domain 'Y' default 'N' using p
+select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default NULL::cycle_mark_domain using p
+select n from s limit 0;
+drop domain cycle_mark_domain;
+
+-- Casts and parentheses must not admit general expressions in either mark.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to (1 + 1) default 0 using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default lower('N') using p select n from s limit 0;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to CAST((select 'Y') AS text) default 'N' using p
+select n from s limit 0;
+
 --
 -- test multiple WITH queries
 --
