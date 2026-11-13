@@ -33,6 +33,11 @@
 #include "utils/typcache.h"
 
 
+static Node *coerce_type_internal(ParseState *pstate, Node *node,
+								  Oid inputTypeId, Oid targetTypeId,
+								  int32 targetTypeMod,
+								  CoercionContext ccontext,
+								  CoercionForm cformat, int location);
 static Node *coerce_type_typmod(Node *node,
 								Oid targetTypeId, int32 targetTypMod,
 								CoercionContext ccontext, CoercionForm cformat,
@@ -163,6 +168,42 @@ Node *
 coerce_type(ParseState *pstate, Node *node,
 			Oid inputTypeId, Oid targetTypeId, int32 targetTypeMod,
 			CoercionContext ccontext, CoercionForm cformat, int location)
+{
+	Node	   *result;
+
+	result = coerce_type_internal(pstate, node, inputTypeId,
+								  targetTypeId, targetTypeMod,
+								  ccontext, cformat, location);
+
+	/*
+	 * If the input came back unchanged, an explicit cast has left no trace.
+	 * On a ROW() the cast keeps an operator from being parsed as a row
+	 * comparison, so mark a copy of the RowExpr to make ruleutils.c print it.
+	 */
+	if (result == node && node != NULL && IsA(node, RowExpr) &&
+		(cformat == COERCE_EXPLICIT_CAST ||
+		 cformat == COERCE_EXPLICIT_CALL) &&
+		((RowExpr *) node)->row_format != COERCE_EXPLICIT_CAST)
+	{
+		RowExpr    *rowexpr = makeNode(RowExpr);
+
+		memcpy(rowexpr, node, sizeof(RowExpr));
+		rowexpr->row_format = COERCE_EXPLICIT_CAST;
+		result = (Node *) rowexpr;
+	}
+
+	return result;
+}
+
+/*
+ * Guts of coerce_type(): returns the input node itself if nothing had to be
+ * added to it.
+ */
+static Node *
+coerce_type_internal(ParseState *pstate, Node *node,
+					 Oid inputTypeId, Oid targetTypeId, int32 targetTypeMod,
+					 CoercionContext ccontext, CoercionForm cformat,
+					 int location)
 {
 	Node	   *result;
 	CoercionPathType pathtype;
