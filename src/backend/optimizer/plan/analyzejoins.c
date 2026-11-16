@@ -40,6 +40,7 @@
 #include "parser/parse_relation.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 
 /*
  * Utility structure.  A sorting procedure is needed to simplify the search
@@ -592,7 +593,10 @@ reduce_semijoin_in_jointree(Node *jtnode, Relids syn_righthand)
 static bool
 rel_supports_distinctness(PlannerInfo *root, RelOptInfo *rel)
 {
-	/* We only know about baserels ... */
+	/* For a join relation, the proof has to come from UniqueKeys */
+	if (IS_JOIN_REL(rel))
+		return joinrel_supports_distinctness(root, rel);
+	/* Otherwise we only know about baserels ... */
 	if (rel->reloptkind != RELOPT_BASEREL)
 		return false;
 	if (rel->rtekind == RTE_RELATION)
@@ -647,6 +651,10 @@ rel_supports_distinctness(PlannerInfo *root, RelOptInfo *rel)
 static bool
 rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel, List *clause_list)
 {
+	/* For a join relation, see if UniqueKeys can prove it */
+	if (IS_JOIN_REL(rel))
+		return joinrel_is_distinct_for(root, rel, clause_list);
+
 	/*
 	 * We could skip a couple of tests here if we assume all callers checked
 	 * rel_supports_distinctness first, but it doesn't seem worth taking any
@@ -1052,7 +1060,9 @@ innerrel_is_unique(PlannerInfo *root,
 	{
 		/*
 		 * Cache the positive result for future probes, being sure to keep it
-		 * in the planner_cxt even if we are working in GEQO.
+		 * in the same context as the innerrel.  For a baserel that is the
+		 * planner_cxt even if we are working in GEQO, while a joinrel built
+		 * within GEQO is short-lived, and so should its cache entries be.
 		 *
 		 * Note: one might consider trying to isolate the minimal subset of
 		 * the outerrels that proved the innerrel unique.  But it's not worth
@@ -1060,7 +1070,7 @@ innerrel_is_unique(PlannerInfo *root,
 		 * and so we'll see the minimally sufficient outerrels before any
 		 * supersets of them anyway.
 		 */
-		old_context = MemoryContextSwitchTo(root->planner_cxt);
+		old_context = MemoryContextSwitchTo(GetMemoryChunkContext(innerrel));
 		innerrel->unique_for_rels = lappend(innerrel->unique_for_rels,
 											bms_copy(outerrelids));
 		MemoryContextSwitchTo(old_context);
@@ -1085,7 +1095,7 @@ innerrel_is_unique(PlannerInfo *root,
 		 */
 		if (force_cache || root->assumeReplanning)
 		{
-			old_context = MemoryContextSwitchTo(root->planner_cxt);
+			old_context = MemoryContextSwitchTo(GetMemoryChunkContext(innerrel));
 			innerrel->non_unique_for_rels =
 				lappend(innerrel->non_unique_for_rels,
 						bms_copy(outerrelids));
