@@ -144,6 +144,7 @@ typedef struct CachedPlanSource
 	double		total_custom_cost;	/* total cost of custom plans so far */
 	int64		num_custom_plans;	/* # of custom plans included in total */
 	int64		num_generic_plans;	/* # of generic plans */
+	bool		need_query_list;	/* # caller needs actual query_list */
 } CachedPlanSource;
 
 /*
@@ -170,6 +171,7 @@ typedef struct CachedPlan
 	int			generation;		/* parent's generation number for this plan */
 	int			refcount;		/* count of live references to this struct */
 	MemoryContext context;		/* context containing this CachedPlan */
+	List	   *query_list;		/* list of Query nodes, or NIL if not valid or CachedPlanSource's property need_query_list is false */
 } CachedPlan;
 
 /*
@@ -249,6 +251,7 @@ extern bool CachedPlanAllowsSimpleValidityCheck(CachedPlanSource *plansource,
 extern bool CachedPlanIsSimplyValid(CachedPlanSource *plansource,
 									CachedPlan *plan,
 									ResourceOwner owner);
+extern void CachedPlanSetNeedQueryList(CachedPlanSource *plansource);
 
 extern CachedExpression *GetCachedExpression(Node *expr);
 extern void FreeCachedExpression(CachedExpression *cexpr);
