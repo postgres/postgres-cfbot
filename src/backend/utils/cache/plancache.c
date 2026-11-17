@@ -253,6 +253,7 @@ CreateCachedPlan(const RawStmt *raw_parse_tree,
 	plansource->total_custom_cost = 0;
 	plansource->num_generic_plans = 0;
 	plansource->num_custom_plans = 0;
+	plansource->need_query_list = false;
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -352,6 +353,7 @@ CreateOneShotCachedPlan(RawStmt *raw_parse_tree,
 	plansource->total_custom_cost = 0;
 	plansource->num_generic_plans = 0;
 	plansource->num_custom_plans = 0;
+	plansource->need_query_list = false;
 
 	return plansource;
 }
@@ -1123,6 +1125,9 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
 		MemoryContextSwitchTo(plan_context);
 
 		plist = copyObject(plist);
+
+		if (plansource->need_query_list)
+			qlist = copyObject(qlist);
 	}
 	else
 		plan_context = CurrentMemoryContext;
@@ -1166,6 +1171,11 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
 	plan->is_oneshot = plansource->is_oneshot;
 	plan->is_saved = false;
 	plan->is_valid = true;
+
+	if (plansource->need_query_list)
+		plan->query_list = qlist;
+	else
+		plan->query_list = NIL;
 
 	/* assign generation number to new plan */
 	plan->generation = ++(plansource->generation);
@@ -1757,6 +1767,8 @@ CopyCachedPlan(CachedPlanSource *plansource)
 	newsource->total_custom_cost = plansource->total_custom_cost;
 	newsource->num_generic_plans = plansource->num_generic_plans;
 	newsource->num_custom_plans = plansource->num_custom_plans;
+
+	newsource->need_query_list = plansource->need_query_list;
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -2438,4 +2450,17 @@ static void
 ResOwnerReleaseCachedPlan(Datum res)
 {
 	ReleaseCachedPlan((CachedPlan *) DatumGetPointer(res), NULL);
+}
+
+/*
+ * Mark plansource with need_query_list flag, so that generated
+ * cached plans preserve query lists.
+ */
+void
+CachedPlanSetNeedQueryList(CachedPlanSource *plansource)
+{
+	if (plansource->query_list)
+		elog(ERROR, "cannot save query list after planning");
+
+	plansource->need_query_list = true;
 }
