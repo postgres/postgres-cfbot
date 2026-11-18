@@ -199,8 +199,165 @@ select * from uk_a a left join
 (12 rows)
 
 reset join_collapse_limit;
+-- the right-hand side of a semijoin or antijoin need not be unique
+explain (verbose, costs off)
+select * from uk_a a left join
+  (select * from uk_b b
+   where exists (select 1 from uk_c c where c.x = b.x)) s on a.x = s.id;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Nested Loop Left Join
+   Output: a.id, a.x, a.y, b.id, b.x, b.y
+   Inner Unique: true
+   Join Filter: (a.x = b.id)
+   ->  Seq Scan on public.uk_a a
+         Output: a.id, a.x, a.y
+   ->  Materialize
+         Output: b.id, b.x, b.y
+         ->  Nested Loop
+               Output: b.id, b.x, b.y
+               Inner Unique: true
+               Join Filter: (b.x = c.x)
+               ->  Index Scan using uk_b_pkey on public.uk_b b
+                     Output: b.id, b.x, b.y
+               ->  Materialize
+                     Output: c.x
+                     ->  HashAggregate
+                           Output: c.x
+                           Group Key: c.x
+                           ->  Seq Scan on public.uk_c c
+                                 Output: c.id, c.x, c.y
+(21 rows)
+
+explain (verbose, costs off)
+select * from uk_a a left join
+  (select * from uk_b b
+   where not exists (select 1 from uk_c c where c.x = b.x)) s on a.x = s.id;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Nested Loop Left Join
+   Output: a.id, a.x, a.y, b.id, b.x, b.y
+   Inner Unique: true
+   Join Filter: (a.x = b.id)
+   ->  Seq Scan on public.uk_a a
+         Output: a.id, a.x, a.y
+   ->  Materialize
+         Output: b.id, b.x, b.y
+         ->  Nested Loop Anti Join
+               Output: b.id, b.x, b.y
+               Join Filter: (c.x = b.x)
+               ->  Seq Scan on public.uk_b b
+                     Output: b.id, b.x, b.y
+               ->  Materialize
+                     Output: c.x
+                     ->  Seq Scan on public.uk_c c
+                           Output: c.x
+(17 rows)
+
+-- but its left-hand side must be
+explain (verbose, costs off)
+select * from uk_a a left join
+  (select * from uk_b b
+   where exists (select 1 from uk_c c where c.x = b.x)) s on a.x = s.x;
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Nested Loop Left Join
+   Output: a.id, a.x, a.y, b.id, b.x, b.y
+   Join Filter: (a.x = b.x)
+   ->  Seq Scan on public.uk_a a
+         Output: a.id, a.x, a.y
+   ->  Materialize
+         Output: b.id, b.x, b.y
+         ->  Nested Loop
+               Output: b.id, b.x, b.y
+               Inner Unique: true
+               Join Filter: (b.x = c.x)
+               ->  Seq Scan on public.uk_b b
+                     Output: b.id, b.x, b.y
+               ->  Materialize
+                     Output: c.x
+                     ->  HashAggregate
+                           Output: c.x
+                           Group Key: c.x
+                           ->  Seq Scan on public.uk_c c
+                                 Output: c.id, c.x, c.y
+(20 rows)
+
+-- a join relation within the right-hand side can still be proven unique
+explain (verbose, costs off)
+select * from uk_a a where exists
+  (select 1 from uk_b b left join (uk_c c join uk_d d on c.x = d.a and c.y = d.b)
+   on b.x = c.id where b.y = a.y);
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Nested Loop
+   Output: a.id, a.x, a.y
+   Inner Unique: true
+   Join Filter: (a.y = b.y)
+   ->  Seq Scan on public.uk_a a
+         Output: a.id, a.x, a.y
+   ->  Materialize
+         Output: b.y
+         ->  HashAggregate
+               Output: b.y
+               Group Key: b.y
+               ->  Nested Loop Left Join
+                     Output: b.y
+                     Inner Unique: true
+                     ->  Seq Scan on public.uk_b b
+                           Output: b.id, b.x, b.y
+                     ->  Nested Loop
+                           Output: c.id
+                           Inner Unique: true
+                           ->  Index Scan using uk_c_pkey on public.uk_c c
+                                 Output: c.id, c.x, c.y
+                                 Index Cond: (c.id = b.x)
+                           ->  Index Only Scan using uk_d_pkey on public.uk_d d
+                                 Output: d.a, d.b
+                                 Index Cond: ((d.a = c.x) AND (d.b = c.y))
+(25 rows)
+
 reset enable_hashjoin;
 reset enable_mergejoin;
+-- A join relation that has the right-hand side of a semijoin but only part of
+-- its left-hand side is not handled.  Here the join of uk_b and the
+-- unique-ified uk_d can have several rows for a row of uk_c.
+explain (verbose, costs off)
+select * from uk_a a, uk_b b, uk_c c
+where b.id = 1 and
+  (b.x, c.x, a.y) in (select d.x, d.a, d.a + d.b from uk_d d);
+                                   QUERY PLAN                                    
+---------------------------------------------------------------------------------
+ Hash Join
+   Output: a.id, a.x, a.y, b.id, b.x, b.y, c.id, c.x, c.y
+   Hash Cond: (a.y = (d.a + d.b))
+   ->  Seq Scan on public.uk_a a
+         Output: a.id, a.x, a.y
+   ->  Hash
+         Output: b.id, b.x, b.y, d.a, d.b, c.id, c.x, c.y
+         ->  Hash Join
+               Output: b.id, b.x, b.y, d.a, d.b, c.id, c.x, c.y
+               Hash Cond: (c.x = d.a)
+               ->  Seq Scan on public.uk_c c
+                     Output: c.id, c.x, c.y
+               ->  Hash
+                     Output: b.id, b.x, b.y, d.a, d.b
+                     ->  Hash Join
+                           Output: b.id, b.x, b.y, d.a, d.b
+                           Inner Unique: true
+                           Hash Cond: (d.x = b.x)
+                           ->  HashAggregate
+                                 Output: d.x, d.a, d.b
+                                 Group Key: d.x, d.a, (d.a + d.b)
+                                 ->  Seq Scan on public.uk_d d
+                                       Output: d.x, d.a, d.b, (d.a + d.b)
+                           ->  Hash
+                                 Output: b.id, b.x, b.y
+                                 ->  Index Scan using uk_b_pkey on public.uk_b b
+                                       Output: b.id, b.x, b.y
+                                       Index Cond: (b.id = 1)
+(28 rows)
+
 -- A clause on a column that is nulled by an outer join works like one on the
 -- column itself.  The join of interest is put under a full join, because a
 -- left join's clause would let the planner reduce the outer join below it.
@@ -619,6 +776,49 @@ from (select * from uk_n where v > 0) n1 full join
                ->  Bitmap Index Scan on uk_n_v_idx
                      Index Cond: (v > 0)
 (11 rows)
+
+-- semijoins and antijoins
+explain (costs off)
+select distinct b.id from uk_b b
+where exists (select 1 from uk_c c where c.x = b.x);
+              QUERY PLAN              
+--------------------------------------
+ Hash Join
+   Hash Cond: (b.x = c.x)
+   ->  Seq Scan on uk_b b
+   ->  Hash
+         ->  HashAggregate
+               Group Key: c.x
+               ->  Seq Scan on uk_c c
+(7 rows)
+
+explain (costs off)
+select distinct b.id from uk_b b
+where not exists (select 1 from uk_c c where c.x = b.x);
+           QUERY PLAN           
+--------------------------------
+ Hash Anti Join
+   Hash Cond: (b.x = c.x)
+   ->  Seq Scan on uk_b b
+   ->  Hash
+         ->  Seq Scan on uk_c c
+(5 rows)
+
+explain (costs off)
+select distinct b.x from uk_b b
+where exists (select 1 from uk_c c where c.x = b.x);
+                 QUERY PLAN                 
+--------------------------------------------
+ HashAggregate
+   Group Key: b.x
+   ->  Hash Join
+         Hash Cond: (b.x = c.x)
+         ->  Seq Scan on uk_b b
+         ->  Hash
+               ->  HashAggregate
+                     Group Key: c.x
+                     ->  Seq Scan on uk_c c
+(9 rows)
 
 -- GROUP BY without aggregates is handled likewise
 explain (costs off)
