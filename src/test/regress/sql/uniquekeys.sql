@@ -63,8 +63,39 @@ select * from uk_a a left join
 
 reset join_collapse_limit;
 
+-- the right-hand side of a semijoin or antijoin need not be unique
+explain (verbose, costs off)
+select * from uk_a a left join
+  (select * from uk_b b
+   where exists (select 1 from uk_c c where c.x = b.x)) s on a.x = s.id;
+
+explain (verbose, costs off)
+select * from uk_a a left join
+  (select * from uk_b b
+   where not exists (select 1 from uk_c c where c.x = b.x)) s on a.x = s.id;
+
+-- but its left-hand side must be
+explain (verbose, costs off)
+select * from uk_a a left join
+  (select * from uk_b b
+   where exists (select 1 from uk_c c where c.x = b.x)) s on a.x = s.x;
+
+-- a join relation within the right-hand side can still be proven unique
+explain (verbose, costs off)
+select * from uk_a a where exists
+  (select 1 from uk_b b left join (uk_c c join uk_d d on c.x = d.a and c.y = d.b)
+   on b.x = c.id where b.y = a.y);
+
 reset enable_hashjoin;
 reset enable_mergejoin;
+
+-- A join relation that has the right-hand side of a semijoin but only part of
+-- its left-hand side is not handled.  Here the join of uk_b and the
+-- unique-ified uk_d can have several rows for a row of uk_c.
+explain (verbose, costs off)
+select * from uk_a a, uk_b b, uk_c c
+where b.id = 1 and
+  (b.x, c.x, a.y) in (select d.x, d.a, d.a + d.b from uk_d d);
 
 -- A clause on a column that is nulled by an outer join works like one on the
 -- column itself.  The join of interest is put under a full join, because a
@@ -183,6 +214,19 @@ explain (costs off)
 select distinct n1.v, n2.v
 from (select * from uk_n where v > 0) n1 full join
   (select * from uk_n where v > 0) n2 on n1.w = n2.w;
+
+-- semijoins and antijoins
+explain (costs off)
+select distinct b.id from uk_b b
+where exists (select 1 from uk_c c where c.x = b.x);
+
+explain (costs off)
+select distinct b.id from uk_b b
+where not exists (select 1 from uk_c c where c.x = b.x);
+
+explain (costs off)
+select distinct b.x from uk_b b
+where exists (select 1 from uk_c c where c.x = b.x);
 
 -- GROUP BY without aggregates is handled likewise
 explain (costs off)
