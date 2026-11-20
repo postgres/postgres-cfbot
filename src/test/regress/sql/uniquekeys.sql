@@ -63,6 +63,18 @@ select * from uk_a a left join
 
 reset join_collapse_limit;
 
+-- a subquery in the join relation has a UniqueKey on its DISTINCT columns
+explain (verbose, costs off)
+select * from uk_a a left join
+  (uk_b b join (select distinct x, y from uk_c) s
+   on b.x = s.x and b.y = s.y) on a.x = b.id;
+
+-- but that takes clauses on all of those columns
+explain (verbose, costs off)
+select * from uk_a a left join
+  (uk_b b join (select distinct x, y from uk_c) s
+   on b.x = s.x) on a.x = b.id;
+
 -- the right-hand side of a semijoin or antijoin need not be unique
 explain (verbose, costs off)
 select * from uk_a a left join
@@ -214,6 +226,62 @@ explain (costs off)
 select distinct n1.v, n2.v
 from (select * from uk_n where v > 0) n1 full join
   (select * from uk_n where v > 0) n2 on n1.w = n2.w;
+
+-- subqueries
+explain (costs off)
+select distinct x, y from (select distinct x, y from uk_c) s;
+
+explain (costs off)
+select distinct b.id, s.y
+from uk_b b join (select x, y from uk_c group by x, y) s on b.x = s.x;
+
+explain (costs off)
+select distinct b.id, s.y
+from uk_b b join (select id, x, y from uk_c group by id, x, y) s on b.x = s.x;
+
+explain (costs off)
+select distinct x, y
+from (select x, y from uk_c union select y, x from uk_c) s;
+
+-- but not with ALL
+explain (costs off)
+select distinct x, y
+from (select x, y from uk_c intersect all select y, x from uk_c) s;
+
+-- nor with grouping sets
+explain (costs off)
+select distinct x from (select x from uk_c group by rollup (x)) s;
+
+-- nor with SRFs evaluated after the grouping or DISTINCT ON
+explain (costs off)
+select distinct x
+from (select x, generate_series(1, 2) g from uk_c group by x) s;
+
+explain (costs off)
+select distinct x from
+  (select distinct on (x) x, generate_series(1, 2) g from uk_c order by x) s;
+
+-- a lateral subquery needs the relations it refers to
+explain (costs off)
+select distinct a.id, s.x
+from uk_a a, lateral (select distinct b.x from uk_b b where b.y = a.y) s;
+
+explain (costs off)
+select distinct a.x, s.x
+from uk_a a, lateral (select distinct b.x from uk_b b where b.y = a.y) s;
+
+-- a lateral reference to the nullable side of a left join does not help to
+-- limit the left-hand side
+explain (costs off)
+select distinct a.x
+from uk_a a left join uk_b b on a.y = b.id
+  join lateral (select max(c.x) as m from uk_c c where c.y = b.y) s
+  on a.id = s.m;
+
+explain (costs off)
+select distinct a.id
+from uk_a a left join uk_b b on a.y = b.id
+  join lateral (select max(c.x) as m from uk_c c where c.y = b.y) s on true;
 
 -- semijoins and antijoins
 explain (costs off)
