@@ -497,6 +497,7 @@ CommitTimestampShared
 CommonEntry
 CommonTableExpr
 CompactAttribute
+CompareCache
 CompareScalarsContext
 CompareType
 CompiledExprState
@@ -1336,6 +1337,7 @@ IndexScanInstrumentation
 IndexScanState
 IndexStateFlagsAction
 IndexStmt
+IndexSubattrReads
 IndexTuple
 IndexTupleData
 IndexUniqueCheck
@@ -1520,6 +1522,7 @@ JsonbIteratorToken
 JsonbPair
 JsonbParseState
 JsonbSubWorkspace
+JsonbSubattrCache
 JsonbValue
 JumbleState
 JunkFilter
@@ -3036,6 +3039,7 @@ SubXactCallback
 SubXactCallbackItem
 SubXactEvent
 SubXactInfo
+SubattrCompareFunc
 SubattrPathElem
 SubattrPathElemKind
 SubattrRequestKind
@@ -3552,6 +3556,7 @@ XmlExpr
 XmlExprOp
 XmlOptionType
 XmlSerialize
+XmlSubattrCache
 XmlTableBuilderData
 YYLTYPE
 YYSTYPE
