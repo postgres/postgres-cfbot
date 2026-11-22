@@ -2102,7 +2102,11 @@ Included in publications:
         are enabled. Note that if a tuple cannot be found due to the table being
         truncated, only an <literal>update_missing</literal> conflict will
         arise. Additionally, if the tuple was deleted by the same origin, an
-        <literal>update_missing</literal> conflict will arise.
+        <literal>update_missing</literal> conflict will arise.  The deleted
+        tuple is looked for only in tables that use the <literal>heap</literal>
+        access method; for a table of any other access method, a tuple that
+        cannot be found always causes an <literal>update_missing</literal>
+        conflict.
        </para>
       </listitem>
      </varlistentry>

@@ -43,6 +43,7 @@ static bool tuples_equal(TupleTableSlot *slot1, TupleTableSlot *slot2,
 						 TypeCacheEntry **eq, Bitmapset *columns);
 static bool repl_index_key_equal(Relation idxrel, TupleTableSlot *slot1,
 								 TupleTableSlot *slot2, ScanKey skey);
+static bool deleted_tuple_info_available(Relation rel);
 
 /*
  * Setup a ScanKey for a search in the relation 'rel' for a tuple 'key' that
@@ -529,6 +530,22 @@ BuildConflictIndexInfo(ResultRelInfo *resultRelInfo, Oid conflictindex)
 }
 
 /*
+ * Can we tell from a tuple returned by a SnapshotAny scan of 'rel' whether it
+ * was recently deleted, and by whom?
+ *
+ * update_most_recent_deletion_info() answers that from the tuple's heap
+ * header and its buffer, so it only works if the scan slot is a buffer heap
+ * tuple slot.  Any other table AM keeps its row versions in some other form,
+ * and for those we report no deleted tuple, so a missing row is reported as
+ * update_missing rather than update_deleted.
+ */
+static bool
+deleted_tuple_info_available(Relation rel)
+{
+	return table_slot_callbacks(rel) == &TTSOpsBufferHeapTuple;
+}
+
+/*
  * If the tuple is recently dead and was deleted by a transaction with a newer
  * commit timestamp than previously recorded, update the associated transaction
  * ID, commit time, and origin. This helps ensure that conflict detection uses
@@ -652,6 +669,9 @@ RelationFindDeletedTupleInfoSeq(Relation rel, Oid identidxoid,
 	*delete_origin = InvalidReplOriginId;
 	*delete_time = 0;
 
+	if (!deleted_tuple_info_available(rel))
+		return false;
+
 	/*
 	 * If the caller's replica identity key or primary key is unusable for
 	 * locating deleted tuples (see IsIndexUsableForFindingDeletedTuple), a
@@ -742,6 +762,9 @@ RelationFindDeletedTupleInfoByIndex(Relation rel, Oid idxoid,
 	*delete_xid = InvalidFullTransactionId;
 	*delete_time = 0;
 	*delete_origin = InvalidReplOriginId;
+
+	if (!deleted_tuple_info_available(rel))
+		return false;
 
 	scanslot = table_slot_create(rel, NULL);
 
