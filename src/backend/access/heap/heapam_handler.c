@@ -141,6 +141,37 @@ heapam_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 	return res;
 }
 
+static bool
+heapam_tuple_recently_deleted(Relation rel, TupleTableSlot *slot,
+							  TransactionId oldestxmin,
+							  TransactionId *deleter_xid)
+{
+	BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) slot;
+	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, false, NULL);
+	bool		recently_dead;
+
+	Assert(TTS_IS_BUFFERTUPLE(slot));
+	Assert(BufferIsValid(bslot->buffer));
+
+	/*
+	 * We do not consider HEAPTUPLE_DEAD status because it indicates either
+	 * tuples whose inserting transaction was aborted (meaning there is no
+	 * commit timestamp or origin), or tuples deleted by a transaction older
+	 * than oldestxmin, making it safe to ignore them during conflict
+	 * detection (See comments atop worker.c for details).
+	 */
+	LockBuffer(bslot->buffer, BUFFER_LOCK_SHARE);
+	recently_dead = HeapTupleSatisfiesVacuum(tuple, oldestxmin,
+											 bslot->buffer) == HEAPTUPLE_RECENTLY_DEAD;
+	LockBuffer(bslot->buffer, BUFFER_LOCK_UNLOCK);
+
+	if (!recently_dead)
+		return false;
+
+	*deleter_xid = HeapTupleHeaderGetUpdateXid(tuple->t_data);
+	return TransactionIdIsValid(*deleter_xid);
+}
+
 
 /* ----------------------------------------------------------------------------
  *  Functions for manipulations of physical tuples for heap AM.
@@ -2692,6 +2723,7 @@ static const TableAmRoutine heapam_methods = {
 	.tuple_get_latest_tid = heap_get_latest_tid,
 	.tuple_tid_valid = heapam_tuple_tid_valid,
 	.tuple_satisfies_snapshot = heapam_tuple_satisfies_snapshot,
+	.tuple_recently_deleted = heapam_tuple_recently_deleted,
 	.index_delete_tuples = heap_index_delete_tuples,
 
 	.relation_set_new_filelocator = heapam_relation_set_new_filelocator,
