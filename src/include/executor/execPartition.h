@@ -88,6 +88,19 @@ typedef struct PartitionPruningData
 } PartitionPruningData;
 
 /*
+ * PartitionPruneParam - Holds the value that a PARAM_EXEC Param used in exec
+ * pruning steps had the last time exec pruning was performed.
+ */
+typedef struct PartitionPruneParam
+{
+	int			paramid;
+	int16		typlen;
+	bool		typbyval;
+	bool		isnull;
+	Datum		value;
+} PartitionPruneParam;
+
+/*
  * PartitionPruneState - State object required for plan nodes to perform
  * run-time partition pruning.
  *
@@ -113,6 +126,15 @@ typedef struct PartitionPruningData
  *						startup (at any hierarchy level).
  * do_exec_prune		true if pruning should be performed during
  *						executor run (at any hierarchy level).
+ * nexecparams			Number of entries in execparams.
+ * execparams			Values of the Params in execparamids as of the last
+ *						exec pruning, used by ExecPartitionPruneParamsChanged
+ *						to skip pruning again when none of them changed.
+ *						NULL if we're not able to do that.
+ * execparams_valid		true if execparams holds the values used by the last
+ *						exec pruning.
+ * execparam_context	Memory context holding copies of pass-by-reference
+ *						values in execparams.
  * num_partprunedata	Number of items in "partprunedata" array.
  * partprunedata		Array of PartitionPruningData pointers for the plan's
  *						partitioned relation(s), one for each partitioning
@@ -126,6 +148,10 @@ typedef struct PartitionPruneState
 	MemoryContext prune_context;
 	bool		do_initial_prune;
 	bool		do_exec_prune;
+	int			nexecparams;
+	PartitionPruneParam *execparams;
+	bool		execparams_valid;
+	MemoryContext execparam_context;
 	int			num_partprunedata;
 	pg_attribute_counted_by(num_partprunedata) PartitionPruningData *partprunedata[FLEXIBLE_ARRAY_MEMBER];
 } PartitionPruneState;
@@ -137,6 +163,8 @@ extern PartitionPruneState *ExecInitPartitionExecPruning(PlanState *planstate,
 														 int part_prune_index,
 														 Bitmapset *relids,
 														 Bitmapset **initially_valid_subplans);
+extern bool ExecPartitionPruneParamsChanged(PartitionPruneState *prunestate,
+											Bitmapset *chgParam);
 extern Bitmapset *ExecFindMatchingSubPlans(PartitionPruneState *prunestate,
 										   bool initial_prune,
 										   Bitmapset **validsubplan_rtis);
