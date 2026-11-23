@@ -432,8 +432,8 @@ ExecReScanAppend(AppendState *node)
 	 * the new parameter values.
 	 */
 	if (node->as_prune_state &&
-		bms_overlap(node->ps.chgParam,
-					node->as_prune_state->execparamids))
+		ExecPartitionPruneParamsChanged(node->as_prune_state,
+										node->ps.chgParam))
 	{
 		node->as_valid_subplans_identified = false;
 		bms_free(node->as_valid_subplans);
@@ -648,13 +648,16 @@ choose_next_subplan_for_leader(AppendState *node)
 			node->as_valid_subplans =
 				ExecFindMatchingSubPlans(node->as_prune_state, false, NULL);
 			node->as_valid_subplans_identified = true;
-
-			/*
-			 * Mark each invalid plan as finished to allow the loop below to
-			 * select the first valid subplan.
-			 */
-			mark_invalid_subplans_as_finished(node);
 		}
+
+		/*
+		 * Mark each invalid plan as finished to allow the loop below to
+		 * select the first valid subplan.  We must do this even if the valid
+		 * subplans were kept from before a rescan, since
+		 * ExecAppendReInitializeDSM will have reset pa_finished.
+		 */
+		if (node->as_prune_state)
+			mark_invalid_subplans_as_finished(node);
 	}
 
 	/* Loop until we find a subplan to execute. */
