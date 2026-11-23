@@ -149,6 +149,8 @@ typedef struct ArchInFlight
 static ArchInFlight arch_inflight[ARCHIVE_ASYNC_SLOT_LIMIT];
 static int	arch_inflight_count = 0;
 static bool archiver_use_async = false;
+static bool archiver_shell_persistent = false;
+static char *archiver_shell_command = NULL;
 
 /*
  * Flags set by interrupt handlers for later service in the main loop.
@@ -1273,6 +1275,7 @@ ProcessPgArchInterrupts(void)
 	{
 		char	   *archiveLib = pstrdup(XLogArchiveLibrary);
 		bool		archiveLibChanged;
+		bool		old_persistent = XLogArchiveCommandPersistent;
 
 		ConfigReloadPending = false;
 		ProcessConfigFile(PGC_SIGHUP);
@@ -1304,6 +1307,30 @@ ProcessPgArchInterrupts(void)
 			proc_exit(0);
 		}
 
+		/*
+		 * Persistent vs classic shell archiving selects different module
+		 * callbacks at archiver start, so adopt the new mode via restart.
+		 * Likewise, a persistent helper is started with a fixed command
+		 * string, so restart when that command changes under persistent
+		 * mode.
+		 */
+		if (old_persistent != XLogArchiveCommandPersistent)
+		{
+			ereport(LOG,
+					(errmsg("restarting archiver process because value of "
+							"\"archive_command_persistent\" was changed")));
+			proc_exit(0);
+		}
+
+		if (archiver_shell_persistent &&
+			archiver_shell_command != NULL &&
+			strcmp(archiver_shell_command, XLogArchiveCommand) != 0)
+		{
+			ereport(LOG,
+					(errmsg("restarting archiver process because value of "
+							"\"archive_command\" was changed")));
+			proc_exit(0);
+		}
 	}
 }
 
@@ -1358,6 +1385,15 @@ LoadArchiveLibrary(void)
 	else if (ArchiveCallbacks->archive_file_cb == NULL)
 		ereport(ERROR,
 				(errmsg("archive modules must register an archive callback")));
+
+	/*
+	 * Remember the shell settings used for this archiver lifetime so SIGHUP
+	 * can decide whether a restart is required.
+	 */
+	archiver_shell_persistent = XLogArchiveCommandPersistent;
+	if (archiver_shell_command)
+		pfree(archiver_shell_command);
+	archiver_shell_command = pstrdup(XLogArchiveCommand);
 
 	archive_module_state = palloc0_object(ArchiveModuleState);
 	if (ArchiveCallbacks->startup_cb != NULL)
