@@ -532,6 +532,22 @@ typedef struct TableAmRoutine
 											 TupleTableSlot *slot,
 											 Snapshot snapshot);
 
+	/*
+	 * Was the tuple in `slot`, fetched with SnapshotAny, deleted by a
+	 * transaction that is not yet older than `oldestxmin`?  If so, return
+	 * true and store that transaction in *deleter_xid.  The slot needs to be
+	 * of the appropriate type for the AM.
+	 *
+	 * Optional.  An AM that leaves it NULL cannot say who deleted a tuple
+	 * that is no longer visible, and logical replication then reports a
+	 * remote UPDATE of a row it cannot find as update_missing, never as
+	 * update_deleted.
+	 */
+	bool		(*tuple_recently_deleted) (Relation rel,
+										   TupleTableSlot *slot,
+										   TransactionId oldestxmin,
+										   TransactionId *deleter_xid);
+
 	/* see table_index_delete_tuples() */
 	TransactionId (*index_delete_tuples) (Relation rel,
 										  TM_IndexDeleteOp *delstate);
@@ -1410,6 +1426,34 @@ table_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 							   Snapshot snapshot)
 {
 	return rel->rd_tableam->tuple_satisfies_snapshot(rel, slot, snapshot);
+}
+
+/*
+ * Can the AM of 'rel' report who deleted a tuple?  See
+ * table_tuple_recently_deleted().
+ */
+static inline bool
+table_relation_reports_deleted_tuples(Relation rel)
+{
+	return rel->rd_tableam->tuple_recently_deleted != NULL;
+}
+
+/*
+ * Return true iff the tuple in slot, which was fetched with SnapshotAny, was
+ * deleted by a transaction that is not yet older than oldestxmin, and store
+ * that transaction in *deleter_xid.
+ *
+ * The AM must provide the callback; see
+ * table_relation_reports_deleted_tuples().  This assumes the slot's tuple is
+ * valid, and of the appropriate type for the AM.
+ */
+static inline bool
+table_tuple_recently_deleted(Relation rel, TupleTableSlot *slot,
+							 TransactionId oldestxmin,
+							 TransactionId *deleter_xid)
+{
+	return rel->rd_tableam->tuple_recently_deleted(rel, slot, oldestxmin,
+												   deleter_xid);
 }
 
 /*

@@ -43,7 +43,6 @@ static bool tuples_equal(TupleTableSlot *slot1, TupleTableSlot *slot2,
 						 TypeCacheEntry **eq, Bitmapset *columns);
 static bool repl_index_key_equal(Relation idxrel, TupleTableSlot *slot1,
 								 TupleTableSlot *slot2, ScanKey skey);
-static bool deleted_tuple_info_available(Relation rel);
 
 /*
  * Setup a ScanKey for a search in the relation 'rel' for a tuple 'key' that
@@ -530,66 +529,23 @@ BuildConflictIndexInfo(ResultRelInfo *resultRelInfo, Oid conflictindex)
 }
 
 /*
- * Can we tell from a tuple returned by a SnapshotAny scan of 'rel' whether it
- * was recently deleted, and by whom?
- *
- * update_most_recent_deletion_info() answers that from the tuple's heap
- * header and its buffer, so it only works if the scan slot is a buffer heap
- * tuple slot.  Any other table AM keeps its row versions in some other form,
- * and for those we report no deleted tuple, so a missing row is reported as
- * update_missing rather than update_deleted.
- */
-static bool
-deleted_tuple_info_available(Relation rel)
-{
-	return table_slot_callbacks(rel) == &TTSOpsBufferHeapTuple;
-}
-
-/*
  * If the tuple is recently dead and was deleted by a transaction with a newer
  * commit timestamp than previously recorded, update the associated transaction
  * ID, commit time, and origin. This helps ensure that conflict detection uses
  * the most recent and relevant deletion metadata.
  */
 static void
-update_most_recent_deletion_info(TupleTableSlot *scanslot,
+update_most_recent_deletion_info(Relation rel, TupleTableSlot *scanslot,
 								 TransactionId oldestxmin,
 								 FullTransactionId *delete_xid,
 								 TimestampTz *delete_time,
 								 ReplOriginId *delete_origin)
 {
-	BufferHeapTupleTableSlot *hslot;
-	HeapTuple	tuple;
-	Buffer		buf;
-	bool		recently_dead = false;
 	TransactionId xmax;
 	TimestampTz localts;
 	ReplOriginId localorigin;
 
-	hslot = (BufferHeapTupleTableSlot *) scanslot;
-
-	tuple = ExecFetchSlotHeapTuple(scanslot, false, NULL);
-	buf = hslot->buffer;
-
-	LockBuffer(buf, BUFFER_LOCK_SHARE);
-
-	/*
-	 * We do not consider HEAPTUPLE_DEAD status because it indicates either
-	 * tuples whose inserting transaction was aborted (meaning there is no
-	 * commit timestamp or origin), or tuples deleted by a transaction older
-	 * than oldestxmin, making it safe to ignore them during conflict
-	 * detection (See comments atop worker.c for details).
-	 */
-	if (HeapTupleSatisfiesVacuum(tuple, oldestxmin, buf) == HEAPTUPLE_RECENTLY_DEAD)
-		recently_dead = true;
-
-	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-
-	if (!recently_dead)
-		return;
-
-	xmax = HeapTupleHeaderGetUpdateXid(tuple->t_data);
-	if (!TransactionIdIsValid(xmax))
+	if (!table_tuple_recently_deleted(rel, scanslot, oldestxmin, &xmax))
 		return;
 
 	/* Select the dead tuple with the most recent commit timestamp */
@@ -669,7 +625,7 @@ RelationFindDeletedTupleInfoSeq(Relation rel, Oid identidxoid,
 	*delete_origin = InvalidReplOriginId;
 	*delete_time = 0;
 
-	if (!deleted_tuple_info_available(rel))
+	if (!table_relation_reports_deleted_tuples(rel))
 		return false;
 
 	/*
@@ -723,7 +679,7 @@ RelationFindDeletedTupleInfoSeq(Relation rel, Oid identidxoid,
 		if (!tuples_equal(scanslot, searchslot, eq, indexbitmap))
 			continue;
 
-		update_most_recent_deletion_info(scanslot, oldestxmin, delete_xid,
+		update_most_recent_deletion_info(rel, scanslot, oldestxmin, delete_xid,
 										 delete_time, delete_origin);
 	}
 
@@ -763,7 +719,7 @@ RelationFindDeletedTupleInfoByIndex(Relation rel, Oid idxoid,
 	*delete_time = 0;
 	*delete_origin = InvalidReplOriginId;
 
-	if (!deleted_tuple_info_available(rel))
+	if (!table_relation_reports_deleted_tuples(rel))
 		return false;
 
 	scanslot = table_slot_create(rel, NULL);
@@ -804,7 +760,7 @@ RelationFindDeletedTupleInfoByIndex(Relation rel, Oid idxoid,
 				 !repl_index_key_equal(idxrel, scanslot, searchslot, skey))
 			continue;
 
-		update_most_recent_deletion_info(scanslot, oldestxmin, delete_xid,
+		update_most_recent_deletion_info(rel, scanslot, oldestxmin, delete_xid,
 										 delete_time, delete_origin);
 	}
 
