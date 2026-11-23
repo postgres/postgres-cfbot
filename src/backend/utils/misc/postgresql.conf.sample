@@ -297,6 +297,7 @@
 #archive_library = ''           # library to use to archive a WAL file
                                 # (empty string indicates archive_command should
                                 # be used)
+#archive_async_max = 8          # max in-flight files for async archiving
 #archive_command = ''           # command to use to archive a WAL file
                                 # placeholders: %p = path of file to archive
                                 #               %f = file name only
