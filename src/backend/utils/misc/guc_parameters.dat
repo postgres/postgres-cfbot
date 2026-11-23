@@ -67,6 +67,15 @@
   assign_hook => 'assign_application_name',
 },
 
+{ name => 'archive_async_max', type => 'int', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVING',
+  short_desc => 'Sets the maximum number of WAL files in flight for asynchronous archiving.',
+  long_desc => 'Used by asynchronous archive modules. Ignored by synchronous archive_file_cb modules.',
+  variable => 'XLogArchiveAsyncMax',
+  boot_val => '8',
+  min => '1',
+  max => '64',
+},
+
 { name => 'archive_cleanup_command', type => 'string', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVE_RECOVERY',
   short_desc => 'Sets the shell command that will be executed at every restart point.',
   variable => 'archiveCleanupCommand',
