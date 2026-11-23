@@ -2208,6 +2208,7 @@ PartitionMap
 PartitionPruneCombineOp
 PartitionPruneContext
 PartitionPruneInfo
+PartitionPruneParam
 PartitionPruneState
 PartitionPruneStep
 PartitionPruneStepCombine

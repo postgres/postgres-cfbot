@@ -482,8 +482,8 @@ ExecReScanMergeAppend(MergeAppendState *node)
 	 * the new parameter values.
 	 */
 	if (node->ms_prune_state &&
-		bms_overlap(node->ps.chgParam,
-					node->ms_prune_state->execparamids))
+		ExecPartitionPruneParamsChanged(node->ms_prune_state,
+										node->ps.chgParam))
 	{
 		bms_free(node->ms_valid_subplans);
 		node->ms_valid_subplans = NULL;
