@@ -360,6 +360,11 @@ search_plan_tree(PlanState *node, Oid table_oid,
 			 * We do need to watch out for multiple matches (possible if
 			 * Append was from UNION ALL rather than an inheritance tree).
 			 *
+			 * Also, an input whose rescan has been deferred (see
+			 * ExecDeferChildRescan) may still appear to be positioned on a
+			 * tuple from before the rescan, so treat that like a pending
+			 * rescan.
+			 *
 			 * Note: we can NOT descend through MergeAppend similarly, since
 			 * its inputs are likely all active, and we don't know which one
 			 * returned the current output tuple.  (Perhaps that could be
@@ -385,6 +390,9 @@ search_plan_tree(PlanState *node, Oid table_oid,
 					if (result)
 						return NULL;	/* multiple matches */
 					result = elem;
+					if (astate->as_child_rescan.child_generation[i] !=
+						astate->as_child_rescan.generation)
+						*pending_rescan = true;
 				}
 				break;
 			}
