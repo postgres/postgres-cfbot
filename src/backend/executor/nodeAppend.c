@@ -220,6 +220,7 @@ ExecInitAppend(Append *node, EState *estate, int eflags)
 	appendstate->as_first_partial_plan = firstvalid;
 	appendstate->appendplans = appendplanstates;
 	appendstate->as_nplans = nplans;
+	ExecInitDeferredChildRescan(&appendstate->as_child_rescan, nplans);
 
 	/*
 	 * Initialize Append's result tuple type and slot.  If the child plans all
@@ -420,7 +421,6 @@ void
 ExecReScanAppend(AppendState *node)
 {
 	int			nasyncplans = node->as_nasyncplans;
-	int			i;
 
 	/* If there are any async subplans, reset async requests made for them. */
 	if (nasyncplans > 0)
@@ -442,24 +442,20 @@ ExecReScanAppend(AppendState *node)
 		node->as_valid_asyncplans = NULL;
 	}
 
-	for (i = 0; i < node->as_nplans; i++)
-	{
-		PlanState  *subnode = node->appendplans[i];
-
-		/*
-		 * ExecReScan doesn't know about my subplans, so I have to do
-		 * changed-parameter signaling myself.
-		 */
-		if (node->ps.chgParam != NULL)
-			UpdateChangedParamSet(subnode, node->ps.chgParam);
-
-		/*
-		 * If chgParam of subnode is not null then plan will be re-scanned by
-		 * first ExecProcNode or by first ExecAsyncRequest.
-		 */
-		if (subnode->chgParam == NULL)
-			ExecReScan(subnode);
-	}
+	/*
+	 * ExecReScan doesn't know about my subplans, so I have to do
+	 * changed-parameter signaling myself.  With run-time pruning, most of
+	 * them might not be executed before the next rescan, so defer the
+	 * signaling until each subplan is next chosen; see choose_next_subplan_*
+	 * and ExecAppendAsyncBegin.  Otherwise all of them will be executed, so
+	 * just do it right away.
+	 */
+	if (node->as_prune_state && node->as_prune_state->do_exec_prune)
+		ExecDeferChildRescan(&node->as_child_rescan, node->appendplans,
+							 node->as_nplans, node->ps.chgParam);
+	else
+		ExecReScanChildren(node->appendplans, node->as_nplans,
+						   node->ps.chgParam);
 
 	/* Let choose_next_subplan_* function handle setting the first subplan */
 	node->as_whichplan = INVALID_SUBPLAN_INDEX;
@@ -604,6 +600,10 @@ choose_next_subplan_locally(AppendState *node)
 
 	node->as_whichplan = nextplan;
 
+	/* Deliver any deferred rescan signaling before it gets executed */
+	ExecPrepareDeferredChild(&node->as_child_rescan,
+							 node->appendplans[nextplan], nextplan);
+
 	return true;
 }
 
@@ -680,6 +680,11 @@ choose_next_subplan_for_leader(AppendState *node)
 		node->as_pstate->pa_finished[node->as_whichplan] = true;
 
 	LWLockRelease(&pstate->pa_lock);
+
+	/* Deliver any deferred rescan signaling before it gets executed */
+	ExecPrepareDeferredChild(&node->as_child_rescan,
+							 node->appendplans[node->as_whichplan],
+							 node->as_whichplan);
 
 	return true;
 }
@@ -812,6 +817,11 @@ choose_next_subplan_for_worker(AppendState *node)
 
 	LWLockRelease(&pstate->pa_lock);
 
+	/* Deliver any deferred rescan signaling before it gets executed */
+	ExecPrepareDeferredChild(&node->as_child_rescan,
+							 node->appendplans[node->as_whichplan],
+							 node->as_whichplan);
+
 	return true;
 }
 
@@ -897,6 +907,10 @@ ExecAppendAsyncBegin(AppendState *node)
 
 		Assert(areq->request_index == i);
 		Assert(!areq->callback_pending);
+
+		/* Deliver any deferred rescan signaling before it gets executed */
+		ExecPrepareDeferredChild(&node->as_child_rescan,
+								 node->appendplans[i], i);
 
 		/* Do the actual work. */
 		ExecAsyncRequest(areq);
