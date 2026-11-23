@@ -83,10 +83,11 @@ typedef enum
  * eflags shows the capability flags required for this pointer (which can
  * be different from one pointer to another).
  *
- * eof_reached is set true when a forward read fails due to reaching EOF.
- * While it is true, the pointer's read position is implicitly equal to the
- * write position, and we do not maintain row/current/file/offset.  This
- * rule saves us from having to update read pointers each time we write.
+ * eof_reached is set true when the pointer is moved to EOF, as by a
+ * forward read that fails there.  While it is true, the pointer's read
+ * position is implicitly equal to the write position, and we do not
+ * maintain row/current/file/offset.  This rule saves us from having to
+ * update read pointers each time we write.
  *
  * row is the absolute row number of the next record to be read by this
  * pointer, counting from 0 as the first record inserted after tuplestore
@@ -1246,6 +1247,8 @@ tuplestore_skiptuples(Tuplestorestate *state, int64 ntuples, bool forward)
 	TSReadPointer *readptr = &state->readptrs[state->activeptr];
 	int64		limit;
 
+	Assert(forward || (readptr->eflags & EXEC_FLAG_BACKWARD));
+
 	if (ntuples <= 0)
 		return true;
 
@@ -1253,30 +1256,27 @@ tuplestore_skiptuples(Tuplestorestate *state, int64 ntuples, bool forward)
 	{
 		if (readptr->eof_reached)
 			return false;
-		else
-		{
-			limit = state->tuples - readptr->row + 1;
-			/* If ntuples > limit, return false after advancing to EOF */
-			if (!tuplestore_seek(state, readptr->row + Min(limit, ntuples)))
-				return false;
-			return (ntuples <= limit);
-		}
+		/* limit is the distance to EOF; reaching EOF means running out */
+		limit = (state->tuples + 1) - readptr->row;
+		if (!tuplestore_seek(state, readptr->row + Min(limit, ntuples)))
+			return false;
+		return (ntuples < limit);
 	}
 	else
 	{
 		if (readptr->eof_reached)
 		{
-			/* Return to the state of being just past the last tuple */
-			readptr->eof_reached = false;
-			readptr->row = state->tuples;
+			/* The first step goes from EOF onto the last tuple */
+			(void) tuplestore_seek(state, state->tuples);
+			ntuples--;
 		}
+		/* limit is the distance to the start; reaching it means running out */
 		limit = readptr->row - state->rowstrimmed;
 		if (state->status == TSS_INMEM)
 			limit -= state->memtupdeleted;
-		/* If ntuples > limit, return false after moving to start */
 		if (!tuplestore_seek(state, readptr->row - Min(limit, ntuples)))
 			return false;
-		return (ntuples <= limit);
+		return (ntuples < limit);
 	}
 }
 
