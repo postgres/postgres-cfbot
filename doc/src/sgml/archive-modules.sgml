@@ -60,13 +60,19 @@ typedef struct ArchiveModuleCallbacks
     ArchiveStartupCB startup_cb;
     ArchiveCheckConfiguredCB check_configured_cb;
     ArchiveFileCB archive_file_cb;
+    ArchiveSubmitCB submit_cb;
+    ArchivePollCB poll_cb;
+    ArchiveCancelCB cancel_cb;
     ArchiveShutdownCB shutdown_cb;
 } ArchiveModuleCallbacks;
 typedef const ArchiveModuleCallbacks *(*ArchiveModuleInit) (void);
 </programlisting>
 
-   Only the <function>archive_file_cb</function> callback is required.  The
-   others are optional.
+   A module must provide either <function>archive_file_cb</function> for
+   synchronous archiving, or both <function>submit_cb</function> and
+   <function>poll_cb</function> for asynchronous archiving.  Asynchronous
+   modules must also provide <function>cancel_cb</function>.  The remaining
+   callbacks are optional.
   </para>
  </sect1>
 
@@ -155,6 +161,57 @@ typedef bool (*ArchiveFileCB) (ArchiveModuleState *state, const char *file, cons
      <function>startup_cb</function> callback.
     </para>
    </note>
+  </sect2>
+
+  <sect2 id="archive-module-submit">
+   <title>Submit Callback</title>
+   <para>
+    The <function>submit_cb</function> callback starts archiving one WAL file
+    and must not wait for completion.  Returning <literal>false</literal> means
+    temporary backpressure; the archiver will try again later.
+    <replaceable>file</replaceable> and <replaceable>path</replaceable> have
+    the same meaning as for <function>archive_file_cb</function>.
+
+<programlisting>
+typedef bool (*ArchiveSubmitCB) (ArchiveModuleState *state, const char *file, const char *path);
+</programlisting>
+   </para>
+  </sect2>
+
+  <sect2 id="archive-module-poll">
+   <title>Poll Callback</title>
+   <para>
+    The <function>poll_cb</function> callback waits up to
+    <replaceable>timeout_ms</replaceable> milliseconds for one in-flight
+    archive to complete.  On <literal>true</literal>,
+    <replaceable>*file</replaceable> and <replaceable>*status</replaceable>
+    identify the completed file and must remain valid until the next
+    <function>submit_cb</function> or <function>poll_cb</function> call.
+    Completions may arrive out of order.
+    <literal>ARCHIVE_RESULT_RETRY</literal> asks the archiver to try the file
+    again; <literal>ARCHIVE_RESULT_FAIL</literal> makes it give up for this
+    cycle.
+
+<programlisting>
+typedef bool (*ArchivePollCB) (ArchiveModuleState *state, const char **file,
+                               ArchiveResultStatus *status, long timeout_ms);
+</programlisting>
+   </para>
+  </sect2>
+
+  <sect2 id="archive-module-cancel">
+   <title>Cancel Callback</title>
+   <para>
+    The <function>cancel_cb</function> callback drops all in-flight archive
+    work when the archiver aborts a cycle (for example on shutdown or after a
+    callback error).  It must be safe to call when nothing is in flight.
+    Unlike <function>shutdown_cb</function>, it does not mean the archiver
+    process is exiting.
+
+<programlisting>
+typedef void (*ArchiveCancelCB) (ArchiveModuleState *state);
+</programlisting>
+   </para>
   </sect2>
 
   <sect2 id="archive-module-shutdown">
