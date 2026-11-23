@@ -319,6 +319,132 @@ ExecReScan(PlanState *node)
 }
 
 /*
+ * ExecInitDeferredChildRescan
+ *		Initialize a DeferredChildRescan for a node with 'nchildren' children.
+ *
+ * All children start out up to date, and stay so as long as the node never
+ * calls ExecDeferChildRescan(), so ExecPrepareDeferredChild() is then a
+ * no-op.
+ */
+void
+ExecInitDeferredChildRescan(DeferredChildRescan *dcr, int nchildren)
+{
+	dcr->generation = 0;
+	dcr->child_generation = palloc0_array(uint64, Max(nchildren, 1));
+	dcr->pending_chgparam = NULL;
+}
+
+/*
+ * rescan_child
+ *		Do the changed-parameter signaling for a child that a node with an
+ *		arbitrary list of children would traditionally do in its ReScan
+ *		function.
+ */
+static inline void
+rescan_child(PlanState *child, Bitmapset *chgParam)
+{
+	if (chgParam != NULL)
+		UpdateChangedParamSet(child, chgParam);
+
+	/*
+	 * If chgParam of child is not null then the plan will be re-scanned by
+	 * the first ExecProcNode or by the first ExecAsyncRequest.
+	 */
+	if (child->chgParam == NULL)
+		ExecReScan(child);
+}
+
+/*
+ * ExecReScanChildren
+ *		Do the changed-parameter signaling for all of a node's children right
+ *		away.
+ *
+ * ExecReScan() doesn't know about the children of nodes like Append, so such
+ * nodes must do changed-parameter signaling for them in their ReScan
+ * function.  This is the plain way of doing it; see ExecDeferChildRescan()
+ * for an alternative that pays off when only a few of the children are
+ * executed after each rescan.
+ */
+void
+ExecReScanChildren(PlanState **children, int nchildren, Bitmapset *chgParam)
+{
+	for (int i = 0; i < nchildren; i++)
+		rescan_child(children[i], chgParam);
+}
+
+/*
+ * ExecDeferChildRescan
+ *		Called from a node's ReScan function, in place of doing the
+ *		changed-parameter signaling for each of its children itself.
+ *
+ * ExecReScan() doesn't know about the children of nodes like Append, so such
+ * nodes must do changed-parameter signaling for them. Rather than doing it
+ * for all children right away, we just record that a rescan happened, by
+ * incrementing the generation counter, which makes every child "lagging"
+ * (see DeferredChildRescan). ExecPrepareDeferredChild() then does the
+ * signaling for a lagging child just before that child is next executed,
+ * making it "up to date" again. This matters when only a few children are
+ * executed per rescan, for example because of run-time partition pruning on
+ * the inner side of a parameterized nested loop: the rescan itself is O(1),
+ * and children that are never executed are never signaled.
+ *
+ * To be able to tell exactly which parameters a lagging child needs to be
+ * told have changed, we require that all rescans that a child may have
+ * missed were done with the same chgParam set, which we remember in
+ * pending_chgparam. When a rescan has a different set than the previous
+ * ones, we first bring all lagging children up to date using the old set.
+ * That's rare in practice: the inner side of a nested loop is always
+ * rescanned with the same set of parameters.
+ */
+void
+ExecDeferChildRescan(DeferredChildRescan *dcr, PlanState **children,
+					 int nchildren, Bitmapset *chgParam)
+{
+	if (!bms_equal(chgParam, dcr->pending_chgparam))
+	{
+		/*
+		 * The set of changed parameters differs from that of the rescans that
+		 * lagging children have missed, so we can't keep deferring their
+		 * signaling with a single pending set. Bring them up to date now,
+		 * with the old set, and start over with the new one.
+		 */
+		for (int i = 0; i < nchildren; i++)
+		{
+			if (dcr->child_generation[i] != dcr->generation)
+			{
+				rescan_child(children[i], dcr->pending_chgparam);
+				dcr->child_generation[i] = dcr->generation;
+			}
+		}
+
+		bms_free(dcr->pending_chgparam);
+		dcr->pending_chgparam = bms_copy(chgParam);
+	}
+
+	/* Advance the clock; every child is now lagging */
+	dcr->generation++;
+}
+
+/*
+ * ExecCatchUpChildRescan
+ *		Deliver changed-parameter signaling deferred by ExecDeferChildRescan()
+ *		to the given child. Use ExecPrepareDeferredChild() instead of
+ *		calling this directly.
+ */
+void
+ExecCatchUpChildRescan(DeferredChildRescan *dcr, PlanState *child,
+					   int childno)
+{
+	Assert(dcr->child_generation[childno] != dcr->generation);
+
+	/* Apply the signaling of the missed rescans, once */
+	rescan_child(child, dcr->pending_chgparam);
+
+	/* The child is up to date now */
+	dcr->child_generation[childno] = dcr->generation;
+}
+
+/*
  * ExecMarkPos
  *
  * Marks the current scan position.

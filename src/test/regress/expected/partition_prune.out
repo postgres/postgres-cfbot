@@ -3456,6 +3456,180 @@ order by tbl1.col1, tprt.col1;
 (0 rows)
 
 drop table tbl1, tprt;
+-- Run-time pruning on the inner side of a nested loop whose outer side has
+-- runs of repeated values, NULLs, and changing values, so that the result of
+-- pruning is sometimes reused and sometimes recomputed.
+create table nlp_outer (id int, a int, b text);
+insert into nlp_outer values
+  (1, 1, 'a'), (2, 1, 'a'), (3, 1, 'a'), (4, 2, 'b'), (5, 2, 'b'),
+  (6, null, null), (7, null, null), (8, 1, 'b'), (9, 1, 'b'), (10, 3, 'c');
+create table nlp (a int, b text) partition by list (a);
+create table nlp_1 partition of nlp for values in (1) partition by list (b);
+create table nlp_1_a partition of nlp_1 for values in ('a');
+create table nlp_1_b partition of nlp_1 for values in ('b');
+create table nlp_2 partition of nlp for values in (2);
+create table nlp_3 partition of nlp for values in (3);
+create table nlp_null partition of nlp for values in (null);
+insert into nlp values (1, 'a'), (1, 'b'), (2, 'b'), (3, 'c'), (null, null);
+create index on nlp (a, b);
+create index on nlp_outer (id);
+create table nlph (a int, b text) partition by hash (a);
+create table nlph_0 partition of nlph for values with (modulus 4, remainder 0);
+create table nlph_1 partition of nlph for values with (modulus 4, remainder 1);
+create table nlph_2 partition of nlph for values with (modulus 4, remainder 2);
+create table nlph_3 partition of nlph for values with (modulus 4, remainder 3);
+insert into nlph select a, b from nlp;
+create index on nlph (b);
+analyze nlp_outer, nlp, nlph;
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+set enable_material = off;
+set enable_memoize = off;
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+set enable_sort = off;
+-- The outer scan's order must be stable for the expected loop counts.
+explain (analyze, costs off, summary off, timing off, buffers off)
+select * from (select * from nlp_outer order by id) o
+  join nlp n on n.a = o.a and n.b = o.b;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Nested Loop (actual rows=8.00 loops=1)
+   ->  Index Scan using nlp_outer_id_idx on nlp_outer (actual rows=10.00 loops=1)
+         Index Searches: 1
+   ->  Append (actual rows=0.80 loops=10)
+         ->  Index Scan using nlp_1_a_a_b_idx on nlp_1_a n_1 (actual rows=1.00 loops=3)
+               Index Cond: ((a = nlp_outer.a) AND (b = nlp_outer.b))
+               Index Searches: 3
+         ->  Index Scan using nlp_1_b_a_b_idx on nlp_1_b n_2 (actual rows=1.00 loops=2)
+               Index Cond: ((a = nlp_outer.a) AND (b = nlp_outer.b))
+               Index Searches: 2
+         ->  Index Scan using nlp_2_a_b_idx on nlp_2 n_3 (actual rows=1.00 loops=2)
+               Index Cond: ((a = nlp_outer.a) AND (b = nlp_outer.b))
+               Index Searches: 2
+         ->  Index Scan using nlp_3_a_b_idx on nlp_3 n_4 (actual rows=1.00 loops=1)
+               Index Cond: ((a = nlp_outer.a) AND (b = nlp_outer.b))
+               Index Searches: 1
+         ->  Index Scan using nlp_null_a_b_idx on nlp_null n_5 (never executed)
+               Index Cond: ((a = nlp_outer.a) AND (b = nlp_outer.b))
+               Index Searches: 0
+(19 rows)
+
+select o.id, n.* from (select * from nlp_outer order by id) o
+  join nlp n on n.a = o.a and n.b = o.b;
+ id | a | b 
+----+---+---
+  1 | 1 | a
+  2 | 1 | a
+  3 | 1 | a
+  4 | 2 | b
+  5 | 2 | b
+  8 | 1 | b
+  9 | 1 | b
+ 10 | 3 | c
+(8 rows)
+
+-- Same, through a MergeAppend.
+explain (analyze, costs off, summary off, timing off, buffers off)
+select * from (select * from nlp_outer order by id) o,
+  lateral (select * from nlph n where n.a = o.a order by n.b limit 1) s;
+                                        QUERY PLAN                                        
+------------------------------------------------------------------------------------------
+ Nested Loop (actual rows=8.00 loops=1)
+   ->  Index Scan using nlp_outer_id_idx on nlp_outer (actual rows=10.00 loops=1)
+         Index Searches: 1
+   ->  Limit (actual rows=0.80 loops=10)
+         ->  Merge Append (actual rows=0.80 loops=10)
+               Sort Key: n.b
+               ->  Index Scan using nlph_0_b_idx on nlph_0 n_1 (actual rows=1.00 loops=5)
+                     Filter: (a = nlp_outer.a)
+                     Index Searches: 5
+               ->  Index Scan using nlph_1_b_idx on nlph_1 n_2 (actual rows=1.00 loops=1)
+                     Filter: (a = nlp_outer.a)
+                     Index Searches: 1
+               ->  Index Scan using nlph_2_b_idx on nlph_2 n_3 (actual rows=1.00 loops=2)
+                     Filter: (a = nlp_outer.a)
+                     Index Searches: 2
+               ->  Index Scan using nlph_3_b_idx on nlph_3 n_4 (never executed)
+                     Filter: (a = nlp_outer.a)
+                     Index Searches: 0
+(18 rows)
+
+select o.id, s.* from (select * from nlp_outer order by id) o,
+  lateral (select * from nlph n where n.a = o.a order by n.b limit 1) s;
+ id | a | b 
+----+---+---
+  1 | 1 | a
+  2 | 1 | a
+  3 | 1 | a
+  4 | 2 | b
+  5 | 2 | b
+  8 | 1 | a
+  9 | 1 | a
+ 10 | 3 | c
+(8 rows)
+
+-- Here the inner Append is rescanned alternately because of a change in o1.a
+-- and o2.b, so it doesn't always see the same set of changed Params.
+select o1.id, o2.id, n.* from nlp_outer o1, nlp_outer o2,
+  lateral (select * from nlp n where n.a = o1.a and n.b = o2.b offset 0) n
+order by 1, 2;
+ id | id | a | b 
+----+----+---+---
+  1 |  1 | 1 | a
+  1 |  2 | 1 | a
+  1 |  3 | 1 | a
+  1 |  4 | 1 | b
+  1 |  5 | 1 | b
+  1 |  8 | 1 | b
+  1 |  9 | 1 | b
+  2 |  1 | 1 | a
+  2 |  2 | 1 | a
+  2 |  3 | 1 | a
+  2 |  4 | 1 | b
+  2 |  5 | 1 | b
+  2 |  8 | 1 | b
+  2 |  9 | 1 | b
+  3 |  1 | 1 | a
+  3 |  2 | 1 | a
+  3 |  3 | 1 | a
+  3 |  4 | 1 | b
+  3 |  5 | 1 | b
+  3 |  8 | 1 | b
+  3 |  9 | 1 | b
+  4 |  4 | 2 | b
+  4 |  5 | 2 | b
+  4 |  8 | 2 | b
+  4 |  9 | 2 | b
+  5 |  4 | 2 | b
+  5 |  5 | 2 | b
+  5 |  8 | 2 | b
+  5 |  9 | 2 | b
+  8 |  1 | 1 | a
+  8 |  2 | 1 | a
+  8 |  3 | 1 | a
+  8 |  4 | 1 | b
+  8 |  5 | 1 | b
+  8 |  8 | 1 | b
+  8 |  9 | 1 | b
+  9 |  1 | 1 | a
+  9 |  2 | 1 | a
+  9 |  3 | 1 | a
+  9 |  4 | 1 | b
+  9 |  5 | 1 | b
+  9 |  8 | 1 | b
+  9 |  9 | 1 | b
+ 10 | 10 | 3 | c
+(44 rows)
+
+reset enable_hashjoin;
+reset enable_mergejoin;
+reset enable_material;
+reset enable_memoize;
+reset enable_seqscan;
+reset enable_bitmapscan;
+reset enable_sort;
+drop table nlp, nlph, nlp_outer;
 -- Test with columns defined in varying orders between each level
 create table part_abc (a int not null, b int not null, c int not null) partition by list (a);
 create table part_bac (b int not null, a int not null, c int not null) partition by list (b);
