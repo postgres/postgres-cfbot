@@ -18,6 +18,7 @@
 
 #include "executor/instrument.h"
 #include "storage/bufmgr.h"
+#include "storage/smgr.h"
 #include "utils/pgstat_internal.h"
 
 static PgStat_PendingIO PendingIOStats;
@@ -109,10 +110,14 @@ pgstat_prepare_io_time(bool track_io_guc)
  * pgBufferUsage is used for EXPLAIN.  pgBufferUsage has write and read stats
  * for shared, local and temporary blocks.  pg_stat_io does not track the
  * activity of temporary blocks, so these are ignored here.
+ *
+ * This is the timing part of pgstat_count_io_op_time() and
+ * pgstat_count_smgr_io_op_time(), inlined so that neither pays for a second
+ * call.
  */
-void
-pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
-						instr_time start_time, uint32 cnt, uint64 bytes)
+static pg_always_inline void
+pgstat_count_io_time_internal(IOObject io_object, IOContext io_context,
+							  IOOp io_op, instr_time start_time)
 {
 	if (!INSTR_TIME_IS_ZERO(start_time))
 	{
@@ -148,6 +153,30 @@ pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
 		pgstat_count_backend_io_op_time(io_object, io_context, io_op,
 										io_time);
 	}
+}
+
+void
+pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
+						instr_time start_time, uint32 cnt, uint64 bytes)
+{
+	pgstat_count_io_time_internal(io_object, io_context, io_op, start_time);
+
+	pgstat_count_io_op(io_object, io_context, io_op, cnt, bytes);
+}
+
+/*
+ * Like pgstat_count_io_op_time(), for block I/O on a relation.
+ */
+void
+pgstat_count_smgr_io_op_time(SMgrRelation reln, IOContext io_context,
+							 IOOp io_op, instr_time start_time,
+							 uint32 cnt, uint64 bytes)
+{
+	IOObject	io_object;
+
+	io_object = SmgrIsTemp(reln) ? IOOBJECT_TEMP_RELATION : IOOBJECT_RELATION;
+
+	pgstat_count_io_time_internal(io_object, io_context, io_op, start_time);
 
 	pgstat_count_io_op(io_object, io_context, io_op, cnt, bytes);
 }
