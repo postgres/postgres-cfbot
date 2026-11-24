@@ -449,6 +449,18 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 	state->readptrs[state->readptrcount] = state->readptrs[0];
 	state->readptrs[state->readptrcount].eflags = eflags;
 
+	/*
+	 * In READFILE state the active read pointer's position is the temp file's
+	 * seek point, not what is in its variables.  So if pointer 0 is active,
+	 * take the position with a tell, as tuplestore_copy_read_pointer does;
+	 * not needed when eof_reached.
+	 */
+	if (state->status == TSS_READFILE && state->activeptr == 0 &&
+		!state->readptrs[0].eof_reached)
+		BufFileTell(state->myfile,
+					&state->readptrs[state->readptrcount].file,
+					&state->readptrs[state->readptrcount].offset);
+
 	state->eflags |= eflags;
 
 	return state->readptrcount++;
