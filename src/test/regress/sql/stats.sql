@@ -1080,4 +1080,26 @@ SELECT fastpath_exceeded > :backend_fastpath_exceeded_before
 
 DROP TABLE part_test;
 
+-- Test pg_stat_tablespace
+SELECT oid AS spcoid FROM pg_tablespace
+  WHERE spcname = 'regress_tblspace' \gset
+SELECT temp_files AS spc_temp_files_before
+  FROM pg_stat_tablespace WHERE spcid = :spcoid \gset
+BEGIN;
+SET LOCAL temp_tablespaces = regress_tblspace;
+SET LOCAL work_mem = '64kB';
+SELECT count(*) FROM (SELECT g FROM generate_series(1, 10000) g ORDER BY g) s;
+COMMIT;
+SELECT pg_stat_force_next_flush();
+SELECT temp_files > :spc_temp_files_before AS files, temp_bytes > 0 AS bytes
+  FROM pg_stat_tablespace WHERE spcid = :spcoid;
+
+SELECT pg_stat_reset_tablespace_stats(:spcoid);
+SELECT temp_files, temp_bytes, stats_reset AS spc_stats_reset
+  FROM pg_stat_tablespace WHERE spcid = :spcoid \gset
+SELECT :temp_files, :temp_bytes;
+SELECT pg_stat_reset_tablespace_stats(NULL);
+SELECT stats_reset > :'spc_stats_reset'::timestamptz
+  FROM pg_stat_tablespace WHERE spcid = :spcoid;
+
 -- End of Stats Test

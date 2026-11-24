@@ -114,14 +114,15 @@ SELECT id, name, fixed_amount,
   5 | replslot     | f            | t         | t
   6 | subscription | f            | t         | t
   7 | backend      | f            | t         | f
-  8 | archiver     | t            | f         | t
-  9 | bgwriter     | t            | f         | t
- 10 | checkpointer | t            | f         | t
- 11 | io           | t            | f         | t
- 12 | lock         | t            | f         | t
- 13 | slru         | t            | f         | t
- 14 | wal          | t            | f         | t
-(14 rows)
+  8 | tablespace   | f            | t         | t
+  9 | archiver     | t            | f         | t
+ 10 | bgwriter     | t            | f         | t
+ 11 | checkpointer | t            | f         | t
+ 12 | io           | t            | f         | t
+ 13 | lock         | t            | f         | t
+ 14 | slru         | t            | f         | t
+ 15 | wal          | t            | f         | t
+(15 rows)
 
 -- ensure that both seqscan and indexscan plans are allowed
 SET enable_seqscan TO on;
@@ -2176,4 +2177,59 @@ SELECT fastpath_exceeded > :backend_fastpath_exceeded_before
 (1 row)
 
 DROP TABLE part_test;
+-- Test pg_stat_tablespace
+SELECT oid AS spcoid FROM pg_tablespace
+  WHERE spcname = 'regress_tblspace' \gset
+SELECT temp_files AS spc_temp_files_before
+  FROM pg_stat_tablespace WHERE spcid = :spcoid \gset
+BEGIN;
+SET LOCAL temp_tablespaces = regress_tblspace;
+SET LOCAL work_mem = '64kB';
+SELECT count(*) FROM (SELECT g FROM generate_series(1, 10000) g ORDER BY g) s;
+ count 
+-------
+ 10000
+(1 row)
+
+COMMIT;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT temp_files > :spc_temp_files_before AS files, temp_bytes > 0 AS bytes
+  FROM pg_stat_tablespace WHERE spcid = :spcoid;
+ files | bytes 
+-------+-------
+ t     | t
+(1 row)
+
+SELECT pg_stat_reset_tablespace_stats(:spcoid);
+ pg_stat_reset_tablespace_stats 
+--------------------------------
+ 
+(1 row)
+
+SELECT temp_files, temp_bytes, stats_reset AS spc_stats_reset
+  FROM pg_stat_tablespace WHERE spcid = :spcoid \gset
+SELECT :temp_files, :temp_bytes;
+ ?column? | ?column? 
+----------+----------
+        0 |        0
+(1 row)
+
+SELECT pg_stat_reset_tablespace_stats(NULL);
+ pg_stat_reset_tablespace_stats 
+--------------------------------
+ 
+(1 row)
+
+SELECT stats_reset > :'spc_stats_reset'::timestamptz
+  FROM pg_stat_tablespace WHERE spcid = :spcoid;
+ ?column? 
+----------
+ t
+(1 row)
+
 -- End of Stats Test
