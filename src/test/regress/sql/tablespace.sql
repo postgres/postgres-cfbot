@@ -17,8 +17,14 @@ CREATE TABLESPACE regress_tblspacewith LOCATION '' WITH (random_page_cost = 3.0)
 -- check to see the parameter was used
 SELECT spcoptions FROM pg_tablespace WHERE spcname = 'regress_tblspacewith';
 
+-- its stats entry exists, and goes away with it
+SELECT oid AS spcoid FROM pg_tablespace
+  WHERE spcname = 'regress_tblspacewith' \gset
+SELECT pg_stat_have_stats('tablespace', 0, :spcoid);
+
 -- drop the tablespace so we can re-use the location
 DROP TABLESPACE regress_tblspacewith;
+SELECT pg_stat_have_stats('tablespace', 0, :spcoid);
 
 -- This returns a relative path as of an effect of allow_in_place_tablespaces,
 -- masking the tablespace OID used in the path name.

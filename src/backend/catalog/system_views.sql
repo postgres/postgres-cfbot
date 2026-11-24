@@ -1146,6 +1146,16 @@ CREATE VIEW pg_stat_replication_slots AS
         LATERAL pg_stat_get_replication_slot(slot_name) as s
     WHERE r.datoid IS NOT NULL; -- excluding physical slots
 
+CREATE VIEW pg_stat_tablespace AS
+    SELECT
+        t.oid AS spcid,
+        t.spcname,
+        s.temp_files,
+        s.temp_bytes,
+        s.stats_reset
+    FROM pg_tablespace AS t,
+         pg_stat_get_tablespace(t.oid) AS s;
+
 CREATE VIEW pg_stat_database AS
     SELECT
             D.oid AS datid,

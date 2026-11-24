@@ -397,6 +397,22 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 		.reset_timestamp_cb = pgstat_backend_reset_timestamp_cb,
 	},
 
+	[PGSTAT_KIND_TABLESPACE] = {
+		.name = "tablespace",
+
+		.fixed_amount = false,
+		.write_to_file = true,
+		/* so pg_stat_tablespace entries can be seen in all databases */
+		.accessed_across_databases = true,
+
+		.shared_size = sizeof(PgStatShared_Tablespace),
+		.shared_data_off = offsetof(PgStatShared_Tablespace, stats),
+		.shared_data_len = sizeof(((PgStatShared_Tablespace *) 0)->stats),
+
+		.flush_static_cb = pgstat_tablespace_flush_cb,
+		.reset_timestamp_cb = pgstat_tablespace_reset_timestamp_cb,
+	},
+
 	/* stats for fixed-numbered (mostly 1) objects */
 
 	[PGSTAT_KIND_ARCHIVER] = {
@@ -2261,6 +2277,9 @@ pgstat_reset_after_failure(void)
 
 	/* and drop variable-numbered ones */
 	pgstat_drop_all_entries();
+
+	/* tablespaces keep an entry for as long as they exist */
+	pgstat_create_all_tablespaces();
 }
 
 /*

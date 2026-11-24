@@ -12,7 +12,8 @@ use File::Copy;
 
 my $node = PostgreSQL::Test::Cluster->new('primary');
 $node->init(allows_streaming => 1);
-$node->append_conf('postgresql.conf', "track_functions = 'all'");
+$node->append_conf('postgresql.conf',
+	"track_functions = 'all'\nallow_in_place_tablespaces = on");
 $node->start;
 
 my $connect_db = 'postgres';
@@ -42,7 +43,12 @@ $node->safe_psql($db_under_test,
 	"CREATE FUNCTION func_stats_crash_discard1() RETURNS VOID AS 'select 2;' LANGUAGE SQL IMMUTABLE"
 );
 
+$node->safe_psql($connect_db,
+	"CREATE TABLESPACE test_stats_tblspc LOCATION ''");
+
 # collect object oids
+my $spcoid = $node->safe_psql($connect_db,
+	"SELECT oid FROM pg_tablespace WHERE spcname = 'test_stats_tblspc'");
 my $dboid = $node->safe_psql($db_under_test,
 	"SELECT oid FROM pg_database WHERE datname = '$db_under_test'");
 my $funcoid = $node->safe_psql($db_under_test,
@@ -52,6 +58,7 @@ my $tableoid = $node->safe_psql($db_under_test,
 
 # generate stats and flush them
 trigger_funcrel_stat();
+trigger_tablespace_stat();
 
 # verify stats objects exist
 $sect = "initial";
@@ -84,6 +91,8 @@ is(have_stats('function', $dboid, $funcoid),
 	't', "$sect: function stats do exist");
 is(have_stats('relation', $dboid, $tableoid),
 	't', "$sect: relation stats do exist");
+is(tablespace_temp_files_counted(),
+	't', "$sect: tablespace stats were restored");
 
 $node->stop('immediate');
 
@@ -102,14 +111,23 @@ is(have_stats('function', $dboid, $funcoid),
 is(have_stats('relation', $dboid, $tableoid),
 	'f', "$sect: relation stats do not exist");
 
+# tablespaces get their stats back, with the counts gone
+is(have_stats('tablespace', 0, $spcoid),
+	't', "$sect: tablespace stats do exist");
+is(tablespace_temp_files_counted(),
+	'f', "$sect: tablespace stats were reset");
+
 # get rid of backup statsfile
 unlink $statsfile or die "cannot unlink $statsfile $!";
 
 
 # generate new stats and flush them
 trigger_funcrel_stat();
+trigger_tablespace_stat();
 
 $sect = "post immediate, new";
+is(tablespace_temp_files_counted(),
+	't', "$sect: tablespace stats are counted");
 is(have_stats('database', $dboid, 0), 't', "$sect: db stats do exist");
 is(have_stats('function', $dboid, $funcoid),
 	't', "$sect: function stats do exist");
@@ -303,6 +321,23 @@ sub trigger_funcrel_stat
 	SELECT * FROM tab_stats_crash_discard_test1;
 	SELECT func_stats_crash_discard1();
     SELECT pg_stat_force_next_flush();]);
+}
+
+sub trigger_tablespace_stat
+{
+	$node->safe_psql(
+		$connect_db, q[
+	SET temp_tablespaces = test_stats_tblspc;
+	SET work_mem = '64kB';
+	SELECT count(*) FROM (SELECT * FROM generate_series(1, 10000) g ORDER BY g) s;
+	SELECT pg_stat_force_next_flush();]
+	);
+}
+
+sub tablespace_temp_files_counted
+{
+	return $node->safe_psql($connect_db,
+		"SELECT temp_files > 0 FROM pg_stat_tablespace WHERE spcid = $spcoid");
 }
 
 sub have_stats
