@@ -536,6 +536,12 @@ typedef struct PgStatShared_Subscription
 	PgStat_StatSubEntry stats;
 } PgStatShared_Subscription;
 
+typedef struct PgStatShared_Tablespace
+{
+	PgStatShared_Common header;
+	PgStat_StatTablespaceEntry stats;
+} PgStatShared_Tablespace;
+
 typedef struct PgStatShared_ReplSlot
 {
 	PgStatShared_Common header;
@@ -888,6 +894,15 @@ extern void pgstat_wal_snapshot_cb(void);
 
 extern bool pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref, bool nowait);
 extern void pgstat_subscription_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
+
+
+/*
+ * Functions in pgstat_tablespace.c
+ */
+
+extern void pgstat_create_all_tablespaces(void);
+extern bool pgstat_tablespace_flush_cb(bool nowait);
+extern void pgstat_tablespace_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 
 
 /*
