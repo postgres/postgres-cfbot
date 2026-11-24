@@ -13,7 +13,8 @@ use Test::More;
 
 my $node_primary = PostgreSQL::Test::Cluster->new('primary');
 $node_primary->init(allows_streaming => 1);
-$node_primary->append_conf('postgresql.conf', "track_functions = 'all'");
+$node_primary->append_conf('postgresql.conf',
+	"track_functions = 'all'\nallow_in_place_tablespaces = on");
 $node_primary->start;
 
 my $backup_name = 'my_backup';
@@ -92,6 +93,28 @@ test_standby_func_tab_stats_status('postgres',
 test_standby_db_stats_status('postgres', $dboid, 'f');
 
 
+## Test that tablespace stats follow the replay of CREATE TABLESPACE and
+## DROP TABLESPACE
+
+$node_primary->safe_psql('postgres',
+	"CREATE TABLESPACE test_stats_tblspc1 LOCATION ''");
+$node_primary->safe_psql('postgres',
+	"CREATE TABLESPACE test_stats_tblspc2 LOCATION ''");
+my ($spcoid1, $spcoid2) = split(/\n/,
+	$node_primary->safe_psql(
+		'postgres',
+		"SELECT oid FROM pg_tablespace WHERE spcname LIKE 'test_stats_tblspc_' ORDER BY spcname"
+	));
+$node_primary->wait_for_replay_catchup($node_standby);
+is(standby_have_tablespace_stats($spcoid1),
+	't', "tablespace stats exist after replay of its creation");
+
+$node_primary->safe_psql('postgres', "DROP TABLESPACE test_stats_tblspc1");
+$node_primary->wait_for_replay_catchup($node_standby);
+is(standby_have_tablespace_stats($spcoid1),
+	'f', "tablespace stats do not exist after replay of its drop");
+
+
 ## verify that stats persist across graceful restarts on a replica
 
 # NB: Can't test database stats, they're immediately repopulated when
@@ -116,6 +139,10 @@ $sect = "post immediate restart";
 
 test_standby_func_tab_stats_status('postgres',
 	$dboid, $tableoid, $funcoid, 'f');
+
+# unlike the stats of the tablespaces found on disk
+is(standby_have_tablespace_stats($spcoid2),
+	't', "$sect: tablespace stats do exist");
 
 
 done_testing();
@@ -197,4 +224,12 @@ sub test_standby_db_stats_status
 			$connect_db, "SELECT pg_stat_have_stats('database', $dboid, 0)"),
 		$present,
 		"$sect: standby db stats as expected");
+}
+
+sub standby_have_tablespace_stats
+{
+	my ($spcoid) = @_;
+
+	return $node_standby->safe_psql('postgres',
+		"SELECT pg_stat_have_stats('tablespace', 0, $spcoid)");
 }

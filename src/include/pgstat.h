@@ -275,7 +275,7 @@ typedef struct PgStat_TableXactStatus
  * ------------------------------------------------------------
  */
 
-#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBD
+#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBE
 
 typedef struct PgStat_ArchiverStats
 {
@@ -543,6 +543,13 @@ typedef struct PgStat_StatTabEntry
 
 	TimestampTz stat_reset_time;
 } PgStat_StatTabEntry;
+
+typedef struct PgStat_StatTablespaceEntry
+{
+	PgStat_Counter temp_files;
+	PgStat_Counter temp_bytes;
+	TimestampTz stat_reset_timestamp;
+} PgStat_StatTablespaceEntry;
 
 typedef struct PgStat_StatIdxEntry
 {
@@ -925,6 +932,17 @@ extern void pgstat_report_subscription_conflict(Oid subid, ConflictType type);
 extern void pgstat_create_subscription(Oid subid);
 extern void pgstat_drop_subscription(Oid subid);
 extern PgStat_StatSubEntry *pgstat_fetch_stat_subscription(Oid subid);
+
+
+/*
+ * Functions in pgstat_tablespace.c
+ */
+
+extern void pgstat_create_tablespace(Oid spcoid);
+extern void pgstat_create_tablespace_redo(Oid spcoid);
+extern void pgstat_drop_tablespace(Oid spcoid);
+extern void pgstat_report_tablespace_tempfile(Oid spcoid, size_t filesize);
+extern PgStat_StatTablespaceEntry *pgstat_fetch_stat_tablespace(Oid spcoid);
 
 
 /*
