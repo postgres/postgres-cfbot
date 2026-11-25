@@ -33,6 +33,7 @@
 #include "access/transam.h"
 #include "miscadmin.h"
 #include "pg_trace.h"
+#include "storage/ipc.h"
 #include "storage/subsystems.h"
 #include "utils/guc_hooks.h"
 #include "utils/snapmgr.h"
@@ -197,6 +198,13 @@ SubTransGetTopmostTransaction(TransactionId xid)
 	return previousXid;
 }
 
+/* Auto-tuned value, shared by the shmem sizing and the check hook */
+static int
+SUBTRANSAutotuneBuffers(void)
+{
+	return SimpleLruAutotuneBuffers(512, 1024);
+}
+
 /*
  * Number of shared SUBTRANS buffers.
  *
@@ -209,7 +217,7 @@ SUBTRANSShmemBuffers(void)
 {
 	/* auto-tune based on shared buffers */
 	if (subtransaction_buffers == 0)
-		return SimpleLruAutotuneBuffers(512, 1024);
+		return SUBTRANSAutotuneBuffers();
 
 	return Min(Max(16, subtransaction_buffers), SLRU_MAX_ALLOWED_BUFFERS);
 }
@@ -271,6 +279,14 @@ SUBTRANSShmemInit(void *arg)
 bool
 check_subtrans_buffers(int *newval, void **extra, GucSource source)
 {
+	/*
+	 * 0 requests auto-tuning.  Once shared memory is set up, the auto-tuned
+	 * value is known; substitute it so that an unchanged setting re-read from
+	 * the configuration file is not reported as requiring a restart.
+	 */
+	if (*newval == 0 && shared_memory_initialized)
+		*newval = SUBTRANSAutotuneBuffers();
+
 	return check_slru_buffers("subtransaction_buffers", newval);
 }
 
