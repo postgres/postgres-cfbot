@@ -142,10 +142,20 @@
  *	  that is still positioned at the old head, or within the range written,
  *	  but is not interested in any of our notifications.  This avoids
  *	  unnecessary wakeups for idle listeners that have nothing to read.
+ *	  The exception is a backend whose last read stopped at our entries
+ *	  because we had not committed yet, as recorded by its
+ *	  stoppedAtUncommitted flag.  It may have been woken for entries written
+ *	  after ours that it has not read yet, so if anything was written after
+ *	  us, we wake it instead of moving it past our entries.  For the same
+ *	  reason, a backend that is reading the queue while we do this is woken
+ *	  again if anything was written after us: it may have taken its snapshot
+ *	  before we committed, and then it will stop at our entries.  If we abort
+ *	  after writing to the queue, PostAbort_Notify() moves backends that
+ *	  stopped at our entries past them, and wakes them in the same cases.
  *	  Backends that are not interested in our notifications, but cannot be
  *	  directly advanced, are signaled only if they are far behind the current
- *	  queue head; that is to ensure that we can advance the queue tail without
- *	  undue delay.
+ *	  queue head; that is to ensure that we can advance the queue tail
+ *	  without undue delay.
  *
  * An application that listens on the same channel it notifies will get
  * NOTIFY messages for its own NOTIFYs.  These can be ignored, if not useful,
@@ -303,6 +313,8 @@ typedef struct QueueBackendStatus
 	TransactionId writeXid;		/* transaction that has queued entries and not
 								 * yet finished, or InvalidTransactionId */
 	QueuePosition writePos;		/* position of the first of those entries */
+	bool		stoppedAtUncommitted;	/* backend's last read stopped at an
+										 * entry of a running transaction */
 } QueueBackendStatus;
 
 /*
@@ -379,6 +391,8 @@ const ShmemCallbacks AsyncShmemCallbacks = {
 #define QUEUE_BACKEND_IS_ADVANCING(i)	(asyncQueueControl->backend[i].isAdvancing)
 #define QUEUE_BACKEND_WRITE_XID(i)	(asyncQueueControl->backend[i].writeXid)
 #define QUEUE_BACKEND_WRITE_POS(i)	(asyncQueueControl->backend[i].writePos)
+#define QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) \
+	(asyncQueueControl->backend[i].stoppedAtUncommitted)
 
 /*
  * The SLRU buffer area through which we access the notification queue
@@ -575,15 +589,17 @@ static bool amRegisteredListener = false;
  * Queue head positions for direct advancement.
  * These are captured during PreCommit_Notify while holding NotifyQueueLock,
  * ensuring no other backend can insert notifications between them.
- * SignalBackends uses these to advance idle backends.
+ * SignalBackends uses these to advance idle backends.  If we fail part way
+ * through writing, queueHeadAfterWrite still covers what we wrote.
  */
 static QueuePosition queueHeadBeforeWrite;
 static QueuePosition queueHeadAfterWrite;
 
 /*
- * True from the moment we add our first entry to the queue until our
- * transaction has committed or aborted.  While it is, the writeXid field of
- * our QueueBackendStatus is set.
+ * True from the moment we add our first entry to the queue until
+ * SignalBackends() or PostAbort_Notify() has dealt with our entries, after
+ * our transaction has committed or aborted.  While it is, the writeXid field
+ * of our QueueBackendStatus is set.
  */
 static bool queueWritten = false;
 
@@ -632,10 +648,12 @@ static ListCell *asyncQueueAddEntries(ListCell *nextNotify);
 static double asyncQueueUsage(void);
 static void asyncQueueFillWarning(void);
 static void SignalBackends(void);
+static void SendNotifySignals(int count);
 static void asyncQueueReadAllNotifications(void);
 static bool asyncQueueProcessPageEntries(QueuePosition *current,
 										 QueuePosition stop,
-										 Snapshot snapshot);
+										 Snapshot snapshot,
+										 bool *stoppedAtUncommitted);
 static QueuePosition asyncQueueComputeTail(void);
 static void asyncQueueAdvanceTail(void);
 static void ProcessIncomingNotify(bool flush);
@@ -867,6 +885,7 @@ AsyncShmemInit(void *arg)
 		QUEUE_BACKEND_IS_ADVANCING(i) = false;
 		QUEUE_BACKEND_WRITE_XID(i) = InvalidTransactionId;
 		SET_QUEUE_POS(QUEUE_BACKEND_WRITE_POS(i), 0, 0);
+		QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) = false;
 	}
 
 	/*
@@ -1336,6 +1355,7 @@ PreCommit_Notify(void)
 		 */
 		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 		queueHeadBeforeWrite = QUEUE_HEAD;
+		queueHeadAfterWrite = QUEUE_HEAD;
 
 		/*
 		 * Keep asyncQueueAdvanceTail() from moving the tail past our entries
@@ -1381,8 +1401,8 @@ PreCommit_Notify(void)
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("too many notifications in the NOTIFY queue")));
 			nextNotify = asyncQueueAddEntries(nextNotify);
+			queueHeadAfterWrite = QUEUE_HEAD;
 		}
-		queueHeadAfterWrite = QUEUE_HEAD;
 		LWLockRelease(NotifyQueueLock);
 
 		/* Note that we don't clear pendingNotifies; AtCommit_Notify will. */
@@ -1524,6 +1544,7 @@ BecomeRegisteredListener(void)
 	QUEUE_BACKEND_DBOID(MyProcNumber) = MyDatabaseId;
 	QUEUE_BACKEND_WAKEUP_PENDING(MyProcNumber) = false;
 	QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
+	QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(MyProcNumber) = false;
 	/* Insert backend into list of listeners at correct position */
 	if (prevListener != INVALID_PROC_NUMBER)
 	{
@@ -1960,6 +1981,7 @@ asyncQueueUnregister(void)
 	QUEUE_BACKEND_DBOID(MyProcNumber) = InvalidOid;
 	QUEUE_BACKEND_WAKEUP_PENDING(MyProcNumber) = false;
 	QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
+	QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(MyProcNumber) = false;
 	/* and remove it from the list */
 	if (QUEUE_FIRST_LISTENER == MyProcNumber)
 		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(MyProcNumber);
@@ -2392,12 +2414,30 @@ SignalBackends(void)
 		if (QUEUE_BACKEND_WAKEUP_PENDING(i))
 			continue;
 
-		/* If it's currently advancing, we should not touch it */
-		if (QUEUE_BACKEND_IS_ADVANCING(i))
-			continue;
-
 		pid = QUEUE_BACKEND_PID(i);
 		pos = QUEUE_BACKEND_POS(i);
+
+		/*
+		 * If it's currently advancing, we should not touch its position.  But
+		 * it may be reading with a snapshot taken before we committed, and
+		 * then it will stop at our entries.  If anything was written after
+		 * us, it may not get to read that, so wake it again: it will reread
+		 * with a new snapshot once it is done.
+		 */
+		if (QUEUE_BACKEND_IS_ADVANCING(i))
+		{
+			if (QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD))
+			{
+				Assert(pid != InvalidPid);
+
+				QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+				signalPids[count] = pid;
+				signalProcnos[count] = i;
+				count++;
+			}
+			continue;
+		}
 
 		/*
 		 * We can directly advance the other backend's queue pointer if it's
@@ -2409,8 +2449,30 @@ SignalBackends(void)
 		if (!QUEUE_POS_PRECEDES(pos, queueHeadBeforeWrite) &&
 			QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite))
 		{
-			/* We can directly advance its pointer past what we wrote */
-			QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+			/*
+			 * If the backend last stopped reading at our entries, because we
+			 * had not committed yet, it may have been woken for entries that
+			 * were written after ours, and not have read those yet.  If we
+			 * moved it past our entries, nobody would wake it again for them,
+			 * so wake it instead.  That can only matter if something was
+			 * written after us.
+			 */
+			if (QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD))
+			{
+				Assert(pid != InvalidPid);
+
+				QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+				signalPids[count] = pid;
+				signalProcnos[count] = i;
+				count++;
+			}
+			else
+			{
+				/* We can directly advance its pointer past what we wrote */
+				QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+				QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) = false;
+			}
 		}
 		else if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
 									QUEUE_POS_PAGE(pos)) >= QUEUE_CLEANUP_DELAY)
@@ -2427,7 +2489,16 @@ SignalBackends(void)
 
 	LWLockRelease(NotifyQueueLock);
 
-	/* Now send signals */
+	SendNotifySignals(count);
+}
+
+/*
+ * Send PROCSIG_NOTIFY_INTERRUPT to the first count backends listed in
+ * signalPids[] and signalProcnos[].
+ */
+static void
+SendNotifySignals(int count)
+{
 	for (int i = 0; i < count; i++)
 	{
 		int32		pid = signalPids[i];
@@ -2476,18 +2547,6 @@ AtAbort_Notify(void)
 		LWLockRelease(NotifyQueueLock);
 	}
 
-	/*
-	 * If we failed after adding entries to the queue, they will never be
-	 * delivered, so the global tail may advance past them.
-	 */
-	if (queueWritten)
-	{
-		LWLockAcquire(NotifyQueueLock, LW_SHARED);
-		QUEUE_BACKEND_WRITE_XID(MyProcNumber) = InvalidTransactionId;
-		LWLockRelease(NotifyQueueLock);
-		queueWritten = false;
-	}
-
 	/* Revert any staged listen/unlisten changes */
 	ApplyPendingListenActions(false);
 
@@ -2497,6 +2556,82 @@ AtAbort_Notify(void)
 
 	/* And clean up */
 	ClearPendingActionsAndNotifies();
+}
+
+/*
+ * PostAbort_Notify
+ *
+ *		This is called at transaction abort, after the transaction has stopped
+ *		being shown as running.
+ *
+ *		If we had already put entries in the queue when the transaction failed,
+ *		listeners may have stopped reading at them, waiting for us to finish,
+ *		with entries of other transactions behind them.  Nobody will ever
+ *		deliver our entries, so move such listeners past them, and wake those
+ *		that have something after them to read.  A listener that is reading
+ *		right now may still stop at our entries, if it took its snapshot
+ *		before we stopped being shown as running, so wake it again too.
+ */
+void
+PostAbort_Notify(void)
+{
+	int			count = 0;
+
+	if (!queueWritten)
+		return;
+	queueWritten = false;
+
+	/* PreCommit_Notify allocated these before writing to the queue */
+	Assert(signalPids != NULL && signalProcnos != NULL);
+
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+
+	/* Our entries will never be delivered, so the global tail may pass them */
+	QUEUE_BACKEND_WRITE_XID(MyProcNumber) = InvalidTransactionId;
+
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
+	{
+		QueuePosition pos;
+		bool		wake = false;
+
+		/*
+		 * A backend that is about to read will take its snapshot after this,
+		 * and so will skip our entries.
+		 */
+		if (QUEUE_BACKEND_WAKEUP_PENDING(i))
+			continue;
+
+		pos = QUEUE_BACKEND_POS(i);
+
+		if (QUEUE_BACKEND_IS_ADVANCING(i))
+		{
+			/* Same as in SignalBackends() */
+			wake = QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD);
+		}
+		else if (!QUEUE_POS_PRECEDES(pos, queueHeadBeforeWrite) &&
+				 QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite))
+		{
+			wake = QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD);
+			QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+			QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) = false;
+		}
+
+		if (wake)
+		{
+			Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
+
+			QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+			signalPids[count] = QUEUE_BACKEND_PID(i);
+			signalProcnos[count] = i;
+			count++;
+		}
+	}
+
+	LWLockRelease(NotifyQueueLock);
+
+	SendNotifySignals(count);
 }
 
 /*
@@ -2757,6 +2892,7 @@ asyncQueueReadAllNotifications(void)
 	{
 		bool		save_ExitOnAnyError = ExitOnAnyError;
 		bool		reachedStop;
+		bool		stoppedAtUncommitted = false;
 
 		ExitOnAnyError = true;
 
@@ -2777,12 +2913,19 @@ asyncQueueReadAllNotifications(void)
 			 * rewrite pages under us. Especially we don't want to hold a lock
 			 * while sending the notifications to the frontend.
 			 */
-			reachedStop = asyncQueueProcessPageEntries(&pos, head, snapshot);
+			reachedStop = asyncQueueProcessPageEntries(&pos, head, snapshot,
+													   &stoppedAtUncommitted);
 		} while (!reachedStop);
 
-		/* Update shared state */
+		/*
+		 * Update shared state.  Also record whether we stopped at an entry of
+		 * a transaction that is still running, so that SignalBackends() knows
+		 * not to move us past that transaction's entries without waking us;
+		 * see item 8 at the top of this file.
+		 */
 		LWLockAcquire(NotifyQueueLock, LW_SHARED);
 		QUEUE_BACKEND_POS(MyProcNumber) = pos;
+		QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(MyProcNumber) = stoppedAtUncommitted;
 		QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
 		LWLockRelease(NotifyQueueLock);
 
@@ -2801,11 +2944,14 @@ asyncQueueReadAllNotifications(void)
  * uncommitted notification, and false if we have finished with the page.
  * In other words: once it returns true there is no need to look further.
  * The QueuePosition *current is advanced past all processed messages.
+ * If we stopped at an uncommitted notification, *stoppedAtUncommitted is
+ * set to true; otherwise it is not changed.
  */
 static bool
 asyncQueueProcessPageEntries(QueuePosition *current,
 							 QueuePosition stop,
-							 Snapshot snapshot)
+							 Snapshot snapshot,
+							 bool *stoppedAtUncommitted)
 {
 	int64		curpage = QUEUE_POS_PAGE(*current);
 	int			slotno;
@@ -2867,6 +3013,7 @@ asyncQueueProcessPageEntries(QueuePosition *current,
 				 */
 				*current = thisentry;
 				reachedStop = true;
+				*stoppedAtUncommitted = true;
 				break;
 			}
 
