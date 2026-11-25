@@ -1,6 +1,11 @@
-Parsed test spec with 4 sessions
+Parsed test spec with 5 sessions
 
 starting permutation: n1_notify n2_usage l_listen w_wakeup n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
 injection_points_attach
 -----------------------
                        
@@ -32,6 +37,192 @@ x
 (1 row)
 
 listener: NOTIFY "ch_a" with payload "from n1" from n1
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: n1_unordered n2_large l_listen w_wakeup n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: 
+	INSERT INTO notify_tail_tab VALUES (1);
+	SELECT pg_notify('ch_a', 'from n1', false);
+ <waiting ...>
+step n2_large: 
+	SELECT count(pg_notify('ch_b',
+							lpad(g::text, current_setting('block_size')::int * 3 / 4, 'x'),
+							false))
+	  FROM generate_series(1, 8) g;
+
+count
+-----
+    8
+(1 row)
+
+step l_listen: LISTEN ch_a;
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: <... completed>
+pg_notify
+---------
+         
+(1 row)
+
+step n1_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_a" with payload "from n1" from n1
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: n1_notify n2_fill w_wakeup n1_noop n2_notify n2_usage
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_notify: 
+	INSERT INTO notify_tail_tab VALUES (1);
+	NOTIFY ch_a, 'from n1';
+ <waiting ...>
+step n2_fill: 
+	DO $$
+	BEGIN
+		FOR i IN 1..1000 LOOP
+			PERFORM pg_notify('ch_b',
+				repeat('x', current_setting('block_size')::int * 3 / 4), false);
+			COMMIT;
+		END LOOP;
+	END
+	$$;
+
+ERROR:  too many notifications in the NOTIFY queue
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_notify: <... completed>
+step n1_noop: 
+step n2_notify: 
+	DO $$
+	BEGIN
+		PERFORM pg_notify('ch_b',
+			repeat('x', current_setting('block_size')::int * 3 / 4));
+	END
+	$$;
+
+step n2_usage: SELECT pg_notification_queue_usage() >= 0 AS ok;
+ok
+--
+t 
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: n1_notify n3_unordered n2_usage l_listen w_wakeup n1_noop w_wakeup_n3 n3_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_notify: 
+	INSERT INTO notify_tail_tab VALUES (1);
+	NOTIFY ch_a, 'from n1';
+ <waiting ...>
+step n3_unordered: SELECT pg_notify('ch_a', 'from n3', false); <waiting ...>
+step n2_usage: SELECT pg_notification_queue_usage() >= 0 AS ok;
+ok
+--
+t 
+(1 row)
+
+step l_listen: LISTEN ch_a;
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_notify: <... completed>
+step n1_noop: 
+step w_wakeup_n3: SELECT injection_points_wakeup('notify-after-queue-insert');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n3_unordered: <... completed>
+pg_notify
+---------
+         
+(1 row)
+
+step n3_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_a" with payload "from n1" from n1
+listener: NOTIFY "ch_a" with payload "from n3" from n3
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
 injection_points_detach
 -----------------------
                        
