@@ -2445,6 +2445,9 @@ CommitTransaction(void)
 	 */
 	ProcArrayEndTransaction(MyProc, latestXid);
 
+	/* The NOTIFY queue tail may now pass our notifications */
+	AtCommitVisible_Notify();
+
 	/*
 	 * This is all post-commit cleanup.  Note that if an error is raised here,
 	 * it's too late to abort the transaction.  This should be just

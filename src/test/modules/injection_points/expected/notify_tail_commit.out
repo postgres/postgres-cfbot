@@ -21,3 +21,30 @@ injection_points_detach
                        
 (1 row)
 
+
+starting permutation: n1_notify_unordered n2_fill w_wakeup n1_noop
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_notify_unordered: SELECT pg_notify('ch_a', 'from n1', false); <waiting ...>
+step n2_fill: CALL notify_many(100);
+step w_wakeup: SELECT injection_points_wakeup('notify-at-commit');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_notify_unordered: <... completed>
+pg_notify
+---------
+         
+(1 row)
+
+step n1_noop: 
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

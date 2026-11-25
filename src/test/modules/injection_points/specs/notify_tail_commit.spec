@@ -36,6 +36,7 @@ setup
 	SELECT injection_points_attach('notify-at-commit', 'wait');
 }
 step n1_notify	{ NOTIFY ch_a, 'from n1'; }
+step n1_notify_unordered	{ SELECT pg_notify('ch_a', 'from n1', false); }
 # Empty step, run right after the wakeup: it can't start until n1's commit
 # has completed.
 step n1_noop	{ }
@@ -53,3 +54,7 @@ session wakeup
 step w_wakeup	{ SELECT injection_points_wakeup('notify-at-commit'); }
 
 permutation n1_notify n2_fill w_wakeup n1_noop
+
+# The same for a transaction that sent its notification unordered, and so
+# didn't take the heavyweight lock that serializes the others.
+permutation n1_notify_unordered n2_fill w_wakeup n1_noop
