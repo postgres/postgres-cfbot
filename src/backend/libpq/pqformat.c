@@ -325,11 +325,16 @@ void
 pq_begintypsend(StringInfo buf)
 {
 	initStringInfo(buf);
-	/* Reserve four bytes for the bytea length word */
-	appendStringInfoCharMacro(buf, '\0');
-	appendStringInfoCharMacro(buf, '\0');
-	appendStringInfoCharMacro(buf, '\0');
-	appendStringInfoCharMacro(buf, '\0');
+
+	/*
+	 * Reserve space for the length word, which pq_endtypsend() fills in.  It
+	 * is zeroed so that a send function that never calls pq_endtypsend()
+	 * produces a zero length, which callers reject.
+	 */
+	Assert(buf->maxlen >= VARHDRSZ + 1);
+	memset(buf->data, 0, VARHDRSZ);
+	buf->len = VARHDRSZ;
+	buf->data[VARHDRSZ] = '\0';
 }
 
 /* --------------------------------
