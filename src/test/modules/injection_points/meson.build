@@ -50,6 +50,7 @@ injection_points_isolation = [
   'notify_queue_full',
   'notify_tail',
   'notify_tail_commit',
+  'notify_unordered',
 ]
 
 # wait_cleanup terminates another backend, whose FATAL message can be lost

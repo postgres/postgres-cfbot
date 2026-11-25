@@ -37,3 +37,91 @@ injection_points_detach
                        
 (1 row)
 
+
+starting permutation: n1_unordered n2_large l_listen w_wakeup n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: 
+	INSERT INTO notify_tail_tab VALUES (1);
+	SELECT pg_notify('ch_a', 'from n1', false);
+ <waiting ...>
+step n2_large: 
+	SELECT count(pg_notify('ch_b', lpad(g::text, 7000, 'x'), false))
+	  FROM generate_series(1, 8) g;
+
+count
+-----
+    8
+(1 row)
+
+step l_listen: LISTEN ch_a;
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: <... completed>
+pg_notify
+---------
+         
+(1 row)
+
+step n1_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_a" with payload "from n1" from n1
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: n1_notify n2_fill w_wakeup n1_noop n2_notify n2_usage
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_notify: 
+	INSERT INTO notify_tail_tab VALUES (1);
+	NOTIFY ch_a, 'from n1';
+ <waiting ...>
+step n2_fill: 
+	DO $$
+	BEGIN
+		FOR i IN 1..1000 LOOP
+			PERFORM pg_notify('ch_b', repeat('x', 7000), false);
+			COMMIT;
+		END LOOP;
+	END
+	$$;
+
+ERROR:  too many notifications in the NOTIFY queue
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_notify: <... completed>
+step n1_noop: 
+step n2_notify: NOTIFY ch_b, 'after';
+step n2_usage: SELECT pg_notification_queue_usage() >= 0 AS ok;
+ok
+--
+t 
+(1 row)
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
