@@ -877,6 +877,7 @@ LockAcquireExtended(const LOCKTAG *locktag,
 	uint32		hashcode;
 	LWLock	   *partitionLock;
 	bool		found_conflict;
+	bool		gotAhead;
 	ProcWaitStatus waitResult;
 	bool		log_lock = false;
 
@@ -1253,6 +1254,10 @@ LockAcquireExtended(const LOCKTAG *locktag,
 		}
 	}
 
+	gotAhead = (waitResult == PROC_WAIT_STATUS_WAITING) ?
+		dclist_has_next(&lock->waitProcs, &MyProc->waitLink) :
+		(lockMethodTable->conflictTab[lockmode] & lock->waitMask) != 0;
+
 	/*
 	 * We are now in the lock queue, or the lock was already granted.  If
 	 * queued, go to sleep.
@@ -1263,6 +1268,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
 		PROCLOCK_PRINT("LockAcquire: sleeping on lock", proclock);
 		LOCK_PRINT("LockAcquire: sleeping on lock", lock, lockmode);
 		LWLockRelease(partitionLock);
+		if (gotAhead)
+			LockGroupNotifyGotAhead();
 
 		waitResult = WaitOnLock(locallock, owner);
 
@@ -1284,7 +1291,11 @@ LockAcquireExtended(const LOCKTAG *locktag,
 		}
 	}
 	else
+	{
 		LWLockRelease(partitionLock);
+		if (gotAhead)
+			LockGroupNotifyGotAhead();
+	}
 	Assert(waitResult == PROC_WAIT_STATUS_OK);
 
 	/* The lock was granted to us.  Update the local lock entry accordingly */
