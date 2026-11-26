@@ -69,6 +69,35 @@ my_int128_compare(int128 x, int128 y)
 }
 
 /*
+ * Compare negation against the native implementation.  The minimum signed
+ * 128-bit value is outside int128_negate's input range.
+ */
+static bool
+test_negation(int64 hi, uint64 lo)
+{
+	test128		t1;
+	test128		t2;
+
+	if (hi == PG_INT64_MIN && lo == 0)
+		return true;
+
+	t1.hl.hi = hi;
+	t1.hl.lo = lo;
+	t2 = t1;
+	t1.i128 = -t1.i128;
+	int128_negate(&t2.I128);
+
+	if (t1.hl.hi != t2.hl.hi || t1.hl.lo != t2.hl.lo)
+	{
+		printf("negate " INT128_HEX_FORMAT "\n", hi, lo);
+		printf("native = " INT128_HEX_FORMAT "\n", t1.hl.hi, t1.hl.lo);
+		printf("result = " INT128_HEX_FORMAT "\n", t2.hl.hi, t2.hl.lo);
+		return false;
+	}
+	return true;
+}
+
+/*
  * Main program.
  *
  * Generates a lot of random numbers and tests the implementation for each.
@@ -79,7 +108,15 @@ my_int128_compare(int128 x, int128 y)
 int
 main(int argc, char **argv)
 {
+	static const int64 negate_hi[] = {0, 1, -1, PG_INT64_MIN, PG_INT64_MAX};
+	static const uint64 negate_lo[] = {0, 1, PG_UINT64_MAX};
 	long		count;
+
+	/* Include zero, carry between halves, and the signed boundaries. */
+	for (int i = 0; i < lengthof(negate_hi); i++)
+		for (int j = 0; j < lengthof(negate_lo); j++)
+			if (!test_negation(negate_hi[i], negate_lo[j]))
+				return 1;
 
 	pg_prng_seed(&pg_global_prng_state, (uint64) time(NULL));
 
@@ -104,6 +141,10 @@ main(int argc, char **argv)
 		/* prevent division by zero in the 128/32-bit division test */
 		while (z32 == 0)
 			z32 = pg_prng_int32(&pg_global_prng_state);
+
+		/* check negation */
+		if (!test_negation(x, (uint64) y))
+			return 1;
 
 		/* check unsigned addition */
 		t1.hl.hi = x;
