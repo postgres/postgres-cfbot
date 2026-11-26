@@ -878,6 +878,7 @@ LockAcquireExtended(const LOCKTAG *locktag,
 	LWLock	   *partitionLock;
 	bool		found_conflict;
 	ProcWaitStatus waitResult;
+	bool		groupGainsWaiter = false;
 	bool		log_lock = false;
 
 	if (lockmethodid <= 0 || lockmethodid >= lengthof(LockMethods))
@@ -1156,7 +1157,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
 		 * case, because JoinWaitQueue() may discover that we can acquire the
 		 * lock immediately after all.
 		 */
-		waitResult = JoinWaitQueue(locallock, lockMethodTable, dontWait);
+		waitResult = JoinWaitQueue(locallock, lockMethodTable, dontWait,
+								   &groupGainsWaiter);
 	}
 
 	if (waitResult == PROC_WAIT_STATUS_ERROR)
@@ -1296,6 +1298,16 @@ LockAcquireExtended(const LOCKTAG *locktag,
 	 * special error cleanup is required.
 	 */
 	FinishStrongLockAcquire();
+
+	if (groupGainsWaiter && CheckLockGroupDeadLock())
+	{
+		LockRelease(locktag, lockmode, sessionLock);
+		if (locallockp)
+			*locallockp = NULL;
+		if (dontWait)
+			return LOCKACQUIRE_NOT_AVAIL;
+		DeadLockReport();
+	}
 
 	/*
 	 * Emit a WAL record if acquisition of this lock needs to be replayed in a

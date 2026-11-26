@@ -94,6 +94,10 @@ static volatile sig_atomic_t got_deadlock_timeout;
 static void RemoveProcFromArray(int code, Datum arg);
 static void ProcKill(int code, Datum arg);
 static void AuxiliaryProcKill(int code, Datum arg);
+static bool LockGroupGainsWaiter(LockMethod lockMethodTable,
+								 dclist_head *waitQueue,
+								 dlist_node *start, LOCKMODE lockmode,
+								 LOCKMASK heldLocks, PGPROC *leader);
 static DeadLockState CheckDeadLock(void);
 
 
@@ -1197,7 +1201,8 @@ AuxiliaryPidGetProc(int pid)
  * NOTES: The process queue is now a priority queue for locking.
  */
 ProcWaitStatus
-JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
+JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
+			  bool *groupGainsWaiter)
 {
 	LOCKMODE	lockmode = locallock->tag.mode;
 	LOCK	   *lock = locallock->lock;
@@ -1298,6 +1303,11 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 					early_deadlock = true;
 					break;
 				}
+				if (leader != NULL)
+					*groupGainsWaiter =
+						LockGroupGainsWaiter(lockMethodTable, waitQueue,
+											 iter.cur, lockmode,
+											 myHeldLocks, leader);
 				/* I must go before this waiter.  Check special case. */
 				if ((lockMethodTable->conflictTab[lockmode] & aheadRequests) == 0 &&
 					!LockCheckConflicts(lockMethodTable, lockmode, lock,
@@ -1350,6 +1360,33 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 	MyProc->waitStatus = PROC_WAIT_STATUS_WAITING;
 
 	return PROC_WAIT_STATUS_WAITING;
+}
+
+/*
+ * Would insertion before "start" make a waiter outside "leader"'s lock group
+ * newly wait for that group?
+ */
+static bool
+LockGroupGainsWaiter(LockMethod lockMethodTable, dclist_head *waitQueue,
+					 dlist_node *start, LOCKMODE lockmode,
+					 LOCKMASK heldLocks, PGPROC *leader)
+{
+	dlist_node *node = start;
+
+	for (;;)
+	{
+		PGPROC	   *proc = dlist_container(PGPROC, waitLink, node);
+		LOCKMODE	waitmode = proc->waitLockMode;
+
+		if (proc->lockGroupLeader != leader &&
+			(lockMethodTable->conflictTab[lockmode] & LOCKBIT_ON(waitmode)) != 0 &&
+			(lockMethodTable->conflictTab[waitmode] & heldLocks) == 0)
+			return true;
+
+		if (!dclist_has_next(waitQueue, node))
+			return false;
+		node = dclist_next_node(waitQueue, node);
+	}
 }
 
 /*
@@ -1964,6 +2001,27 @@ check_done:
 		LWLockRelease(LockHashPartitionLockByIndex(i));
 
 	return result;
+}
+
+/*
+ * Return true on a hard deadlock; deadlockDetails[] is then available to
+ * DeadLockReport().
+ */
+bool
+CheckLockGroupDeadLock(void)
+{
+	DeadLockState result;
+	int			i;
+
+	for (i = 0; i < NUM_LOCK_PARTITIONS; i++)
+		LWLockAcquire(LockHashPartitionLockByIndex(i), LW_EXCLUSIVE);
+
+	result = DeadLockCheck(MyProc);
+
+	for (i = NUM_LOCK_PARTITIONS; --i >= 0;)
+		LWLockRelease(LockHashPartitionLockByIndex(i));
+
+	return (result == DS_HARD_DEADLOCK);
 }
 
 /*
