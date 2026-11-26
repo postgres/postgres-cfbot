@@ -444,7 +444,7 @@ Checking for such possible rearrangements is the trickiest part of the
 algorithm.
 
 The workhorse of the deadlock detector is a routine FindLockCycle() which
-is given a starting point process (which must be a waiting process).
+is given a starting point process (a waiting process or a lock group member).
 It recursively scans outward across waits-for edges as discussed above.
 If it finds no cycle involving the start point, it returns "false".
 (As discussed above, we can ignore cycles not involving the start point.)
@@ -549,6 +549,15 @@ don't particularly care.  The only other possible creation of deadlocks is
 during deadlock resolution's rearrangement of wait queues, and we already
 saw that that algorithm will prove that it creates no new deadlocks before
 it attempts to actually execute any rearrangement.
+
+There is one more place where edges appear without their source process
+beginning to wait: JoinWaitQueue can put a new waiter ahead of existing
+waiters.  If the newcomer is still waiting when its deadlock timeout
+expires, its own deadlock check covers those edges.  If it gets the lock
+first, it can be part of a cycle only if it belongs to a lock group whose
+other members are waiting.  So a lock group member that got ahead of such a
+waiter runs the deadlock check itself right after getting the lock.  If the
+check finds a hard deadlock, the member releases the lock and fails.
 
 2. It is not certain that a deadlock will be resolved by aborting the
 last-to-wait process.  If earlier waiters in the cycle have not yet run
