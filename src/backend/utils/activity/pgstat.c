@@ -635,6 +635,14 @@ pgstat_before_server_shutdown(int code, Datum arg)
 	pgstat_report_stat(true);
 
 	/*
+	 * Release our references to the entries that have been dropped.  That
+	 * otherwise only happens when looking up an entry, which this process may
+	 * not do again, and the stats file is written from the entries left.
+	 */
+	if (pgstat_need_entry_refs_gc())
+		pgstat_gc_entry_refs();
+
+	/*
 	 * Only write out file during normal shutdown. Don't even signal that
 	 * we've shutdown during irregular shutdowns, because the shutdown
 	 * sequence isn't coordinated to ensure this backend shuts down last.
