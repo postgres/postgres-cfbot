@@ -455,7 +455,8 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, b
       This LSN is obtained after copying the files.  For a live primary,
       it is the result of <function>pg_current_wal_flush_lsn()</function>;
       for a live standby, it is the source's minimum recovery point;
-      for a stopped source, it is the last checkpoint LSN.
+      for a stopped source, it is the last checkpoint LSN, or the source's
+      minimum recovery point if the source is a standby and that is later.
      </para>
     </step>
     <step>
