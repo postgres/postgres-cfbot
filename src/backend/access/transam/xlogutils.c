@@ -524,8 +524,8 @@ XLogReadBufferExtended(RelFileLocator rlocator, ForkNumber forknum,
 	if (blkno < lastblock)
 	{
 		/* page exists in file */
-		buffer = ReadBufferWithoutRelcache(rlocator, forknum, blkno,
-										   mode, NULL, true);
+		buffer = ReadBufferWithoutRelcacheSmgr(smgr, forknum, blkno,
+											   mode, NULL, true);
 	}
 	else
 	{
