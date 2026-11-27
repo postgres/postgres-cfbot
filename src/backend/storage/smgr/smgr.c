@@ -159,6 +159,12 @@ static const int NSmgr = lengthof(smgrsw);
  */
 static HTAB *SMgrRelationHash = NULL;
 
+/*
+ * The SMgrRelation cache. WAL replay tends to open the same relation quite
+ * frequently, so caching this avoids lots of smgr hash table lookups.
+ */
+static SMgrRelation smgr_last_opened_cache = NULL;
+
 static dlist_head unpinned_relns;
 
 /* local function prototypes */
@@ -245,6 +251,12 @@ smgropen(RelFileLocator rlocator, ProcNumber backend)
 
 	Assert(RelFileNumberIsValid(rlocator.relNumber));
 
+	/* Fast path smgr cache: is it the same relation as last time? */
+	if (smgr_last_opened_cache != NULL &&
+		RelFileLocatorEquals(smgr_last_opened_cache->smgr_rlocator.locator, rlocator) &&
+		smgr_last_opened_cache->smgr_rlocator.backend == backend)
+		return smgr_last_opened_cache;
+
 	HOLD_INTERRUPTS();
 
 	if (SMgrRelationHash == NULL)
@@ -282,6 +294,9 @@ smgropen(RelFileLocator rlocator, ProcNumber backend)
 		/* implementation-specific initialization */
 		smgrsw[reln->smgr_which].smgr_open(reln);
 	}
+
+	/* Fast path smgr cache: set */
+	smgr_last_opened_cache = reln;
 
 	RESUME_INTERRUPTS();
 
@@ -332,6 +347,10 @@ smgrdestroy(SMgrRelation reln)
 		smgrsw[reln->smgr_which].smgr_close(reln, forknum);
 
 	dlist_delete(&reln->node);
+
+	/* Fast path smgr cache: reset */
+	if (smgr_last_opened_cache == reln)
+		smgr_last_opened_cache = NULL;
 
 	if (hash_search(SMgrRelationHash,
 					&(reln->smgr_rlocator),
