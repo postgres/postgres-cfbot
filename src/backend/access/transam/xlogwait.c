@@ -213,7 +213,10 @@ updateMinWaitedLSN(WaitLSNType lsnType)
 
 		minWaitedLSN = procInfo->waitLSN;
 	}
-	/* Pairs with pg_atomic_read_membarrier_u64() in WaitLSNWakeup(). */
+	/*
+	 * Pairs with the full barriers in WaitLSNWakeup() and
+	 * WaitLSNWakeupAllStandby().
+	 */
 	pg_atomic_write_membarrier_u64(&waitLSNState->minWaitedLSN[i], minWaitedLSN);
 }
 
@@ -355,7 +358,8 @@ wakeupWaiters(WaitLSNType lsnType, XLogRecPtr currentLSN)
 }
 
 /*
- * Wake up processes waiting for LSN to reach currentLSN
+ * Wake waiters of the given type whose target LSN has been reached.
+ * Passing InvalidXLogRecPtr wakes every waiter of that type.
  */
 void
 WaitLSNWakeup(WaitLSNType lsnType, XLogRecPtr currentLSN)
@@ -365,15 +369,37 @@ WaitLSNWakeup(WaitLSNType lsnType, XLogRecPtr currentLSN)
 	Assert(i >= 0 && i < WAIT_LSN_TYPE_COUNT);
 
 	/*
-	 * Fast path check.  Skip if currentLSN is InvalidXLogRecPtr, which means
-	 * "wake all waiters" (e.g., during promotion when recovery ends). Pairs
-	 * with pg_atomic_write_membarrier_u64() in updateMinWaitedLSN().
+	 * For a valid LSN, skip the heap if its smallest target is still ahead.
+	 * The read pairs with pg_atomic_write_membarrier_u64() in
+	 * updateMinWaitedLSN().
 	 */
 	if (XLogRecPtrIsValid(currentLSN) &&
 		pg_atomic_read_membarrier_u64(&waitLSNState->minWaitedLSN[i]) > currentLSN)
 		return;
 
 	wakeupWaiters(lsnType, currentLSN);
+}
+
+/*
+ * Check all standby wait types and wake waiters whose target LSN has
+ * been reached.  Pass InvalidXLogRecPtr to wake all standby waiters.
+ */
+void
+WaitLSNWakeupAllStandby(XLogRecPtr currentLSN)
+{
+	/*
+	 * Order the replay-position update before all three minimum checks.
+	 * This pairs with pg_atomic_write_membarrier_u64() in
+	 * updateMinWaitedLSN().
+	 */
+	pg_memory_barrier();
+
+	for (int i = WAIT_LSN_TYPE_STANDBY_REPLAY; i <= WAIT_LSN_TYPE_STANDBY_FLUSH; i++)
+	{
+		if (!XLogRecPtrIsValid(currentLSN) ||
+			pg_atomic_read_u64(&waitLSNState->minWaitedLSN[i]) <= currentLSN)
+			wakeupWaiters(i, currentLSN);
+	}
 }
 
 /*
