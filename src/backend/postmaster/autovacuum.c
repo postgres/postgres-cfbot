@@ -960,8 +960,7 @@ rebuild_database_list(Oid newdb)
 	 */
 	dbhash = hash_make(avl_dbase, adl_datid,
 					   "autovacuum db hash",
-					   20,		/* magic number here FIXME */
-					   .mcxt = tmpcxt);
+					   20);		/* magic number here FIXME */
 
 	/* start by inserting the new database */
 	score = 0;

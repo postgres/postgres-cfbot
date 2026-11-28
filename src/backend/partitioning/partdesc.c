@@ -428,8 +428,7 @@ CreatePartitionDirectory(MemoryContext mcxt, bool omit_detached)
 	pdir->pdir_mcxt = mcxt;
 
 	pdir->pdir_hash = hash_make(PartitionDirectoryEntry, reloid,
-								"partition directory", 256,
-								.mcxt = mcxt);
+								"partition directory", 256);
 	pdir->omit_detached = omit_detached;
 
 	MemoryContextSwitchTo(oldcontext);
