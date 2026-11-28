@@ -198,14 +198,15 @@ postgres_fdw_validator(PG_FUNCTION_ARGS)
 						 errhint("User mappings with the password_required option set to false may only be created or modified by the superuser.")));
 		}
 		else if (strcmp(def->defname, "sslcert") == 0 ||
-				 strcmp(def->defname, "sslkey") == 0)
+				 strcmp(def->defname, "sslkey") == 0 ||
+				 strcmp(def->defname, "passfile") == 0)
 		{
-			/* similarly for sslcert / sslkey on user mapping */
+			/* similarly for sslcert / sslkey / passfile on user mapping */
 			if (catalog == UserMappingRelationId && !superuser())
 				ereport(ERROR,
 						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-						 errmsg("sslcert and sslkey are superuser-only"),
-						 errhint("User mappings with the sslcert or sslkey options set may only be created or modified by the superuser.")));
+						 errmsg("sslcert, sslkey and passfile are superuser-only"),
+						 errhint("User mappings with the sslcert, sslkey or passfile options set may only be created or modified by the superuser.")));
 		}
 		else if (strcmp(def->defname, "analyze_sampling") == 0)
 		{
@@ -288,6 +289,9 @@ InitPgFdwOptions(void)
 		 * sslcert and sslkey are in fact libpq options, but we repeat them
 		 * here to allow them to appear in both foreign server context (when
 		 * we generate libpq options) and user mapping context (from here).
+		 *
+		 * passfile is classified as user-mapping-only in the libpq loop
+		 * below; we intentionally do not keep a server-option copy.
 		 */
 		{"sslcert", UserMappingRelationId, true},
 		{"sslkey", UserMappingRelationId, true},
@@ -353,10 +357,15 @@ InitPgFdwOptions(void)
 											lopt->keyword);
 
 		/*
-		 * "user" and any secret options are allowed only on user mappings.
-		 * Everything else is a server option.
+		 * "user", passfile, and any secret options (dispchar '*') are allowed
+		 * only on user mappings.  Everything else is a server option.
+		 *
+		 * passfile is not marked '*' by libpq, but a password-file path is
+		 * still secret material and must not live in srvoptions.
 		 */
-		if (strcmp(lopt->keyword, "user") == 0 || strchr(lopt->dispchar, '*'))
+		if (strcmp(lopt->keyword, "user") == 0 ||
+			strcmp(lopt->keyword, "passfile") == 0 ||
+			strchr(lopt->dispchar, '*'))
 			popt->optcontext = UserMappingRelationId;
 		else
 			popt->optcontext = ForeignServerRelationId;
