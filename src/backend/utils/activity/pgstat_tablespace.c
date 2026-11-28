@@ -16,6 +16,10 @@
  * Counts are kept in process-local memory until they are flushed.  Pending
  * entries would not do for that, as those create the entry they are for.
  *
+ * Block I/O on relations is counted by pgstat_count_smgr_io_op_time(), here
+ * and in place of the pending pg_stat_io counts.  The flush of the latter
+ * collects it, see pgstat_tablespace_collect_io().
+ *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
@@ -40,6 +44,16 @@ typedef struct PgStat_PendingTablespace
 	Oid			spcoid;
 	PgStat_Counter temp_files;
 	PgStat_Counter temp_bytes;
+
+	/* block I/O on relations, until pgstat_tablespace_collect_io() */
+	PgStat_PendingIO io;
+
+	/* what that has collected, by operation */
+	bool		have_io;
+	PgStat_Counter io_counts[IOOP_NUM_TYPES];
+	uint64		io_bytes[IOOP_NUM_TYPES];
+	instr_time	io_times[IOOP_NUM_TYPES];
+
 	struct PgStat_PendingTablespace *next;
 } PgStat_PendingTablespace;
 
@@ -171,6 +185,67 @@ pgstat_report_tablespace_tempfile(Oid spcoid, size_t filesize)
 }
 
 /*
+ * Return the pending counts for block I/O on the relations of a tablespace,
+ * or NULL if there is no memory for them.
+ *
+ * pgstat_count_smgr_io_op_time() calls this once the I/O has been started, so
+ * this must not fail.
+ */
+PgStat_PendingIO *
+pgstat_tablespace_pending_io(Oid spcoid)
+{
+	PgStat_PendingTablespace *pending = pgstat_tablespace_pending(spcoid);
+
+	return pending ? &pending->io : NULL;
+}
+
+/*
+ * Move the block I/O counted per tablespace to "pending_io", the pending
+ * pg_stat_io counts it was kept out of, for pgstat_io_flush_cb().  What the
+ * entries of the tablespaces are owed stays here, for
+ * pgstat_tablespace_flush_cb().
+ *
+ * This only touches process-local memory.
+ */
+void
+pgstat_tablespace_collect_io(PgStat_PendingIO *pending_io)
+{
+	for (PgStat_PendingTablespace *pending = pending_tablespaces;
+		 pending != NULL; pending = pending->next)
+	{
+		PgStat_PendingIO *io = &pending->io;
+
+		if (pg_memory_is_all_zeros(io, sizeof(PgStat_PendingIO)))
+			continue;
+
+		for (int io_object = 0; io_object < IOOBJECT_NUM_TYPES; io_object++)
+		{
+			for (int io_context = 0; io_context < IOCONTEXT_NUM_TYPES; io_context++)
+			{
+				for (int io_op = 0; io_op < IOOP_NUM_TYPES; io_op++)
+				{
+					PgStat_Counter counts = io->counts[io_object][io_context][io_op];
+					uint64		bytes = io->bytes[io_object][io_context][io_op];
+					instr_time	time = io->pending_times[io_object][io_context][io_op];
+
+					pending_io->counts[io_object][io_context][io_op] += counts;
+					pending_io->bytes[io_object][io_context][io_op] += bytes;
+					INSTR_TIME_ADD(pending_io->pending_times[io_object][io_context][io_op],
+								   time);
+
+					pending->io_counts[io_op] += counts;
+					pending->io_bytes[io_op] += bytes;
+					INSTR_TIME_ADD(pending->io_times[io_op], time);
+				}
+			}
+		}
+
+		memset(io, 0, sizeof(PgStat_PendingIO));
+		pending->have_io = true;
+	}
+}
+
+/*
  * Flush out locally pending tablespace statistics.
  *
  * If nowait is true, this function returns true if the lock of some entry
@@ -188,7 +263,7 @@ pgstat_tablespace_flush_cb(bool nowait)
 		PgStat_EntryRef *entry_ref;
 		PgStatShared_Tablespace *shtsent;
 
-		if (pending->temp_files == 0)
+		if (pending->temp_files == 0 && !pending->have_io)
 			continue;
 
 		entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_TABLESPACE, InvalidOid,
@@ -206,12 +281,24 @@ pgstat_tablespace_flush_cb(bool nowait)
 			shtsent->stats.temp_files += pending->temp_files;
 			shtsent->stats.temp_bytes += pending->temp_bytes;
 
+			for (int io_op = 0; io_op < IOOP_NUM_TYPES; io_op++)
+			{
+				shtsent->stats.counts[io_op] += pending->io_counts[io_op];
+				shtsent->stats.bytes[io_op] += pending->io_bytes[io_op];
+				shtsent->stats.times[io_op] +=
+					INSTR_TIME_GET_MICROSEC(pending->io_times[io_op]);
+			}
+
 			pgstat_unlock_entry(entry_ref);
 		}
 
 		/* the counts are discarded if the tablespace has been dropped */
 		pending->temp_files = 0;
 		pending->temp_bytes = 0;
+		pending->have_io = false;
+		memset(pending->io_counts, 0, sizeof(pending->io_counts));
+		memset(pending->io_bytes, 0, sizeof(pending->io_bytes));
+		memset(pending->io_times, 0, sizeof(pending->io_times));
 	}
 
 	return partial;

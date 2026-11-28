@@ -279,7 +279,7 @@ typedef struct PgStat_TableXactStatus
  * ------------------------------------------------------------
  */
 
-#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBE
+#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBF
 
 typedef struct PgStat_ArchiverStats
 {
@@ -550,6 +550,11 @@ typedef struct PgStat_StatTabEntry
 
 typedef struct PgStat_StatTablespaceEntry
 {
+	/* block I/O, only IOOP_READ, IOOP_WRITE and IOOP_EXTEND are counted */
+	PgStat_Counter counts[IOOP_NUM_TYPES];
+	uint64		bytes[IOOP_NUM_TYPES];
+	PgStat_Counter times[IOOP_NUM_TYPES];	/* in microseconds */
+
 	PgStat_Counter temp_files;
 	PgStat_Counter temp_bytes;
 	TimestampTz stat_reset_timestamp;

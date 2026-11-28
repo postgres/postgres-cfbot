@@ -1150,6 +1150,15 @@ CREATE VIEW pg_stat_tablespace AS
     SELECT
         t.oid AS spcid,
         t.spcname,
+        s.reads,
+        s.read_bytes,
+        s.read_time,
+        s.writes,
+        s.write_bytes,
+        s.write_time,
+        s.extends,
+        s.extend_bytes,
+        s.extend_time,
         s.temp_files,
         s.temp_bytes,
         s.stats_reset

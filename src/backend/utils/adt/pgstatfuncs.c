@@ -2525,21 +2525,40 @@ pg_stat_get_subscription_stats(PG_FUNCTION_ARGS)
 Datum
 pg_stat_get_tablespace(PG_FUNCTION_ARGS)
 {
-#define PG_STAT_GET_TABLESPACE_COLS	3
+#define PG_STAT_GET_TABLESPACE_COLS	12
 	Oid			spcoid = PG_GETARG_OID(0);
 	TupleDesc	tupdesc;
 	Datum		values[PG_STAT_GET_TABLESPACE_COLS] = {0};
 	bool		nulls[PG_STAT_GET_TABLESPACE_COLS] = {0};
 	PgStat_StatTablespaceEntry *tsentry;
 	PgStat_StatTablespaceEntry allzero;
+	static const IOOp io_ops[] = {IOOP_READ, IOOP_WRITE, IOOP_EXTEND};
 	int			i = 0;
 
 	tupdesc = CreateTemplateTupleDesc(PG_STAT_GET_TABLESPACE_COLS);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "temp_files",
+	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "reads",
 					   INT8OID, -1, 0);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "temp_bytes",
+	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "read_bytes",
+					   NUMERICOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "read_time",
+					   FLOAT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 4, "writes",
 					   INT8OID, -1, 0);
-	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "stats_reset",
+	TupleDescInitEntry(tupdesc, (AttrNumber) 5, "write_bytes",
+					   NUMERICOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 6, "write_time",
+					   FLOAT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 7, "extends",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 8, "extend_bytes",
+					   NUMERICOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 9, "extend_time",
+					   FLOAT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 10, "temp_files",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 11, "temp_bytes",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 12, "stats_reset",
 					   TIMESTAMPTZOID, -1, 0);
 	TupleDescFinalize(tupdesc);
 	BlessTupleDesc(tupdesc);
@@ -2550,6 +2569,23 @@ pg_stat_get_tablespace(PG_FUNCTION_ARGS)
 	{
 		memset(&allzero, 0, sizeof(PgStat_StatTablespaceEntry));
 		tsentry = &allzero;
+	}
+
+	for (int j = 0; j < lengthof(io_ops); j++)
+	{
+		IOOp		io_op = io_ops[j];
+		char		buf[256];
+
+		values[i++] = Int64GetDatum(tsentry->counts[io_op]);
+
+		/* Convert to numeric */
+		snprintf(buf, sizeof buf, UINT64_FORMAT, tsentry->bytes[io_op]);
+		values[i++] = DirectFunctionCall3(numeric_in,
+										  CStringGetDatum(buf),
+										  ObjectIdGetDatum(0),
+										  Int32GetDatum(-1));
+
+		values[i++] = Float8GetDatum(pg_stat_us_to_ms(tsentry->times[io_op]));
 	}
 
 	values[i++] = Int64GetDatum(tsentry->temp_files);
