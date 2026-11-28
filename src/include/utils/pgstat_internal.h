@@ -903,6 +903,8 @@ extern void pgstat_subscription_reset_timestamp_cb(PgStatShared_Common *header, 
  */
 
 extern void pgstat_create_all_tablespaces(void);
+extern PgStat_PendingIO *pgstat_tablespace_pending_io(Oid spcoid);
+extern void pgstat_tablespace_collect_io(PgStat_PendingIO *pending_io);
 extern bool pgstat_tablespace_flush_cb(bool nowait);
 extern void pgstat_tablespace_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 

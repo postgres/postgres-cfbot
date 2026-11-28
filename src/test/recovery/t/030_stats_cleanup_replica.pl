@@ -109,6 +109,29 @@ $node_primary->wait_for_replay_catchup($node_standby);
 is(standby_have_tablespace_stats($spcoid1),
 	't', "tablespace stats exist after replay of its creation");
 
+# The restartpoint writes the blocks of the table.  That is counted for the
+# tablespace, and leaves the checkpointer with a reference to its stats.
+$node_primary->safe_psql('postgres',
+	"CREATE TABLE tab_stats_tblspc TABLESPACE test_stats_tblspc1 AS SELECT generate_series(1,1000) AS a"
+);
+$node_primary->safe_psql('postgres', "CHECKPOINT");
+$node_primary->wait_for_replay_catchup($node_standby);
+$node_standby->safe_psql('postgres', "CHECKPOINT");
+ok( $node_standby->poll_query_until(
+		'postgres',
+		"SELECT writes > 0 FROM pg_stat_tablespace WHERE spcid = $spcoid1"),
+	"writes of a restartpoint are counted for the tablespace");
+
+# The checkpointer still holds that reference when the drop is replayed.  It
+# has to release it before writing the stats file at shutdown, which is
+# checked by the restart below.  The checkpoints make sure that there is
+# no restartpoint to do at shutdown, as the block I/O of one would make the
+# checkpointer notice the drop.
+$node_primary->safe_psql('postgres', "DROP TABLE tab_stats_tblspc");
+$node_primary->safe_psql('postgres', "CHECKPOINT");
+$node_primary->wait_for_replay_catchup($node_standby);
+$node_standby->safe_psql('postgres', "CHECKPOINT");
+
 $node_primary->safe_psql('postgres', "DROP TABLESPACE test_stats_tblspc1");
 $node_primary->wait_for_replay_catchup($node_standby);
 is(standby_have_tablespace_stats($spcoid1),
