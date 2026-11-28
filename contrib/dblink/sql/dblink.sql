@@ -584,10 +584,18 @@ ALTER SERVER fdtest OPTIONS (ADD sslkeylogfile './noexist/log');
 ALTER USER MAPPING FOR public SERVER fdtest
 	OPTIONS (ADD sslkeylogfile './noexist/log');
 
+-- passfile is user-mapping-only (not a server option)
+ALTER SERVER fdtest OPTIONS (ADD passfile '/no/such/pgpass');
+ALTER USER MAPPING FOR public SERVER fdtest
+	OPTIONS (ADD passfile '/no/such/pgpass');
+
 GRANT USAGE ON FOREIGN SERVER fdtest TO regress_dblink_user;
 GRANT EXECUTE ON FUNCTION dblink_connect_u(text, text) TO regress_dblink_user;
 
 SET SESSION AUTHORIZATION regress_dblink_user;
+-- unpriv user cannot set passfile on their own mapping
+CREATE USER MAPPING FOR CURRENT_USER SERVER fdtest
+	OPTIONS (user :'USER', passfile '/no/such/pgpass');
 -- should fail (needs a password)
 SELECT dblink_connect('myconn', 'fdtest');
 -- should succeed
