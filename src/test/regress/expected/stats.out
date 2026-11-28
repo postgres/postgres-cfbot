@@ -1716,6 +1716,8 @@ SELECT current_setting('fsync') = 'off'
 -- from it to cause it to be read back into shared buffers.
 SELECT sum(reads) AS io_sum_shared_before_reads
   FROM pg_stat_io WHERE context = 'normal' AND object = 'relation' \gset
+SELECT reads AS spc_before_reads
+  FROM pg_stat_tablespace WHERE spcname = 'regress_tblspace' \gset
 -- Do this in a transaction to prevent spurious failures due to concurrent accesses to our newly
 -- rewritten table, e.g. by autovacuum.
 BEGIN;
@@ -1738,6 +1740,14 @@ SELECT pg_stat_force_next_flush();
 SELECT sum(reads) AS io_sum_shared_after_reads
   FROM pg_stat_io WHERE context = 'normal' AND object = 'relation'  \gset
 SELECT :io_sum_shared_after_reads > :io_sum_shared_before_reads;
+ ?column? 
+----------
+ t
+(1 row)
+
+-- The reads are counted for the tablespace as well.
+SELECT reads > :spc_before_reads AND read_bytes > 0
+  FROM pg_stat_tablespace WHERE spcname = 'regress_tblspace';
  ?column? 
 ----------
  t
