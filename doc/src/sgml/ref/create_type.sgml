@@ -110,6 +110,9 @@ CREATE TYPE <replaceable class="parameter">name</replaceable>
   <para>
    To be able to create a composite type, you must
    have <literal>USAGE</literal> privilege on all attribute types.
+   Unless the composite type is itself temporary, none of its attributes
+   can depend on a temporary object, such as the row type of a temporary
+   table.
   </para>
   </refsect2>
 

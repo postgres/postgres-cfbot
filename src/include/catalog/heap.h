@@ -17,6 +17,7 @@
 #include "catalog/indexing.h"
 #include "catalog/objectaddress.h"
 #include "parser/parse_node.h"
+#include "utils/hsearch.h"
 
 
 /* flag bits for CheckAttributeType/CheckAttributeNamesTypes */
@@ -155,6 +156,10 @@ extern const FormData_pg_attribute *SystemAttributeByName(const char *attname);
 
 extern void CheckAttributeNamesTypes(TupleDesc tupdesc, char relkind,
 									 int flags);
+
+extern void CheckAttributeTypeNotTemp(const char *relname, char relkind,
+									  const char *attname, Oid atttypid,
+									  Oid attcollation, HTAB **checked);
 
 extern void CheckAttributeType(const char *attname,
 							   Oid atttypid, Oid attcollation,
