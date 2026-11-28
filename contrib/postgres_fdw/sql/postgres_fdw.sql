@@ -206,6 +206,11 @@ ALTER USER MAPPING FOR public SERVER testserver1
 ALTER USER MAPPING FOR public SERVER testserver1
 	OPTIONS (ADD sslkey 'value', ADD sslcert 'value');
 
+-- passfile is user-mapping-only (not a server option)
+ALTER SERVER testserver1 OPTIONS (ADD passfile '/no/such/pgpass');
+ALTER USER MAPPING FOR public SERVER testserver1
+	OPTIONS (ADD passfile '/no/such/pgpass');
+
 -- OAuth options are not allowed in either context
 ALTER SERVER testserver1 OPTIONS (ADD oauth_issuer 'https://example.com');
 ALTER SERVER testserver1 OPTIONS (ADD oauth_client_id 'myID');
@@ -3785,9 +3790,13 @@ CREATE FOREIGN TABLE pg_temp.ft1_nopw (
 SELECT 1 FROM ft1_nopw LIMIT 1;
 
 -- If we add a password to the connstr it'll fail, because we don't allow passwords
--- in connstrs only in user mappings.
+-- in connstrs only in user mappings.  passfile is likewise mapping-only.
 
 ALTER SERVER loopback_nopw OPTIONS (ADD password 'dummypw');
+ALTER SERVER loopback_nopw OPTIONS (ADD passfile '/no/such/pgpass');
+
+-- unpriv user cannot set passfile on the user mapping
+ALTER USER MAPPING FOR CURRENT_USER SERVER loopback_nopw OPTIONS (ADD passfile '/no/such/pgpass');
 
 -- If we add a password for our user mapping instead, we should get a different
 -- error because the password wasn't actually *used* when we run with trust auth.
@@ -3814,11 +3823,12 @@ SET ROLE regress_nosuper;
 -- Should finally work now
 SELECT 1 FROM ft1_nopw LIMIT 1;
 
--- unpriv user also cannot set sslcert / sslkey on the user mapping
+-- unpriv user also cannot set sslcert / sslkey / passfile on the user mapping
 -- first set password_required so we see the right error messages
 ALTER USER MAPPING FOR CURRENT_USER SERVER loopback_nopw OPTIONS (SET password_required 'true');
 ALTER USER MAPPING FOR CURRENT_USER SERVER loopback_nopw OPTIONS (ADD sslcert 'foo.crt');
 ALTER USER MAPPING FOR CURRENT_USER SERVER loopback_nopw OPTIONS (ADD sslkey 'foo.key');
+ALTER USER MAPPING FOR CURRENT_USER SERVER loopback_nopw OPTIONS (ADD passfile '/no/such/pgpass');
 
 -- We're done with the role named after a specific user and need to check the
 -- changes to the public mapping.
