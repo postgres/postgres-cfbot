@@ -39,12 +39,15 @@
 #include "catalog/catalog.h"
 #include "catalog/heap.h"
 #include "catalog/index.h"
+#include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/objectaddress.h"
 #include "catalog/partition.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_attrdef.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_depend.h"
 #include "catalog/pg_foreign_table.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace.h"
@@ -735,6 +738,256 @@ CheckAttributeType(const char *attname,
 							format_type_be(atttypid)),
 					 errhint("Use the COLLATE clause to set the collation explicitly.")));
 	}
+}
+
+/*
+ * object_is_temp
+ *		Is the object in a temporary schema?
+ */
+static bool
+object_is_temp(const ObjectAddress *object)
+{
+	Oid			objnamespace;
+
+	if (!is_objectclass_supported(object->classId))
+		return false;
+	objnamespace = get_object_namespace(object);
+	return OidIsValid(objnamespace) && isAnyTempNamespace(objnamespace);
+}
+
+/* objectSubId for object_uses_temp_object: the relation and all its columns */
+#define TEMPDEP_ALL_COLUMNS (-1)
+
+/* entry of the set of objects already looked at by object_uses_temp_object */
+typedef struct TempDepCheckedKey
+{
+	Oid			classId;
+	Oid			objectId;
+	int32		objectSubId;
+	bool		values;
+} TempDepCheckedKey;
+
+/*
+ * object_uses_temp_object
+ *		Would the object go away, or change, along with the temporary objects?
+ *
+ * At session exit, the temporary schema is dropped with CASCADE.  That drops
+ * every object that depends on a temporary object, at any distance and
+ * whatever the kinds of the objects in between: a domain whose default calls
+ * a function whose SQL body reads a temporary table is dropped too.  It also
+ * drops the owner of an internal part that it drops (see
+ * findDependentObjects), such as the view of a rule that calls that
+ * function.  So follow pg_depend from the object to what it depends on and
+ * to its internal parts, and from each of those in the same way.  Return
+ * true and set *tempobj to the first temporary object found.
+ *
+ * As in findDependentObjects, a column (objectSubId > 0) goes with what it
+ * depends on and with its relation, but a relation does not go with one of
+ * its columns.  TEMPDEP_ALL_COLUMNS asks about a relation and all of its
+ * columns.
+ *
+ * values is true for the type of a column and for the types its values are
+ * made of (those it depends on, such as the base type of a domain or the
+ * element type of an array, and the attribute types of a composite type).
+ * Those values change, without the column being dropped, when a composite
+ * type among them loses an attribute, so for such a composite type look at
+ * all the columns of its relation, too.
+ *
+ * Objects made by initdb do not depend on temporary objects, so the walk
+ * stops there.  checked holds the objects already looked at, so that each
+ * is looked at once, however many paths lead to it.
+ */
+static bool
+object_uses_temp_object(const ObjectAddress *object, bool values,
+						ObjectAddress *tempobj, HTAB *checked)
+{
+	int32		subid = object->objectSubId;
+	TempDepCheckedKey key;
+	bool		seen;
+	bool		found = false;
+	Relation	depRel;
+	ScanKeyData skey[2];
+	SysScanDesc scan;
+	HeapTuple	tup;
+	Oid			typrelid = InvalidOid;
+
+	if (object->objectId < FirstNormalObjectId)
+		return false;
+
+	/* a column goes with its relation */
+	if (subid != 0)
+	{
+		ObjectAddress whole;
+
+		ObjectAddressSet(whole, object->classId, object->objectId);
+		if (object_uses_temp_object(&whole, false, tempobj, checked))
+			return true;
+	}
+
+	memset(&key, 0, sizeof(key));	/* the padding is hashed too */
+	key.classId = object->classId;
+	key.objectId = object->objectId;
+	key.objectSubId = subid;
+	/* looking at an object for its values covers looking at it otherwise */
+	key.values = true;
+	if (!values && hash_search(checked, &key, HASH_FIND, NULL) != NULL)
+		return false;
+	key.values = values;
+	(void) hash_search(checked, &key, HASH_ENTER, &seen);
+	if (seen)
+		return false;
+
+	/* since this function recurses, it could be driven to stack overflow */
+	check_stack_depth();
+
+	if (subid == 0)
+	{
+		if (object_is_temp(object))
+		{
+			ObjectAddressSet(*tempobj, object->classId, object->objectId);
+			return true;
+		}
+		if (values && object->classId == TypeRelationId)
+			typrelid = get_typ_typrelid(object->objectId);
+	}
+
+	depRel = table_open(DependRelationId, AccessShareLock);
+
+	/* the objects it depends on */
+	ScanKeyInit(&skey[0], Anum_pg_depend_classid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(object->classId));
+	ScanKeyInit(&skey[1], Anum_pg_depend_objid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(object->objectId));
+	scan = systable_beginscan(depRel, DependDependerIndexId, true,
+							  NULL, 2, skey);
+	while (!found && HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+		ObjectAddress ref;
+
+		if (subid == TEMPDEP_ALL_COLUMNS ? dep->objsubid == 0 :
+			dep->objsubid != subid)
+			continue;
+		ObjectAddressSubSet(ref, dep->refclassid, dep->refobjid,
+							dep->refobjsubid);
+		found = object_uses_temp_object(&ref,
+										values && ref.classId == TypeRelationId,
+										tempobj, checked);
+	}
+	systable_endscan(scan);
+
+	/* its internal parts */
+	if (!found)
+	{
+		ScanKeyInit(&skey[0], Anum_pg_depend_refclassid, BTEqualStrategyNumber,
+					F_OIDEQ, ObjectIdGetDatum(object->classId));
+		ScanKeyInit(&skey[1], Anum_pg_depend_refobjid, BTEqualStrategyNumber,
+					F_OIDEQ, ObjectIdGetDatum(object->objectId));
+		scan = systable_beginscan(depRel, DependReferenceIndexId, true,
+								  NULL, 2, skey);
+		while (!found && HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+			ObjectAddress part;
+
+			if (dep->deptype != DEPENDENCY_INTERNAL ||
+				(subid == TEMPDEP_ALL_COLUMNS ? dep->refobjsubid == 0 :
+				 dep->refobjsubid != subid))
+				continue;
+			ObjectAddressSubSet(part, dep->classid, dep->objid,
+								dep->objsubid);
+			found = object_uses_temp_object(&part, false, tempobj, checked);
+		}
+		systable_endscan(scan);
+	}
+
+	table_close(depRel, AccessShareLock);
+
+	/* the attributes of a composite type are the columns of its relation */
+	if (!found && OidIsValid(typrelid))
+	{
+		ObjectAddress columns;
+
+		ObjectAddressSubSet(columns, RelationRelationId, typrelid,
+							TEMPDEP_ALL_COLUMNS);
+		found = object_uses_temp_object(&columns, true, tempobj, checked);
+	}
+
+	return found;
+}
+
+/* --------------------------------
+ *		CheckAttributeTypeNotTemp
+ *
+ *		Complain if a column of a permanent relation would depend on a
+ *		temporary object, through its type or its collation.
+ *
+ * A temporary object is dropped at the end of the session, with everything
+ * that depends on it.  For a column of a permanent relation, that drops the
+ * column and its data; for a composite type stored in other tables, it
+ * changes the stored values of that type.  So reject it up front, as for
+ * materialized views.
+ *
+ * attname is NULL when checking the type of a typed table (OF type).
+ * *checked is the set of objects already looked at; it is created here if
+ * NULL, and callers checking several columns share it.  The caller frees it
+ * with hash_destroy() if it is not NULL.
+ * --------------------------------
+ */
+void
+CheckAttributeTypeNotTemp(const char *relname, char relkind,
+						  const char *attname, Oid atttypid,
+						  Oid attcollation, HTAB **checked)
+{
+	ObjectAddress typaddr;
+	ObjectAddress colladdr;
+	ObjectAddress tempobj;
+	bool		direct;
+	char	   *tempdesc;
+
+	/* nothing to look at for types and collations made by initdb */
+	if (atttypid < FirstNormalObjectId &&
+		(!OidIsValid(attcollation) || attcollation < FirstNormalObjectId))
+		return;
+
+	if (*checked == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(TempDepCheckedKey);
+		ctl.entrysize = sizeof(TempDepCheckedKey);
+		ctl.hcxt = CurrentMemoryContext;
+		*checked = hash_create("objects checked for temporary dependencies",
+							   64, &ctl,
+							   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	ObjectAddressSet(typaddr, TypeRelationId, atttypid);
+	ObjectAddressSet(colladdr, CollationRelationId, attcollation);
+	if (OidIsValid(attcollation) &&
+		object_uses_temp_object(&colladdr, false, &tempobj, *checked))
+		direct = true;
+	else if (object_uses_temp_object(&typaddr, true, &tempobj, *checked))
+		direct = (tempobj.classId == typaddr.classId &&
+				  tempobj.objectId == typaddr.objectId);
+	else
+		return;
+
+	tempdesc = getObjectDescription(&tempobj, false);
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 attname == NULL ?
+			 errmsg("permanent relation \"%s\" must not use temporary objects",
+					relname) :
+			 relkind == RELKIND_COMPOSITE_TYPE ?
+			 errmsg("attribute \"%s\" of permanent type \"%s\" must not use temporary objects",
+					attname, relname) :
+			 errmsg("column \"%s\" of permanent relation \"%s\" must not use temporary objects",
+					attname, relname),
+			 direct ?
+			 errdetail("It depends on temporary %s.", tempdesc) :
+			 errdetail("Its type %s depends on temporary %s.",
+					   format_type_be(atttypid), tempdesc)));
 }
 
 /*
@@ -1435,6 +1688,33 @@ heap_create_with_catalog(const char *relname,
 	 */
 	CheckAttributeNamesTypes(tupdesc, relkind,
 							 allow_system_table_mods ? CHKATYPE_ANYARRAY : 0);
+
+	/*
+	 * A permanent relation must not depend on temporary objects.  Skip the
+	 * transient heap of a rewrite, which copies an existing relation, and
+	 * bootstrap mode, where there are no temporary objects and no syscache to
+	 * look.
+	 */
+	if (relpersistence != RELPERSISTENCE_TEMP && !OidIsValid(relrewrite) &&
+		!IsBootstrapProcessingMode())
+	{
+		HTAB	   *checked = NULL;
+
+		for (int i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+			if (!attr->attisdropped)
+				CheckAttributeTypeNotTemp(relname, relkind,
+										  NameStr(attr->attname), attr->atttypid,
+										  attr->attcollation, &checked);
+		}
+		if (OidIsValid(reloftypeid))
+			CheckAttributeTypeNotTemp(relname, relkind, NULL, reloftypeid,
+									  InvalidOid, &checked);
+		if (checked)
+			hash_destroy(checked);
+	}
 
 	/*
 	 * This would fail later on anyway, if the relation already exists.  But
