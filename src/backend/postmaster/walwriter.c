@@ -157,7 +157,7 @@ WalWriterMain(const void *startup_data, size_t startup_data_len)
 		 */
 		LWLockReleaseAll();
 		ConditionVariableCancelSleep();
-		pgstat_report_wait_end();
+		pgstat_report_wait_end_abort();
 		pgaio_error_cleanup();
 		UnlockBuffers();
 		ReleaseAuxProcessResources(false);
@@ -253,6 +253,15 @@ WalWriterMain(const void *startup_data, size_t startup_data_len)
 			cur_timeout = WalWriterDelay;	/* in ms */
 		else
 			cur_timeout = WalWriterDelay * HIBERNATE_FACTOR;
+
+		/*
+		 * Mirror bgwriter's hibernation drain: on the hibernation path, where
+		 * the sleep lasts WalWriterDelay * HIBERNATE_FACTOR, deliver any
+		 * buffered wait records first so the consumer's view stays fresh
+		 * across the long sleep.  The top of this pacing loop is a safe point.
+		 */
+		if (left_till_hibernate == 0)
+			pgstat_drain_wait_events_if_pending();
 
 		(void) WaitLatch(MyLatch,
 						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,

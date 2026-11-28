@@ -1010,6 +1010,15 @@ IoWorkerMain(const void *startup_data, size_t startup_data_len)
 			set_ps_display(cmd);
 #endif
 
+			/*
+			 * About to sleep, possibly unbounded (timeout_ms may be -1), and
+			 * CHECK_FOR_INTERRUPTS() runs only after we wake.  This is a safe
+			 * point (top of the loop, no lock or critical section held), so
+			 * deliver any wait records buffered during the previous round of
+			 * IO before we block.
+			 */
+			pgstat_drain_wait_events_if_pending();
+
 			if (WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
 						  timeout_ms,
 						  WAIT_EVENT_IO_WORKER_MAIN) == WL_TIMEOUT)
