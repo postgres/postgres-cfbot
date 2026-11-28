@@ -268,13 +268,11 @@ begin_heap_rewrite(Relation old_heap, Relation new_heap, TransactionId oldest_xm
 	 */
 	state->rs_unresolved_tups =
 		hash_make(UnresolvedTupData, key,
-				  "Rewrite / Unresolved ctids", 128,
-				  .mcxt = state->rs_cxt);
+				  "Rewrite / Unresolved ctids", 128);
 
 	state->rs_old_new_tid_map =
 		hash_make(OldToNewMappingData, key,
-				  "Rewrite / Old to new tid map", 128,
-				  .mcxt = state->rs_cxt);
+				  "Rewrite / Old to new tid map", 128);
 
 	MemoryContextSwitchTo(old_cxt);
 
