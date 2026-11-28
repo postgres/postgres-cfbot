@@ -186,6 +186,39 @@ ANALYZE prt;
 SELECT explain_memoize('
 SELECT * FROM prt t1 INNER JOIN prt t2 ON t1.a = t2.a;', false);
 
+-- Ensure we do not omit the cache keys from PlaceHolderVars with partitionwise join
+CREATE TABLE prt_phv (a int, b int) PARTITION BY RANGE(a);
+CREATE TABLE prt_phv_p1 PARTITION OF prt_phv FOR VALUES FROM (0) TO (10);
+CREATE TABLE prt_phv_p2 PARTITION OF prt_phv FOR VALUES FROM (10) TO (20);
+INSERT INTO prt_phv SELECT i % 20, i % 2 FROM generate_series(1, 200) i;
+ANALYZE prt_phv;
+
+-- A bare outer column in the lateral subquery's output
+SELECT explain_memoize('
+SELECT COUNT(*) FROM prt_phv t1 LEFT JOIN
+LATERAL (SELECT t1.b AS c1, t2.* FROM prt_phv t2) s
+ON t1.a = s.a
+WHERE s.c1 = s.b;', false);
+
+-- And check we get the expected results.
+SELECT COUNT(*) FROM prt_phv t1 LEFT JOIN
+LATERAL (SELECT t1.b AS c1, t2.* FROM prt_phv t2) s
+ON t1.a = s.a
+WHERE s.c1 = s.b;
+
+-- A non-strict expression mixing outer and inner columns
+SELECT explain_memoize('
+SELECT COUNT(*), COUNT(s.c) FROM prt_phv t1 LEFT JOIN
+LATERAL (SELECT COALESCE(t1.b, t2.b) AS c FROM prt_phv t2 WHERE t2.a = t1.a) s
+ON TRUE;', false);
+
+-- And check we get the expected results.
+SELECT COUNT(*), COUNT(s.c) FROM prt_phv t1 LEFT JOIN
+LATERAL (SELECT COALESCE(t1.b, t2.b) AS c FROM prt_phv t2 WHERE t2.a = t1.a) s
+ON TRUE;
+
+DROP TABLE prt_phv;
+
 -- Ensure memoize works with parameterized union-all Append path
 SET enable_partitionwise_join TO off;
 

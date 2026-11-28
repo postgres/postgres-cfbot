@@ -767,17 +767,43 @@ pull_exec_params_walker(Node *node, List **params)
 /*
  * extract_lateral_vars_from_PHVs
  *	  Extract lateral references within PlaceHolderVars that are due to be
- *	  evaluated at 'innerrelids'.
+ *	  evaluated at 'innerrel'.
+ *
+ * PlaceHolderInfos are expressed in terms of the topmost parent rels, so if
+ * 'innerrel' is a child rel (as when building a partitionwise join), we must
+ * compare against its top parent's relids.  The returned expressions are
+ * likewise in terms of the parent rels, which matches the join clauses in the
+ * inner path's ParamPathInfo; reparameterize_path_by_child() translates the
+ * Memoize cache keys to the child rels when the plan is created.
  */
 static List *
-extract_lateral_vars_from_PHVs(PlannerInfo *root, Relids innerrelids)
+extract_lateral_vars_from_PHVs(PlannerInfo *root, RelOptInfo *innerrel)
 {
 	List	   *ph_lateral_vars = NIL;
+	Relids		innerrelids;
 	ListCell   *lc;
 
 	/* Nothing would be found if the query contains no LATERAL RTEs */
 	if (!root->hasLateralRTEs)
 		return NIL;
+
+	if (IS_OTHER_REL(innerrel))
+	{
+		/*
+		 * If the child rel is itself an appendrel (e.g. a sub-partitioned
+		 * partition), its parameterized paths are Appends whose ParamPathInfo
+		 * carries no ppi_clauses (see get_appendrel_parampathinfo), so the
+		 * join-clause cache keys are unavailable.  A Memoize built from PHV
+		 * keys alone would then have an incomplete cache key and be purged on
+		 * every rescan, so don't offer any.
+		 */
+		if (innerrel->reloptkind == RELOPT_OTHER_MEMBER_REL &&
+			root->simple_rte_array[innerrel->relid]->inh)
+			return NIL;
+		innerrelids = innerrel->top_parent_relids;
+	}
+	else
+		innerrelids = innerrel->relids;
 
 	/*
 	 * No need to consider PHVs that are due to be evaluated at joinrels,
@@ -895,7 +921,7 @@ get_memoize_path(PlannerInfo *root, RelOptInfo *innerrel,
 	 * evaluated at innerrel.  These lateral Vars/PHVs could be used as
 	 * memoize cache keys.
 	 */
-	ph_lateral_vars = extract_lateral_vars_from_PHVs(root, innerrel->relids);
+	ph_lateral_vars = extract_lateral_vars_from_PHVs(root, innerrel);
 
 	/*
 	 * We can only have a memoize node when there's some kind of cache key,
