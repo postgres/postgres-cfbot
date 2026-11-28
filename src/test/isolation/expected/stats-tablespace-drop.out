@@ -1,0 +1,33 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2_check s1_extend s2_drop_table s2_drop_ts s1_flush s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_check: 
+	SELECT pg_stat_have_stats('tablespace', 0, oid::int8) FROM ts_oid;
+
+pg_stat_have_stats
+------------------
+t                 
+(1 row)
+
+step s1_extend: INSERT INTO t_drop SELECT generate_series(1, 1000);
+step s2_drop_table: DROP TABLE t_drop;
+step s2_drop_ts: DROP TABLESPACE regress_tblspace_drop;
+step s1_flush: SELECT pg_stat_force_next_flush();
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_check: 
+	SELECT pg_stat_have_stats('tablespace', 0, oid::int8) FROM ts_oid;
+
+pg_stat_have_stats
+------------------
+f                 
+(1 row)
+

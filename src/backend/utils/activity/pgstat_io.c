@@ -57,23 +57,35 @@ pgstat_bktype_io_stats_valid(PgStat_BktypeIO *backend_io,
 	return true;
 }
 
-void
-pgstat_count_io_op(IOObject io_object, IOContext io_context, IOOp io_op,
-				   uint32 cnt, uint64 bytes)
+/*
+ * The body of pgstat_count_io_op(), counting in "pending".
+ */
+static pg_always_inline void
+pgstat_count_io_op_internal(PgStat_PendingIO *pending, IOObject io_object,
+							IOContext io_context, IOOp io_op,
+							uint32 cnt, uint64 bytes)
 {
 	Assert((unsigned int) io_object < IOOBJECT_NUM_TYPES);
 	Assert((unsigned int) io_context < IOCONTEXT_NUM_TYPES);
 	Assert(pgstat_is_ioop_tracked_in_bytes(io_op) || bytes == 0);
 	Assert(pgstat_tracks_io_op(MyBackendType, io_object, io_context, io_op));
 
-	PendingIOStats.counts[io_object][io_context][io_op] += cnt;
-	PendingIOStats.bytes[io_object][io_context][io_op] += bytes;
+	pending->counts[io_object][io_context][io_op] += cnt;
+	pending->bytes[io_object][io_context][io_op] += bytes;
 
 	/* Add the per-backend counts */
 	pgstat_count_backend_io_op(io_object, io_context, io_op, cnt, bytes);
 
 	have_iostats = true;
 	pgstat_report_fixed = true;
+}
+
+void
+pgstat_count_io_op(IOObject io_object, IOContext io_context, IOOp io_op,
+				   uint32 cnt, uint64 bytes)
+{
+	pgstat_count_io_op_internal(&PendingIOStats, io_object, io_context, io_op,
+								cnt, bytes);
 }
 
 /*
@@ -113,10 +125,11 @@ pgstat_prepare_io_time(bool track_io_guc)
  *
  * This is the timing part of pgstat_count_io_op_time() and
  * pgstat_count_smgr_io_op_time(), inlined so that neither pays for a second
- * call.
+ * call.  They differ in the pending counts they count in.
  */
 static pg_always_inline void
-pgstat_count_io_time_internal(IOObject io_object, IOContext io_context,
+pgstat_count_io_time_internal(PgStat_PendingIO *pending,
+							  IOObject io_object, IOContext io_context,
 							  IOOp io_op, instr_time start_time)
 {
 	if (!INSTR_TIME_IS_ZERO(start_time))
@@ -146,7 +159,7 @@ pgstat_count_io_time_internal(IOObject io_object, IOContext io_context,
 			}
 		}
 
-		INSTR_TIME_ADD(PendingIOStats.pending_times[io_object][io_context][io_op],
+		INSTR_TIME_ADD(pending->pending_times[io_object][io_context][io_op],
 					   io_time);
 
 		/* Add the per-backend count */
@@ -159,13 +172,18 @@ void
 pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
 						instr_time start_time, uint32 cnt, uint64 bytes)
 {
-	pgstat_count_io_time_internal(io_object, io_context, io_op, start_time);
+	pgstat_count_io_time_internal(&PendingIOStats, io_object, io_context,
+								  io_op, start_time);
 
 	pgstat_count_io_op(io_object, io_context, io_op, cnt, bytes);
 }
 
 /*
  * Like pgstat_count_io_op_time(), for block I/O on a relation.
+ *
+ * This counts in the pending counts of the relation's tablespace, in place of
+ * PendingIOStats.  pgstat_io_flush_cb() adds them up, so the I/O is known per
+ * tablespace without being counted a second time.
  */
 void
 pgstat_count_smgr_io_op_time(SMgrRelation reln, IOContext io_context,
@@ -173,12 +191,33 @@ pgstat_count_smgr_io_op_time(SMgrRelation reln, IOContext io_context,
 							 uint32 cnt, uint64 bytes)
 {
 	IOObject	io_object;
+	PgStat_PendingIO *pending;
 
 	io_object = SmgrIsTemp(reln) ? IOOBJECT_TEMP_RELATION : IOOBJECT_RELATION;
 
-	pgstat_count_io_time_internal(io_object, io_context, io_op, start_time);
+	/*
+	 * The SMgrRelation remembers the pending counts of its tablespace, so
+	 * that only the first I/O on it has to look for them.  Without them, the
+	 * I/O is counted like any other.
+	 */
+	pending = reln->smgr_pending_io;
+	if (unlikely(pending == NULL))
+	{
+		pending = pgstat_tablespace_pending_io(reln->smgr_rlocator.locator.spcOid);
+		if (unlikely(pending == NULL))
+		{
+			pgstat_count_io_op_time(io_object, io_context, io_op,
+									start_time, cnt, bytes);
+			return;
+		}
+		reln->smgr_pending_io = pending;
+	}
 
-	pgstat_count_io_op(io_object, io_context, io_op, cnt, bytes);
+	pgstat_count_io_time_internal(pending, io_object, io_context, io_op,
+								  start_time);
+
+	pgstat_count_io_op_internal(pending, io_object, io_context, io_op,
+								cnt, bytes);
 }
 
 PgStat_IO *
@@ -211,9 +250,18 @@ pgstat_io_flush_cb(bool nowait)
 {
 	LWLock	   *bktype_lock;
 	PgStat_BktypeIO *bktype_shstats;
+	bool		partial;
 
 	if (!have_iostats)
 		return false;
+
+	/*
+	 * Block I/O on relations was counted per tablespace, bring it in.  Then
+	 * have the entries of the tablespaces updated, as the processes that only
+	 * call pgstat_flush_io() would not do that otherwise.
+	 */
+	pgstat_tablespace_collect_io(&PendingIOStats);
+	partial = pgstat_tablespace_flush_cb(nowait);
 
 	bktype_lock = &pgStatLocal.shmem->io.locks[MyBackendType];
 	bktype_shstats =
@@ -252,9 +300,10 @@ pgstat_io_flush_cb(bool nowait)
 
 	memset(&PendingIOStats, 0, sizeof(PendingIOStats));
 
-	have_iostats = false;
+	/* come back for the tablespace entries that could not be locked */
+	have_iostats = partial;
 
-	return false;
+	return partial;
 }
 
 const char *
