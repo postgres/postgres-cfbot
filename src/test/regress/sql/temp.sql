@@ -182,6 +182,137 @@ select ''::nonempty;
 
 reset search_path;
 
+-- Columns of permanent relations and composite types cannot depend on
+-- temporary objects, through their type or their collation, since dropping
+-- those at session exit would silently drop the column and its data, or, for
+-- a stored composite type, change the stored values.
+create temp table temp_tab (x int);
+create domain pg_temp.temp_dom as int;
+create type pg_temp.temp_comp as (x int);
+create type pg_temp.temp_rng as range (subtype = int8);
+create table perm_tab (a int, b temp_tab);  -- fail
+create table perm_tab (a int, b temp_dom);  -- fail
+create table perm_tab (a int, b temp_dom[]);  -- fail
+create table perm_tab (a int, b temp_rng);  -- fail
+create table perm_tab (a int, b temp_rng_multirange);  -- fail
+create unlogged table perm_tab (a int, b temp_dom);  -- fail
+create table perm_tab (a int, b temp_dom) partition by list (a);  -- fail
+-- through permanent types built on temporary ones, at any depth
+create domain perm_dom as temp_dom;
+create domain perm_dom2 as perm_dom;
+create type perm_rng as range (subtype = temp_dom);
+create domain perm_dom_arr as temp_comp[];
+create table perm_tab (a int, b perm_dom2);  -- fail
+create table perm_tab (a int, b perm_rng);  -- fail
+create table perm_tab (a int, b perm_rng_multirange);  -- fail
+create table perm_tab (a int, b perm_rng[]);  -- fail
+create table perm_tab (a int, b perm_dom_arr);  -- fail
+-- typed tables, CREATE TABLE AS and SELECT INTO
+create table perm_tab of temp_comp;  -- fail
+create table perm_tab as select 1 as a, row(1)::temp_tab as b;  -- fail
+select 1 as a, 2::temp_dom as b into perm_tab;  -- fail
+-- composite types
+create type perm_comp as (a int, b temp_tab);  -- fail
+create type perm_comp as (a int, b int);
+alter type perm_comp add attribute c temp_dom;  -- fail
+alter type perm_comp alter attribute b type perm_dom2;  -- fail
+-- columns added or changed later
+create table perm_tab (a int, b int);
+alter table perm_tab add column c temp_dom;  -- fail
+alter table perm_tab alter column b type temp_dom;  -- fail
+create table perm_tab2 (x int);
+alter table perm_tab2 of temp_comp;  -- fail
+create table perm_parted (a int) partition by list (a);
+create table perm_part1 partition of perm_parted for values in (1);
+alter table perm_parted add column b temp_dom;  -- fail
+-- collations, and objects a type depends on other than types
+create collation pg_temp.temp_coll (provider = libc, locale = 'C');
+create function pg_temp.temp_diff(int4, int4) returns float8
+  language sql immutable return $1 - $2;
+create domain perm_dom_coll as text collate pg_temp.temp_coll;
+create type perm_rng_coll as range (subtype = text, collation = pg_temp.temp_coll);
+create type perm_rng_diff as range (subtype = int4, subtype_diff = pg_temp.temp_diff);
+\set VERBOSITY terse
+create table perm_tab3 (a text collate pg_temp.temp_coll);  -- fail
+create table perm_tab3 (a perm_dom_coll);  -- fail
+create table perm_tab3 (a perm_rng_coll);  -- fail
+create table perm_tab3 (a perm_rng_diff);  -- fail
+create table perm_tab3 as select 'x'::text collate pg_temp.temp_coll as a;  -- fail
+create type perm_comp3 as (a text collate pg_temp.temp_coll);  -- fail
+alter table perm_tab add column d text collate pg_temp.temp_coll;  -- fail
+alter table perm_tab alter column a type text collate pg_temp.temp_coll;  -- fail
+\set VERBOSITY default
+-- through objects of any kind that depend on a temporary object: a function
+-- whose SQL body reads a temporary table is dropped along with it, and so is
+-- everything that depends on the function
+create function perm_eff_f() returns int language sql
+  begin atomic select count(*)::int from temp_tab; end;
+create function perm_eff_imm() returns int language sql immutable
+  begin atomic select count(*)::int from temp_tab; end;
+create function perm_eff_diff(int8, int8) returns float8 language sql immutable
+  begin atomic select ($1 - $2)::float8 + 0 * (select count(*) from temp_tab); end;
+\set VERBOSITY terse
+create domain perm_dom_def as int default perm_eff_f();
+create type perm_rng_eff as range (subtype = int8, subtype_diff = perm_eff_diff);
+create view perm_view_eff as select perm_eff_f() as c;
+create table perm_gen (k int, g int generated always as (k + perm_eff_imm()) stored);
+create function perm_gen_k() returns int language sql
+  begin atomic select max(k) from perm_gen; end;
+create function perm_gen_g() returns int language sql
+  begin atomic select max(g) from perm_gen; end;
+create domain perm_dom_k as int default perm_gen_k();
+create domain perm_dom_g as int default perm_gen_g();
+create function perm_eff_chk(int) returns bool language sql immutable
+  begin atomic select $1 >= (select count(*)::int from temp_tab); end;
+create domain perm_dom_chk as int check (perm_eff_chk(value));
+\set VERBOSITY default
+create table perm_tab4 (a int, b perm_dom_def);  -- fail
+create table perm_tab4 (a int, b perm_dom_def[]);  -- fail
+create type perm_comp4 as (a int, b perm_dom_def);  -- fail
+\set VERBOSITY terse
+create table perm_tab4 (a int, b perm_rng_eff);  -- fail
+create table perm_tab4 (a int, b perm_rng_eff_multirange);  -- fail
+-- the rule of the view calls the function, and the view goes with its rule
+create table perm_tab4 (a int, b perm_view_eff);  -- fail
+-- a stored row of perm_gen would lose g
+create table perm_tab4 (a int, b perm_gen);  -- fail
+create table perm_tab4 (a int, b perm_gen[]);  -- fail
+-- perm_gen_g() goes with the column g
+create table perm_tab4 (a int, b perm_dom_g);  -- fail
+\set VERBOSITY default
+-- but perm_gen_k() does not use g, and stays; and the CHECK constraint of
+-- perm_dom_chk goes, but not the domain
+create table perm_tab4 (a int, b perm_dom_k, c perm_dom_chk);
+drop table perm_tab4;
+drop domain perm_dom_def, perm_dom_k, perm_dom_g, perm_dom_chk;
+drop type perm_rng_eff;
+drop view perm_view_eff;
+drop function perm_gen_k(), perm_gen_g();
+drop table perm_gen;
+drop function perm_eff_f(), perm_eff_imm(), perm_eff_diff(int8, int8),
+  perm_eff_chk(int);
+-- still allowed: temporary relations and types, views, functions
+create temp table temp_tab2 (a temp_dom, b temp_tab, c perm_dom2, d perm_rng);
+alter table temp_tab2 add column e temp_comp;
+create type pg_temp.temp_comp2 as (a temp_dom, b temp_tab);
+create view perm_view as select row(1)::temp_tab as r;  -- becomes temporary
+create function perm_func(temp_tab) returns int language sql as 'select 1';
+-- materialized views keep their own error
+create materialized view perm_mv as select row(1)::temp_tab as r;  -- fail
+select relname, relpersistence from pg_class
+  where relname in ('perm_tab', 'perm_tab2', 'perm_parted', 'perm_part1',
+                    'perm_comp', 'perm_view', 'temp_tab2', 'temp_comp2')
+  order by relname;
+drop table perm_tab, perm_tab2, perm_parted, temp_tab2;
+drop view perm_view;
+drop function perm_func(temp_tab);
+drop type temp_comp2, perm_comp, perm_dom_arr, perm_rng, perm_dom2, perm_dom,
+  perm_dom_coll, perm_rng_coll, perm_rng_diff;
+drop table temp_tab;
+drop type temp_comp, temp_rng, temp_dom;
+drop collation pg_temp.temp_coll;
+drop function pg_temp.temp_diff(int4, int4);
+
 -- For partitioned temp tables, ON COMMIT actions ignore storage-less
 -- partitioned tables.
 begin;
