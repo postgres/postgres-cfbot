@@ -993,6 +993,21 @@ DestroyParallelContext(ParallelContext *pcxt)
 	}
 
 	/*
+	 * Wait for the workers to exit before detaching the segment.  A worker
+	 * that is still starting up may not have attached to the segment, or to
+	 * the objects in it, and would fail if they were already gone.  The error
+	 * queues are detached above, so a worker blocked on sending an error
+	 * cannot make us wait forever.
+	 *
+	 * We can't finish transaction commit or abort until all of the workers
+	 * have exited.  This means, in particular, that we can't respond to
+	 * interrupts at this stage.
+	 */
+	HOLD_INTERRUPTS();
+	WaitForParallelWorkersToExit(pcxt);
+	RESUME_INTERRUPTS();
+
+	/*
 	 * If we have allocated a shared memory segment, detach it.  This will
 	 * implicitly detach the error queues, and any other shared memory queues,
 	 * stored there.
@@ -1012,15 +1027,6 @@ DestroyParallelContext(ParallelContext *pcxt)
 		pfree(pcxt->private_memory);
 		pcxt->private_memory = NULL;
 	}
-
-	/*
-	 * We can't finish transaction commit or abort until all of the workers
-	 * have exited.  This means, in particular, that we can't respond to
-	 * interrupts at this stage.
-	 */
-	HOLD_INTERRUPTS();
-	WaitForParallelWorkersToExit(pcxt);
-	RESUME_INTERRUPTS();
 
 	/* Free the worker array itself. */
 	if (pcxt->worker != NULL)
