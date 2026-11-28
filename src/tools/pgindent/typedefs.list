@@ -3169,6 +3169,7 @@ Tcl_NotifierProcs
 Tcl_Obj
 Tcl_Size
 Tcl_Time
+TempDepCheckedKey
 TempNamespaceStatus
 TestCustomScanState
 TestDSMRegistryHashEntry
