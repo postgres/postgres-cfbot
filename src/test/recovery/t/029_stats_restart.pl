@@ -128,6 +128,43 @@ trigger_tablespace_stat();
 $sect = "post immediate, new";
 is(tablespace_temp_files_counted(),
 	't', "$sect: tablespace stats are counted");
+
+# All the block I/O since the crash has been counted for some tablespace,
+# including what recovery did.  The flushes are not atomic, hence the wait.
+my $io_cols =
+  "sum(reads), sum(read_bytes), sum(writes), sum(write_bytes), sum(extends), sum(extend_bytes)";
+ok( $node->poll_query_until(
+		$connect_db,
+		"SELECT (SELECT ($io_cols) FROM pg_stat_tablespace) =
+			(SELECT ($io_cols) FROM pg_stat_io WHERE object IN ('relation', 'temp relation'))"
+	),
+	"$sect: tablespace I/O adds up to pg_stat_io");
+
+# Block I/O is counted once.  The per-backend statistics count the same I/O
+# on their own, so both must agree on what only this session does.  There is
+# more I/O after a flush, as counts left behind by the flush would then be
+# added again.
+is( $node->safe_psql(
+		$connect_db, q[
+	CREATE TEMP TABLE test_stats_temp (a int) TABLESPACE test_stats_tblspc;
+	SELECT extends AS spc_before FROM pg_stat_tablespace
+	  WHERE spcname = 'test_stats_tblspc' \gset
+	SELECT sum(extends) AS backend_before
+	  FROM pg_stat_get_backend_io(pg_backend_pid())
+	  WHERE object = 'temp relation' \gset
+	INSERT INTO test_stats_temp SELECT generate_series(1, 10000);
+	SELECT pg_stat_force_next_flush() AS flushed \gset
+	INSERT INTO test_stats_temp SELECT generate_series(1, 10000);
+	SELECT pg_stat_force_next_flush() AS flushed \gset
+	SELECT (SELECT extends FROM pg_stat_tablespace
+	        WHERE spcname = 'test_stats_tblspc') - :spc_before > 0,
+	  (SELECT extends FROM pg_stat_tablespace
+	   WHERE spcname = 'test_stats_tblspc') - :spc_before =
+	  (SELECT sum(extends) FROM pg_stat_get_backend_io(pg_backend_pid())
+	   WHERE object = 'temp relation') - :backend_before;]
+	),
+	't|t',
+	"$sect: block I/O is counted once");
 is(have_stats('database', $dboid, 0), 't', "$sect: db stats do exist");
 is(have_stats('function', $dboid, $funcoid),
 	't', "$sect: function stats do exist");
