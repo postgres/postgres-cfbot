@@ -1857,6 +1857,76 @@ nulltestsel(PlannerInfo *root, NullTestType nulltesttype, Node *arg,
 }
 
 /*
+ *		distinctnullsel		- Selectivity of null matches in IS NOT DISTINCT FROM
+ *
+ * Callers estimate a DistinctExpr using its "=" operator, which counts no
+ * rows having a null input.  This returns the fraction to add for rows where
+ * both inputs are null.  For a semijoin or antijoin clause, that is the
+ * fraction of outer rows having a null input and an inner null to match.
+ * Without statistics, we assume there are no nulls.
+ *
+ * The "=" estimator has usually just fetched the same statistics, but IS
+ * [NOT] DISTINCT FROM is not common enough to justify changing the join
+ * estimator API to share them.
+ */
+Selectivity
+distinctnullsel(PlannerInfo *root, List *args, SpecialJoinInfo *sjinfo)
+{
+	VariableStatData vardata1;
+	VariableStatData vardata2;
+	double		nullfrac1 = 0.0;
+	double		nullfrac2 = 0.0;
+	bool		join_is_reversed = false;
+	bool		is_semi;
+	Selectivity selec;
+
+	is_semi = sjinfo != NULL &&
+		(sjinfo->jointype == JOIN_SEMI || sjinfo->jointype == JOIN_ANTI);
+
+	if (is_semi)
+		get_join_variables(root, args, sjinfo,
+						   &vardata1, &vardata2, &join_is_reversed);
+	else
+	{
+		examine_variable(root, linitial(args), 0, &vardata1);
+		examine_variable(root, lsecond(args), 0, &vardata2);
+	}
+
+	if (HeapTupleIsValid(vardata1.statsTuple))
+		nullfrac1 =
+			((Form_pg_statistic) GETSTRUCT(vardata1.statsTuple))->stanullfrac;
+	if (HeapTupleIsValid(vardata2.statsTuple))
+		nullfrac2 =
+			((Form_pg_statistic) GETSTRUCT(vardata2.statsTuple))->stanullfrac;
+
+	if (is_semi)
+	{
+		double		outer_nullfrac = join_is_reversed ? nullfrac2 : nullfrac1;
+		double		inner_nullfrac = join_is_reversed ? nullfrac1 : nullfrac2;
+		RelOptInfo *inner_rel = join_is_reversed ? vardata1.rel : vardata2.rel;
+		double		inner_nulls = 0.0;
+
+		/*
+		 * The outer rows with a null input all have a match if there is at
+		 * least one inner row with a null input.  Assume that if we expect at
+		 * least one, and scale it down if we expect fewer.
+		 */
+		if (inner_rel)
+			inner_nulls = inner_nullfrac * inner_rel->rows;
+		selec = outer_nullfrac * Min(inner_nulls, 1.0);
+	}
+	else
+		selec = nullfrac1 * nullfrac2;
+
+	ReleaseVariableStats(vardata1);
+	ReleaseVariableStats(vardata2);
+
+	CLAMP_PROBABILITY(selec);
+
+	return selec;
+}
+
+/*
  * strip_array_coercion - strip binary-compatible relabeling from an array expr
  *
  * For array values, the parser normally generates ArrayCoerceExpr conversions,
