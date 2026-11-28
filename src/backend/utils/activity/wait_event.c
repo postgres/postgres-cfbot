@@ -22,11 +22,17 @@
  */
 #include "postgres.h"
 
+#include <errno.h>
+
+#include "miscadmin.h"
+#include "storage/ipc.h"
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
+#include "utils/memutils.h"
 #include "utils/wait_event.h"
+#include "utils/wait_event_timing.h"
 
 
 static const char *pgstat_get_wait_activity(WaitEventActivity w);
@@ -38,7 +44,31 @@ static const char *pgstat_get_wait_io(WaitEventIO w);
 
 
 static uint32 local_my_wait_event_info;
-uint32	   *my_wait_event_info = &local_my_wait_event_info;
+WaitEventReportState wait_event_report_state = {&local_my_wait_event_info, NULL};
+
+bool		WaitEventDrainPending = false;
+
+/*
+ * Backend-local wait event timing state: the registered consumers, and the
+ * settings that decide whether, and how large, the local buffer is.  The
+ * buffer (wait_event_report_state.buf) exists exactly while timing is enabled
+ * and at least one consumer is registered; see wait_event_sync_buffer().
+ */
+typedef struct WaitEventConsumer
+{
+	wait_event_drain_callback callback;
+	void	   *arg;
+} WaitEventConsumer;
+
+static WaitEventConsumer wait_event_consumers[WAIT_EVENT_MAX_CONSUMERS];
+static int	wait_event_num_consumers = 0;
+static bool wait_event_timing_enabled = false;
+static int	wait_event_timing_capacity = WAIT_EVENT_BUF_DEFAULT_CAP;
+static int64 wait_event_drain_interval_ns = WAIT_EVENT_DRAIN_INTERVAL_NS;
+static bool wait_event_shutdown_registered = false;
+
+static void wait_event_sync_buffer(void);
+static void wait_event_timing_shutdown(int code, Datum arg);
 
 #define WAIT_EVENT_CLASS_MASK	0xFF000000
 #define WAIT_EVENT_ID_MASK		0x0000FFFF
@@ -331,6 +361,497 @@ void
 pgstat_reset_wait_event_storage(void)
 {
 	my_wait_event_info = &local_my_wait_event_info;
+}
+
+/*
+ * Slow paths for pgstat_report_wait_start() and
+ * pgstat_report_wait_end() in wait_event.h, reached only once timing has
+ * been enabled in this process.  Keeping them out of line and marked cold
+ * lets the inline callers stay down to a single hinted pointer test when
+ * timing is disabled.
+ *
+ * Each function re-reads the buffer pointer rather than being handed the value
+ * the inline caller already loaded.  It cannot change in between, but
+ * re-reading it keeps that assumption local to this file.
+ *
+ * These functions run inside arbitrary wait sites, possibly in critical
+ * sections or with spinlocks or LWLocks held, so they must not allocate,
+ * lock, wait or report errors.  They only read the clock and write to the
+ * preallocated buffer.  They save and restore errno around the clock read:
+ * callers look at errno after pgstat_report_wait_end() (for example to
+ * retry on EINTR), and while the usual clock sources do not set errno, a
+ * fallback may.
+ *
+ * While a consumer callback is running, recording is suppressed so that the
+ * drain cannot disturb the records it is reading or distort what it measures.
+ * A wait that starts during a drain and ends after it is not recorded, since
+ * current_event was never set.
+ */
+pg_noinline pg_attribute_cold void
+pgstat_wait_timing_begin_slow(uint32 wait_event_info)
+{
+	WaitEventLocalBuffer *buf = wait_event_report_state.buf;
+	int			save_errno;
+
+	if (buf == NULL || buf->draining)
+		return;
+
+	save_errno = errno;
+	INSTR_TIME_SET_CURRENT(buf->wait_start);
+	errno = save_errno;
+
+	/* A wait that never ended (error unwind) is simply overwritten here. */
+	buf->current_event = wait_event_info;
+	buf->current_context = buf->context;
+}
+
+pg_noinline pg_attribute_cold void
+pgstat_wait_timing_end_slow(void)
+{
+	WaitEventLocalBuffer *buf = wait_event_report_state.buf;
+	instr_time	now;
+	int64		end_ns;
+	int64		dur_ns;
+	int			save_errno;
+
+	if (buf == NULL || buf->draining)
+		return;
+
+	/* No matching start (timing was enabled mid-wait, or wait was aborted) */
+	if (buf->current_event == 0 || INSTR_TIME_IS_ZERO(buf->wait_start))
+		return;
+
+	save_errno = errno;
+	INSTR_TIME_SET_CURRENT(now);
+	errno = save_errno;
+
+	end_ns = INSTR_TIME_GET_NANOSEC(now);
+	dur_ns = end_ns - INSTR_TIME_GET_NANOSEC(buf->wait_start);
+	if (dur_ns < 0)
+		dur_ns = 0;
+
+	if (buf->count < buf->capacity)
+	{
+		WaitEventRecord *rec = &buf->records[buf->count++];
+
+		rec->wait_event_info = buf->current_event;
+		rec->context = buf->current_context;
+		rec->end_ns = end_ns;
+		rec->duration_ns = dur_ns;
+	}
+	else
+	{
+		/* Full: keep the total time even though the detail is lost. */
+		buf->dropped_count++;
+		buf->dropped_ns += (uint64) dur_ns;
+	}
+
+	INSTR_TIME_SET_ZERO(buf->wait_start);
+	buf->current_event = 0;
+
+	/*
+	 * Ask for a drain at the next safe point if the buffer is getting full or
+	 * it has been a while.  Reuses the timestamp taken above, so the time
+	 * trigger costs no extra clock read.
+	 *
+	 * Only InterruptPending is raised here; MyLatch is deliberately left
+	 * alone.  A wait-event reporting function runs inside arbitrary wait
+	 * sites, and must not arm the latch: doing so would make the very next
+	 * WaitLatch() return at once and would distort latch-paced loops (the
+	 * bgwriter control loop and its hibernation, walwriter pacing, the IO
+	 * workers' wakeup accounting, ...).  The request is instead served at the
+	 * next interrupt hub (every per-iteration Process*Interrupts() calls
+	 * pgstat_drain_wait_events_if_pending()); a process that is about to enter
+	 * a long or unbounded sleep drains explicitly just before it, through the
+	 * same helper.
+	 *
+	 * Do nothing if a drain is already pending: the interrupt has been raised
+	 * already, so re-arming on every wait-end would add nothing.
+	 */
+	if (!WaitEventDrainPending &&
+		(buf->count >= buf->high_water ||
+		 (end_ns - buf->last_drain_ns) >= buf->drain_interval_ns))
+	{
+		WaitEventDrainPending = true;
+		InterruptPending = true;
+	}
+}
+
+/*
+ * Bring the existence of the local buffer in line with the settings: it
+ * exists if and only if timing is enabled and at least one consumer is
+ * registered.  Allocates in TopMemoryContext, so this must be called from a
+ * safe point, never from a wait site.  A buffer whose consumer callbacks are
+ * running is left alone; pgstat_drain_wait_events() calls this again when
+ * they finish.
+ */
+static void
+wait_event_sync_buffer(void)
+{
+	WaitEventLocalBuffer *buf = wait_event_report_state.buf;
+	bool		want = wait_event_timing_enabled && wait_event_num_consumers > 0;
+
+	if (want && buf == NULL)
+	{
+		instr_time	now;
+		int			cap = wait_event_timing_capacity;
+
+		buf = (WaitEventLocalBuffer *)
+			MemoryContextAllocZero(TopMemoryContext,
+								   offsetof(WaitEventLocalBuffer, records) +
+								   cap * sizeof(WaitEventRecord));
+		buf->capacity = cap;
+		buf->high_water = WAIT_EVENT_BUF_HIGH_WATER(cap);
+		buf->drain_interval_ns = wait_event_drain_interval_ns;
+		INSTR_TIME_SET_CURRENT(now);
+		buf->last_drain_ns = INSTR_TIME_GET_NANOSEC(now);
+
+		/* Make sure remaining records are delivered at process exit. */
+		if (!wait_event_shutdown_registered)
+		{
+			before_shmem_exit(wait_event_timing_shutdown, 0);
+			wait_event_shutdown_registered = true;
+		}
+
+		wait_event_report_state.buf = buf;
+	}
+	else if (!want && buf != NULL && !buf->draining)
+	{
+		wait_event_report_state.buf = NULL;
+		WaitEventDrainPending = false;
+		pfree(buf);
+	}
+}
+
+/*
+ * Register a callback to receive drained wait records in this process.  Up to
+ * WAIT_EVENT_MAX_CONSUMERS callbacks may be registered; registering the same
+ * (callback, arg) pair twice has no further effect.  Must be called from a
+ * safe point.  The buffer is created once timing is also enabled.
+ */
+void
+pgstat_register_wait_event_consumer(wait_event_drain_callback cb, void *arg)
+{
+	Assert(cb != NULL);
+
+	for (int i = 0; i < wait_event_num_consumers; i++)
+	{
+		if (wait_event_consumers[i].callback == cb &&
+			wait_event_consumers[i].arg == arg)
+			return;
+	}
+
+	if (wait_event_num_consumers >= WAIT_EVENT_MAX_CONSUMERS)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many wait event consumers"),
+				 errdetail("At most %d consumers can be registered in one process.",
+						   WAIT_EVENT_MAX_CONSUMERS)));
+
+	wait_event_consumers[wait_event_num_consumers].callback = cb;
+	wait_event_consumers[wait_event_num_consumers].arg = arg;
+	wait_event_num_consumers++;
+
+	wait_event_sync_buffer();
+}
+
+/*
+ * Unregister a consumer.  Records still buffered are delivered first, so the
+ * departing consumer sees everything up to this point.  Consumers may be
+ * unregistered in any order, including from their own callback.  When the last
+ * consumer goes, the buffer is released.
+ */
+void
+pgstat_unregister_wait_event_consumer(wait_event_drain_callback cb, void *arg)
+{
+	int			i;
+
+	for (i = 0; i < wait_event_num_consumers; i++)
+	{
+		if (wait_event_consumers[i].callback == cb &&
+			wait_event_consumers[i].arg == arg)
+			break;
+	}
+	if (i == wait_event_num_consumers)
+		return;
+
+	pgstat_drain_wait_events();
+
+	/* the drain may have changed the registry; look again */
+	for (i = 0; i < wait_event_num_consumers; i++)
+	{
+		if (wait_event_consumers[i].callback == cb &&
+			wait_event_consumers[i].arg == arg)
+		{
+			memmove(&wait_event_consumers[i], &wait_event_consumers[i + 1],
+					(wait_event_num_consumers - i - 1) *
+					sizeof(WaitEventConsumer));
+			wait_event_num_consumers--;
+			break;
+		}
+	}
+
+	wait_event_sync_buffer();
+}
+
+/*
+ * Enable or disable local wait event timing in this process.  Enabling with
+ * no consumer registered only records the setting; the buffer appears when a
+ * consumer registers.  capacity is in records; zero selects the default, and
+ * other values are clamped to the supported range.  Disabling delivers any
+ * buffered records first.  Must be called from a safe point, and not from a
+ * consumer callback.
+ */
+void
+pgstat_set_wait_event_timing_enabled(bool enabled, int capacity)
+{
+	WaitEventLocalBuffer *buf = wait_event_report_state.buf;
+	uint32		saved_context = 0;
+	bool		restore_context = false;
+
+	if (buf != NULL && buf->draining)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot change wait event timing from a drain callback")));
+
+	if (enabled)
+	{
+		if (capacity <= 0)
+			capacity = WAIT_EVENT_BUF_DEFAULT_CAP;
+		capacity = Max(capacity, WAIT_EVENT_BUF_MIN_CAP);
+		capacity = Min(capacity, WAIT_EVENT_BUF_MAX_CAP);
+
+		/* resizing: flush what we have, then start over with a new buffer */
+		if (buf != NULL && buf->capacity != capacity)
+		{
+			/*
+			 * The reallocation drops and re-creates the buffer, which would
+			 * reset the consumer's context tag to zero.  Carry it across so a
+			 * resize is transparent to the consumer.
+			 */
+			saved_context = buf->context;
+			restore_context = true;
+
+			pgstat_drain_wait_events();
+			wait_event_timing_enabled = false;
+			wait_event_sync_buffer();
+		}
+
+		wait_event_timing_enabled = true;
+		wait_event_timing_capacity = capacity;
+	}
+	else
+	{
+		pgstat_drain_wait_events();
+		wait_event_timing_enabled = false;
+	}
+
+	wait_event_sync_buffer();
+
+	/* a resize made a fresh buffer above; put the context tag back on it */
+	if (restore_context && wait_event_report_state.buf != NULL)
+		wait_event_report_state.buf->context = saved_context;
+}
+
+/*
+ * Set the time-based drain trigger, in nanoseconds: a drain is requested when
+ * a wait ends and at least this long has passed since the last drain.  Applies
+ * to the current buffer, if any, and to buffers created later.
+ */
+void
+pgstat_set_wait_event_drain_interval(int64 interval_ns)
+{
+	wait_event_drain_interval_ns = Max(interval_ns, 0);
+
+	if (wait_event_report_state.buf != NULL)
+		wait_event_report_state.buf->drain_interval_ns = wait_event_drain_interval_ns;
+}
+
+/*
+ * Deliver the buffered wait records to the registered consumers, then empty
+ * the buffer.
+ *
+ * Must be called at a safe point: outside critical sections, spinlocks and
+ * LWLock acquisition, and with ordinary error handling available.  The
+ * interrupt-processing hubs call it when WaitEventDrainPending is set; a
+ * consumer may also call it directly to get exact ordering.
+ *
+ * Recording is suppressed while consumers run.  Whatever a consumer does,
+ * including raising an error, the buffer is emptied and recording resumes:
+ * the PG_FINALLY block runs on every exit, so a failing consumer cannot leave
+ * the buffer stuck.  If a consumer raises an error, consumers after it do not
+ * see this batch, and the batch is discarded (see the consumer contract in
+ * wait_event.h).
+ */
+void
+pgstat_drain_wait_events(void)
+{
+	WaitEventLocalBuffer *buf = wait_event_report_state.buf;
+	WaitEventConsumer consumers[WAIT_EVENT_MAX_CONSUMERS];
+	int			nconsumers;
+	instr_time	now;
+
+	if (buf == NULL || buf->draining)
+		return;
+
+	Assert(CritSectionCount == 0);
+	/* Interrupts are held off during proc_exit(), where the final drain runs */
+	Assert(InterruptHoldoffCount == 0 || proc_exit_inprogress);
+
+	WaitEventDrainPending = false;
+
+	if (buf->count == 0 && buf->dropped_count == 0)
+	{
+		INSTR_TIME_SET_CURRENT(now);
+		buf->last_drain_ns = INSTR_TIME_GET_NANOSEC(now);
+		return;
+	}
+
+	/*
+	 * Work from a copy of the registry, so that a callback may register or
+	 * unregister consumers without disturbing this loop.
+	 */
+	nconsumers = wait_event_num_consumers;
+	/* (buf stays valid below: wait_event_sync_buffer never frees while draining) */
+	memcpy(consumers, wait_event_consumers,
+		   nconsumers * sizeof(WaitEventConsumer));
+
+	buf->draining = true;
+
+	PG_TRY();
+	{
+		for (int i = 0; i < nconsumers; i++)
+			consumers[i].callback(buf->records, buf->count,
+								  buf->dropped_count, buf->dropped_ns,
+								  consumers[i].arg);
+	}
+	PG_FINALLY();
+	{
+		buf->count = 0;
+		buf->dropped_count = 0;
+		buf->dropped_ns = 0;
+		buf->draining = false;
+		INSTR_TIME_SET_CURRENT(now);
+		buf->last_drain_ns = INSTR_TIME_GET_NANOSEC(now);
+
+		/* a callback may have unregistered the last consumer */
+		wait_event_sync_buffer();
+	}
+	PG_END_TRY();
+}
+
+/*
+ * Drain the buffered wait records if a drain was requested and we are at a
+ * safe point to do so.
+ *
+ * This is the body shared by every per-iteration interrupt handler that can
+ * reach a safe point: the backend's ProcessInterrupts(), the auxiliary-process
+ * handlers, and the background-process main-loop handler.  Keeping it out of
+ * line lets those handlers invoke the drain without wait_event.h having to
+ * expose InterruptHoldoffCount and CritSectionCount (that is, without pulling
+ * miscadmin.h into every wait site that includes wait_event.h).
+ *
+ * The guard matches pgstat_drain_wait_events()'s own safe-point assertions: a
+ * drain runs consumer callbacks, which may allocate and raise errors, so it
+ * must not happen inside a critical section or while interrupts are held off.
+ */
+void
+pgstat_drain_wait_events_if_pending(void)
+{
+	if (WaitEventDrainPending && InterruptHoldoffCount == 0 &&
+		CritSectionCount == 0)
+	{
+		WaitEventDrainPending = false;
+		pgstat_drain_wait_events();
+	}
+}
+
+/*
+ * before_shmem_exit callback: deliver what is left and detach the buffer
+ * before shared memory goes away.  An error from a consumer at this point is
+ * reported but cannot be allowed to interfere with the exit.
+ */
+static void
+wait_event_timing_shutdown(int code, Datum arg)
+{
+	if (wait_event_report_state.buf != NULL &&
+		!wait_event_report_state.buf->draining)
+	{
+		MemoryContext oldcxt = CurrentMemoryContext;
+
+		PG_TRY();
+		{
+			pgstat_drain_wait_events();
+		}
+		PG_CATCH();
+		{
+			/*
+			 * Switch to ErrorContext before reporting: the consumer may have
+			 * failed because of OOM, or inside a context that is about to go
+			 * away, and EmitErrorReport() allocates.
+			 */
+			MemoryContextSwitchTo(ErrorContext);
+			EmitErrorReport();
+			FlushErrorState();
+			MemoryContextSwitchTo(oldcxt);
+		}
+		PG_END_TRY();
+	}
+
+	/* From here on nothing may be recorded or delivered. */
+	wait_event_report_state.buf = NULL;
+	WaitEventDrainPending = false;
+	wait_event_timing_enabled = false;
+	wait_event_num_consumers = 0;
+}
+
+/*
+ * Set the opaque tag copied into the records of waits that start from now on.
+ * Does nothing unless timing is enabled in this process.
+ */
+void
+pgstat_set_wait_event_context(uint32 ctx)
+{
+	WaitEventLocalBuffer *buf = wait_event_report_state.buf;
+
+	if (buf != NULL)
+		buf->context = ctx;
+}
+
+/*
+ * Report the end of a timed wait that was cut short by an error.  This is for
+ * error-recovery cleanup, where the wait's start may be a long time past and
+ * a record of the elapsed time would be misleading.  Clears the reported wait
+ * event and forgets any in-flight timing, without appending a record.
+ */
+void
+pgstat_report_wait_end_abort(void)
+{
+	WaitEventLocalBuffer *buf = wait_event_report_state.buf;
+
+	*(volatile uint32 *) my_wait_event_info = 0;
+
+	if (buf != NULL)
+	{
+		buf->current_event = 0;
+		INSTR_TIME_SET_ZERO(buf->wait_start);
+	}
+}
+
+/*
+ * Called early in every postmaster child.  A child must not inherit the
+ * postmaster's buffer, pending-drain flag or consumer registry; it enables
+ * timing for itself if it wants it.  (The memory inherited via fork() is
+ * simply abandoned; with EXEC_BACKEND there is nothing to inherit.)
+ */
+void
+pgstat_wait_event_timing_child_init(void)
+{
+	wait_event_report_state.buf = NULL;
+	WaitEventDrainPending = false;
+	wait_event_num_consumers = 0;
+	wait_event_timing_enabled = false;
+	wait_event_shutdown_registered = false;
 }
 
 /* ----------
