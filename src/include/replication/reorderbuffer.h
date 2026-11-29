@@ -467,6 +467,12 @@ typedef struct ReorderBufferTXN
 	Size		total_size;
 
 	/*
+	 * Total bytes of decoded streamable changes for this transaction
+	 * (in-memory, spilled, streamed, or skipped after early abort detection).
+	 */
+	uint64		decoded_bytes;
+
+	/*
 	 * Private data pointer of the output plugin.
 	 */
 	void	   *output_plugin_private;
@@ -706,6 +712,13 @@ struct ReorderBuffer
 	 */
 	int64		totalTxns;		/* total number of transactions sent */
 	int64		totalBytes;		/* total amount of data decoded */
+
+	/*
+	 * Statistics about aborted transactions decoded. Includes both toplevel
+	 * transactions and subtransactions.
+	 */
+	int64		abortedTxns;	/* number of aborted transactions */
+	int64		abortedBytes;	/* amount of data decoded for aborted txns */
 };
 
 
