@@ -399,6 +399,7 @@ standby_decode(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 				 * transactions are in progress.
 				 */
 				ReorderBufferAbortOld(ctx->reorder, running->oldestRunningXid);
+				UpdateDecodingStats(ctx);
 			}
 			break;
 		case XLOG_STANDBY_LOCK:
