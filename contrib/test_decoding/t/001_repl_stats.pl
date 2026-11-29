@@ -26,7 +26,9 @@ sub test_slot_stats
 	my $result = $node->safe_psql(
 		'postgres', qq[
 		SELECT slot_name, total_txns > 0 AS total_txn,
-			   total_bytes > 0 AS total_bytes
+			   total_bytes > 0 AS total_bytes,
+			   aborted_txns > 0 AS aborted_txns,
+			   aborted_bytes > 0 AS aborted_bytes
 			   FROM pg_stat_replication_slots
 			   ORDER BY slot_name]);
 	is($result, $expected, $msg);
@@ -44,7 +46,10 @@ $node->safe_psql(
 	SELECT pg_create_logical_replication_slot('regression_slot4', 'test_decoding');
 ]);
 
-# Insert some data.
+# Insert some data (both aborted and committed transactions; the committed
+# transaction afterwards ensures WAL including the ABORT record is flushed).
+$node->safe_psql('postgres',
+	"BEGIN; INSERT INTO test_repl_stat values(generate_series(6, 10)); ROLLBACK;");
 $node->safe_psql('postgres',
 	"INSERT INTO test_repl_stat values(generate_series(1, 5));");
 
@@ -65,7 +70,8 @@ $node->poll_query_until(
 	'postgres', qq[
 	SELECT count(slot_name) >= 4 FROM pg_stat_replication_slots
 	WHERE slot_name ~ 'regression_slot'
-	AND total_txns > 0 AND total_bytes > 0;
+	AND total_txns > 0 AND total_bytes > 0
+	AND aborted_txns > 0 AND aborted_bytes > 0;
 ]) or die "Timed out while waiting for statistics to be updated";
 
 # Test to drop one of the replication slot and verify replication statistics data is
@@ -80,9 +86,9 @@ $node->start;
 # restart.
 test_slot_stats(
 	$node,
-	qq(regression_slot1|t|t
-regression_slot2|t|t
-regression_slot3|t|t),
+	qq(regression_slot1|t|t|t|t
+regression_slot2|t|t|t|t
+regression_slot3|t|t|t|t),
 	'check replication statistics are updated');
 
 # Test to remove one of the replication slots and adjust
@@ -104,8 +110,8 @@ $node->start;
 # restart.
 test_slot_stats(
 	$node,
-	qq(regression_slot1|t|t
-regression_slot2|t|t),
+	qq(regression_slot1|t|t|t|t
+regression_slot2|t|t|t|t),
 	'check replication statistics after removing the slot file');
 
 # cleanup
