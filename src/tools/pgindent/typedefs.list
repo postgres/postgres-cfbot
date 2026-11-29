@@ -1158,6 +1158,7 @@ Group
 GroupByColInfo
 GroupByOrdering
 GroupClause
+GroupClauseState
 GroupPath
 GroupPathExtraData
 GroupResultPath
