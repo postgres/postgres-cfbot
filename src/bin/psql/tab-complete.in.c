@@ -970,6 +970,13 @@ static const SchemaQuery Query_for_list_of_collations = {
 	.result = "c.collname",
 };
 
+static const SchemaQuery Query_for_list_of_conversions = {
+	.catname = "pg_catalog.pg_conversion c",
+	.viscondition = "pg_catalog.pg_conversion_is_visible(c.oid)",
+	.namespace = "c.connamespace",
+	.result = "c.conname",
+};
+
 static const SchemaQuery Query_for_partition_of_table = {
 	.catname = "pg_catalog.pg_class c1, pg_catalog.pg_class c2, pg_catalog.pg_inherits i",
 	.selcondition = "c1.oid=i.inhparent and i.inhrelid=c2.oid and c2.relispartition",
@@ -5524,7 +5531,7 @@ match_previous_words(int pattern_id,
 		COMPLETE_WITH_TIMEZONE_NAME();
 
 /* Backslash commands */
-/* TODO:  \dc \dd \dl */
+/* TODO:  \dd \dl */
 	else if (TailMatchesCS("\\?"))
 		COMPLETE_WITH_CS("commands", "options", "variables");
 	else if (TailMatchesCS("\\connect|\\c"))
@@ -5551,10 +5558,14 @@ match_previous_words(int pattern_id,
 		COMPLETE_WITH_QUERY(Query_for_list_of_tablespaces);
 	else if (TailMatchesCS("\\dconfig*"))
 		COMPLETE_WITH_QUERY_VERBATIM(Query_for_list_of_show_vars);
+	else if (TailMatchesCS("\\dc*"))
+		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_conversions);
 	else if (TailMatchesCS("\\dD*"))
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_domains);
 	else if (TailMatchesCS("\\des*"))
 		COMPLETE_WITH_QUERY(Query_for_list_of_servers);
+	else if (TailMatchesCS("\\det*"))
+		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_foreign_tables);
 	else if (TailMatchesCS("\\deu*"))
 		COMPLETE_WITH_QUERY(Query_for_list_of_user_mappings);
 	else if (TailMatchesCS("\\dew*"))
@@ -5580,6 +5591,8 @@ match_previous_words(int pattern_id,
 		COMPLETE_WITH_QUERY(Query_for_list_of_languages);
 	else if (TailMatchesCS("\\dn*"))
 		COMPLETE_WITH_QUERY(Query_for_list_of_schemas);
+	else if (TailMatchesCS("\\dO*"))
+		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_collations);
 	/* no support for completing operators, but we can complete types: */
 	else if (HeadMatchesCS("\\do*", MatchAny))
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_datatypes);
