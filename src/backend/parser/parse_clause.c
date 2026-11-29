@@ -2370,10 +2370,16 @@ typedef struct GroupClauseState
  * grouping item differ (SQL92 additionally allows output-column names and
  * numbers).  If the expression is not already in the targetlist, it is added
  * as a resjunk entry.
+ *
+ * Items supplied by GROUP BY ALL are already targetlist entries (see
+ * groupByAllTargets), so they need no lookup.
  */
 static TargetEntry *
 resolveGroupingExpr(GroupClauseState *gcs, Node *gexpr)
 {
+	if (IsA(gexpr, TargetEntry))
+		return (TargetEntry *) gexpr;
+
 	if (gcs->useSQL99)
 		return findTargetlistEntrySQL99(gcs->pstate, gexpr,
 										gcs->targetlist, gcs->exprKind);
@@ -2555,6 +2561,57 @@ transformGroupingSet(GroupClauseState *gcs, GroupingSet *gset, bool toplevel)
 	return (Node *) makeGroupingSet(gset->kind, content, gset->location);
 }
 
+/*
+ * Build the implicit grouping list for GROUP BY ALL.
+ *
+ * GROUP BY ALL groups by every non-junk targetlist entry that does not
+ * contain an aggregate of the current query level or a window function.
+ * The entries themselves are returned as the grouping items, so they go
+ * through exactly the same code path as an explicitly written GROUP BY list;
+ * in particular, an entry that also appears in ORDER BY inherits that item's
+ * equality and ordering semantics, just as it would if spelled out.
+ *
+ * If no entry qualifies, the SQL standard says to treat the clause as
+ * "GROUP BY ()", so return an empty grouping set in that case.  This means
+ * one row is returned even if the input is empty.
+ */
+static List *
+groupByAllTargets(ParseState *pstate, List *targetlist)
+{
+	List	   *result = NIL;
+
+	foreach_node(TargetEntry, tle, targetlist)
+	{
+		/* Ignore junk TLEs */
+		if (tle->resjunk)
+			continue;
+
+		/*
+		 * TLEs containing aggregates are not okay to add to GROUP BY (compare
+		 * checkTargetlistEntrySQL92).  But the SQL standard directs us to
+		 * skip them, so it's fine.
+		 */
+		if (pstate->p_hasAggs &&
+			contain_aggs_of_level((Node *) tle->expr, 0))
+			continue;
+
+		/*
+		 * Likewise, TLEs containing window functions are not okay to add to
+		 * GROUP BY, and the SQL standard directs us to skip them.
+		 */
+		if (pstate->p_hasWindowFuncs &&
+			contain_windowfuncs((Node *) tle->expr))
+			continue;
+
+		result = lappend(result, tle);
+	}
+
+	if (result == NIL)
+		result = list_make1(makeGroupingSet(GROUPING_SET_EMPTY, NIL, -1));
+
+	return result;
+}
+
 
 /*
  * transformGroupClause -
@@ -2591,10 +2648,14 @@ transformGroupingSet(GroupClauseState *gcs, GroupingSet *gset, bool toplevel)
  * aggregates or a HAVING clause with no GROUP BY; the output is one row per
  * grouping set even if the input is empty.
  *
+ * If GROUP BY ALL is specified, the grouping list is inferred from the
+ * targetlist by groupByAllTargets() and then processed like any other.
+ *
  * Returns the transformed (flat) groupClause.
  *
  * pstate		ParseState
  * grouplist	clause to transform
+ * groupByAll	is this a GROUP BY ALL statement?
  * groupingSets reference to list to contain the grouping set tree
  * targetlist	reference to TargetEntry list
  * sortClause	ORDER BY clause (SortGroupClause nodes)
@@ -2602,7 +2663,8 @@ transformGroupingSet(GroupClauseState *gcs, GroupingSet *gset, bool toplevel)
  * useSQL99		SQL99 rather than SQL92 syntax
  */
 List *
-transformGroupClause(ParseState *pstate, List *grouplist, List **groupingSets,
+transformGroupClause(ParseState *pstate, List *grouplist, bool groupByAll,
+					 List **groupingSets,
 					 List **targetlist, List *sortClause,
 					 ParseExprKind exprKind, bool useSQL99)
 {
@@ -2618,6 +2680,13 @@ transformGroupClause(ParseState *pstate, List *grouplist, List **groupingSets,
 	gcs.exprKind = exprKind;
 	gcs.useSQL99 = useSQL99;
 	gcs.flatresult = NIL;
+
+	if (groupByAll)
+	{
+		/* There cannot have been any explicit grouplist items */
+		Assert(grouplist == NIL);
+		grouplist = groupByAllTargets(pstate, *targetlist);
+	}
 
 	/*
 	 * Recursively flatten implicit RowExprs. (Technically this is only needed
@@ -2786,6 +2855,7 @@ transformWindowDefinitions(ParseState *pstate,
 										  true /* force SQL99 rules */ );
 		partitionClause = transformGroupClause(pstate,
 											   windef->partitionClause,
+											   false /* not GROUP BY ALL */ ,
 											   NULL,
 											   targetlist,
 											   orderClause,
