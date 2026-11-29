@@ -44,7 +44,13 @@ $node->safe_psql('postgres',
 	  . "CREATE TABLE mytab246 (f1 int, f2 text);\n"
 	  . "CREATE TABLE \"mixedName\" (f1 int, f2 text);\n"
 	  . "CREATE TYPE enum1 AS ENUM ('foo', 'bar', 'baz', 'BLACK');\n"
-	  . "CREATE PUBLICATION some_publication;\n");
+	  . "CREATE PUBLICATION some_publication;\n"
+	  . "CREATE COLLATION test_collation (provider = libc, locale = 'C');\n"
+	  . "CREATE CONVERSION test_conversion FOR 'UTF8' TO 'LATIN1' "
+	  . "FROM utf8_to_iso8859_1;\n"
+	  . "CREATE FOREIGN DATA WRAPPER test_fdw;\n"
+	  . "CREATE SERVER test_server FOREIGN DATA WRAPPER test_fdw;\n"
+	  . "CREATE FOREIGN TABLE ftab1 (f1 int) SERVER test_server;\n");
 
 # In a VPATH build, we'll be started in the source directory, but we want
 # to run in the build directory so that we can use relative paths to
@@ -188,6 +194,22 @@ clear_query();
 # note: various versions of readline/libedit handle backspacing
 # differently, so just check that the replacement comes out correctly
 check_completion("\\DRD\t", qr/drds /, "complete \\DRD<tab> to \\drds");
+
+clear_query();
+
+# check completion of object names for some \d commands
+check_completion("\\dO test_coll\t", qr/test_collation /,
+	"complete \\dO with collation name");
+
+clear_query();
+
+check_completion("\\dc test_conv\t", qr/test_conversion /,
+	"complete \\dc with conversion name");
+
+clear_query();
+
+check_completion("\\det fta\t", qr/ftab1 /,
+	"complete \\det with foreign table name");
 
 clear_query();
 
