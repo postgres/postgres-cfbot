@@ -857,7 +857,6 @@ GetFileBackupMethod(IncrementalBackupInfo *ib, const char *path,
 		for (i = 0; i < nblocks; ++i)
 			relative_block_numbers[i] -= start_blkno;
 	}
-	*num_blocks_required = nblocks;
 
 	/*
 	 * The truncation block length is the minimum length of the reconstructed
@@ -877,18 +876,35 @@ GetFileBackupMethod(IncrementalBackupInfo *ib, const char *path,
 		 * number (relativized to the current segment). To do so would be to
 		 * treat blocks from older backups as valid current contents even if
 		 * they were subsequently truncated away.
+		 *
+		 * If the segment has grown past relative_limit, zero-filled blocks
+		 * may have been added without generating WAL. Include the segment's
+		 * last block in the backup if not already present so that
+		 * reconstruction preserves the file length and zero-fills any
+		 * unwritten blocks at or above relative_limit.
 		 */
-		if (*truncation_block_length < relative_limit)
-			*truncation_block_length = relative_limit;
+		if (*truncation_block_length > relative_limit)
+		{
+			BlockNumber last_blkno = *truncation_block_length - 1;
 
-		/*
-		 * We also can't set a truncation_block_length in excess of the
-		 * segment size, since the reconstructed file can't be larger than
-		 * that.
-		 */
-		if (*truncation_block_length > RELSEG_SIZE)
-			*truncation_block_length = RELSEG_SIZE;
+			if (nblocks == 0 ||
+				relative_block_numbers[nblocks - 1] < last_blkno)
+			{
+				Assert(nblocks < RELSEG_SIZE);
+				relative_block_numbers[nblocks++] = last_blkno;
+
+				/*
+				 * As above, back up the whole file if including the last
+				 * block means sending nearly all of the blocks.
+				 */
+				if (nblocks * BLCKSZ > size * 0.9)
+					return BACK_UP_FILE_FULLY;
+			}
+			*truncation_block_length = relative_limit;
+		}
 	}
+
+	*num_blocks_required = nblocks;
 
 	/* Send it incrementally. */
 	return BACK_UP_FILE_INCREMENTALLY;
