@@ -185,6 +185,14 @@ struct Tuplestorestate
 	bool		growmemtuples;	/* memtuples' growth still underway? */
 
 	/*
+	 * heldtuple is the last tuple released by tuplestore_trim(), if any.  It
+	 * is no longer in the store, but a caller may still have it in a slot, so
+	 * we free it only at the next trim that releases more tuples, or when the
+	 * tuples are dumped to a file or the store is cleared or ended.
+	 */
+	void	   *heldtuple;
+
+	/*
 	 * rowstrimmed is the absolute row number of memtuples[0] while we're in
 	 * INMEM state; when we switch to file state, it becomes the absolute row
 	 * number of the first row in the file.  This is redundant information
@@ -270,6 +278,7 @@ static Tuplestorestate *tuplestore_begin_common(int eflags,
 												int maxKBytes);
 static void tuplestore_puttuple_common(Tuplestorestate *state, void *tuple);
 static void dumptuples(Tuplestorestate *state);
+static void release_heldtuple(Tuplestorestate *state);
 static void switch_to_readfile(Tuplestorestate *state);
 static bool step_record_forward(Tuplestorestate *state);
 static bool step_record_backward(Tuplestorestate *state);
@@ -301,6 +310,7 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->eflags = eflags;
 	state->interXact = interXact;
 	state->truncated = false;
+	state->heldtuple = NULL;
 	state->usedDisk = false;
 	state->maxSpace = 0;
 	state->allowedMem = maxKBytes * (int64) 1024;
@@ -411,7 +421,7 @@ tuplestore_set_eflags(Tuplestorestate *state, int eflags)
 {
 	int			i;
 
-	if (state->status != TSS_INMEM || state->memtupcount != 0)
+	if (state->status != TSS_INMEM || state->tuples != 0)
 		elog(ERROR, "too late to call tuplestore_set_eflags");
 
 	state->readptrs[0].eflags = eflags;
@@ -434,7 +444,7 @@ int
 tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 {
 	/* Check for possible increase of requirements */
-	if (state->status != TSS_INMEM || state->memtupcount != 0)
+	if (state->status != TSS_INMEM || state->tuples != 0)
 	{
 		if ((state->eflags | eflags) != state->eflags)
 			elog(ERROR, "too late to require new tuplestore eflags");
@@ -503,6 +513,8 @@ tuplestore_clear(Tuplestorestate *state)
 		 */
 		for (i = state->memtupdeleted; i < state->memtupcount; i++)
 			availMem += GetMemoryChunkSpace(state->memtuples[i]);
+		if (state->heldtuple)
+			availMem += GetMemoryChunkSpace(state->heldtuple);
 
 		availMem += GetMemoryChunkSpace(state->memtuples);
 
@@ -522,6 +534,7 @@ tuplestore_clear(Tuplestorestate *state)
 
 	state->status = TSS_INMEM;
 	state->truncated = false;
+	state->heldtuple = NULL;
 	state->memtupdeleted = 0;
 	state->memtupcount = 0;
 	state->rowstrimmed = 0;
@@ -1399,6 +1412,9 @@ dumptuples(Tuplestorestate *state)
 {
 	int			i;
 
+	/* Writing to the file invalidates slots anyway, so drop the held tuple */
+	release_heldtuple(state);
+
 	/* Make rowstrimmed = row number of the oldest tuple we still have */
 	state->rowstrimmed += state->memtupdeleted;
 
@@ -1502,6 +1518,19 @@ step_record_backward(Tuplestorestate *state)
 				(errcode_for_file_access(),
 				 errmsg("could not seek in tuplestore temporary file")));
 	return true;
+}
+
+/*
+ * release_heldtuple - free the tuple held for a slot by tuplestore_trim()
+ */
+static void
+release_heldtuple(Tuplestorestate *state)
+{
+	if (state->heldtuple == NULL)
+		return;
+	FREEMEM(state, GetMemoryChunkSpace(state->heldtuple));
+	pfree(state->heldtuple);
+	state->heldtuple = NULL;
 }
 
 /*
@@ -1674,27 +1703,31 @@ tuplestore_trim(Tuplestorestate *state)
 	}
 
 	/*
-	 * Note: you might think we could remove all the tuples before the oldest
-	 * "current", since that one is the next to be returned.  However, since
-	 * tuplestore_gettuple returns a direct pointer to our internal copy of
-	 * the tuple, it's likely that the caller has still got the tuple just
-	 * before "current" referenced in a slot. So we keep one extra tuple
-	 * before the oldest "current".  (Strictly speaking, we could require such
-	 * callers to use the "copy" flag to tuplestore_gettupleslot, but for
-	 * efficiency we allow this one case to not use "copy".)
+	 * Note: you might think we could simply free all the tuples before the
+	 * oldest "current", since that one is the next to be returned.  However,
+	 * since tuplestore_gettuple returns a direct pointer to our internal copy
+	 * of the tuple, it's likely that the caller has still got the tuple just
+	 * before "current" referenced in a slot.  So we remove that tuple from
+	 * the store like the others, but keep it in heldtuple instead of freeing
+	 * it.  It is then no longer a position any read pointer can move to.
+	 * (Strictly speaking, we could require such callers to use the "copy"
+	 * flag to tuplestore_gettupleslot, but for efficiency we allow this one
+	 * case to not use "copy".)
 	 */
-	nremove = oldest - 1;
-	if (nremove <= 0)
+	nremove = oldest;
+	if (nremove <= state->memtupdeleted)
 		return;					/* nothing to do */
 
-	Assert(nremove >= state->memtupdeleted);
 	Assert(nremove <= state->memtupcount);
 
 	/* before freeing any memory, update the statistics */
 	tuplestore_updatemax(state);
 
-	/* Release no-longer-needed tuples */
-	for (i = state->memtupdeleted; i < nremove; i++)
+	/* The tuple held by an earlier trim is older still, so free it now */
+	release_heldtuple(state);
+
+	/* Release no-longer-needed tuples, except the last one */
+	for (i = state->memtupdeleted; i < nremove - 1; i++)
 	{
 		FREEMEM(state, GetMemoryChunkSpace(state->memtuples[i]));
 		pfree(state->memtuples[i]);
@@ -1702,6 +1735,11 @@ tuplestore_trim(Tuplestorestate *state)
 		/* As in dumptuples(), increment memtupdeleted synchronously */
 		state->memtupdeleted++;
 	}
+
+	/* Hold the last one instead, as a caller may still have it in a slot */
+	state->heldtuple = state->memtuples[i];
+	state->memtuples[i] = NULL;
+	state->memtupdeleted++;
 	Assert(state->memtupdeleted == nremove);
 
 	/* mark tuplestore as truncated (used for Assert crosschecks only) */
@@ -1716,17 +1754,9 @@ tuplestore_trim(Tuplestorestate *state)
 	if (nremove < state->memtupcount / 8)
 		return;
 
-	/*
-	 * Slide the array down and readjust pointers.
-	 *
-	 * In mergejoin's current usage, it's demonstrable that there will always
-	 * be exactly one non-removed tuple; so optimize that case.
-	 */
-	if (nremove + 1 == state->memtupcount)
-		state->memtuples[0] = state->memtuples[nremove];
-	else
-		memmove(state->memtuples, state->memtuples + nremove,
-				(state->memtupcount - nremove) * sizeof(void *));
+	/* Slide the array down and readjust pointers */
+	memmove(state->memtuples, state->memtuples + nremove,
+			(state->memtupcount - nremove) * sizeof(void *));
 
 	state->memtupdeleted = 0;
 	state->memtupcount -= nremove;
