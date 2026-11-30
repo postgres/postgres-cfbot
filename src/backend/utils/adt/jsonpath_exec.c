@@ -381,7 +381,8 @@ static JsonPathBool compareItems(int32 op, JsonbValue *jb1, JsonbValue *jb2,
 static int	compareNumeric(Numeric a, Numeric b);
 static JsonbValue *copyJsonbValue(JsonbValue *src);
 static JsonPathExecResult getArrayIndex(JsonPathExecContext *cxt,
-										JsonPathItem *jsp, JsonbValue *jb, int32 *index);
+										JsonPathItem *jsp, JsonbValue *jb,
+										int arraySize, int32 *index);
 static JsonBaseObjectInfo setBaseObject(JsonPathExecContext *cxt,
 										JsonbValue *jbv, int32 id);
 static void JsonValueListInit(JsonValueList *jvl);
@@ -940,7 +941,6 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 		case jpiIndexArray:
 			if (JsonbType(jb) == jbvArray || jspAutoWrap(cxt))
 			{
-				int			innermostArraySize = cxt->innermostArraySize;
 				int			i;
 				int			size = JsonbArraySize(jb);
 				bool		singleton = size < 0;
@@ -948,8 +948,6 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 
 				if (singleton)
 					size = 1;
-
-				cxt->innermostArraySize = size; /* for LAST evaluation */
 
 				for (i = 0; i < jsp->content.array.nelems; i++)
 				{
@@ -961,14 +959,14 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 					bool		range = jspGetArraySubscript(jsp, &from,
 															 &to, i);
 
-					res = getArrayIndex(cxt, &from, jb, &index_from);
+					res = getArrayIndex(cxt, &from, jb, size, &index_from);
 
 					if (jperIsError(res))
 						break;
 
 					if (range)
 					{
-						res = getArrayIndex(cxt, &to, jb, &index_to);
+						res = getArrayIndex(cxt, &to, jb, size, &index_to);
 
 						if (jperIsError(res))
 							break;
@@ -1027,8 +1025,6 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 					if (res == jperOk && !found)
 						break;
 				}
-
-				cxt->innermostArraySize = innermostArraySize;
 			}
 			else if (!jspIgnoreStructuralErrors(cxt))
 			{
@@ -3790,17 +3786,20 @@ copyJsonbValue(JsonbValue *src)
  */
 static JsonPathExecResult
 getArrayIndex(JsonPathExecContext *cxt, JsonPathItem *jsp, JsonbValue *jb,
-			  int32 *index)
+			  int arraySize, int32 *index)
 {
 	JsonbValue *jbv;
 	JsonValueList found;
 	JsonPathExecResult res;
+	int			innermostArraySize = cxt->innermostArraySize;
 	Datum		numeric_index;
 	ErrorSaveContext escontext = {T_ErrorSaveContext};
 
 	JsonValueListInit(&found);
 
+	cxt->innermostArraySize = arraySize;	/* for LAST evaluation */
 	res = executeItem(cxt, jsp, jb, &found);
+	cxt->innermostArraySize = innermostArraySize;
 
 	if (jperIsError(res))
 	{

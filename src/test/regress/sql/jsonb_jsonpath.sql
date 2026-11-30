@@ -95,6 +95,13 @@ select jsonb_path_query('[1,2,3]', '$[last - 1]');
 select jsonb_path_query('[1,2,3]', '$[last ? (@.type() == "number")]');
 select jsonb_path_query('[1,2,3]', '$[last ? (@.type() == "string")]');
 select jsonb_path_query('[1,2,3]', '$[last ? (@.type() == "string")]', silent => true);
+-- last refers to the array whose subscript it is in, not to one
+-- subscripted inside that subscript or in a filter there
+select jsonb_path_query_array('[10, 20, 30]', '$[0 ? (exists($x[0])), last]', '{"x": [1, 2]}');
+select jsonb_path_query_array('{"a": [1, 2, 3], "b": [7]}', '$.a[0 ? (exists($.b[0])), last]');
+select jsonb_path_query_array('[10, 20, 30]', 'strict $[0 ? (exists($x[5]) || @ == 0), last]', '{"x": [1, 2]}');
+select jsonb_path_query_array('[10, 20, 30]', '$[$x[0 to last] ? (@ == last)]', '{"x": [1, 2]}');
+select jsonb_path_query_array('[10, 20, 30]', '$[$x[0] ? (@ == last)]', '{"x": [2, 1]}');
 
 select * from jsonb_path_query('{"a": 10}', '$');
 select * from jsonb_path_query('{"a": 10}', '$ ? (@.a < $value)');
