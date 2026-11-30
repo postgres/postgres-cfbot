@@ -125,7 +125,6 @@ struct Tuplestorestate
 	int			eflags;			/* capability flags (OR of pointers' flags) */
 	bool		backward;		/* store extra length words in file? */
 	bool		interXact;		/* keep open through transactions? */
-	bool		truncated;		/* tuplestore_trim has removed tuples? */
 	bool		usedDisk;		/* used by tuplestore_get_stats() */
 	int64		maxSpace;		/* used by tuplestore_get_stats() */
 	int64		availMem;		/* remaining memory available, in bytes */
@@ -193,15 +192,14 @@ struct Tuplestorestate
 	void	   *heldtuple;
 
 	/*
-	 * rowstrimmed is the absolute row number of memtuples[0] while we're in
-	 * INMEM state; when we switch to file state, it becomes the absolute row
-	 * number of the first row in the file.  This is redundant information
-	 * while we're in INMEM state, because state->tuples is always the total
-	 * number of tuples inserted into the tuplestore, so that the last valid
-	 * array entry always has absolute row number state->tuples - 1.  However,
-	 * once we switch to a file state it's not redundant.
+	 * rowstrimmed is the total number of rows removed by tuplestore_trim(),
+	 * which is also the absolute row number of the oldest row still stored.
+	 * In INMEM state it includes rows whose memtuples[] slots are counted in
+	 * memtupdeleted but not yet slid out, so memtuples[0] has absolute row
+	 * number rowstrimmed - memtupdeleted.  In file states it is the absolute
+	 * row number of the first row in the file.
 	 */
-	int64		rowstrimmed;	/* reference point for tuple row numbers */
+	int64		rowstrimmed;	/* number of rows trimmed so far */
 
 	/*
 	 * These variables are used to keep track of the current positions.
@@ -309,7 +307,6 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->status = TSS_INMEM;
 	state->eflags = eflags;
 	state->interXact = interXact;
-	state->truncated = false;
 	state->heldtuple = NULL;
 	state->usedDisk = false;
 	state->maxSpace = 0;
@@ -533,7 +530,6 @@ tuplestore_clear(Tuplestorestate *state)
 	USEMEM(state, GetMemoryChunkSpace(state->memtuples));
 
 	state->status = TSS_INMEM;
-	state->truncated = false;
 	state->heldtuple = NULL;
 	state->memtupdeleted = 0;
 	state->memtupcount = 0;
@@ -1053,7 +1049,7 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 				{
 					if (readptr->current <= state->memtupdeleted)
 					{
-						Assert(!state->truncated);
+						Assert(state->rowstrimmed == 0);
 						return NULL;
 					}
 					readptr->row--; /* last returned tuple */
@@ -1061,7 +1057,7 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 				}
 				if (readptr->current <= state->memtupdeleted)
 				{
-					Assert(!state->truncated);
+					Assert(state->rowstrimmed == 0);
 					return NULL;
 				}
 				return state->memtuples[readptr->current - 1];
@@ -1107,7 +1103,7 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 				/* even a failed backwards fetch gets you out of eof state */
 				readptr->eof_reached = false;
 				readptr->row = state->rowstrimmed;
-				Assert(!state->truncated);
+				Assert(state->rowstrimmed == 0);
 				return NULL;
 			}
 			tuplen = getlen(state, false);
@@ -1140,7 +1136,7 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 								(errcode_for_file_access(),
 								 errmsg("could not seek in tuplestore temporary file")));
 					readptr->row = state->rowstrimmed;
-					Assert(!state->truncated);
+					Assert(state->rowstrimmed == 0);
 					return NULL;
 				}
 				tuplen = getlen(state, false);
@@ -1285,8 +1281,6 @@ tuplestore_skiptuples(Tuplestorestate *state, int64 ntuples, bool forward)
 		}
 		/* limit is the distance to the start; reaching it means running out */
 		limit = readptr->row - state->rowstrimmed;
-		if (state->status == TSS_INMEM)
-			limit -= state->memtupdeleted;
 		if (!tuplestore_seek(state, readptr->row - Min(limit, ntuples)))
 			return false;
 		return (ntuples < limit);
@@ -1297,7 +1291,7 @@ tuplestore_skiptuples(Tuplestorestate *state, int64 ntuples, bool forward)
  * tuplestore_tell - return the active read pointer's absolute row number
  *
  * If the read pointer is "at EOF" then the result is state->tuples + 1;
- * otherwise it is in the range 0..state->tuples.
+ * otherwise it is in the range state->rowstrimmed..state->tuples.
  */
 int64
 tuplestore_tell(Tuplestorestate *state)
@@ -1342,10 +1336,8 @@ tuplestore_seek(Tuplestorestate *state, int64 row)
 	{
 		case TSS_INMEM:
 			{
-				int64		base = state->tuples - state->memtupcount;
+				int64		base = state->rowstrimmed - state->memtupdeleted;
 
-				if (row < base + state->memtupdeleted)
-					return false;
 				if (row > state->tuples)
 					readptr->eof_reached = true;
 				else
@@ -1414,9 +1406,6 @@ dumptuples(Tuplestorestate *state)
 
 	/* Writing to the file invalidates slots anyway, so drop the held tuple */
 	release_heldtuple(state);
-
-	/* Make rowstrimmed = row number of the oldest tuple we still have */
-	state->rowstrimmed += state->memtupdeleted;
 
 	for (i = state->memtupdeleted;; i++)
 	{
@@ -1543,7 +1532,6 @@ tuplestore_rescan(Tuplestorestate *state)
 
 	Assert(readptr->eflags & EXEC_FLAG_REWIND);
 	/* REWIND should have prevented trimming any tuples */
-	Assert(!state->truncated);
 	Assert(state->rowstrimmed == 0);
 
 	switch (state->status)
@@ -1734,16 +1722,15 @@ tuplestore_trim(Tuplestorestate *state)
 		state->memtuples[i] = NULL;
 		/* As in dumptuples(), increment memtupdeleted synchronously */
 		state->memtupdeleted++;
+		state->rowstrimmed++;
 	}
 
 	/* Hold the last one instead, as a caller may still have it in a slot */
 	state->heldtuple = state->memtuples[i];
 	state->memtuples[i] = NULL;
 	state->memtupdeleted++;
+	state->rowstrimmed++;
 	Assert(state->memtupdeleted == nremove);
-
-	/* mark tuplestore as truncated (used for Assert crosschecks only) */
-	state->truncated = true;
 
 	/*
 	 * If nremove is less than 1/8th memtupcount, just stop here, leaving the
@@ -1760,7 +1747,6 @@ tuplestore_trim(Tuplestorestate *state)
 
 	state->memtupdeleted = 0;
 	state->memtupcount -= nremove;
-	state->rowstrimmed += nremove;
 	for (i = 0; i < state->readptrcount; i++)
 	{
 		if (!state->readptrs[i].eof_reached)
@@ -1779,16 +1765,9 @@ check_read_pointer_rows(Tuplestorestate *state)
 {
 	/* base is the row number of memtuples[0], if we're in INMEM state */
 	int64		base = state->tuples - state->memtupcount;
-	int64		oldest;
 
-	/* calculate row number of oldest still-accessible tuple */
-	if (state->status == TSS_INMEM)
-	{
-		Assert(base == state->rowstrimmed);
-		oldest = base + state->memtupdeleted;
-	}
-	else
-		oldest = state->rowstrimmed;
+	Assert(state->status != TSS_INMEM ||
+		   base == state->rowstrimmed - state->memtupdeleted);
 
 	for (int i = 0; i < state->readptrcount; i++)
 	{
@@ -1797,7 +1776,8 @@ check_read_pointer_rows(Tuplestorestate *state)
 		if (readptr->eof_reached)
 			continue;			/* row is not valid in eof_reached state */
 		/* row mustn't be before oldest tuple, nor beyond the EOF point */
-		Assert(readptr->row >= oldest && readptr->row <= state->tuples);
+		Assert(readptr->row >= state->rowstrimmed &&
+			   readptr->row <= state->tuples);
 		if (state->status == TSS_INMEM)
 			Assert(readptr->row == base + readptr->current);
 		/* in the file states there's no equivalently simple check */
