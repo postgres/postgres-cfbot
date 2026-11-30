@@ -824,6 +824,7 @@ ReplicationSlotRelease(void)
 			slot->effective_xmin = InvalidTransactionId;
 			SpinLockRelease(&slot->mutex);
 			ReplicationSlotsComputeRequiredXmin(false);
+			INJECTION_POINT("replication-slot-release-after-xmin-reset", NULL);
 		}
 
 		/*
