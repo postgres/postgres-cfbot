@@ -26,6 +26,7 @@
 #include "catalog/pg_enum.h"
 #include "catalog/storage.h"
 #include "commands/async.h"
+#include "commands/repack.h"
 #include "commands/vacuum.h"
 #include "executor/execParallel.h"
 #include "libpq/libpq.h"
@@ -34,6 +35,7 @@
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "pgstat.h"
+#include "replication/logicalworker.h"
 #include "storage/ipc.h"
 #include "storage/predicate.h"
 #include "storage/proc.h"
@@ -157,7 +159,8 @@ static const struct
 };
 
 /* Private functions. */
-static void ProcessParallelMessage(ParallelContext *pcxt, int i, StringInfo msg);
+static void ProcessParallelContextMessages(void);
+static void ProcessParallelContextMessage(ParallelContext *pcxt, int i, StringInfo msg);
 static void WaitForParallelWorkersToExit(ParallelContext *pcxt);
 static parallel_worker_main_type LookupParallelWorkerFunction(const char *libraryname, const char *funcname);
 static void ParallelWorkerShutdown(int code, Datum arg);
@@ -1054,7 +1057,7 @@ ParallelContextActive(void)
  *
  * Note: this is called within a signal handler!  All we can do is set
  * a flag that will cause the next CHECK_FOR_INTERRUPTS() to invoke
- * ProcessParallelMessages().
+ * ProcessParallelMessageInterrupt().
  */
 void
 HandleParallelMessageInterrupt(void)
@@ -1068,9 +1071,8 @@ HandleParallelMessageInterrupt(void)
  * Process any queued protocol messages received from parallel workers.
  */
 void
-ProcessParallelMessages(void)
+ProcessParallelMessageInterrupt(void)
 {
-	dlist_iter	iter;
 	MemoryContext oldcontext;
 
 	static MemoryContext hpm_context = NULL;
@@ -1100,6 +1102,53 @@ ProcessParallelMessages(void)
 
 	/* OK to process messages.  Reset the flag saying there are more to do. */
 	ParallelMessagePending = false;
+
+	/*
+	 * All three kinds of workers share one flag, which we just reset.  If
+	 * reading one kind of queue throws an error, the others were never read,
+	 * and if the error is caught, nothing would bring us back here for them.
+	 * So set the flag again on the way out; a spare call finds the queues
+	 * empty.
+	 */
+	PG_TRY();
+	{
+		/* Process messages from workers in a ParallelContext */
+		ProcessParallelContextMessages();
+
+		/* Process messages from REPACK CONCURRENTLY workers */
+		ProcessRepackMessages();
+
+		/* Process messages from replication parallel apply workers */
+		ProcessParallelApplyMessages();
+	}
+	PG_CATCH();
+	{
+		InterruptPending = true;
+		ParallelMessagePending = true;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	MemoryContextSwitchTo(oldcontext);
+
+	/* Might as well clear the context on our way out */
+	MemoryContextReset(hpm_context);
+
+	RESUME_INTERRUPTS();
+}
+
+/*
+ * Process any incoming messages from workers in a ParallelContext: parallel
+ * query, parallel index builds, parallel vacuum, and anything else that uses
+ * this module.
+ *
+ * This is called from CHECK_FOR_INTERRUPTS(), but in a short-lived memory
+ * context.
+ */
+static void
+ProcessParallelContextMessages(void)
+{
+	dlist_iter	iter;
 
 	dlist_foreach(iter, &pcxt_list)
 	{
@@ -1134,7 +1183,7 @@ ProcessParallelMessages(void)
 
 					initStringInfo(&msg);
 					appendBinaryStringInfo(&msg, data, nbytes);
-					ProcessParallelMessage(pcxt, i, &msg);
+					ProcessParallelContextMessage(pcxt, i, &msg);
 					pfree(msg.data);
 				}
 				else
@@ -1144,20 +1193,13 @@ ProcessParallelMessages(void)
 			}
 		}
 	}
-
-	MemoryContextSwitchTo(oldcontext);
-
-	/* Might as well clear the context on our way out */
-	MemoryContextReset(hpm_context);
-
-	RESUME_INTERRUPTS();
 }
 
 /*
  * Process a single protocol message received from a single parallel worker.
  */
 static void
-ProcessParallelMessage(ParallelContext *pcxt, int i, StringInfo msg)
+ProcessParallelContextMessage(ParallelContext *pcxt, int i, StringInfo msg)
 {
 	char		msgtype;
 
