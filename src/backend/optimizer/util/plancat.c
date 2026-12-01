@@ -47,6 +47,7 @@
 #include "rewrite/rewriteManip.h"
 #include "statistics/statistics.h"
 #include "storage/bufmgr.h"
+#include "storage/sinval.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
@@ -209,6 +210,9 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 		List	   *indexoidlist;
 		LOCKMODE	lmode;
 		ListCell   *l;
+		List	   *prev_rawindexprs = NIL;
+		List	   *prev_indexprs = NIL;
+		uint64		prev_inval_count = 0;
 
 		indexoidlist = RelationGetIndexList(relation);
 
@@ -438,8 +442,31 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 				if (varno != 1)
 					ChangeVarNodes((Node *) info->indexprs, 1, varno, 0);
 
-				info->indexprs = (List *)
-					eval_const_expressions(root, (Node *) info->indexprs);
+				/*
+				 * A table can have many indexes on the same expressions, such
+				 * as partial indexes that differ only in their predicate, and
+				 * simplifying them again can be costly, for instance when it
+				 * retries inlining a SQL function that can't be inlined.  So
+				 * if the expressions are the same as the previous index's,
+				 * just copy the result we got for that one, unless catalog
+				 * invalidations have been processed since then (opening an
+				 * index can do that), as the result might differ now.
+				 * eval_const_expressions() at most fills in opfuncid fields
+				 * of its input, which equal() ignores when zero, so we can
+				 * keep the input to compare with.
+				 */
+				if (prev_rawindexprs != NIL &&
+					prev_inval_count == SharedInvalidMessageCounter &&
+					equal(info->indexprs, prev_rawindexprs))
+					info->indexprs = copyObject(prev_indexprs);
+				else
+				{
+					prev_rawindexprs = info->indexprs;
+					prev_inval_count = SharedInvalidMessageCounter;
+					info->indexprs = (List *)
+						eval_const_expressions(root, (Node *) info->indexprs);
+					prev_indexprs = info->indexprs;
+				}
 			}
 			if (info->indpred)
 			{
