@@ -1081,6 +1081,35 @@ ok( $acl_ret != 0 && $acl_err =~ /permission denied/,
 
 $node_subscriber->safe_psql('postgres',
 	"GRANT TRUNCATE ON TABLE tab_2pc TO regress_refresh_user");
+$acl_ret = $node_subscriber->psql(
+	'postgres',
+	"ALTER SUBSCRIPTION tap_sub_2pc REFRESH TABLE tab_2pc",
+	extra_params => [ '-U', 'regress_refresh_user' ],
+	stdout => \$acl_out,
+	stderr => \$acl_err);
+ok($acl_ret != 0 && $acl_err =~ /password is required/,
+	'REFRESH TABLE enforces password_required for a non-superuser owner')
+  or diag("got ret=$acl_ret stderr=$acl_err");
+is($node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_2pc"),
+	'10', 'connection authentication failure preserves the local rows');
+
+# Give the subscription a connection that authenticates with a password, as
+# a non-superuser owner requires.  The publisher otherwise trusts local
+# connections, so put a password rule for this role ahead of the others.
+$node_publisher->safe_psql('postgres',
+	"CREATE ROLE regress_refresh_pub LOGIN REPLICATION PASSWORD 'refresh_pw'"
+);
+my $pub_hba = $node_publisher->data_dir . '/pg_hba.conf';
+my $pub_hba_orig = slurp_file($pub_hba);
+open(my $hba_fh, '>', $pub_hba) or die "could not open $pub_hba: $!";
+print $hba_fh "local all regress_refresh_pub scram-sha-256\n"
+  . "local replication regress_refresh_pub scram-sha-256\n"
+  . $pub_hba_orig;
+close($hba_fh);
+$node_publisher->reload;
+$node_subscriber->safe_psql('postgres',
+	"ALTER SUBSCRIPTION tap_sub_2pc CONNECTION '$publisher_connstr user=regress_refresh_pub password=refresh_pw'"
+);
 $node_subscriber->safe_psql(
 	'postgres',
 	"ALTER SUBSCRIPTION tap_sub_2pc REFRESH TABLE tab_2pc",

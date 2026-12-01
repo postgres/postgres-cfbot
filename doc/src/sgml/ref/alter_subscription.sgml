@@ -286,8 +286,11 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
       must not have
       <link linkend="sql-createsubscription-params-with-two-phase"><literal>two_phase</literal></link>
       commit enabled.  The user must have the <literal>TRUNCATE</literal>
-      privilege on each named table.  If any table cannot be refreshed, the
-      command fails without changing anything.
+      privilege on each named table.  Before truncating, the command connects
+      to the publisher and checks that each named table still exists there
+      and is published by at least one of the subscription's publications.
+      If any table cannot be refreshed, the command fails without changing
+      anything.
      </para>
      <para>
       See <xref linkend="sql-altersubscription-notes"/> for more details.
@@ -548,7 +551,9 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
   </para>
 
   <para>
-   If the table synchronization fails, the table remains empty until a
+   The check made with the publisher does not prevent later changes there.
+   If the table synchronization fails, for example because the table has
+   since been removed from the publication, the table remains empty until a
    synchronization succeeds.  If <command>REFRESH TABLE</command> itself
    fails after it has started removing the synchronization slot and origin
    of a table that was still synchronizing, which cannot be undone, run it
