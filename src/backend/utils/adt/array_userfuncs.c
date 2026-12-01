@@ -771,15 +771,9 @@ array_agg_serialize(PG_FUNCTION_ARGS)
 
 		for (i = 0; i < state->nelems; i++)
 		{
-			bytea	   *outputbytes;
-
 			if (state->dnulls[i])
 				continue;
-			outputbytes = SendFunctionCall(&iodata->typsend,
-										   state->dvalues[i]);
-			pq_sendint32(&buf, VARSIZE(outputbytes) - VARHDRSZ);
-			pq_sendbytes(&buf, VARDATA(outputbytes),
-						 VARSIZE(outputbytes) - VARHDRSZ);
+			SendFunctionCallInto(&iodata->typsend, state->dvalues[i], &buf);
 		}
 	}
 
