@@ -227,11 +227,11 @@ Datum
 date_send(PG_FUNCTION_ARGS)
 {
 	DateADT		date = PG_GETARG_DATEADT(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendint32(&buf, date);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint32(buf, date);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*
@@ -1652,11 +1652,11 @@ Datum
 time_send(PG_FUNCTION_ARGS)
 {
 	TimeADT		time = PG_GETARG_TIMEADT(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendint64(&buf, time);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint64(buf, time);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 Datum
@@ -2490,12 +2490,12 @@ Datum
 timetz_send(PG_FUNCTION_ARGS)
 {
 	TimeTzADT  *time = PG_GETARG_TIMETZADT_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendint64(&buf, time->time);
-	pq_sendint32(&buf, time->zone);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint64(buf, time->time);
+	pq_sendint32(buf, time->zone);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 Datum

@@ -106,11 +106,11 @@ Datum
 namesend(PG_FUNCTION_ARGS)
 {
 	Name		s = PG_GETARG_NAME(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendtext(&buf, NameStr(*s), strlen(NameStr(*s)));
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendtext(buf, NameStr(*s), strlen(NameStr(*s)));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 

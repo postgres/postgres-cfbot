@@ -407,14 +407,14 @@ Datum
 tsvectorsend(PG_FUNCTION_ARGS)
 {
 	TSVector	vec = PG_GETARG_TSVECTOR(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	int			i,
 				j;
 	WordEntry  *weptr = ARRPTR(vec);
 
-	pq_begintypsend(&buf);
+	buf = pq_begintypsend_fcinfo(fcinfo);
 
-	pq_sendint32(&buf, vec->size);
+	pq_sendint32(buf, vec->size);
 	for (i = 0; i < vec->size; i++)
 	{
 		uint16		npos;
@@ -423,23 +423,23 @@ tsvectorsend(PG_FUNCTION_ARGS)
 		 * the strings in the TSVector array are not null-terminated, so we
 		 * have to send the null-terminator separately
 		 */
-		pq_sendtext(&buf, STRPTR(vec) + weptr->pos, weptr->len);
-		pq_sendbyte(&buf, '\0');
+		pq_sendtext(buf, STRPTR(vec) + weptr->pos, weptr->len);
+		pq_sendbyte(buf, '\0');
 
 		npos = POSDATALEN(vec, weptr);
-		pq_sendint16(&buf, npos);
+		pq_sendint16(buf, npos);
 
 		if (npos > 0)
 		{
 			WordEntryPos *wepptr = POSDATAPTR(vec, weptr);
 
 			for (j = 0; j < npos; j++)
-				pq_sendint16(&buf, wepptr[j]);
+				pq_sendint16(buf, wepptr[j]);
 		}
 		weptr++;
 	}
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 Datum
