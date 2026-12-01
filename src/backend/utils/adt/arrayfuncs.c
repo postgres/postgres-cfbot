@@ -1629,15 +1629,7 @@ array_send(PG_FUNCTION_ARGS)
 			pq_sendint32(&buf, -1);
 		}
 		else
-		{
-			bytea	   *outputbytes;
-
-			outputbytes = SendFunctionCall(&my_extra->proc, itemvalue);
-			pq_sendint32(&buf, VARSIZE(outputbytes) - VARHDRSZ);
-			pq_sendbytes(&buf, VARDATA(outputbytes),
-						 VARSIZE(outputbytes) - VARHDRSZ);
-			pfree(outputbytes);
-		}
+			SendFunctionCallInto(&my_extra->proc, itemvalue, &buf);
 	}
 
 	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
