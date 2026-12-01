@@ -90,12 +90,31 @@ typedef struct PgStat_FunctionCounts
 	instr_time	self_time;
 } PgStat_FunctionCounts;
 
+/* Keep these counts in sync with the fields above. */
+#define PGSTAT_FUNCTIONCOUNTS_NUM_COUNTERS 1
+#define PGSTAT_FUNCTIONCOUNTS_NUM_INSTR_TIMES 2
+
+StaticAssertDecl(sizeof(instr_time) == sizeof(int64),
+				 "instr_time has padding");
+StaticAssertDecl(sizeof(PgStat_FunctionCounts) ==
+				 PGSTAT_FUNCTIONCOUNTS_NUM_COUNTERS * sizeof(PgStat_Counter) +
+				 PGSTAT_FUNCTIONCOUNTS_NUM_INSTR_TIMES * sizeof(instr_time),
+				 "PgStat_FunctionCounts has padding");
+
 /*
  * Pending function stats stored in PgStat_EntryRef->pending.
+ *
+ * counts accumulates for the whole transaction (it is what
+ * pg_stat_xact_user_functions reports); flushed is the portion already written
+ * to shared memory.  A flush writes counts minus flushed and then sets flushed
+ * to counts, so counts survives an in-transaction flush intact and the shared
+ * totals are never double-counted.  The same counts/flushed scheme is used for
+ * relation stats; see PgStat_RelationStatus.
  */
 typedef struct PgStat_FunctionStatus
 {
 	PgStat_FunctionCounts counts;
+	PgStat_FunctionCounts flushed;
 } PgStat_FunctionStatus;
 
 /*
@@ -172,6 +191,12 @@ StaticAssertDecl(sizeof(PgStat_TableCounts) == 5 * sizeof(PgStat_Counter),
  * actions, regardless of whether the transaction committed.  delta_live_tuples,
  * delta_dead_tuples, and changed_tuples are set depending on commit or abort.
  * Note that delta_live_tuples and delta_dead_tuples can be negative!
+ *
+ * Counts are added here only when the top-level transaction ends or a
+ * subtransaction aborts.  Until then they stay in PgStat_TableXactStatus.
+ * The exception is the nontransactional recovery of dead tuples, which
+ * updates delta_dead_tuples directly (see pgstat_update_heap_dead_tuples()).
+ * So this group can be flushed at any time.
  * ----------
  */
 typedef struct PgStat_TableCountsXact
@@ -211,6 +236,13 @@ typedef struct PgStat_IndexCounts
 	PgStat_Counter blocks_hit;
 } PgStat_IndexCounts;
 
+/* Keep this count in sync with the fields above. */
+#define PGSTAT_INDEXCOUNTS_NUM_COUNTERS 5
+
+StaticAssertDecl(sizeof(PgStat_IndexCounts) ==
+				 PGSTAT_INDEXCOUNTS_NUM_COUNTERS * sizeof(PgStat_Counter),
+				 "PgStat_IndexCounts has padding");
+
 /* ----------
  * PgStat_RelationStatus			Per-relation pending status within a backend
  *
@@ -244,12 +276,17 @@ typedef struct PgStat_RelationStatus
 			struct PgStat_TableXactStatus *trans;	/* lowest subxact's counts */
 			PgStat_TableCounts counts;	/* event counts to be sent */
 			PgStat_TableCountsXact counts_xact; /* transactional counts */
+			PgStat_TableCounts flushed; /* portion of counts already written
+										 * to shared memory */
+			PgStat_TableCountsXact flushed_xact;	/* portion of counts_xact
+													 * already written */
 		}			tab;
 
 		/* index counters */
 		struct
 		{
 			PgStat_IndexCounts counts;
+			PgStat_IndexCounts flushed;
 		}			idx;
 	};
 } PgStat_RelationStatus;
