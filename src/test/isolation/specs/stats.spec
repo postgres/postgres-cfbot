@@ -53,6 +53,9 @@ step s1_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
 
 # Function stats steps
 step s1_ff { SELECT pg_stat_force_next_flush(); }
+step s1_terminate_ff {
+    SELECT pg_terminate_backend(pg_backend_pid()), pg_stat_force_next_flush();
+}
 step s1_track_funcs_all { SET track_functions = 'all'; }
 step s1_track_funcs_none { SET track_functions = 'none'; }
 step s1_func_call { SELECT test_stat_func(); }
@@ -138,6 +141,35 @@ step s2_commit { COMMIT; }
 step s2_commit_prepared_a { COMMIT PREPARED 'a'; }
 step s2_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
 step s2_ff { SELECT pg_stat_force_next_flush(); }
+step s2_save_s1 {
+    SELECT set_config('stats_test.s1_pid', a.pid::text, false) IS NOT NULL AND
+           set_config('stats_test.sessions_killed', d.sessions_killed::text, false) IS NOT NULL AS saved
+    FROM pg_stat_activity a, pg_stat_database d
+    WHERE a.application_name = 'isolation/stats/s1' AND
+          d.datname = current_database();
+}
+# wait for s1 to exit, after its shutdown hook has reported its stats
+step s2_wait_s1_exit {
+    SET client_min_messages = error;
+    SELECT pg_terminate_backend(current_setting('stats_test.s1_pid')::int, 30000) IS NOT NULL AS waited;
+}
+step s2_sessions_killed {
+    SELECT sessions_killed - current_setting('stats_test.sessions_killed')::bigint AS sessions_killed
+    FROM pg_stat_database WHERE datname = current_database();
+}
+step s2_table_stats {
+    SELECT
+        pg_stat_get_numscans(tso.oid) AS seq_scan,
+        pg_stat_get_tuples_returned(tso.oid) AS seq_tup_read,
+        pg_stat_get_tuples_inserted(tso.oid) AS n_tup_ins,
+        pg_stat_get_tuples_updated(tso.oid) AS n_tup_upd,
+        pg_stat_get_tuples_deleted(tso.oid) AS n_tup_del,
+        pg_stat_get_live_tuples(tso.oid) AS n_live_tup,
+        pg_stat_get_dead_tuples(tso.oid) AS n_dead_tup,
+        pg_stat_get_vacuum_count(tso.oid) AS vacuum_count
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
+}
 
 # Function stats steps
 step s2_track_funcs_all { SET track_functions = 'all'; }
@@ -765,3 +797,16 @@ permutation
   s1_clear_snapshot
   s1_func_stats
   s1_commit
+
+# A backend terminated while flushing its pending stats in a transaction
+# still reports them, and its session counts as killed.  This terminates s1,
+# so it must stay the last permutation.
+permutation
+  s2_save_s1
+  s1_begin
+  s1_table_select
+  s1_table_insert_k1
+  s1_terminate_ff
+  s2_wait_s1_exit
+  s2_sessions_killed
+  s2_table_stats
