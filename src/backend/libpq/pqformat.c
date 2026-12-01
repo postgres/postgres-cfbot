@@ -50,6 +50,8 @@
  * typsend support (construct a bytea value containing external binary data):
  *		pq_begintypsend - initialize StringInfo buffer
  *		pq_endtypsend	- return the completed string as a "bytea*"
+ *		pq_begintypsend_fcinfo - like pq_begintypsend, but may use caller's buffer
+ *		pq_endtypsend_fcinfo - finish pq_begintypsend_fcinfo output
  *
  * Special-case message output:
  *		pq_puttextmessage - generate a character set-converted message in one step
@@ -76,6 +78,7 @@
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
 #include "mb/pg_wchar.h"
+#include "nodes/miscnodes.h"
 #include "port/pg_bswap.h"
 #include "varatt.h"
 
@@ -356,6 +359,69 @@ pq_endtypsend(StringInfo buf)
 	SET_VARSIZE(result, buf->len);
 
 	return result;
+}
+
+/* --------------------------------
+ *		pq_begintypsend_fcinfo	- start the output of a send function
+ *
+ * If the send function was called by SendFunctionCallInto(), returns the
+ * caller's buffer with the length word reserved, so that the value is
+ * written into it directly.  Otherwise this is the same as pq_begintypsend()
+ * on a newly allocated StringInfo.  Either way, finish the output with
+ * pq_endtypsend_fcinfo().
+ * --------------------------------
+ */
+StringInfo
+pq_begintypsend_fcinfo(FunctionCallInfo fcinfo)
+{
+	SendBufferContext *sendctx = (SendBufferContext *) fcinfo->context;
+	StringInfo	buf;
+
+	if (sendctx == NULL || !IsA(sendctx, SendBufferContext))
+	{
+		buf = palloc_object(StringInfoData);
+		pq_begintypsend(buf);
+		return buf;
+	}
+
+	Assert(sendctx->lenpos < 0);
+	buf = sendctx->buf;
+	sendctx->lenpos = buf->len;
+	pq_sendint32(buf, 0);
+
+	return buf;
+}
+
+/* --------------------------------
+ *		pq_endtypsend_fcinfo	- finish the output of a send function
+ *
+ * Returns the completed bytea, or NULL if the value went into the caller's
+ * buffer.  The send function returns that as its result.
+ * --------------------------------
+ */
+bytea *
+pq_endtypsend_fcinfo(FunctionCallInfo fcinfo, StringInfo buf)
+{
+	SendBufferContext *sendctx = (SendBufferContext *) fcinfo->context;
+	uint32		len;
+
+	if (sendctx == NULL || !IsA(sendctx, SendBufferContext))
+	{
+		bytea	   *result = pq_endtypsend(buf);
+
+		pfree(buf);
+		return result;
+	}
+
+	Assert(buf == sendctx->buf);
+	Assert(sendctx->lenpos >= 0 && !sendctx->done);
+
+	/* The caller wants the length word in network byte order */
+	len = pg_hton32(buf->len - sendctx->lenpos - sizeof(uint32));
+	memcpy(buf->data + sendctx->lenpos, &len, sizeof(uint32));
+	sendctx->done = true;
+
+	return NULL;
 }
 
 
