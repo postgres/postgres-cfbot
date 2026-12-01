@@ -146,5 +146,8 @@ extern void LogAccessExclusiveLockPrepare(void);
 extern XLogRecPtr LogStandbySnapshot(void);
 extern void LogStandbyInvalidations(int nmsgs, SharedInvalidationMessage *msgs,
 									bool relcacheInitFileInval);
+extern void LogStandbySnapshotConflict(TransactionId snapshotConflictHorizon,
+									   bool isCatalogRel,
+									   RelFileLocator locator);
 
 #endif							/* STANDBY_H */

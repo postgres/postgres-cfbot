@@ -1900,6 +1900,17 @@ postgres=# WAIT FOR LSN '0/306EE20';
          the data to be removed is visible.
         </para>
        </listitem>
+       <listitem>
+        <para>
+         Building an index on the primary conflicts with standby transactions
+         whose snapshots can still <quote>see</quote> any of the rows left out
+         of the index.  <command>VACUUM FULL</command>,
+         <command>CLUSTER</command>, and <command>REPACK</command> without
+         <literal>CONCURRENTLY</literal> conflict likewise with standby
+         transactions whose snapshots can still see any of the rows left out
+         of the new table, or cannot yet see any of the rows frozen in it.
+        </para>
+       </listitem>
       </itemizedlist>
    </para>
 

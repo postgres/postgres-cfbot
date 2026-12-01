@@ -1243,6 +1243,16 @@ standby_redo(XLogReaderState *record)
 											 xlrec->dbId,
 											 xlrec->tsId);
 	}
+	else if (info == XLOG_STANDBY_SNAPSHOT_CONFLICT)
+	{
+		xl_standby_snapshot_conflict *xlrec =
+			(xl_standby_snapshot_conflict *) XLogRecGetData(record);
+
+		if (InHotStandby)
+			ResolveRecoveryConflictWithSnapshot(xlrec->snapshotConflictHorizon,
+												xlrec->isCatalogRel,
+												xlrec->locator);
+	}
 	else
 		elog(PANIC, "standby_redo: unknown op code %u", info);
 }
@@ -1524,6 +1534,30 @@ LogAccessExclusiveLockPrepare(void)
 	 * InvalidTransactionId which we later assert cannot happen.
 	 */
 	(void) GetCurrentTransactionId();
+}
+
+/*
+ * Log a snapshot conflict for removed or frozen tuples that no other WAL
+ * record has a conflict horizon for.  Nothing is logged for an invalid
+ * horizon.  The caller checks that the relation needs WAL.
+ */
+void
+LogStandbySnapshotConflict(TransactionId snapshotConflictHorizon,
+						   bool isCatalogRel, RelFileLocator locator)
+{
+	xl_standby_snapshot_conflict xlrec;
+
+	if (!TransactionIdIsValid(snapshotConflictHorizon) ||
+		!XLogStandbyInfoActive())
+		return;
+
+	xlrec.locator = locator;
+	xlrec.snapshotConflictHorizon = snapshotConflictHorizon;
+	xlrec.isCatalogRel = isCatalogRel;
+
+	XLogBeginInsert();
+	XLogRegisterData(&xlrec, SizeOfStandbySnapshotConflict);
+	XLogInsert(RM_STANDBY_ID, XLOG_STANDBY_SNAPSHOT_CONFLICT);
 }
 
 /*

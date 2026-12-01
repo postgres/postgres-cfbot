@@ -45,6 +45,7 @@
 #include "storage/predicate.h"
 #include "storage/procarray.h"
 #include "storage/smgr.h"
+#include "storage/standby.h"
 #include "utils/builtins.h"
 #include "utils/rel.h"
 #include "utils/tuplesort.h"
@@ -674,6 +675,14 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 									snapshot ? snapshot : SnapshotAny,
 									NULL, 0, 0,
 									SO_NONE);
+
+		/*
+		 * Also return tuples whose index entries are marked killed.  They are
+		 * dead, but the rewrite has to see them, so that the conflict horizon
+		 * it logs covers them.
+		 */
+		if (!concurrent)
+			indexScan->ignore_killed_tuples = false;
 		index_rescan(indexScan, NULL, 0, NULL, 0);
 	}
 	else
@@ -1158,6 +1167,7 @@ heapam_index_build_range_scan(Relation heapRelation,
 	Snapshot	snapshot;
 	bool		need_unregister_snapshot = false;
 	TransactionId OldestXmin;
+	TransactionId conflict_xid = InvalidTransactionId;
 	BlockNumber previous_blkno = InvalidBlockNumber;
 	BlockNumber root_blkno = InvalidBlockNumber;
 	OffsetNumber root_offsets[MaxHeapTuplesPerPage];
@@ -1380,6 +1390,8 @@ heapam_index_build_range_scan(Relation heapRelation,
 			{
 				case HEAPTUPLE_DEAD:
 					/* Definitely dead, we can ignore it */
+					HeapTupleHeaderAdvanceConflictHorizon(heapTuple->t_data,
+														  &conflict_xid);
 					indexIt = false;
 					tupleIsAlive = false;
 					break;
@@ -1690,6 +1702,11 @@ heapam_index_build_range_scan(Relation heapRelation,
 	}
 
 	table_endscan(scan);
+
+	if (RelationNeedsWAL(heapRelation))
+		LogStandbySnapshotConflict(conflict_xid,
+								   RelationIsAccessibleInLogicalDecoding(heapRelation),
+								   heapRelation->rd_locator);
 
 	/* we can now forget our snapshot, if set and registered by us */
 	if (need_unregister_snapshot)

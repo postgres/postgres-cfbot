@@ -194,6 +194,26 @@ like($psql_standby->query_safe($hash_query),
 $psql_standby->query_safe("COMMIT; RESET ALL;");
 
 
+## RECOVERY CONFLICT 2b: Snapshot conflict in index build and table rewrite
+foreach my $cmd ("CREATE INDEX ON $table1(a)", "VACUUM FULL $table1")
+{
+	$sect = "snapshot conflict ($cmd)";
+	$expected_conflicts++;
+
+	$psql_standby->query_safe(
+		"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;");
+	$node_primary->safe_psql($test_db,
+		"DELETE FROM $table1 WHERE a = (SELECT max(a) FROM $table1);");
+	$node_primary->safe_psql($test_db, $cmd);
+	$node_primary->wait_for_replay_catchup($node_standby);
+
+	check_conflict_log(
+		"User query might have needed to see row versions that must be removed"
+	);
+	$psql_standby->reconnect_and_clear();
+}
+
+
 ## RECOVERY CONFLICT 3: Lock conflict
 $sect = "lock conflict";
 $expected_conflicts++;
