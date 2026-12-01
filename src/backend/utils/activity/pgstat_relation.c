@@ -908,13 +908,14 @@ pgstat_twophase_postabort(FullTransactionId fxid, uint16 info,
  * Flush out pending stats for the entry
  *
  * If nowait is true and the lock could not be immediately acquired, returns
- * false without flushing the entry.  Otherwise returns true.
+ * PGSTAT_FLUSH_LOCK_CONFLICT without flushing the entry.
  *
  * Some of the stats are copied to the corresponding pending database stats
  * entry when successfully flushing.
  */
-bool
-pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref, bool nowait)
+PgStat_FlushResult
+pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
+						 bool xact_boundary)
 {
 	Oid			dboid;
 	PgStat_RelationStatus *lstats;	/* pending stats entry  */
@@ -937,10 +938,10 @@ pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref, bool nowait)
 							   sizeof(struct PgStat_TableCounts)) &&
 		pg_memory_is_all_zeros(&lstats->tab.counts_xact,
 							   sizeof(struct PgStat_TableCountsXact)))
-		return true;
+		return PGSTAT_FLUSH_DONE;
 
 	if (!pgstat_lock_entry(entry_ref, nowait))
-		return false;
+		return PGSTAT_FLUSH_LOCK_CONFLICT;
 
 	/* add the values to the shared entry. */
 	tabentry = &shtabstats->stats;
@@ -1004,7 +1005,7 @@ pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref, bool nowait)
 	dbentry->blocks_fetched += lstats->tab.counts.blocks_fetched;
 	dbentry->blocks_hit += lstats->tab.counts.blocks_hit;
 
-	return true;
+	return PGSTAT_FLUSH_DONE;
 }
 
 void
