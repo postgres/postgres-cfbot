@@ -1743,6 +1743,7 @@ heapam_index_validate_scan(Relation heapRelation,
 	OffsetNumber root_offsets[MaxHeapTuplesPerPage];
 	bool		in_index[MaxHeapTuplesPerPage];
 	BlockNumber previous_blkno = InvalidBlockNumber;
+	TransactionId conflict_xid = InvalidTransactionId;
 
 	/* state variables for the merge */
 	ItemPointer indexcursor = NULL;
@@ -1771,12 +1772,13 @@ heapam_index_validate_scan(Relation heapRelation,
 
 	/*
 	 * Prepare for scan of the base relation.  We need just those tuples
-	 * satisfying the passed-in reference snapshot.  We must disable syncscan
-	 * here, because it's critical that we read from block zero forward to
-	 * match the sorted TIDs.
+	 * satisfying the passed-in reference snapshot, but also look at the ones
+	 * it treats as deleted, for conflict_xid.  We must disable syncscan here,
+	 * because it's critical that we read from block zero forward to match the
+	 * sorted TIDs.
 	 */
 	scan = table_beginscan_strat(heapRelation,	/* relation */
-								 snapshot,	/* snapshot */
+								 SnapshotAny,	/* snapshot */
 								 0, /* number of keys */
 								 NULL,	/* scan key */
 								 true,	/* buffer access strategy OK */
@@ -1787,15 +1789,36 @@ heapam_index_validate_scan(Relation heapRelation,
 								 hscan->rs_nblocks);
 
 	/*
-	 * Scan all tuples matching the snapshot.
+	 * Scan all tuples, and use the ones matching the snapshot.
 	 */
 	while ((heapTuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
 	{
 		ItemPointer heapcursor = &heapTuple->t_self;
 		ItemPointerData rootTuple;
 		OffsetNumber root_offnum;
+		bool		visible;
 
 		CHECK_FOR_INTERRUPTS();
+
+		LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_SHARE);
+		visible = HeapTupleSatisfiesVisibility(heapTuple, snapshot,
+											   hscan->rs_cbuf);
+
+		/*
+		 * The snapshot does not see this tuple, although its inserter had
+		 * finished when the snapshot was taken.  So either the tuple was
+		 * deleted before the snapshot, or the inserter aborted, which
+		 * HeapTupleHeaderAdvanceConflictHorizon() ignores.
+		 */
+		if (!visible &&
+			!XidInMVCCSnapshot(HeapTupleHeaderGetXmin(heapTuple->t_data),
+							   snapshot))
+			HeapTupleHeaderAdvanceConflictHorizon(heapTuple->t_data,
+												  &conflict_xid);
+		LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_UNLOCK);
+
+		if (!visible)
+			continue;
 
 		state->htups += 1;
 
@@ -1958,6 +1981,11 @@ heapam_index_validate_scan(Relation heapRelation,
 								 hscan->rs_nblocks);
 
 	table_endscan(scan);
+
+	if (RelationNeedsWAL(heapRelation))
+		LogStandbySnapshotConflict(conflict_xid,
+								   RelationIsAccessibleInLogicalDecoding(heapRelation),
+								   heapRelation->rd_locator);
 
 	ExecDropSingleTupleTableSlot(slot);
 

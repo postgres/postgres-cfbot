@@ -213,6 +213,28 @@ foreach my $cmd ("CREATE INDEX ON $table1(a)", "VACUUM FULL $table1")
 	$psql_standby->reconnect_and_clear();
 }
 
+# CREATE INDEX CONCURRENTLY needs the conflict even with feedback
+$sect = "snapshot conflict (CREATE INDEX CONCURRENTLY)";
+$expected_conflicts++;
+
+$node_standby->append_conf('postgresql.conf', 'hot_standby_feedback = on');
+$node_standby->reload;
+$psql_standby->query_safe(
+	"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;");
+$node_primary->poll_query_until($test_db,
+	"SELECT backend_xmin IS NOT NULL FROM pg_stat_replication");
+$node_primary->safe_psql($test_db,
+	"DELETE FROM $table1 WHERE a = (SELECT max(a) FROM $table1);");
+$node_primary->safe_psql($test_db,
+	"CREATE INDEX CONCURRENTLY ON $table1(a)");
+$node_primary->wait_for_replay_catchup($node_standby);
+
+check_conflict_log(
+	"User query might have needed to see row versions that must be removed");
+$psql_standby->reconnect_and_clear();
+$node_standby->append_conf('postgresql.conf', 'hot_standby_feedback = off');
+$node_standby->reload;
+
 
 ## RECOVERY CONFLICT 3: Lock conflict
 $sect = "lock conflict";

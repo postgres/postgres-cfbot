@@ -3438,7 +3438,9 @@ IndexCheckExclusion(Relation heapRelation,
  * (Any tuples committed live after the snap will be inserted into the
  * index by their originating transaction.  Any tuples committed dead before
  * the snap need not be indexed, because we will wait out all transactions
- * that might care about them before we mark the index valid.)
+ * that might care about them before we mark the index valid.  On a standby,
+ * the conflict horizon logged by the table scan covers snapshots that still
+ * need them.)
  *
  * validate_index() works by first gathering all the TIDs currently in the
  * index, using a bulkdelete callback that just stores the TIDs and doesn't
