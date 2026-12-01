@@ -383,7 +383,6 @@ multirange_send(PG_FUNCTION_ARGS)
 	int32		range_count;
 	MultirangeIOData *cache;
 
-	initStringInfo(&buf);
 	cache = get_multirange_io_data(fcinfo, mltrngtypoid, IOFunc_send);
 
 	/* construct output */
