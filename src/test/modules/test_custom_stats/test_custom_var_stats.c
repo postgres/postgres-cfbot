@@ -61,6 +61,8 @@ PG_MODULE_MAGIC_EXT(
 typedef struct PgStat_StatCustomVarEntry
 {
 	PgStat_Counter numcalls;	/* times statistic was incremented */
+	PgStat_Counter numcalls_txn;	/* flushed only at a transaction boundary,
+									 * and not discarded on abort */
 } PgStat_StatCustomVarEntry;
 
 /* Shared memory statistics entry visible to all backends */
@@ -205,11 +207,25 @@ test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	pending_entry = (PgStat_StatCustomVarEntry *) entry_ref->pending;
 	shared_entry = (PgStatShared_CustomVarEntry *) entry_ref->shared_stats;
 
+	/* If nothing can be flushed now, avoid taking the lock. */
+	if (pending_entry->numcalls == 0 &&
+		(pending_entry->numcalls_txn == 0 || !xact_boundary))
+		return pending_entry->numcalls_txn != 0 ?
+			PGSTAT_FLUSH_PARTIAL : PGSTAT_FLUSH_DONE;
+
 	if (!pgstat_lock_entry(entry_ref, nowait))
 		return PGSTAT_FLUSH_LOCK_CONFLICT;
 
 	/* Add pending counts to shared totals */
 	shared_entry->stats.numcalls += pending_entry->numcalls;
+
+	/*
+	 * Flush the transactional counter only at a transaction boundary.  For
+	 * simplicity, counts left pending at commit, e.g. after a lock conflict,
+	 * wait for the end of the next transaction.
+	 */
+	if (xact_boundary)
+		shared_entry->stats.numcalls_txn += pending_entry->numcalls_txn;
 
 	pgstat_unlock_entry(entry_ref);
 
@@ -218,9 +234,12 @@ test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	 * was flushed to avoid counting it again.  Nothing reads the pending
 	 * counts, so zeroing them is fine.
 	 */
-	memset(pending_entry, 0, sizeof(*pending_entry));
+	pending_entry->numcalls = 0;
+	if (xact_boundary)
+		pending_entry->numcalls_txn = 0;
 
-	return PGSTAT_FLUSH_DONE;
+	return pending_entry->numcalls_txn != 0 ?
+		PGSTAT_FLUSH_PARTIAL : PGSTAT_FLUSH_DONE;
 }
 
 /*
@@ -646,6 +665,31 @@ test_custom_stats_var_update(PG_FUNCTION_ARGS)
 }
 
 /*
+ * test_custom_stats_var_update_txn
+ *		Increment the transactional custom statistic counter
+ *
+ * Like test_custom_stats_var_update(), but increments the transactional
+ * counter, flushed only at a transaction boundary.
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_var_update_txn);
+Datum
+test_custom_stats_var_update_txn(PG_FUNCTION_ARGS)
+{
+	char	   *stat_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	PgStat_EntryRef *entry_ref;
+	PgStat_StatCustomVarEntry *pending_entry;
+
+	/* Get pending entry in local memory */
+	entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, InvalidOid,
+										  PGSTAT_CUSTOM_VAR_STATS_IDX(stat_name), NULL);
+
+	pending_entry = (PgStat_StatCustomVarEntry *) entry_ref->pending;
+	pending_entry->numcalls_txn++;
+
+	PG_RETURN_VOID();
+}
+
+/*
  * test_custom_stats_var_match_entry
  *		Match custom variable stats entries by objid
  *
@@ -748,8 +792,8 @@ test_custom_stats_var_reset(PG_FUNCTION_ARGS)
  * test_custom_stats_var_report
  *		Retrieve custom statistic values
  *
- * Returns single row with statistic name, call count, and description if the
- * statistic exists, otherwise returns no rows.
+ * Returns single row with statistic name, call count, transactional call
+ * count, and description if the statistic exists, otherwise returns no rows.
  */
 PG_FUNCTION_INFO_V1(test_custom_stats_var_report);
 Datum
@@ -782,8 +826,8 @@ test_custom_stats_var_report(PG_FUNCTION_ARGS)
 
 	if (funcctx->call_cntr < funcctx->max_calls)
 	{
-		Datum		values[3];
-		bool		nulls[3] = {false, false, false};
+		Datum		values[4];
+		bool		nulls[4] = {false, false, false, false};
 		HeapTuple	tuple;
 		PgStat_EntryRef *entry_ref;
 		PgStatShared_CustomVarEntry *shared_entry;
@@ -817,11 +861,12 @@ test_custom_stats_var_report(PG_FUNCTION_ARGS)
 
 			values[0] = PointerGetDatum(cstring_to_text(stat_name));
 			values[1] = Int64GetDatum(stat_entry->numcalls);
+			values[2] = Int64GetDatum(stat_entry->numcalls_txn);
 
 			if (description)
-				values[2] = PointerGetDatum(cstring_to_text(description));
+				values[3] = PointerGetDatum(cstring_to_text(description));
 			else
-				nulls[2] = true;
+				nulls[3] = true;
 
 			tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
 			SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
