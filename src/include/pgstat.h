@@ -91,6 +91,14 @@ typedef struct PgStat_FunctionCounts
 } PgStat_FunctionCounts;
 
 /*
+ * Pending function stats stored in PgStat_EntryRef->pending.
+ */
+typedef struct PgStat_FunctionStatus
+{
+	PgStat_FunctionCounts counts;
+} PgStat_FunctionStatus;
+
+/*
  * Working state needed to accumulate per-function-call timing statistics.
  */
 typedef struct PgStat_FunctionCallUsage
@@ -239,7 +247,10 @@ typedef struct PgStat_RelationStatus
 		}			tab;
 
 		/* index counters */
-		PgStat_IndexCounts idx;
+		struct
+		{
+			PgStat_IndexCounts counts;
+		}			idx;
 	};
 } PgStat_RelationStatus;
 
@@ -822,7 +833,7 @@ extern void pgstat_report_analyze(Relation rel,
 		if (pgstat_should_count_relation(rel))						\
 		{															\
 			if ((rel)->pgstat_info->kind == PGSTAT_KIND_INDEX)		\
-				(rel)->pgstat_info->idx.tuples_fetched++;			\
+				(rel)->pgstat_info->idx.counts.tuples_fetched++;	\
 			else													\
 				(rel)->pgstat_info->tab.counts.tuples_fetched++;		\
 		}															\
@@ -832,7 +843,7 @@ extern void pgstat_report_analyze(Relation rel,
 		if (pgstat_should_count_relation(rel))						\
 		{															\
 			Assert((rel)->pgstat_info->kind == PGSTAT_KIND_INDEX);	\
-			(rel)->pgstat_info->idx.numscans++;						\
+			(rel)->pgstat_info->idx.counts.numscans++;				\
 		}															\
 	} while (0)
 #define pgstat_count_index_tuples(rel, n)							\
@@ -840,7 +851,7 @@ extern void pgstat_report_analyze(Relation rel,
 		if (pgstat_should_count_relation(rel))						\
 		{															\
 			Assert((rel)->pgstat_info->kind == PGSTAT_KIND_INDEX);	\
-			(rel)->pgstat_info->idx.tuples_returned += (n);			\
+			(rel)->pgstat_info->idx.counts.tuples_returned += (n);	\
 		}															\
 	} while (0)
 #define pgstat_count_buffer_read(rel)								\
@@ -848,7 +859,7 @@ extern void pgstat_report_analyze(Relation rel,
 		if (pgstat_should_count_relation(rel))						\
 		{															\
 			if ((rel)->pgstat_info->kind == PGSTAT_KIND_INDEX)		\
-				(rel)->pgstat_info->idx.blocks_fetched++;			\
+				(rel)->pgstat_info->idx.counts.blocks_fetched++;	\
 			else													\
 				(rel)->pgstat_info->tab.counts.blocks_fetched++;		\
 		}															\
@@ -858,7 +869,7 @@ extern void pgstat_report_analyze(Relation rel,
 		if (pgstat_should_count_relation(rel))						\
 		{															\
 			if ((rel)->pgstat_info->kind == PGSTAT_KIND_INDEX)		\
-				(rel)->pgstat_info->idx.blocks_hit++;				\
+				(rel)->pgstat_info->idx.counts.blocks_hit++;		\
 			else													\
 				(rel)->pgstat_info->tab.counts.blocks_hit++;			\
 		}															\
