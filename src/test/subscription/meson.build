@@ -50,6 +50,7 @@ tests += {
       't/038_walsnd_shutdown_timeout.pl',
       't/039_refresh_table.pl',
       't/040_refresh_table_race.pl',
+      't/041_refresh_table_publisher.pl',
       't/100_bugs.pl',
     ],
   },

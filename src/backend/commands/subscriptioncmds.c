@@ -1810,13 +1810,101 @@ RefreshTableTruncationSet(List *subrelids, LOCKMODE lockmode)
 }
 
 /*
+ * Check that each table to be re-copied still exists on the publisher and is
+ * published under the identity tracked by this subscription.  This is only a
+ * preflight check: the publisher can change again before the tablesync worker
+ * starts, but a request already known to be invalid must not discard local data.
+ */
+static void
+CheckRefreshTablePublished(WalReceiverConn *wrconn, Subscription *sub,
+						   List *relids)
+{
+	StringInfoData cmd;
+	StringInfoData pubnames;
+	Oid			oidRow[] = {OIDOID};
+	Oid			intRow[] = {INT4OID};
+	int			server_version = walrcv_server_version(wrconn);
+
+	initStringInfo(&cmd);
+	initStringInfo(&pubnames);
+	GetPublicationsStr(sub->publications, &pubnames, true);
+
+	foreach_oid(relid, relids)
+	{
+		char	   *nspname = get_namespace_name(get_rel_namespace(relid));
+		char	   *relname = get_rel_name(relid);
+		WalRcvExecResult *res;
+		TupleTableSlot *slot;
+		Oid			remoteid;
+		bool		isnull;
+		bool		published;
+
+		resetStringInfo(&cmd);
+		appendStringInfo(&cmd,
+						 "SELECT c.oid FROM pg_catalog.pg_class c"
+						 " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+						 " WHERE n.nspname = %s AND c.relname = %s",
+						 quote_literal_cstr(nspname),
+						 quote_literal_cstr(relname));
+		res = walrcv_exec(wrconn, cmd.data, lengthof(oidRow), oidRow);
+		if (res->status != WALRCV_OK_TUPLES)
+			ereport(ERROR,
+					errcode(ERRCODE_CONNECTION_FAILURE),
+					errmsg("could not fetch table info for table \"%s.%s\" from publisher: %s",
+						   nspname, relname, res->err));
+
+		slot = MakeSingleTupleTableSlot(res->tupledesc, &TTSOpsMinimalTuple);
+		if (!tuplestore_gettupleslot(res->tuplestore, true, false, slot))
+			ereport(ERROR,
+					errcode(ERRCODE_UNDEFINED_OBJECT),
+					errmsg("table \"%s.%s\" not found on publisher",
+						   nspname, relname));
+		remoteid = DatumGetObjectId(slot_getattr(slot, 1, &isnull));
+		Assert(!isnull);
+		ExecDropSingleTupleTableSlot(slot);
+		walrcv_clear_result(res);
+
+		resetStringInfo(&cmd);
+		if (server_version >= 190000)
+			appendStringInfo(&cmd,
+							 "SELECT 1 FROM pg_catalog.pg_get_publication_tables("
+							 "ARRAY[%s]::pg_catalog.text[], %u) LIMIT 1",
+							 pubnames.data, remoteid);
+		else
+			appendStringInfo(&cmd,
+							 "SELECT 1 FROM pg_catalog.pg_publication p,"
+							 " LATERAL pg_catalog.pg_get_publication_tables(p.pubname) gpt"
+							 " WHERE p.pubname IN (%s) AND gpt.relid = %u LIMIT 1",
+							 pubnames.data, remoteid);
+
+		res = walrcv_exec(wrconn, cmd.data, lengthof(intRow), intRow);
+		if (res->status != WALRCV_OK_TUPLES)
+			ereport(ERROR,
+					errcode(ERRCODE_CONNECTION_FAILURE),
+					errmsg("could not fetch publication info for table \"%s.%s\" from publisher: %s",
+						   nspname, relname, res->err));
+
+		published = tuplestore_tuple_count(res->tuplestore) != 0;
+		walrcv_clear_result(res);
+		if (!published)
+			ereport(ERROR,
+					errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					errmsg("table \"%s.%s\" is not published by any of the publications of subscription \"%s\"",
+						   nspname, relname, sub->name),
+					errhint("Use ALTER SUBSCRIPTION ... REFRESH PUBLICATION to update the subscription, or publish the table again."));
+	}
+
+	pfree(cmd.data);
+	pfree(pubnames.data);
+}
+
+/*
  * Resynchronize one or more already-subscribed tables.
  *
  * Truncates the local copy of each named table and resets its
  * pg_subscription_rel state back to init so that, once the subscription is
- * enabled, a tablesync worker re-copies just those tables.  This is
- * subscriber-local and does not touch publication membership, so sibling
- * subscribers are unaffected.
+ * enabled, a tablesync worker re-copies just those tables.  Publication
+ * membership is not changed, so sibling subscribers are unaffected.
  *
  * Every named relation is validated before any of them is reset, so the
  * command is all-or-nothing: a bad table name aborts the whole command
@@ -2076,50 +2164,10 @@ AlterSubscription_refresh_table(Subscription *sub, List *relations)
 	}
 
 	/*
-	 * Clear the local copies so the re-copy starts from empty.  Truncating
-	 * the tables together lets a set connected by foreign keys be re-seeded
-	 * as a unit.
-	 *
-	 * Attribute the truncate to the subscription's own origin.  The rows that
-	 * replace what it discards arrive under an origin as well, so without
-	 * this the two halves of the resync would travel under different origin
-	 * filters: a node subscribed to this one with origin = NONE would receive
-	 * the discard but not the re-copy, and would be left empty.  Tagged this
-	 * way, a subscriber either takes both halves or neither.
-	 *
-	 * Only the truncate itself is tagged.  Triggers on these tables fire as
-	 * they would for TRUNCATE, and what they write is an ordinary local
-	 * change.
-	 */
-	ReplicationOriginNameForLogicalRep(sub->oid, InvalidOid, originname,
-									   sizeof(originname));
-	ExecuteTruncateGuts(rels, relids, relids_logged, DROP_RESTRICT, false,
-						false, replorigin_by_name(originname, false));
-
-	foreach(lc, rels)
-		table_close((Relation) lfirst(lc), NoLock);
-
-	/*
-	 * Reset each relation to init so that a tablesync worker re-copies it
-	 * once the subscription is enabled.
-	 */
-	foreach_oid(relid, subrelids)
-	{
-		UpdateSubscriptionRelState(sub->oid, relid, SUBREL_STATE_INIT,
-								   InvalidXLogRecPtr, false);
-
-		ereport(DEBUG1,
-				errmsg_internal("table \"%s.%s\" of subscription \"%s\" reset for resync",
-								get_namespace_name(get_rel_namespace(relid)),
-								get_rel_name(relid), sub->name));
-	}
-
-	/*
-	 * Everything local that can fail for an ordinary reason is done.  What is
-	 * left is to drop the tablesync slots and origins of the relations caught
-	 * mid-sync, and neither can be rolled back, so whatever else needs the
-	 * publisher comes first: a publisher that cannot be reached then fails
-	 * the command before anything irreversible has happened.
+	 * Validate the publisher before truncating anything.  The same connection
+	 * is used for the origin check and any tablesync slot drops.  Slots and
+	 * origins are dropped only after the transactional local work succeeds,
+	 * since their removal cannot be rolled back.
 	 *
 	 * A subscription with origin = none is asking not to take in rows that
 	 * originated elsewhere, and the copy this command arranges cannot honour
@@ -2131,15 +2179,10 @@ AlterSubscription_refresh_table(Subscription *sub, List *relations)
 	 * such a relation back through a copy, so the relations being re-seeded
 	 * are the ones to check here and the rest of the subscription's are the
 	 * ones to skip.
-	 *
-	 * One connection serves that check and the slot drops, and re-seeding
-	 * relations that are all in ready state under origin = any needs no
-	 * publisher connection at all.
 	 */
 	origin_none = sub->origin &&
 		pg_strcasecmp(sub->origin, LOGICALREP_ORIGIN_NONE) == 0;
 
-	if (slotrelids != NIL || origin_none)
 	{
 		WalReceiverConn *wrconn;
 		char	   *err = NULL;
@@ -2159,6 +2202,48 @@ AlterSubscription_refresh_table(Subscription *sub, List *relations)
 
 		PG_TRY();
 		{
+			CheckRefreshTablePublished(wrconn, sub, subrelids);
+
+			/*
+			 * Clear the local copies so the re-copy starts from empty.
+			 * Truncating the tables together lets a set connected by foreign
+			 * keys be re-seeded as a unit.
+			 *
+			 * Attribute the truncate to the subscription's own origin.  The
+			 * rows that replace what it discards arrive under an origin as
+			 * well, so without this the two halves of the resync would travel
+			 * under different origin filters: a node subscribed to this one
+			 * with origin = NONE would receive the discard but not the
+			 * re-copy, and would be left empty.  Tagged this way, a subscriber
+			 * either takes both halves or neither.
+			 *
+			 * Only the truncate itself is tagged.  Triggers on these tables
+			 * fire as they would for TRUNCATE, and what they write is an
+			 * ordinary local change.
+			 */
+			ReplicationOriginNameForLogicalRep(sub->oid, InvalidOid, originname,
+											   sizeof(originname));
+			ExecuteTruncateGuts(rels, relids, relids_logged, DROP_RESTRICT, false,
+								false, replorigin_by_name(originname, false));
+
+			foreach(lc, rels)
+				table_close((Relation) lfirst(lc), NoLock);
+
+			/*
+			 * Reset each relation to init so that a tablesync worker re-copies
+			 * it once the subscription is enabled.
+			 */
+			foreach_oid(relid, subrelids)
+			{
+				UpdateSubscriptionRelState(sub->oid, relid, SUBREL_STATE_INIT,
+										   InvalidXLogRecPtr, false);
+
+				ereport(DEBUG1,
+						errmsg_internal("table \"%s.%s\" of subscription \"%s\" reset for resync",
+										get_namespace_name(get_rel_namespace(relid)),
+										get_rel_name(relid), sub->name));
+			}
+
 			if (origin_none)
 			{
 				List	   *subrel_states;
