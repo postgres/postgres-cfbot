@@ -289,8 +289,11 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
       does not wait for workers to stop, so running <command>REFRESH TABLE</command>
       immediately afterwards may fail.
       The user must have the <literal>TRUNCATE</literal>
-      privilege on each named table.  If any table cannot be refreshed, the
-      command fails without changing anything.
+      privilege on each named table.  Before truncating, the command connects
+      to the publisher and checks that each named table still exists there
+      and is published by at least one of the subscription's publications.
+      If any table cannot be refreshed, the command fails without changing
+      anything.
      </para>
      <para>
       See <xref linkend="sql-altersubscription-notes"/> for more details.
@@ -551,6 +554,7 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
   </para>
 
   <para>
+   The publisher check does not prevent later changes there.
    If the table synchronization fails, the table remains empty until a
    synchronization succeeds.  If <command>REFRESH TABLE</command> fails
    while dropping synchronization slots, run it again to complete it.
