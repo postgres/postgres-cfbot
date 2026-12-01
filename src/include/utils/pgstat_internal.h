@@ -890,7 +890,7 @@ extern bool pgstat_replslot_from_serialized_name_cb(const NameData *name, PgStat
  */
 
 extern void pgstat_attach_shmem(void);
-extern void pgstat_detach_shmem(void);
+extern void pgstat_detach_shmem(bool discard_pending);
 
 extern PgStat_EntryRef *pgstat_get_entry_ref(PgStat_Kind kind, Oid dboid, uint64 objid,
 											 bool create, bool *created_entry);
