@@ -189,6 +189,8 @@ typedef struct CopyFromStateData
 #define RAW_BUF_BYTES(cstate) ((cstate)->raw_buf_len - (cstate)->raw_buf_index)
 
 	uint64		bytes_processed;	/* number of bytes processed so far */
+
+	bool	progress;			/* report progress? */
 } CopyFromStateData;
 
 extern void ReceiveCopyBegin(CopyFromState cstate);
