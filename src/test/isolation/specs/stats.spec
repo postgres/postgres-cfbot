@@ -17,6 +17,9 @@ setup
 
     CREATE TABLE test_slru_stats(slru TEXT, stat TEXT, value INT);
 
+    CREATE TABLE test_stat_dblag(id int) WITH (autovacuum_enabled = off);
+    INSERT INTO test_stat_dblag SELECT generate_series(1, 100);
+
     -- calls test_stat_func, but hides error if it doesn't exist
     CREATE FUNCTION test_stat_func_ifexists() RETURNS VOID LANGUAGE plpgsql AS $$
     BEGIN
@@ -31,6 +34,7 @@ teardown
 {
     DROP TABLE test_stat_oid;
     DROP TABLE test_slru_stats;
+    DROP TABLE test_stat_dblag;
 
     DROP TABLE IF EXISTS test_stat_tab;
     DROP FUNCTION IF EXISTS test_stat_func();
@@ -53,6 +57,18 @@ step s1_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
 
 # Function stats steps
 step s1_ff { SELECT pg_stat_force_next_flush(); }
+# flush the database entry, then scan a table whose tuples feed it again
+step s1_dblag_prime {
+    SELECT pg_stat_force_next_flush();
+    SELECT set_config('stats_test.db_before', pg_stat_get_db_tuples_returned(oid)::text, false) IS NOT NULL AS saved
+    FROM pg_database WHERE datname = current_database();
+}
+step s1_dblag_scan {
+    SELECT count(*) FROM test_stat_dblag;
+    SELECT pg_stat_force_next_flush();
+    SELECT pg_stat_get_db_tuples_returned(oid) - current_setting('stats_test.db_before')::bigint >= 100 AS db_kept_up
+    FROM pg_database WHERE datname = current_database();
+}
 step s1_track_funcs_all { SET track_functions = 'all'; }
 step s1_track_funcs_none { SET track_functions = 'none'; }
 step s1_func_call { SELECT test_stat_func(); }
@@ -764,4 +780,13 @@ permutation
   s1_func_stats
   s1_clear_snapshot
   s1_func_stats
+  s1_commit
+
+# A relation flushed within a transaction must carry its counts into the
+# database entry in the same pass, even if that entry was already flushed
+# earlier in the pass.
+permutation
+  s1_begin
+  s1_dblag_prime
+  s1_dblag_scan
   s1_commit

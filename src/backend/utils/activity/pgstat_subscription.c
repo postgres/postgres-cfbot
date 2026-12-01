@@ -18,6 +18,7 @@
 #include "postgres.h"
 
 #include "replication/worker_internal.h"
+#include "utils/memutils.h"
 #include "utils/pgstat_internal.h"
 
 
@@ -127,7 +128,9 @@ pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	localent = (PgStat_BackendSubEntry *) entry_ref->pending;
 	shsubent = (PgStatShared_Subscription *) entry_ref->shared_stats;
 
-	/* localent always has non-zero content */
+	/* Nothing new since an in-transaction flush cleared the entry. */
+	if (pg_memory_is_all_zeros(localent, sizeof(*localent)))
+		return PGSTAT_FLUSH_DONE;
 
 	if (!pgstat_lock_entry(entry_ref, nowait))
 		return PGSTAT_FLUSH_LOCK_CONFLICT;
@@ -141,6 +144,9 @@ pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 #undef SUB_ACC
 
 	pgstat_unlock_entry(entry_ref);
+
+	memset(localent, 0, sizeof(*localent));
+
 	return PGSTAT_FLUSH_DONE;
 }
 

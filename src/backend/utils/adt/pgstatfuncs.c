@@ -2058,7 +2058,7 @@ pg_stat_clear_snapshot(PG_FUNCTION_ARGS)
 }
 
 
-/* Force statistics to be reported at the next occasion */
+/* Flush pending statistics now, and force the next flush too */
 Datum
 pg_stat_force_next_flush(PG_FUNCTION_ARGS)
 {

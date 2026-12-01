@@ -213,6 +213,13 @@ test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref, bool nowait,
 
 	pgstat_unlock_entry(entry_ref);
 
+	/*
+	 * The pending entry is kept across in-transaction flushes, so clear what
+	 * was flushed to avoid counting it again.  Nothing reads the pending
+	 * counts, so zeroing them is fine.
+	 */
+	memset(pending_entry, 0, sizeof(*pending_entry));
+
 	return PGSTAT_FLUSH_DONE;
 }
 

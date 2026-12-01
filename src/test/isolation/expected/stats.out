@@ -3751,3 +3751,48 @@ test_stat_func|                         1|t               |t
 (1 row)
 
 step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_dblag_prime s1_dblag_scan s1_commit
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s1_begin: BEGIN;
+step s1_dblag_prime: 
+    SELECT pg_stat_force_next_flush();
+    SELECT set_config('stats_test.db_before', pg_stat_get_db_tuples_returned(oid)::text, false) IS NOT NULL AS saved
+    FROM pg_database WHERE datname = current_database();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+saved
+-----
+t    
+(1 row)
+
+step s1_dblag_scan: 
+    SELECT count(*) FROM test_stat_dblag;
+    SELECT pg_stat_force_next_flush();
+    SELECT pg_stat_get_db_tuples_returned(oid) - current_setting('stats_test.db_before')::bigint >= 100 AS db_kept_up
+    FROM pg_database WHERE datname = current_database();
+
+count
+-----
+  100
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+db_kept_up
+----------
+t         
+(1 row)
+
+step s1_commit: COMMIT;

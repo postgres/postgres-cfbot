@@ -187,6 +187,7 @@ static void pgstat_init_snapshot_fixed(void);
 
 static void pgstat_reset_after_failure(void);
 
+static long pgstat_report_stat_internal(bool force, bool nowait);
 static bool pgstat_flush_pending_entries(bool nowait);
 
 static void pgstat_prep_snapshot(void);
@@ -248,6 +249,15 @@ static dlist_head pgStatPending = DLIST_STATIC_INIT(pgStatPending);
  * PGSTAT_MIN_INTERVAL. Useful in test scripts.
  */
 static bool pgStatForceNextFlush = false;
+
+/* Set while pgstat_report_stat() flushes pending entries. */
+static bool pgStatFlushInProgress = false;
+
+/* Current pending entry callback executing, or NULL when none is active. */
+static PgStat_EntryRef *pgStatCurrentFlushEntry = NULL;
+
+/* Generation number of the current pgstat_flush_pending_entries() pass. */
+static uint64 pgStatFlushGeneration = 0;
 
 /*
  * Force-clear existing snapshot before next use when stats_fetch_consistency
@@ -731,23 +741,46 @@ pgstat_initialize(void)
  * a timeout after which to call pgstat_report_stat(true), but are not
  * required to do so.
  *
- * Note that this is called only when not within a transaction, so it is fair
- * to use transaction stop time as an approximation of current time.
+ * A nonforced flush happens only outside a transaction, so it is fair to use
+ * transaction stop time as an approximation of current time.
  */
 long
 pgstat_report_stat(bool force)
 {
+	return pgstat_report_stat_internal(force, false);
+}
+
+/*
+ * Workhorse for pgstat_report_stat().  With nowait, don't wait for lock
+ * acquisition even when forced; entries that can't be locked stay pending.
+ */
+static long
+pgstat_report_stat_internal(bool force, bool nowait)
+{
 	static TimestampTz pending_since = 0;
 	static TimestampTz last_flush = 0;
 	bool		partial_flush;
+	bool		fixed_partial_flush;
 	TimestampTz now;
-	bool		nowait;
 
 	pgstat_assert_is_up();
-	Assert(IsCompletelyOutOfTransaction());
 
-	/* "absorb" the forced flush even if there's nothing to flush */
-	if (pgStatForceNextFlush)
+	/*
+	 * A forced flush may run inside a live transaction, but never while a
+	 * transaction is being started or ended.
+	 */
+	Assert(IsCompletelyOutOfTransaction() || (force && IsTransactionState()));
+
+	/* a prior flush must have cleared this, even if it errored out */
+	Assert(!pgStatFlushInProgress);
+	Assert(pgStatCurrentFlushEntry == NULL);
+
+	/*
+	 * "absorb" the forced flush even if there's nothing to flush.  Within a
+	 * transaction the flush is forced already, so don't reset
+	 * pgStatForceNextFlush; the flush at transaction end consumes it.
+	 */
+	if (pgStatForceNextFlush && IsCompletelyOutOfTransaction())
 	{
 		force = true;
 		pgStatForceNextFlush = false;
@@ -803,40 +836,60 @@ pgstat_report_stat(bool force)
 	pgstat_update_dbstats(now);
 
 	/* don't wait for lock acquisition when !force */
-	nowait = !force;
+	nowait = nowait || !force;
 
 	partial_flush = false;
+	fixed_partial_flush = false;
 
-	/* flush of variable-numbered stats tracked in pending entries list */
-	partial_flush |= pgstat_flush_pending_entries(nowait);
+	pgStatFlushInProgress = true;
 
-	/* flush of other stats kinds */
-	if (pgstat_report_fixed)
+	/* Clear flush-pass state before leaving this flush. */
+	PG_TRY();
 	{
-		for (PgStat_Kind kind = PGSTAT_KIND_MIN; kind <= PGSTAT_KIND_MAX; kind++)
+		/* flush of variable-numbered stats tracked in pending entries list */
+		partial_flush |= pgstat_flush_pending_entries(nowait);
+
+		/* flush of other stats kinds */
+		if (pgstat_report_fixed)
 		{
-			const PgStat_KindInfo *kind_info = pgstat_get_kind_info(kind);
+			for (PgStat_Kind kind = PGSTAT_KIND_MIN; kind <= PGSTAT_KIND_MAX; kind++)
+			{
+				const PgStat_KindInfo *kind_info = pgstat_get_kind_info(kind);
 
-			if (!kind_info)
-				continue;
-			if (!kind_info->flush_static_cb)
-				continue;
+				if (!kind_info)
+					continue;
+				if (!kind_info->flush_static_cb)
+					continue;
 
-			partial_flush |= kind_info->flush_static_cb(nowait,
-														IsCompletelyOutOfTransaction());
+				fixed_partial_flush |=
+					kind_info->flush_static_cb(nowait,
+											   IsCompletelyOutOfTransaction());
+			}
 		}
 	}
+	PG_FINALLY();
+	{
+		pgStatCurrentFlushEntry = NULL;
+		pgStatFlushInProgress = false;
+	}
+	PG_END_TRY();
+
+	/*
+	 * Once the fixed-numbered stats are all flushed, they don't need to be
+	 * flushed again, even if variable-numbered stats stay pending, as they do
+	 * within a transaction.
+	 */
+	if (!fixed_partial_flush)
+		pgstat_report_fixed = false;
+	partial_flush |= fixed_partial_flush;
 
 	last_flush = now;
 
-	/*
-	 * If some of the pending stats could not be flushed due to lock
-	 * contention, let the caller know when to retry.
-	 */
+	/* Let the caller know when to retry after a partial flush. */
 	if (partial_flush)
 	{
-		/* force should have prevented us from getting here */
-		Assert(!force);
+		/* with force, only active transaction state can cause a partial flush */
+		Assert(!force || !IsCompletelyOutOfTransaction());
 
 		/* remember since when stats have been pending */
 		if (pending_since == 0)
@@ -846,18 +899,25 @@ pgstat_report_stat(bool force)
 	}
 
 	pending_since = 0;
-	pgstat_report_fixed = false;
 
 	return 0;
 }
 
 /*
- * Force locally pending stats to be flushed during the next
- * pgstat_report_stat() call. This is useful for writing tests.
+ * Force locally pending stats to be flushed.  Within a transaction, flush now;
+ * the next pgstat_report_stat() call is forced too.  This is useful for
+ * tests, and to make the stats of a long-running transaction visible before
+ * it ends.
  */
 void
 pgstat_force_next_flush(void)
 {
+	/* A flush callback must not call this, as that would reenter the flush. */
+	Assert(!pgStatFlushInProgress);
+
+	if (!pgStatFlushInProgress && IsTransactionState())
+		pgstat_report_stat(true);
+
 	pgStatForceNextFlush = true;
 }
 
@@ -1388,6 +1448,8 @@ pgstat_prep_pending_from_entry_ref(PgStat_EntryRef *entry_ref)
 	PgStat_Kind kind;
 
 	Assert(entry_ref != NULL);
+	/* The entry currently being flushed must not be made pending again. */
+	Assert(entry_ref != pgStatCurrentFlushEntry);
 
 	kind = entry_ref->shared_entry->key.kind;
 
@@ -1409,7 +1471,18 @@ pgstat_prep_pending_from_entry_ref(PgStat_EntryRef *entry_ref)
 		}
 
 		entry_ref->pending = MemoryContextAllocZero(pgStatPendingContext, entrysize);
+		entry_ref->flushed_generation = 0;
 		dlist_push_tail(&pgStatPending, &entry_ref->pending_node);
+	}
+	else if (pgStatFlushInProgress &&
+			 entry_ref->flushed_generation == pgStatFlushGeneration)
+	{
+		/*
+		 * The entry is already pending and was already visited in the current
+		 * flush pass.  Move it to the tail so the data just accumulated into
+		 * it is flushed again before the pass ends.
+		 */
+		dlist_move_tail(&pgStatPending, &entry_ref->pending_node);
 	}
 }
 
@@ -1433,7 +1506,10 @@ pgstat_flush_pending_entries(bool nowait)
 	 * So we just keep track of the next pointer in each loop iteration.
 	 */
 	if (!dlist_is_empty(&pgStatPending))
+	{
 		cur = dlist_head_node(&pgStatPending);
+		pgStatFlushGeneration++;
+	}
 
 	while (cur)
 	{
@@ -1449,18 +1525,37 @@ pgstat_flush_pending_entries(bool nowait)
 		Assert(kind_info->flush_pending_cb != NULL);
 
 		/* flush the stats, if possible */
+		pgStatCurrentFlushEntry = entry_ref;
 		result = kind_info->flush_pending_cb(entry_ref, nowait, xact_boundary);
+		pgStatCurrentFlushEntry = NULL;
 
-		Assert(result == PGSTAT_FLUSH_DONE || nowait);
+		/*
+		 * A lock conflict can only happen when we allowed the callback to
+		 * give up without waiting for a lock, and a partial flush can only
+		 * happen inside a transaction.
+		 */
+		Assert(result == PGSTAT_FLUSH_DONE ||
+			   (result == PGSTAT_FLUSH_LOCK_CONFLICT && nowait) ||
+			   (result == PGSTAT_FLUSH_PARTIAL && !xact_boundary));
 
-		/* determine next entry, before deleting the pending entry */
+		/* Mark visited, so new data added during this pass re-queues it. */
+		if (result != PGSTAT_FLUSH_LOCK_CONFLICT)
+			entry_ref->flushed_generation = pgStatFlushGeneration;
+
+		/*
+		 * Determine the next entry after the callback ran (it may have
+		 * re-queued an entry) and before possibly deleting the current one.
+		 */
 		if (dlist_has_next(&pgStatPending, cur))
 			next = dlist_next_node(&pgStatPending, cur);
 		else
 			next = NULL;
 
-		/* if successfully flushed, remove entry */
-		if (result == PGSTAT_FLUSH_DONE)
+		/*
+		 * Within a transaction keep the entry, as more stats may accumulate
+		 * into it and callers hold pointers to it (e.g. rel->pgstat_info).
+		 */
+		if (result == PGSTAT_FLUSH_DONE && xact_boundary)
 			pgstat_delete_pending_entry(entry_ref);
 		else
 			have_pending = true;
