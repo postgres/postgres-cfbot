@@ -239,7 +239,8 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
    more frequently than once per <varname>PGSTAT_MIN_INTERVAL</varname>
    milliseconds (1 second unless altered while building the server); so a
    query or transaction still in progress does not affect the displayed totals
-   and the displayed information lags behind actual activity.  However,
+   and the displayed information lags behind actual activity, unless the
+   session calls <function>pg_stat_force_next_flush</function>.  However,
    current-query information collected by <varname>track_activities</varname>
    is always up-to-date.
   </para>
@@ -274,13 +275,14 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
   </para>
 
   <para>
-   A transaction can also see its own statistics (not yet flushed out to the
-   shared memory statistics) in the views
+   A transaction can also see its own statistics in the views
    <structname>pg_stat_xact_all_tables</structname>,
    <structname>pg_stat_xact_sys_tables</structname>,
    <structname>pg_stat_xact_user_tables</structname>, and
    <structname>pg_stat_xact_user_functions</structname>.  These numbers do not act as
    stated above; instead they update continuously throughout the transaction.
+   Statistics flushed during the transaction are included here as well as in
+   the other views.
   </para>
 
   <para>
@@ -599,7 +601,8 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
       <entry><structname>pg_stat_xact_all_tables</structname><indexterm><primary>pg_stat_xact_all_tables</primary></indexterm></entry>
       <entry>Similar to <structname>pg_stat_all_tables</structname>, but counts actions
       taken so far within the current transaction (which are <emphasis>not</emphasis>
-      yet included in <structname>pg_stat_all_tables</structname> and related views).
+      yet included in <structname>pg_stat_all_tables</structname> and related views,
+      unless flushed during the transaction).
       The columns for numbers of live and dead rows and vacuum and
       analyze actions are not present in this view.</entry>
      </row>
@@ -662,7 +665,8 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
       <entry><structname>pg_stat_xact_user_functions</structname><indexterm><primary>pg_stat_xact_user_functions</primary></indexterm></entry>
       <entry>Similar to <structname>pg_stat_user_functions</structname>, but counts only
       calls during the current transaction (which are <emphasis>not</emphasis>
-      yet included in <structname>pg_stat_user_functions</structname>).</entry>
+      yet included in <structname>pg_stat_user_functions</structname>, unless
+      flushed during the transaction).</entry>
      </row>
 
      <!-- all "statio" for schema objects, by "importance" -->
@@ -4557,7 +4561,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
       </para>
       <para>
        The time of the last sequential scan on this table, based on the
-       most recent transaction stop time
+       most recent transaction stop time, or the time of the flush when
+       flushed during a transaction
       </para></entry>
      </row>
 
@@ -4585,7 +4590,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
       </para>
       <para>
        The time of the last index scan on this table, based on the
-       most recent transaction stop time
+       most recent transaction stop time, or the time of the flush when
+       flushed during a transaction
       </para></entry>
      </row>
 
@@ -5086,7 +5092,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
       </para>
       <para>
        The time of the last scan on this index, based on the
-       most recent transaction stop time
+       most recent transaction stop time, or the time of the flush when
+       flushed during a transaction
       </para></entry>
      </row>
 
@@ -5967,11 +5974,14 @@ description | Waiting for a newly initialized WAL file to reach durable storage
        </para>
        <para>
         Forces the statistics accumulated by the current session to be
-        flushed to shared memory when the current transaction ends,
-        without waiting for the
-        <varname>PGSTAT_MIN_INTERVAL</varname> delay between flushes. This
-        is mainly useful in tests that need this flush to happen without
-        that delay.
+        flushed without waiting for the <varname>PGSTAT_MIN_INTERVAL</varname>
+        delay between flushes. When called within a transaction,
+        nontransactional counters are flushed right away, while
+        transactional counters, such as tuple inserts, updates, and
+        deletes, are flushed when the top-level transaction ends, or right
+        away for rolled-back subtransactions. This is useful in tests, and
+        to make the statistics of a long-running transaction visible before
+        it ends.
        </para></entry>
       </row>
 

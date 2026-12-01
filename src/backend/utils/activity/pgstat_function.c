@@ -200,18 +200,28 @@ pgstat_function_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	localent = (PgStat_FunctionStatus *) entry_ref->pending;
 	shfuncent = (PgStatShared_Function *) entry_ref->shared_stats;
 
-	/* localent always has non-zero content */
+	/* Nothing changed since the last flush. */
+	if (memcmp(&localent->counts, &localent->flushed,
+			   sizeof(PgStat_FunctionCounts)) == 0)
+		return PGSTAT_FLUSH_DONE;
 
 	if (!pgstat_lock_entry(entry_ref, nowait))
 		return PGSTAT_FLUSH_LOCK_CONFLICT;
 
-	shfuncent->stats.numcalls += localent->counts.numcalls;
+	shfuncent->stats.numcalls +=
+		localent->counts.numcalls - localent->flushed.numcalls;
 	shfuncent->stats.total_time +=
-		INSTR_TIME_GET_MICROSEC(localent->counts.total_time);
+		INSTR_TIME_GET_MICROSEC(localent->counts.total_time) -
+		INSTR_TIME_GET_MICROSEC(localent->flushed.total_time);
 	shfuncent->stats.self_time +=
-		INSTR_TIME_GET_MICROSEC(localent->counts.self_time);
+		INSTR_TIME_GET_MICROSEC(localent->counts.self_time) -
+		INSTR_TIME_GET_MICROSEC(localent->flushed.self_time);
 
 	pgstat_unlock_entry(entry_ref);
+
+	/* Record the new baseline while counts keep accumulating. */
+	if (!xact_boundary)
+		localent->flushed = localent->counts;
 
 	return PGSTAT_FLUSH_DONE;
 }

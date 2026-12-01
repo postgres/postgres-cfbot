@@ -42,7 +42,9 @@
  *
  * Once there are pending stats updates for a table PgStat_EntryRef->pending
  * is allocated to contain a working space for as-of-yet-unapplied stats
- * updates. Once the stats are flushed, PgStat_EntryRef->pending is freed.
+ * updates. Once the stats are fully flushed, PgStat_EntryRef->pending is
+ * freed.  During a transaction a flushed entry is instead retained until the
+ * transaction boundary.
  *
  * Each variable-numbered shared stats struct has PgStatShared_Common as the
  * first element.
@@ -190,6 +192,12 @@ typedef struct PgStat_EntryRef
 	 */
 	void	   *pending;
 	dlist_node	pending_node;	/* membership in pgStatPending list */
+
+	/*
+	 * pgStatFlushGeneration of the pass that last flushed this entry, 0 if
+	 * not flushed since it became pending.
+	 */
+	uint64		flushed_generation;
 } PgStat_EntryRef;
 
 
@@ -239,6 +247,13 @@ typedef enum PgStat_FlushResult
 
 	/* Fully flushed; the entry can be removed. */
 	PGSTAT_FLUSH_DONE,
+
+	/*
+	 * Nontransactional counters were flushed; transactional ones remain
+	 * pending until the transaction boundary.  Only valid when xact_boundary
+	 * is false, where the entry is kept either way.
+	 */
+	PGSTAT_FLUSH_PARTIAL,
 } PgStat_FlushResult;
 
 /*
@@ -327,6 +342,12 @@ typedef struct PgStat_KindInfo
 	 * If nowait is true and the lock cannot be acquired, return
 	 * PGSTAT_FLUSH_LOCK_CONFLICT.  When xact_boundary is false, a callback
 	 * must not flush the transactional counters of the running transaction.
+	 *
+	 * When xact_boundary is false, the entry stays pending and may be flushed
+	 * again, so the callback must merge only what is new since the last
+	 * flush.  It may add to other entries, e.g. relation to database stats,
+	 * but not to the entry being flushed or in a cycle, and must not call
+	 * pgstat_force_next_flush().
 	 */
 	PgStat_FlushResult (*flush_pending_cb) (PgStat_EntryRef *sr, bool nowait,
 											bool xact_boundary);

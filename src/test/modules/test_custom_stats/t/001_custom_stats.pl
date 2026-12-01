@@ -227,6 +227,27 @@ foreach my $stats_kind (@var_stats_kinds)
 	is($result, "1", "relation stats remain after drop for $kind_name");
 }
 
+# Each flush within a transaction adds only what is pending since the
+# previous one.
+$node->safe_psql('postgres',
+	q(select test_custom_stats_var_create('xact_entry', 'Test xact entry')));
+$result = $node->safe_psql(
+	'postgres', q(
+	SET stats_fetch_consistency TO none;
+	BEGIN;
+	select from test_custom_stats_var_update('xact_entry');
+	select from pg_stat_force_next_flush();
+	select from test_custom_stats_var_update('xact_entry');
+	select from pg_stat_force_next_flush();
+	select calls from test_custom_stats_var_report('xact_entry');
+	select from test_custom_stats_var_update('xact_entry');
+	COMMIT;
+	select calls from test_custom_stats_var_report('xact_entry');));
+is($result, "2\n3",
+	"in-transaction flushes do not double-count pending stats");
+$node->safe_psql('postgres',
+	q(select * from test_custom_stats_var_drop('xact_entry')));
+
 # fixed-sized stats are updated 3 times, so the report below should match.
 $node->safe_psql('postgres', q(select test_custom_stats_fixed_update()));
 $node->safe_psql('postgres', q(select test_custom_stats_fixed_update()));

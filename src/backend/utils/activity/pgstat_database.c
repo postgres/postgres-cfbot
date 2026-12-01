@@ -18,6 +18,7 @@
 #include "postgres.h"
 
 #include "storage/standby.h"
+#include "utils/memutils.h"
 #include "utils/pgstat_internal.h"
 #include "utils/timestamp.h"
 
@@ -332,6 +333,9 @@ pgstat_update_parallel_workers_stats(PgStat_Counter workers_to_launch,
 void
 pgstat_update_dbstats(TimestampTz ts)
 {
+	/* block I/O times already flushed */
+	static PgStat_Counter flushedBlockReadTime = 0;
+	static PgStat_Counter flushedBlockWriteTime = 0;
 	PgStat_StatDBEntry *dbentry;
 
 	/*
@@ -349,8 +353,12 @@ pgstat_update_dbstats(TimestampTz ts)
 	 */
 	dbentry->xact_commit += pgStatXactCommit;
 	dbentry->xact_rollback += pgStatXactRollback;
-	dbentry->blk_read_time += pgStatBlockReadTime;
-	dbentry->blk_write_time += pgStatBlockWriteTime;
+
+	/* The block I/O times are never reset, so only add what is new. */
+	dbentry->blk_read_time += pgStatBlockReadTime - flushedBlockReadTime;
+	dbentry->blk_write_time += pgStatBlockWriteTime - flushedBlockWriteTime;
+	flushedBlockReadTime = pgStatBlockReadTime;
+	flushedBlockWriteTime = pgStatBlockWriteTime;
 
 	if (pgstat_should_report_connstat())
 	{
@@ -359,19 +367,22 @@ pgstat_update_dbstats(TimestampTz ts)
 
 		/*
 		 * pgLastSessionReportTime is initialized to MyStartTimestamp by
-		 * pgstat_report_connect().
+		 * pgstat_report_connect().  It is 0 if a flush is forced within a
+		 * transaction before that; the next flush then accounts for the
+		 * session time.
 		 */
-		TimestampDifference(pgLastSessionReportTime, ts, &secs, &usecs);
-		pgLastSessionReportTime = ts;
-		dbentry->session_time += (PgStat_Counter) secs * 1000000 + usecs;
+		if (pgLastSessionReportTime != 0)
+		{
+			TimestampDifference(pgLastSessionReportTime, ts, &secs, &usecs);
+			pgLastSessionReportTime = ts;
+			dbentry->session_time += (PgStat_Counter) secs * 1000000 + usecs;
+		}
 		dbentry->active_time += pgStatActiveTime;
 		dbentry->idle_in_transaction_time += pgStatTransactionIdleTime;
 	}
 
 	pgStatXactCommit = 0;
 	pgStatXactRollback = 0;
-	pgStatBlockReadTime = 0;
-	pgStatBlockWriteTime = 0;
 	pgStatActiveTime = 0;
 	pgStatTransactionIdleTime = 0;
 }
@@ -444,6 +455,10 @@ pgstat_database_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 
 	pendingent = (PgStat_StatDBEntry *) entry_ref->pending;
 	sharedent = (PgStatShared_Database *) entry_ref->shared_stats;
+
+	/* Nothing new since an in-transaction flush cleared the entry. */
+	if (pg_memory_is_all_zeros(pendingent, sizeof(*pendingent)))
+		return PGSTAT_FLUSH_DONE;
 
 	if (!pgstat_lock_entry(entry_ref, nowait))
 		return PGSTAT_FLUSH_LOCK_CONFLICT;
