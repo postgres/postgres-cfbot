@@ -2348,6 +2348,8 @@ PgStat_ShmemControl
 PgStat_Snapshot
 PgStat_SnapshotEntry
 PgStat_StatCustomFixedEntry
+PgStat_StatCustomVarCountsNonTxn
+PgStat_StatCustomVarCountsTxn
 PgStat_StatCustomVarEntry
 PgStat_StatDBEntry
 PgStat_StatFuncEntry
