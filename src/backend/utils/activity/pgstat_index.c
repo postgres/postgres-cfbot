@@ -47,11 +47,11 @@ pgstat_index_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	shidxstats = (PgStatShared_Index *) entry_ref->shared_stats;
 
 	/*
-	 * Ignore entries that didn't accumulate any actual counts, such as
-	 * indexes that were opened by the planner but not used.
+	 * Ignore entries that didn't accumulate any new counts since the last
+	 * flush, such as indexes that were opened by the planner but not used.
 	 */
-	if (pg_memory_is_all_zeros(&lstats->idx.counts,
-							   sizeof(struct PgStat_IndexCounts)))
+	if (memcmp(&lstats->idx.counts, &lstats->idx.flushed,
+			   sizeof(struct PgStat_IndexCounts)) == 0)
 		return PGSTAT_FLUSH_DONE;
 
 	if (!pgstat_lock_entry(entry_ref, nowait))
@@ -60,27 +60,42 @@ pgstat_index_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	/* Add the values to the shared entry. */
 	idxentry = &shidxstats->stats;
 
-	idxentry->numscans += lstats->idx.counts.numscans;
-	if (lstats->idx.counts.numscans)
+	idxentry->numscans += lstats->idx.counts.numscans -
+		lstats->idx.flushed.numscans;
+	if (lstats->idx.counts.numscans > lstats->idx.flushed.numscans)
 	{
-		TimestampTz t = GetCurrentTransactionStopTimestamp();
+		TimestampTz t = xact_boundary ?
+			GetCurrentTransactionStopTimestamp() :
+			GetCurrentStatementStartTimestamp();
 
 		if (t > idxentry->lastscan)
 			idxentry->lastscan = t;
 	}
-	idxentry->tuples_returned += lstats->idx.counts.tuples_returned;
-	idxentry->tuples_fetched += lstats->idx.counts.tuples_fetched;
-	idxentry->blocks_fetched += lstats->idx.counts.blocks_fetched;
-	idxentry->blocks_hit += lstats->idx.counts.blocks_hit;
+	idxentry->tuples_returned += lstats->idx.counts.tuples_returned -
+		lstats->idx.flushed.tuples_returned;
+	idxentry->tuples_fetched += lstats->idx.counts.tuples_fetched -
+		lstats->idx.flushed.tuples_fetched;
+	idxentry->blocks_fetched += lstats->idx.counts.blocks_fetched -
+		lstats->idx.flushed.blocks_fetched;
+	idxentry->blocks_hit += lstats->idx.counts.blocks_hit -
+		lstats->idx.flushed.blocks_hit;
 
 	pgstat_unlock_entry(entry_ref);
 
 	/* The entry was successfully flushed, add the same to database stats */
 	dbentry = pgstat_prep_database_pending(dboid);
-	dbentry->tuples_returned += lstats->idx.counts.tuples_returned;
-	dbentry->tuples_fetched += lstats->idx.counts.tuples_fetched;
-	dbentry->blocks_fetched += lstats->idx.counts.blocks_fetched;
-	dbentry->blocks_hit += lstats->idx.counts.blocks_hit;
+	dbentry->tuples_returned += lstats->idx.counts.tuples_returned -
+		lstats->idx.flushed.tuples_returned;
+	dbentry->tuples_fetched += lstats->idx.counts.tuples_fetched -
+		lstats->idx.flushed.tuples_fetched;
+	dbentry->blocks_fetched += lstats->idx.counts.blocks_fetched -
+		lstats->idx.flushed.blocks_fetched;
+	dbentry->blocks_hit += lstats->idx.counts.blocks_hit -
+		lstats->idx.flushed.blocks_hit;
+
+	/* Record the new baseline while counts keep accumulating. */
+	if (!xact_boundary)
+		lstats->idx.flushed = lstats->idx.counts;
 
 	return PGSTAT_FLUSH_DONE;
 }

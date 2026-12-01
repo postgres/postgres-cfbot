@@ -128,8 +128,6 @@ pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	localent = (PgStat_BackendSubEntry *) entry_ref->pending;
 	shsubent = (PgStatShared_Subscription *) entry_ref->shared_stats;
 
-	/* localent always has non-zero content */
-
 	if (!pgstat_lock_entry(entry_ref, nowait))
 		return PGSTAT_FLUSH_LOCK_CONFLICT;
 
@@ -142,6 +140,9 @@ pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 #undef SUB_ACC
 
 	pgstat_unlock_entry(entry_ref);
+
+	memset(localent, 0, sizeof(*localent));
+
 	return PGSTAT_FLUSH_DONE;
 }
 

@@ -114,6 +114,26 @@ foreach my $stats_kind (@var_stats_kinds)
 		"entry4|3|Test entry 4",
 		"variable-sized stats of entry4 for $kind_name");
 
+	# Repeated flushes in one transaction must not double count.
+	$node->safe_psql('postgres',
+		q(select test_custom_stats_var_create('xact_entry', 'Test xact entry')));
+	$node->safe_psql(
+		'postgres', q(
+		BEGIN;
+		select test_custom_stats_var_update('xact_entry');
+		select pg_stat_force_next_flush();
+		select test_custom_stats_var_update('xact_entry');
+		select pg_stat_force_next_flush();
+		select test_custom_stats_var_update('xact_entry');
+		COMMIT;));
+	$result = $node->safe_psql('postgres',
+		q(select * from test_custom_stats_var_report('xact_entry')));
+	is( $result,
+		"xact_entry|3|Test xact entry",
+		"in-transaction flush does not double-count pending stats for $kind_name");
+	$node->safe_psql('postgres',
+		q(select * from test_custom_stats_var_drop('xact_entry')));
+
 	# Test drop of variable-sized stats via pgstat_drop_entry().
 	$node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_drop('entry3')));
