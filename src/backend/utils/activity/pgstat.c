@@ -822,7 +822,8 @@ pgstat_report_stat(bool force)
 			if (!kind_info->flush_static_cb)
 				continue;
 
-			partial_flush |= kind_info->flush_static_cb(nowait);
+			partial_flush |= kind_info->flush_static_cb(nowait,
+														IsCompletelyOutOfTransaction());
 		}
 	}
 
@@ -1440,16 +1441,19 @@ pgstat_flush_pending_entries(bool nowait)
 		PgStat_HashKey key = entry_ref->shared_entry->key;
 		PgStat_Kind kind = key.kind;
 		const PgStat_KindInfo *kind_info = pgstat_get_kind_info(kind);
-		bool		did_flush;
+		PgStat_FlushResult result;
+		bool		xact_boundary;
 		dlist_node *next;
+
+		xact_boundary = IsCompletelyOutOfTransaction();
 
 		Assert(!kind_info->fixed_amount);
 		Assert(kind_info->flush_pending_cb != NULL);
 
 		/* flush the stats, if possible */
-		did_flush = kind_info->flush_pending_cb(entry_ref, nowait);
+		result = kind_info->flush_pending_cb(entry_ref, nowait, xact_boundary);
 
-		Assert(did_flush || nowait);
+		Assert(result == PGSTAT_FLUSH_DONE || nowait);
 
 		/* determine next entry, before deleting the pending entry */
 		if (dlist_has_next(&pgStatPending, cur))
@@ -1458,7 +1462,7 @@ pgstat_flush_pending_entries(bool nowait)
 			next = NULL;
 
 		/* if successfully flushed, remove entry */
-		if (did_flush)
+		if (result == PGSTAT_FLUSH_DONE)
 			pgstat_delete_pending_entry(entry_ref);
 		else
 			have_pending = true;
