@@ -150,16 +150,16 @@ Datum
 macaddr_send(PG_FUNCTION_ARGS)
 {
 	macaddr    *addr = PG_GETARG_MACADDR_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendbyte(&buf, addr->a);
-	pq_sendbyte(&buf, addr->b);
-	pq_sendbyte(&buf, addr->c);
-	pq_sendbyte(&buf, addr->d);
-	pq_sendbyte(&buf, addr->e);
-	pq_sendbyte(&buf, addr->f);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendbyte(buf, addr->a);
+	pq_sendbyte(buf, addr->b);
+	pq_sendbyte(buf, addr->c);
+	pq_sendbyte(buf, addr->d);
+	pq_sendbyte(buf, addr->e);
+	pq_sendbyte(buf, addr->f);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 

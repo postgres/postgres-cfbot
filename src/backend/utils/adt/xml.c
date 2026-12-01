@@ -438,7 +438,7 @@ xml_send(PG_FUNCTION_ARGS)
 {
 	xmltype    *x = PG_GETARG_XML_P(0);
 	char	   *outval;
-	StringInfoData buf;
+	StringInfo	buf;
 
 	/*
 	 * xml_out_internal doesn't convert the encoding, it just prints the right
@@ -446,10 +446,10 @@ xml_send(PG_FUNCTION_ARGS)
 	 */
 	outval = xml_out_internal(x, pg_get_client_encoding());
 
-	pq_begintypsend(&buf);
-	pq_sendtext(&buf, outval, strlen(outval));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendtext(buf, outval, strlen(outval));
 	pfree(outval);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 

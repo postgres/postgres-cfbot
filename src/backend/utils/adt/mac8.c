@@ -287,19 +287,19 @@ Datum
 macaddr8_send(PG_FUNCTION_ARGS)
 {
 	macaddr8   *addr = PG_GETARG_MACADDR8_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendbyte(&buf, addr->a);
-	pq_sendbyte(&buf, addr->b);
-	pq_sendbyte(&buf, addr->c);
-	pq_sendbyte(&buf, addr->d);
-	pq_sendbyte(&buf, addr->e);
-	pq_sendbyte(&buf, addr->f);
-	pq_sendbyte(&buf, addr->g);
-	pq_sendbyte(&buf, addr->h);
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendbyte(buf, addr->a);
+	pq_sendbyte(buf, addr->b);
+	pq_sendbyte(buf, addr->c);
+	pq_sendbyte(buf, addr->d);
+	pq_sendbyte(buf, addr->e);
+	pq_sendbyte(buf, addr->f);
+	pq_sendbyte(buf, addr->g);
+	pq_sendbyte(buf, addr->h);
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
