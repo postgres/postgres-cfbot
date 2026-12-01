@@ -93,25 +93,25 @@ foreach my $stats_kind (@var_stats_kinds)
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry1')));
 	is( $result,
-		"entry1|2|Test entry 1",
+		"entry1|2|0|Test entry 1",
 		"variable-sized stats of entry1 for $kind_name");
 
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry2')));
 	is( $result,
-		"entry2|3|Test entry 2",
+		"entry2|3|0|Test entry 2",
 		"variable-sized stats of entry2 for $kind_name");
 
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry3')));
 	is( $result,
-		"entry3|2|Test entry 3",
+		"entry3|2|0|Test entry 3",
 		"variable-sized stats of entry3 for $kind_name");
 
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry4')));
 	is( $result,
-		"entry4|3|Test entry 4",
+		"entry4|3|0|Test entry 4",
 		"variable-sized stats of entry4 for $kind_name");
 
 	# Test drop of variable-sized stats via pgstat_drop_entry().
@@ -163,14 +163,14 @@ foreach my $stats_kind (@var_stats_kinds)
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry1')));
 	is( $result,
-		"entry1|2|Test entry 1",
+		"entry1|2|0|Test entry 1",
 		"variable-sized stats of entry1 persist after clean restart for $kind_name"
 	);
 
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry2')));
 	is( $result,
-		"entry2|3|Test entry 2",
+		"entry2|3|0|Test entry 2",
 		"variable-sized stats of entry2 persist after clean restart for $kind_name"
 	);
 
@@ -179,13 +179,13 @@ foreach my $stats_kind (@var_stats_kinds)
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry1')));
 	is( $result,
-		"entry1|0|Test entry 1",
+		"entry1|0|0|Test entry 1",
 		"variable-sized stats of entry1 reset for $kind_name");
 
 	$result = $node->safe_psql('postgres',
 		q(select * from test_custom_stats_var_report('entry2')));
 	is( $result,
-		"entry2|0|Test entry 2",
+		"entry2|0|0|Test entry 2",
 		"variable-sized stats of entry2 reset for $kind_name");
 
 	# Test loss after crash recovery.
@@ -247,6 +247,39 @@ is($result, "2\n3",
 	"in-transaction flushes do not double-count pending stats");
 $node->safe_psql('postgres',
 	q(select * from test_custom_stats_var_drop('xact_entry')));
+
+# Transactional counters stay deferred until the transaction boundary.
+$node->safe_psql('postgres',
+	q(select test_custom_stats_var_create('txn_entry', 'Test txn entry')));
+
+my $txn_bg = $node->background_psql('postgres');
+$txn_bg->query_safe('BEGIN');
+$txn_bg->query_safe(q(select test_custom_stats_var_update('txn_entry')));
+$txn_bg->query_safe(q(select test_custom_stats_var_update_txn('txn_entry')));
+$txn_bg->query_safe(q(select pg_stat_force_next_flush()));
+
+$result = $node->safe_psql('postgres',
+	q(select calls, calls_txn
+	  from test_custom_stats_var_report('txn_entry')));
+is($result, "1|0",
+	"transactional counter deferred at an in-transaction flush");
+
+$txn_bg->query_safe('COMMIT');
+
+# After commit the deferred counter is flushed too.  Check this while the
+# session is still connected, as its exit would flush all pending stats.
+$node->poll_query_until('postgres',
+	q(select calls_txn = 1
+	  from test_custom_stats_var_report('txn_entry')))
+  or die "timed out waiting for transactional counter to be flushed";
+$result = $node->safe_psql('postgres',
+	q(select calls, calls_txn
+	  from test_custom_stats_var_report('txn_entry')));
+is($result, "1|1",
+	"transactional counter flushed at the transaction boundary");
+$txn_bg->quit;
+$node->safe_psql('postgres',
+	q(select test_custom_stats_var_drop('txn_entry')));
 
 # fixed-sized stats are updated 3 times, so the report below should match.
 $node->safe_psql('postgres', q(select test_custom_stats_fixed_update()));
