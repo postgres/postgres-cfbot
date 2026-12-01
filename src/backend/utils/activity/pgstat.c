@@ -257,6 +257,38 @@ static bool pgStatFlushInProgress = false;
 /* Current pending entry callback executing, or NULL when none is active. */
 static PgStat_EntryRef *pgStatCurrentFlushEntry = NULL;
 
+/* Set while a flush_pending_cb or flush_static_cb callback runs. */
+static bool pgStatFlushInCallback = false;
+
+/* Was the flush in progress started during process exit? */
+static bool pgStatFlushStartedInExit = false;
+
+/*
+ * Set if a FATAL error was raised inside a flush callback; see
+ * pgstat_cleanup_interrupted_flush().
+ */
+static bool pgStatDiscardPending = false;
+
+/*
+ * Clear the state of a flush interrupted by a FATAL error, for the stats
+ * functions that exit callbacks can call before pgstat_shutdown_hook().
+ *
+ * If the FATAL was raised inside a flush callback, the stats being flushed
+ * may be partly written to shared memory, so the pending stats are discarded
+ * instead of flushed at exit.
+ */
+static inline void
+pgstat_cleanup_interrupted_flush(void)
+{
+	if (likely(!pgStatFlushInProgress || !proc_exit_inprogress))
+		return;
+
+	if (pgStatFlushInCallback)
+		pgStatDiscardPending = true;
+
+	pgstat_end_flush();
+}
+
 /* Generation number of the current pgstat_flush_pending_entries() pass. */
 static uint64 pgStatFlushGeneration = 0;
 
@@ -650,9 +682,9 @@ pgstat_before_server_shutdown(int code, Datum arg)
 /*
  * Shut down a single backend's statistics reporting at process exit.
  *
- * Flush out any remaining statistics counts.  Without this, operations
- * triggered during backend exit (such as temp table deletions) won't be
- * counted.
+ * Flush out any remaining statistics counts when possible.  Without this,
+ * operations triggered during backend exit (such as temp table deletions)
+ * won't be counted.
  */
 static void
 pgstat_shutdown_hook(int code, Datum arg)
@@ -660,26 +692,32 @@ pgstat_shutdown_hook(int code, Datum arg)
 	Assert(!pgstat_is_shutdown);
 	Assert(IsUnderPostmaster || !IsPostmasterEnvironment);
 
-	/*
-	 * If we got as far as discovering our own database ID, we can flush out
-	 * what we did so far.  Otherwise, we'd be reporting an invalid database
-	 * ID, so forget it.  (This means that accesses to pg_database during
-	 * failed backend starts might never get counted.)
-	 */
-	if (OidIsValid(MyDatabaseId))
-		pgstat_report_disconnect(MyDatabaseId);
+	/* in case a FATAL error was raised during a flush */
+	pgstat_cleanup_interrupted_flush();
 
-	pgstat_report_stat(true);
+	if (!pgStatDiscardPending)
+	{
+		/*
+		 * If we got as far as discovering our own database ID, we can flush
+		 * out what we did so far.  Otherwise, we'd be reporting an invalid
+		 * database ID, so forget it.  (This means that accesses to
+		 * pg_database during failed backend starts might never get counted.)
+		 */
+		if (OidIsValid(MyDatabaseId))
+			pgstat_report_disconnect(MyDatabaseId);
 
-	/* there shouldn't be any pending changes left */
-	Assert(dlist_is_empty(&pgStatPending));
-	dlist_init(&pgStatPending);
+		pgstat_report_stat(true);
+
+		/* there shouldn't be any pending changes left */
+		Assert(dlist_is_empty(&pgStatPending));
+		dlist_init(&pgStatPending);
+	}
 
 	/* drop the backend stats entry */
 	if (!pgstat_drop_entry(PGSTAT_KIND_BACKEND, InvalidOid, MyProcNumber, false))
 		pgstat_request_entry_refs_gc();
 
-	pgstat_detach_shmem();
+	pgstat_detach_shmem(pgStatDiscardPending);
 
 #ifdef USE_ASSERT_CHECKING
 	pgstat_is_shutdown = true;
@@ -756,7 +794,9 @@ static void
 pgstat_end_flush(void)
 {
 	pgStatCurrentFlushEntry = NULL;
+	pgStatFlushInCallback = false;
 	pgStatFlushInProgress = false;
+	pgStatFlushStartedInExit = false;
 }
 
 /*
@@ -779,9 +819,18 @@ pgstat_report_stat_internal(bool force, bool nowait)
 	 */
 	Assert(IsCompletelyOutOfTransaction() || (force && IsTransactionState()));
 
+	/*
+	 * An exit callback may report stats after a FATAL error was raised during
+	 * a flush.  Don't flush if the pending stats are to be discarded.
+	 */
+	pgstat_cleanup_interrupted_flush();
+	if (pgStatDiscardPending)
+		return 0;
+
 	/* a prior flush must have cleared this, even if it errored out */
 	Assert(!pgStatFlushInProgress);
 	Assert(pgStatCurrentFlushEntry == NULL);
+	Assert(!pgStatFlushInCallback);
 
 	/*
 	 * "absorb" the forced flush even if there's nothing to flush.  Within a
@@ -850,6 +899,7 @@ pgstat_report_stat_internal(bool force, bool nowait)
 	partial_flush = false;
 
 	pgStatFlushInProgress = true;
+	pgStatFlushStartedInExit = proc_exit_inprogress;
 
 	PG_TRY();
 	{
@@ -875,8 +925,11 @@ pgstat_report_stat_internal(bool force, bool nowait)
 				if (!kind_info->flush_static_cb)
 					continue;
 
+				pgStatFlushInCallback = true;
 				partial = kind_info->flush_static_cb(nowait,
 													 IsCompletelyOutOfTransaction());
+				pgStatFlushInCallback = false;
+
 				if (partial)
 				{
 					pgstat_report_fixed = true;
@@ -925,6 +978,9 @@ pgstat_report_stat_internal(bool force, bool nowait)
 void
 pgstat_force_next_flush(void)
 {
+	/* in case an exit callback calls this after a FATAL during a flush */
+	pgstat_cleanup_interrupted_flush();
+
 	/* A flush callback must not call this, as that would reenter the flush. */
 	Assert(!pgStatFlushInProgress);
 
@@ -1461,6 +1517,15 @@ pgstat_prep_pending_from_entry_ref(PgStat_EntryRef *entry_ref)
 	PgStat_Kind kind;
 
 	Assert(entry_ref != NULL);
+
+	/*
+	 * In case an exit callback adds stats after a FATAL during a flush.  A
+	 * flush started during process exit may still be running, as a flush
+	 * callback can add to other entries, but not to the entry being flushed.
+	 */
+	if (!pgStatFlushStartedInExit || entry_ref == pgStatCurrentFlushEntry)
+		pgstat_cleanup_interrupted_flush();
+
 	/* The entry currently being flushed must not be made pending again. */
 	Assert(entry_ref != pgStatCurrentFlushEntry);
 
@@ -1534,12 +1599,18 @@ pgstat_flush_pending_entries(bool nowait)
 		PgStat_FlushResult result;
 		dlist_node *next;
 
+		/* Within a transaction an error is tolerable, so allow interrupts. */
+		if (!xact_boundary)
+			CHECK_FOR_INTERRUPTS();
+
 		Assert(!kind_info->fixed_amount);
 		Assert(kind_info->flush_pending_cb != NULL);
 
 		/* flush the stats, if possible */
 		pgStatCurrentFlushEntry = entry_ref;
+		pgStatFlushInCallback = true;
 		result = kind_info->flush_pending_cb(entry_ref, nowait, xact_boundary);
+		pgStatFlushInCallback = false;
 		pgStatCurrentFlushEntry = NULL;
 
 		/*
