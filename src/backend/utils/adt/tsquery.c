@@ -1133,28 +1133,28 @@ Datum
 tsquerysend(PG_FUNCTION_ARGS)
 {
 	TSQuery		query = PG_GETARG_TSQUERY(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	int			i;
 	QueryItem  *item = GETQUERY(query);
 
-	pq_begintypsend(&buf);
+	buf = pq_begintypsend_fcinfo(fcinfo);
 
-	pq_sendint32(&buf, query->size);
+	pq_sendint32(buf, query->size);
 	for (i = 0; i < query->size; i++)
 	{
-		pq_sendint8(&buf, item->type);
+		pq_sendint8(buf, item->type);
 
 		switch (item->type)
 		{
 			case QI_VAL:
-				pq_sendint8(&buf, item->qoperand.weight);
-				pq_sendint8(&buf, item->qoperand.prefix);
-				pq_sendstring(&buf, GETOPERAND(query) + item->qoperand.distance);
+				pq_sendint8(buf, item->qoperand.weight);
+				pq_sendint8(buf, item->qoperand.prefix);
+				pq_sendstring(buf, GETOPERAND(query) + item->qoperand.distance);
 				break;
 			case QI_OPR:
-				pq_sendint8(&buf, item->qoperator.oper);
+				pq_sendint8(buf, item->qoperator.oper);
 				if (item->qoperator.oper == OP_PHRASE)
-					pq_sendint16(&buf, item->qoperator.distance);
+					pq_sendint16(buf, item->qoperator.distance);
 				break;
 			default:
 				elog(ERROR, "unrecognized tsquery node type: %d", item->type);
@@ -1164,7 +1164,7 @@ tsquerysend(PG_FUNCTION_ARGS)
 
 	PG_FREE_IF_COPY(query, 0);
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 Datum
