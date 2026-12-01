@@ -520,15 +520,8 @@ CopyToBinaryOneRow(CopyToState cstate, TupleTableSlot *slot)
 			CopySendInt32(cstate, -1);
 		}
 		else
-		{
-			bytea	   *outputbytes;
-
-			outputbytes = SendFunctionCall(&out_functions[attnum - 1],
-										   value);
-			CopySendInt32(cstate, VARSIZE(outputbytes) - VARHDRSZ);
-			CopySendData(cstate, VARDATA(outputbytes),
-						 VARSIZE(outputbytes) - VARHDRSZ);
-		}
+			SendFunctionCallInto(&out_functions[attnum - 1], value,
+								 cstate->fe_msgbuf);
 	}
 
 	CopySendEndOfRow(cstate);

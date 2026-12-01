@@ -394,13 +394,9 @@ multirange_send(PG_FUNCTION_ARGS)
 	for (int i = 0; i < range_count; i++)
 	{
 		Datum		range;
-		bytea	   *outputbytes;
 
 		range = RangeTypePGetDatum(ranges[i]);
-		outputbytes = SendFunctionCall(&cache->typioproc, range);
-
-		pq_sendint32(&buf, VARSIZE(outputbytes) - VARHDRSZ);
-		pq_sendbytes(&buf, VARDATA(outputbytes), VARSIZE(outputbytes) - VARHDRSZ);
+		SendFunctionCallInto(&cache->typioproc, range, &buf);
 	}
 
 	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
