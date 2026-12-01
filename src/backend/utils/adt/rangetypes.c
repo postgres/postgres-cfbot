@@ -269,7 +269,7 @@ Datum
 range_send(PG_FUNCTION_ARGS)
 {
 	RangeType  *range = PG_GETARG_RANGE_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	RangeIOData *cache;
 	char		flags;
 	RangeBound	lower;
@@ -285,17 +285,17 @@ range_send(PG_FUNCTION_ARGS)
 	flags = range_get_flags(range);
 
 	/* construct output */
-	pq_begintypsend(&buf);
+	buf = pq_begintypsend_fcinfo(fcinfo);
 
-	pq_sendbyte(&buf, flags);
+	pq_sendbyte(buf, flags);
 
 	if (RANGE_HAS_LBOUND(flags))
-		SendFunctionCallInto(&cache->typioproc, lower.val, &buf);
+		SendFunctionCallInto(&cache->typioproc, lower.val, buf);
 
 	if (RANGE_HAS_UBOUND(flags))
-		SendFunctionCallInto(&cache->typioproc, upper.val, &buf);
+		SendFunctionCallInto(&cache->typioproc, upper.val, buf);
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*

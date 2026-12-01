@@ -1557,7 +1557,7 @@ array_send(PG_FUNCTION_ARGS)
 	int			ndim,
 			   *dim,
 			   *lb;
-	StringInfoData buf;
+	StringInfo	buf;
 	array_iter	iter;
 	ArrayMetaState *my_extra;
 
@@ -1600,16 +1600,16 @@ array_send(PG_FUNCTION_ARGS)
 	lb = AARR_LBOUND(v);
 	nitems = ArrayGetNItems(ndim, dim);
 
-	pq_begintypsend(&buf);
+	buf = pq_begintypsend_fcinfo(fcinfo);
 
 	/* Send the array header information */
-	pq_sendint32(&buf, ndim);
-	pq_sendint32(&buf, AARR_HASNULL(v) ? 1 : 0);
-	pq_sendint32(&buf, element_type);
+	pq_sendint32(buf, ndim);
+	pq_sendint32(buf, AARR_HASNULL(v) ? 1 : 0);
+	pq_sendint32(buf, element_type);
 	for (i = 0; i < ndim; i++)
 	{
-		pq_sendint32(&buf, dim[i]);
-		pq_sendint32(&buf, lb[i]);
+		pq_sendint32(buf, dim[i]);
+		pq_sendint32(buf, lb[i]);
 	}
 
 	/* Send the array elements using the element's own sendproc */
@@ -1626,13 +1626,13 @@ array_send(PG_FUNCTION_ARGS)
 		if (isnull)
 		{
 			/* -1 length means a NULL */
-			pq_sendint32(&buf, -1);
+			pq_sendint32(buf, -1);
 		}
 		else
-			SendFunctionCallInto(&my_extra->proc, itemvalue, &buf);
+			SendFunctionCallInto(&my_extra->proc, itemvalue, buf);
 	}
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*
