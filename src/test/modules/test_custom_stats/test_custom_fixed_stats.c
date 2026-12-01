@@ -44,6 +44,11 @@ typedef struct PgStatShared_CustomFixedEntry
 static void test_custom_stats_fixed_init_shmem_cb(void *stats);
 static void test_custom_stats_fixed_reset_all_cb(TimestampTz ts);
 static void test_custom_stats_fixed_snapshot_cb(void);
+static bool test_custom_stats_fixed_flush_cb(bool nowait, bool xact_boundary);
+
+/* fatal_in_flush makes the next flush raise FATAL; fatal_raised records it. */
+static bool fatal_in_flush = false;
+static bool fatal_raised = false;
 
 static const PgStat_KindInfo custom_stats = {
 	.name = "test_custom_fixed_stats",
@@ -57,6 +62,7 @@ static const PgStat_KindInfo custom_stats = {
 	.init_shmem_cb = test_custom_stats_fixed_init_shmem_cb,
 	.reset_all_cb = test_custom_stats_fixed_reset_all_cb,
 	.snapshot_cb = test_custom_stats_fixed_snapshot_cb,
+	.flush_static_cb = test_custom_stats_fixed_flush_cb,
 };
 
 /*
@@ -136,6 +142,32 @@ test_custom_stats_fixed_snapshot_cb(void)
 #define FIXED_COMP(fld) stat_snap->fld -= reset.fld;
 	FIXED_COMP(numcalls);
 #undef FIXED_COMP
+}
+
+/*
+ * test_custom_stats_fixed_flush_cb
+ *		Flush pending stats
+ *
+ * The counter is updated directly in shared memory, so there is nothing to
+ * flush.  This only raises the FATAL error requested by
+ * test_custom_stats_fixed_fatal_in_flush(), and reports a flush attempted
+ * after it.
+ */
+static bool
+test_custom_stats_fixed_flush_cb(bool nowait, bool xact_boundary)
+{
+	if (fatal_raised)
+		elog(LOG, "flush_static_cb called again after FATAL");
+
+	if (fatal_in_flush)
+	{
+		fatal_in_flush = false;
+		fatal_raised = true;
+		ereport(FATAL,
+				errmsg("simulated FATAL inside flush_static_cb"));
+	}
+
+	return false;
 }
 
 /*--------------------------------------------------------------------------
@@ -219,4 +251,18 @@ test_custom_stats_fixed_report(PG_FUNCTION_ARGS)
 
 	/* Return as tuple */
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * test_custom_stats_fixed_fatal_in_flush
+ *		Make the next flush of fixed-numbered stats raise a FATAL error
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_fixed_fatal_in_flush);
+Datum
+test_custom_stats_fixed_fatal_in_flush(PG_FUNCTION_ARGS)
+{
+	fatal_in_flush = true;
+	pgstat_report_fixed = true;
+
+	PG_RETURN_VOID();
 }

@@ -324,5 +324,75 @@ $result = $node->safe_psql('postgres',
 );
 is($result, "0", "report of fixed-sized after manual reset");
 
+# A FATAL error inside a flush callback within a transaction must not trip the
+# exit callbacks, nor lead to that callback being called again.  For the
+# variable-numbered kind, an exit callback updates the entry being flushed when
+# the error is raised, and the possibly half-merged pending stats are
+# discarded.
+$node->safe_psql('postgres',
+	q(select test_custom_stats_var_create('fatal_entry', 'Test fatal entry')));
+foreach my $case (
+	[
+		'flush_pending_cb',
+		q(select test_custom_stats_var_fatal_in_flush('fatal_entry'))
+	],
+	[ 'flush_static_cb', q(select test_custom_stats_fixed_fatal_in_flush()) ])
+{
+	my ($cb, $sql) = @$case;
+	my ($pid, $stderr);
+	my $log_offset = -s $node->logfile;
+
+	# log_disconnections logs the exit only after the exit callbacks ran.
+	$node->psql(
+		'postgres',
+		"BEGIN; select pg_backend_pid(); $sql; select pg_stat_force_next_flush();",
+		connstr => $node->connstr('postgres')
+		  . " options='-c log_disconnections=on'",
+		stdout => \$pid,
+		stderr => \$stderr);
+	like($stderr, qr/simulated FATAL inside $cb/, "FATAL raised inside $cb");
+
+	$pid = (split /\n/, $pid)[0];
+	$node->wait_for_log(
+		qr/\[$pid\] .*disconnection:|\(PID $pid\) was terminated by signal/,
+		$log_offset);
+	ok( !$node->log_contains(
+			qr/TRAP:|terminated by signal|$cb called again after FATAL/,
+			$log_offset),
+		"no crash or repeated call after FATAL inside $cb");
+}
+$result = $node->safe_psql('postgres',
+	q(select calls from test_custom_stats_var_report('fatal_entry')));
+is($result, "0",
+	"pending stats discarded after FATAL inside flush_pending_cb");
+
+# Same for a FATAL error inside a flush callback during the flush done at
+# shutdown in single-user mode.  The first statement normally makes the flush
+# after the second one wait, so that it happens at shutdown.
+SKIP:
+{
+	skip 'single-user mode is not supported by this platform', 2
+	  if $windows_os;
+
+	$node->stop;
+	my ($stdout, $stderr);
+	my $queries = "SELECT count(*) FROM pg_class;\n"
+	  . "SELECT test_custom_stats_fixed_fatal_in_flush();\n";
+	IPC::Run::run(
+		[ 'postgres', '--single', '-D' => $node->data_dir, 'postgres' ],
+		'<' => \$queries,
+		'>' => \$stdout,
+		'2>' => \$stderr);
+	like(
+		$stderr,
+		qr/simulated FATAL inside flush_static_cb/,
+		"FATAL raised inside flush_static_cb in single-user mode");
+	unlike(
+		$stderr,
+		qr/TRAP:|flush_static_cb called again after FATAL/,
+		"no crash or repeated call after FATAL in single-user mode");
+	$node->start;
+}
+
 # Test completed successfully
 done_testing();

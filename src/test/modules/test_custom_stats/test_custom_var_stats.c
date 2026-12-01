@@ -17,6 +17,7 @@
 #include "funcapi.h"
 #include "storage/dsm_registry.h"
 #include "storage/fd.h"
+#include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/pgstat_internal.h"
@@ -86,6 +87,14 @@ static pgoff_t fd_description_offset = 0;
 
 /* DSA area for storing variable-length description strings */
 static dsa_area *custom_stats_description_dsa = NULL;
+
+/*
+ * Set by test_custom_stats_var_fatal_in_flush() to raise a FATAL error in the
+ * next call of the flush callback, with the name of the entry updated again
+ * by an exit callback after that error.
+ */
+static bool fatal_in_flush = false;
+static char fatal_exit_entry[NAMEDATALEN];
 
 /*--------------------------------------------------------------------------
  * Function prototypes
@@ -206,6 +215,13 @@ test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref, bool nowait,
 
 	pending_entry = (PgStat_StatCustomVarEntry *) entry_ref->pending;
 	shared_entry = (PgStatShared_CustomVarEntry *) entry_ref->shared_stats;
+
+	if (fatal_in_flush)
+	{
+		fatal_in_flush = false;
+		ereport(FATAL,
+				errmsg("simulated FATAL inside flush_pending_cb"));
+	}
 
 	/* If nothing can be flushed now, avoid taking the lock. */
 	if (pending_entry->numcalls == 0 &&
@@ -660,6 +676,46 @@ test_custom_stats_var_update(PG_FUNCTION_ARGS)
 
 	pending_entry = (PgStat_StatCustomVarEntry *) entry_ref->pending;
 	pending_entry->numcalls++;
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * Exit callback updating the entry whose flush raised a FATAL error, like
+ * an extension reporting stats from its own exit callback.
+ */
+static void
+test_custom_stats_var_exit_update(int code, Datum arg)
+{
+	PgStat_EntryRef *entry_ref;
+
+	entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, InvalidOid,
+										  PGSTAT_CUSTOM_VAR_STATS_IDX(fatal_exit_entry),
+										  NULL);
+	((PgStat_StatCustomVarEntry *) entry_ref->pending)->numcalls++;
+}
+
+/*
+ * test_custom_stats_var_fatal_in_flush
+ *		Make the next flush of pending stats raise a FATAL error
+ *
+ * The named entry is updated, so that it is pending for that flush, and an
+ * exit callback updates it again after the error.
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_var_fatal_in_flush);
+Datum
+test_custom_stats_var_fatal_in_flush(PG_FUNCTION_ARGS)
+{
+	char	   *stat_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	PgStat_EntryRef *entry_ref;
+
+	entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, InvalidOid,
+										  PGSTAT_CUSTOM_VAR_STATS_IDX(stat_name), NULL);
+	((PgStat_StatCustomVarEntry *) entry_ref->pending)->numcalls++;
+
+	strlcpy(fatal_exit_entry, stat_name, sizeof(fatal_exit_entry));
+	before_shmem_exit(test_custom_stats_var_exit_update, 0);
+	fatal_in_flush = true;
 
 	PG_RETURN_VOID();
 }
