@@ -2806,6 +2806,7 @@ Selectivity
 SelfJoinCandidate
 SemTPadded
 SemiAntiJoinFactors
+SendBufferContext
 SeqScan
 SeqScanInstrumentation
 SeqScanState

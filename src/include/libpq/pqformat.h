@@ -13,6 +13,7 @@
 #ifndef PQFORMAT_H
 #define PQFORMAT_H
 
+#include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "mb/pg_wchar.h"
 #include "port/pg_bswap.h"
@@ -190,6 +191,8 @@ pq_sendint(StringInfo buf, uint32 i, int b)
 
 extern void pq_begintypsend(StringInfo buf);
 extern bytea *pq_endtypsend(StringInfo buf);
+extern StringInfo pq_begintypsend_fcinfo(FunctionCallInfo fcinfo);
+extern bytea *pq_endtypsend_fcinfo(FunctionCallInfo fcinfo, StringInfo buf);
 
 extern void pq_puttextmessage(char msgtype, const char *str);
 extern void pq_putemptymessage(char msgtype);

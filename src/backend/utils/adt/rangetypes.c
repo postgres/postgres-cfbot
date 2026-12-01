@@ -290,24 +290,10 @@ range_send(PG_FUNCTION_ARGS)
 	pq_sendbyte(&buf, flags);
 
 	if (RANGE_HAS_LBOUND(flags))
-	{
-		bytea	   *bound = SendFunctionCall(&cache->typioproc, lower.val);
-		uint32		bound_len = VARSIZE(bound) - VARHDRSZ;
-		char	   *bound_data = VARDATA(bound);
-
-		pq_sendint32(&buf, bound_len);
-		pq_sendbytes(&buf, bound_data, bound_len);
-	}
+		SendFunctionCallInto(&cache->typioproc, lower.val, &buf);
 
 	if (RANGE_HAS_UBOUND(flags))
-	{
-		bytea	   *bound = SendFunctionCall(&cache->typioproc, upper.val);
-		uint32		bound_len = VARSIZE(bound) - VARHDRSZ;
-		char	   *bound_data = VARDATA(bound);
-
-		pq_sendint32(&buf, bound_len);
-		pq_sendbytes(&buf, bound_data, bound_len);
-	}
+		SendFunctionCallInto(&cache->typioproc, upper.val, &buf);
 
 	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
 }
