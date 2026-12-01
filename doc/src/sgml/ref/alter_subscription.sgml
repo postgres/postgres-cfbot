@@ -294,6 +294,16 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
       <literal>TRUNCATE</literal> privilege on each named table.
      </para>
      <para>
+      Before truncating, the command connects to the publisher and checks that
+      each named table still exists and is published by at least one of the
+      subscription's publications.  If the connection or a check fails, the
+      local data and synchronization states are unchanged.  Run
+      <command>REFRESH PUBLICATION</command> first if the publication's set of
+      tables has changed.  This check does not prevent subsequent changes on
+      the publisher or guarantee that the later copy will succeed; a copy
+      failure can leave a table empty until synchronization succeeds.
+     </para>
+     <para>
       The subscription must be disabled, and its apply worker must have
       stopped, before this command can be used.  The command is also not
       allowed when the subscription has
