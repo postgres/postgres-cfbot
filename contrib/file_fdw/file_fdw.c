@@ -698,6 +698,14 @@ fileBeginForeignScan(ForeignScanState *node, int eflags)
 	/*
 	 * Create CopyState from FDW options.  We always acquire all columns, so
 	 * as to match the expected ScanTupleSlot signature.
+	 *
+	 * Do not report progress, as the progress reporting API is not designed
+	 * to handle multiple commands of the same type at a time. We might teach
+	 * COPY to count the number of active executions and report only the
+	 * progress of the first one, however that's probably not worth the
+	 * trouble. (One particular problem is that we'd have to track the number
+	 * of COPY commands per subtransaction, to be able to adjust the counter
+	 * correctly on rollback.)
 	 */
 	cstate = BeginCopyFrom(NULL,
 						   node->ss.ss_currentRelation,
@@ -706,7 +714,8 @@ fileBeginForeignScan(ForeignScanState *node, int eflags)
 						   is_program,
 						   NULL,
 						   NIL,
-						   options);
+						   options,
+						   false);
 
 	/*
 	 * Save state in node->fdw_state.  We must save enough information to call
@@ -835,7 +844,8 @@ fileReScanForeignScan(ForeignScanState *node)
 									festate->is_program,
 									NULL,
 									NIL,
-									festate->options);
+									festate->options,
+									false);
 }
 
 /*
@@ -1217,7 +1227,7 @@ file_acquire_sample_rows(Relation onerel, int elevel,
 	 * Create CopyState from FDW options.
 	 */
 	cstate = BeginCopyFrom(NULL, onerel, NULL, filename, is_program, NULL, NIL,
-						   options);
+						   options, false);
 
 	/*
 	 * Create an expression context to evaluate DEFAULT expressions.  Use its
