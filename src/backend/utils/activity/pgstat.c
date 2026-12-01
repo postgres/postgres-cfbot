@@ -649,36 +649,53 @@ pgstat_before_server_shutdown(int code, Datum arg)
 /*
  * Shut down a single backend's statistics reporting at process exit.
  *
- * Flush out any remaining statistics counts.  Without this, operations
- * triggered during backend exit (such as temp table deletions) won't be
- * counted.
+ * Flush out any remaining statistics counts when possible.  Without this,
+ * operations triggered during backend exit (such as temp table deletions)
+ * won't be counted.
  */
 static void
 pgstat_shutdown_hook(int code, Datum arg)
 {
+	bool		discard_pending = false;
+
 	Assert(!pgstat_is_shutdown);
 	Assert(IsUnderPostmaster || !IsPostmasterEnvironment);
 
 	/*
-	 * If we got as far as discovering our own database ID, we can flush out
-	 * what we did so far.  Otherwise, we'd be reporting an invalid database
-	 * ID, so forget it.  (This means that accesses to pg_database during
-	 * failed backend starts might never get counted.)
+	 * A FATAL raised inside a flush callback may leave the entry being
+	 * flushed half-merged into shared stats, so discard the pending stats
+	 * instead of flushing.
 	 */
-	if (OidIsValid(MyDatabaseId))
-		pgstat_report_disconnect(MyDatabaseId);
+	if (pgStatFlushInProgress)
+	{
+		discard_pending = (pgStatCurrentFlushEntry != NULL);
+		pgStatCurrentFlushEntry = NULL;
+		pgStatFlushInProgress = false;
+	}
 
-	pgstat_report_stat(true);
+	if (!discard_pending)
+	{
+		/*
+		 * If we got as far as discovering our own database ID, we can flush
+		 * out what we did so far.  Otherwise, we'd be reporting an invalid
+		 * database ID, so forget it.  (This means that accesses to
+		 * pg_database during failed backend starts might never get counted.)
+		 */
+		if (OidIsValid(MyDatabaseId))
+			pgstat_report_disconnect(MyDatabaseId);
 
-	/* there shouldn't be any pending changes left */
-	Assert(dlist_is_empty(&pgStatPending));
-	dlist_init(&pgStatPending);
+		pgstat_report_stat(true);
+
+		/* there shouldn't be any pending changes left */
+		Assert(dlist_is_empty(&pgStatPending));
+		dlist_init(&pgStatPending);
+	}
 
 	/* drop the backend stats entry */
 	if (!pgstat_drop_entry(PGSTAT_KIND_BACKEND, InvalidOid, MyProcNumber, false))
 		pgstat_request_entry_refs_gc();
 
-	pgstat_detach_shmem();
+	pgstat_detach_shmem(discard_pending);
 
 #ifdef USE_ASSERT_CHECKING
 	pgstat_is_shutdown = true;
@@ -1520,6 +1537,12 @@ pgstat_flush_pending_entries(bool nowait)
 		dlist_node *next;
 
 		xact_boundary = IsCompletelyOutOfTransaction();
+
+		/*
+		 * Cancel a flush only in a transaction, where we can tolerate errors.
+		 */
+		if (!xact_boundary)
+			CHECK_FOR_INTERRUPTS();
 
 		Assert(!kind_info->fixed_amount);
 		Assert(kind_info->flush_pending_cb != NULL);
