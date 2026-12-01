@@ -818,6 +818,72 @@ SELECT name, statement, is_holdable, is_binary, is_scrollable FROM pg_cursors;
 (1 row)
 
 CLOSE foo25ns;
+-- MOVE and FETCH positioning in a holdable cursor, including past either end
+BEGIN;
+DECLARE foo27 SCROLL CURSOR WITH HOLD FOR SELECT i FROM generate_series(1, 10) i;
+COMMIT;
+MOVE FORWARD 3 IN foo27;
+FETCH FROM foo27;
+ i 
+---
+ 4
+(1 row)
+
+MOVE FORWARD 20 IN foo27;
+\echo :ROW_COUNT
+6
+FETCH BACKWARD FROM foo27;
+ i  
+----
+ 10
+(1 row)
+
+MOVE BACKWARD 4 IN foo27;
+FETCH FROM foo27;
+ i 
+---
+ 7
+(1 row)
+
+MOVE BACKWARD 20 IN foo27;
+\echo :ROW_COUNT
+6
+FETCH FROM foo27;
+ i 
+---
+ 1
+(1 row)
+
+MOVE FORWARD ALL IN foo27;
+\echo :ROW_COUNT
+9
+MOVE BACKWARD ALL IN foo27;
+\echo :ROW_COUNT
+10
+FETCH ABSOLUTE 7 FROM foo27;
+ i 
+---
+ 7
+(1 row)
+
+FETCH RELATIVE -5 FROM foo27;
+ i 
+---
+ 2
+(1 row)
+
+FETCH ABSOLUTE 20 FROM foo27;
+ i 
+---
+(0 rows)
+
+FETCH RELATIVE -3 FROM foo27;
+ i 
+---
+ 8
+(1 row)
+
+CLOSE foo27;
 --
 -- ROLLBACK should close holdable cursors
 --
