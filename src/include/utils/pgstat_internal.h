@@ -42,7 +42,9 @@
  *
  * Once there are pending stats updates for a table PgStat_EntryRef->pending
  * is allocated to contain a working space for as-of-yet-unapplied stats
- * updates. Once the stats are flushed, PgStat_EntryRef->pending is freed.
+ * updates. Once the stats are fully flushed, PgStat_EntryRef->pending is
+ * freed.  During a transaction a flushed entry is instead retained until the
+ * transaction boundary.
  *
  * Each variable-numbered shared stats struct has PgStatShared_Common as the
  * first element.
@@ -190,6 +192,14 @@ typedef struct PgStat_EntryRef
 	 */
 	void	   *pending;
 	dlist_node	pending_node;	/* membership in pgStatPending list */
+
+	/*
+	 * Flush-pass generation in which this entry was last flushed.  Used by
+	 * pgstat_prep_pending_from_entry_ref() to decide whether an entry being
+	 * accumulated into needs re-queuing during the current flush pass.  Zero
+	 * means the entry has not been flushed since it became pending.
+	 */
+	uint64		flushed_generation;
 } PgStat_EntryRef;
 
 
@@ -239,6 +249,13 @@ typedef enum PgStat_FlushResult
 
 	/* Fully flushed; the entry can be removed. */
 	PGSTAT_FLUSH_DONE,
+
+	/*
+	 * Only the non-transactional counters were flushed; transactional state
+	 * was retained (e.g. flushing during a transaction) and must be flushed
+	 * again at a transaction boundary.
+	 */
+	PGSTAT_FLUSH_PARTIAL,
 } PgStat_FlushResult;
 
 /*
@@ -327,6 +344,17 @@ typedef struct PgStat_KindInfo
 	 * If nowait is true and the lock cannot be acquired, give up without
 	 * flushing.  When xact_boundary is false, a callback must not flush the
 	 * transactional counters of the running transaction.
+	 *
+	 * When xact_boundary is false the pending entry is retained, so the
+	 * callback may run again for it before the transaction ends and must not
+	 * merge the same pending data twice.  Clear the flushed fields, or track
+	 * a flushed baseline and merge only the delta.  A callback must not call
+	 * pgstat_force_next_flush().
+	 *
+	 * A callback may accumulate into another kind's pending entry (e.g.
+	 * relation stats feed database stats), but it must not accumulate into
+	 * the entry currently being flushed, and such dependencies must be
+	 * acyclic (see pgstat_flush_pending_entries()).
 	 */
 	PgStat_FlushResult (*flush_pending_cb) (PgStat_EntryRef *sr, bool nowait,
 											bool xact_boundary);

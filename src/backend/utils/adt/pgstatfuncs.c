@@ -2058,7 +2058,10 @@ pg_stat_clear_snapshot(PG_FUNCTION_ARGS)
 }
 
 
-/* Force statistics to be reported at the next occasion */
+/*
+ * Force statistics to be reported.  When called in a transaction this flushes
+ * immediately; otherwise the flush happens at the next occasion.
+ */
 Datum
 pg_stat_force_next_flush(PG_FUNCTION_ARGS)
 {
