@@ -50,7 +50,7 @@ pgstat_index_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	 * Ignore entries that didn't accumulate any actual counts, such as
 	 * indexes that were opened by the planner but not used.
 	 */
-	if (pg_memory_is_all_zeros(&lstats->idx,
+	if (pg_memory_is_all_zeros(&lstats->idx.counts,
 							   sizeof(struct PgStat_IndexCounts)))
 		return PGSTAT_FLUSH_DONE;
 
@@ -60,27 +60,27 @@ pgstat_index_flush_cb(PgStat_EntryRef *entry_ref, bool nowait,
 	/* Add the values to the shared entry. */
 	idxentry = &shidxstats->stats;
 
-	idxentry->numscans += lstats->idx.numscans;
-	if (lstats->idx.numscans)
+	idxentry->numscans += lstats->idx.counts.numscans;
+	if (lstats->idx.counts.numscans)
 	{
 		TimestampTz t = GetCurrentTransactionStopTimestamp();
 
 		if (t > idxentry->lastscan)
 			idxentry->lastscan = t;
 	}
-	idxentry->tuples_returned += lstats->idx.tuples_returned;
-	idxentry->tuples_fetched += lstats->idx.tuples_fetched;
-	idxentry->blocks_fetched += lstats->idx.blocks_fetched;
-	idxentry->blocks_hit += lstats->idx.blocks_hit;
+	idxentry->tuples_returned += lstats->idx.counts.tuples_returned;
+	idxentry->tuples_fetched += lstats->idx.counts.tuples_fetched;
+	idxentry->blocks_fetched += lstats->idx.counts.blocks_fetched;
+	idxentry->blocks_hit += lstats->idx.counts.blocks_hit;
 
 	pgstat_unlock_entry(entry_ref);
 
 	/* The entry was successfully flushed, add the same to database stats */
 	dbentry = pgstat_prep_database_pending(dboid);
-	dbentry->tuples_returned += lstats->idx.tuples_returned;
-	dbentry->tuples_fetched += lstats->idx.tuples_fetched;
-	dbentry->blocks_fetched += lstats->idx.blocks_fetched;
-	dbentry->blocks_hit += lstats->idx.blocks_hit;
+	dbentry->tuples_returned += lstats->idx.counts.tuples_returned;
+	dbentry->tuples_fetched += lstats->idx.counts.tuples_fetched;
+	dbentry->blocks_fetched += lstats->idx.counts.blocks_fetched;
+	dbentry->blocks_hit += lstats->idx.counts.blocks_hit;
 
 	return PGSTAT_FLUSH_DONE;
 }
