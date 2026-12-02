@@ -1736,6 +1736,7 @@ Material
 MaterialInstrumentation
 MaterialPath
 MaterialState
+MdDetachedSeg
 MdPathStr
 MdfdVec
 Memoize
@@ -3967,6 +3968,8 @@ max_parallel_hazard_context
 mbcharacter_incrementer
 mblen_function
 mbverifychar_function
+mdds_hash
+mdds_iterator
 memoize_hash
 memoize_iterator
 metastring
