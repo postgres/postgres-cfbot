@@ -897,6 +897,72 @@ order by tbl1.col1, tprt.col1;
 
 drop table tbl1, tprt;
 
+-- Run-time pruning on the inner side of a nested loop whose outer side has
+-- runs of repeated values, NULLs, and changing values, so that the result of
+-- pruning is sometimes reused and sometimes recomputed.
+create table nlp_outer (id int, a int, b text);
+insert into nlp_outer values
+  (1, 1, 'a'), (2, 1, 'a'), (3, 1, 'a'), (4, 2, 'b'), (5, 2, 'b'),
+  (6, null, null), (7, null, null), (8, 1, 'b'), (9, 1, 'b'), (10, 3, 'c');
+create table nlp (a int, b text) partition by list (a);
+create table nlp_1 partition of nlp for values in (1) partition by list (b);
+create table nlp_1_a partition of nlp_1 for values in ('a');
+create table nlp_1_b partition of nlp_1 for values in ('b');
+create table nlp_2 partition of nlp for values in (2);
+create table nlp_3 partition of nlp for values in (3);
+create table nlp_null partition of nlp for values in (null);
+insert into nlp values (1, 'a'), (1, 'b'), (2, 'b'), (3, 'c'), (null, null);
+create index on nlp (a, b);
+create index on nlp_outer (id);
+create table nlph (a int, b text) partition by hash (a);
+create table nlph_0 partition of nlph for values with (modulus 4, remainder 0);
+create table nlph_1 partition of nlph for values with (modulus 4, remainder 1);
+create table nlph_2 partition of nlph for values with (modulus 4, remainder 2);
+create table nlph_3 partition of nlph for values with (modulus 4, remainder 3);
+insert into nlph select a, b from nlp;
+create index on nlph (b);
+analyze nlp_outer, nlp, nlph;
+
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+set enable_material = off;
+set enable_memoize = off;
+set enable_seqscan = off;
+set enable_bitmapscan = off;
+set enable_sort = off;
+
+-- The outer scan's order must be stable for the expected loop counts.
+explain (analyze, costs off, summary off, timing off, buffers off)
+select * from (select * from nlp_outer order by id) o
+  join nlp n on n.a = o.a and n.b = o.b;
+
+select o.id, n.* from (select * from nlp_outer order by id) o
+  join nlp n on n.a = o.a and n.b = o.b;
+
+-- Same, through a MergeAppend.
+explain (analyze, costs off, summary off, timing off, buffers off)
+select * from (select * from nlp_outer order by id) o,
+  lateral (select * from nlph n where n.a = o.a order by n.b limit 1) s;
+
+select o.id, s.* from (select * from nlp_outer order by id) o,
+  lateral (select * from nlph n where n.a = o.a order by n.b limit 1) s;
+
+-- Here the inner Append is rescanned alternately because of a change in o1.a
+-- and o2.b, so it doesn't always see the same set of changed Params.
+select o1.id, o2.id, n.* from nlp_outer o1, nlp_outer o2,
+  lateral (select * from nlp n where n.a = o1.a and n.b = o2.b offset 0) n
+order by 1, 2;
+
+reset enable_hashjoin;
+reset enable_mergejoin;
+reset enable_material;
+reset enable_memoize;
+reset enable_seqscan;
+reset enable_bitmapscan;
+reset enable_sort;
+
+drop table nlp, nlph, nlp_outer;
+
 -- Test with columns defined in varying orders between each level
 create table part_abc (a int not null, b int not null, c int not null) partition by list (a);
 create table part_bac (b int not null, a int not null, c int not null) partition by list (b);
