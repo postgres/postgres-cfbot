@@ -276,6 +276,10 @@ gbt_num_consistent(const GBT_NUMKEY_R *key,
 	 * On internal pages we mostly need to check "is lower bound below query?"
 	 * and/or "is upper bound above query?", where we must allow equality in
 	 * both cases.
+	 *
+	 * The comparison callbacks are always passed the key first and the query
+	 * value second, here and in gbt_num_distance(); the integer opclasses'
+	 * cross-type callbacks rely on that order.
 	 */
 #define lower_is_below_query() \
 	tinfo->f_le(key->lower, query, flinfo)
@@ -356,10 +360,10 @@ gbt_num_distance(const GBT_NUMKEY_R *key,
 	if (tinfo->f_dist == NULL)
 		elog(ERROR, "KNN search is not supported for btree_gist type %d",
 			 (int) tinfo->t);
-	if (tinfo->f_le(query, key->lower, flinfo))
-		retval = tinfo->f_dist(query, key->lower, flinfo);
-	else if (tinfo->f_ge(query, key->upper, flinfo))
-		retval = tinfo->f_dist(query, key->upper, flinfo);
+	if (tinfo->f_ge(key->lower, query, flinfo))
+		retval = tinfo->f_dist(key->lower, query, flinfo);
+	else if (tinfo->f_le(key->upper, query, flinfo))
+		retval = tinfo->f_dist(key->upper, query, flinfo);
 	else
 		retval = 0.0;
 
