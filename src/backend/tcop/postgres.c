@@ -86,6 +86,7 @@
 #include "utils/timeout.h"
 #include "utils/timestamp.h"
 #include "utils/varlena.h"
+#include "utils/wait_event.h"
 
 /* ----------------
  *		global variables
@@ -3729,6 +3730,13 @@ ProcessInterrupts(void)
 
 	if (RepackMessagePending)
 		ProcessRepackMessages();
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  Done
+	 * last, so that a consumer error cannot cause other pending interrupts
+	 * to be missed.
+	 */
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*

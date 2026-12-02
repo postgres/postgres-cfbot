@@ -196,7 +196,7 @@ BackgroundWriterMain(const void *startup_data, size_t startup_data_len)
 		pg_usleep(1000000L);
 
 		/* Report wait end here, when there is no further possibility of wait */
-		pgstat_report_wait_end();
+		pgstat_report_wait_end_abort();
 	}
 
 	/* We can now handle ereport(ERROR) */
@@ -323,8 +323,22 @@ BackgroundWriterMain(const void *startup_data, size_t startup_data_len)
 		 */
 		if (rc == WL_TIMEOUT && can_hibernate && prev_hibernate)
 		{
+			/*
+			 * The hibernation sleep can last many times BgWriterDelay, and
+			 * the next ProcessMainLoopInterrupts() is only at the top of the
+			 * loop after it.  Deliver any wait records buffered this cycle
+			 * before sleeping so the consumer's view does not go stale for
+			 * the whole hibernation.  This is a safe point.
+			 *
+			 * Drain before arming bgwprocno: bgwriter's sigsetjmp handler
+			 * does not call StrategyNotifyBgWriter(-1), so a consumer ERROR
+			 * during the drain while it is armed would leave it armed.
+			 */
+			pgstat_drain_wait_events_if_pending();
+
 			/* Ask for notification at next buffer allocation */
 			StrategyNotifyBgWriter(MyProcNumber);
+
 			/* Sleep ... */
 			(void) WaitLatch(MyLatch,
 							 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
