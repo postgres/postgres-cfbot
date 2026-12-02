@@ -1117,3 +1117,8 @@ SELECT * FROM JSON_TABLE(jsonb '{}', '$' PASSING 'a' < 'b' COLLATE "C" AS x
 	COLUMNS (a bool PATH '$x'));
 SELECT * FROM JSON_TABLE(jsonb '{}', '$' PASSING ROW(1, 2) < ROW(3, 4) AS x
 	COLUMNS (a bool PATH '$x'));
+
+-- PASSING arguments needn't agree on their collations (bug #19872)
+SELECT * FROM JSON_TABLE(jsonb '{}', '$'
+	PASSING 'b' COLLATE "POSIX" AS v1, 'c' COLLATE "C" AS v2
+	COLUMNS (n FOR ORDINALITY));

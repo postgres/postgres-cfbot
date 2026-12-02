@@ -4660,6 +4660,8 @@ transformJsonFuncExpr(ParseState *pstate, JsonFuncExpr *func)
 				jsexpr->collation = InvalidOid;
 			}
 
+			jsexpr->collation = get_typcollation(jsexpr->returning->typid);
+
 			/* JSON_TABLE() COLUMNS can specify a non-boolean type. */
 			if (jsexpr->returning->typid != BOOLOID)
 				jsexpr->use_json_coercion = true;
