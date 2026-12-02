@@ -79,7 +79,9 @@
 /*
  * Struct for controlling the logical decoding status.
  *
- * This struct is protected by LogicalDecodingControlLock.
+ * This struct is protected by LogicalDecodingControlLock.  The postmaster,
+ * which cannot acquire locks, reads logical_decoding_enabled without it; see
+ * IsLogicalDecodingEnabledNoLock().
  */
 typedef struct LogicalDecodingCtlData
 {
@@ -238,6 +240,19 @@ IsLogicalDecodingEnabled(void)
 	LWLockRelease(LogicalDecodingControlLock);
 
 	return enabled;
+}
+
+/*
+ * Like IsLogicalDecodingEnabled(), but read the flag without taking
+ * LogicalDecodingControlLock.
+ *
+ * This is for the postmaster, which has no PGPROC and so must not wait for
+ * an LWLock.  The result may be stale; callers must tolerate that.
+ */
+bool
+IsLogicalDecodingEnabledNoLock(void)
+{
+	return LogicalDecodingCtl->logical_decoding_enabled;
 }
 
 /*
@@ -430,6 +445,9 @@ EnableLogicalDecoding(XLogRecPtr lsn)
 	bool		in_recovery;
 
 	LWLockAcquire(LogicalDecodingControlLock, LW_EXCLUSIVE);
+
+	/* Test-only: lets a test pause while the lock is held exclusively. */
+	INJECTION_POINT("logical-decoding-enable-locked", NULL);
 
 	/*
 	 * Remember where logical decoding was enabled. This has to happen before
