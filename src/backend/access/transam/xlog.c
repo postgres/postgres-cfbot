@@ -6951,6 +6951,8 @@ StartupXLOG(void)
 	UpdateControlFile();
 	LWLockRelease(ControlFileLock);
 
+	INJECTION_POINT("promotion-before-recovery-shutdown", NULL);
+
 	/*
 	 * Wake up the checkpointer process as there might be a request to disable
 	 * logical decoding by concurrent slot drop.
