@@ -669,6 +669,13 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 				errmsg("cannot copy replication slot \"%s\" to itself",
 					   NameStr(*src_name)));
 
+	/* Cannot copy a replication slot to itself */
+	if (strcmp(NameStr(*src_name), NameStr(*dst_name)) == 0)
+		ereport(ERROR,
+				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				errmsg("cannot copy replication slot \"%s\" to itself",
+					   NameStr(*src_name)));
+
 	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
 
 	/*
