@@ -681,6 +681,7 @@ logicalmsg_decode(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 	 */
 	ReorderBufferQueueMessage(ctx->reorder, xid, snapshot,
 							  message->transactional ? buf->origptr : buf->endptr,
+							  origin_id,
 							  message->transactional,
 							  message->message, /* first part of message is
 												 * prefix */
