@@ -9393,12 +9393,13 @@ ExtractReplicaIdentity(Relation relation, HeapTuple tp, bool key_required,
 	{
 		/*
 		 * When logging the entire old tuple, it very well could contain
-		 * toasted columns. If so, force them to be inlined.
+		 * toasted columns.  If so, force them to be inlined, except in
+		 * dropped columns, which are never published and are set to NULL.
 		 */
 		if (HeapTupleHasExternal(tp))
 		{
 			*copy = true;
-			tp = toast_flatten_tuple(tp, desc);
+			tp = toast_flatten_tuple_extended(tp, desc, true);
 
 			/* see below */
 			Assert(!HeapTupleHeaderIsDatum(tp->t_data));
