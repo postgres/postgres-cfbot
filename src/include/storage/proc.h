@@ -319,6 +319,7 @@ typedef struct PGPROC
 								 * started */
 
 	ProcWaitStatus waitStatus;
+	bool		waitLowPriority;
 
 	/*
 	 * All PROCLOCK objects for locks held or awaited by this backend are
@@ -567,6 +568,7 @@ extern void ProcReleaseLocks(bool isCommit);
 
 extern ProcWaitStatus JoinWaitQueue(LOCALLOCK *locallock,
 									LockMethod lockMethodTable, bool dontWait,
+									bool lowPriority, bool skipLowPriority,
 									bool *groupGainsWaiter);
 extern ProcWaitStatus ProcSleep(LOCALLOCK *locallock);
 extern void ProcWakeup(PGPROC *proc, ProcWaitStatus waitStatus);
@@ -586,5 +588,6 @@ extern PGPROC *AuxiliaryPidGetProc(int pid);
 
 extern void BecomeLockGroupLeader(void);
 extern bool BecomeLockGroupMember(PGPROC *leader, int pid);
+extern bool LockGroupHasOtherMembers(LWLock *partitionLock);
 
 #endif							/* _PROC_H_ */
