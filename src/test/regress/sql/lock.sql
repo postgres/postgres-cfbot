@@ -107,6 +107,21 @@ BEGIN TRANSACTION;
 LOCK TABLE lock_tbl1 * IN ACCESS EXCLUSIVE MODE;
 ROLLBACK;
 
+BEGIN;
+LOCK TABLE ONLY lock_tbl1 LOW PRIORITY;
+LOCK TABLE lock_tbl3 LOW PRIORITY;
+ROLLBACK;
+BEGIN;
+LOCK TABLE lock_tbl1 LOW PRIORITY;
+ROLLBACK;
+BEGIN;
+LOCK TABLE lock_view1 LOW PRIORITY;
+ROLLBACK;
+BEGIN;
+SELECT;
+LOCK TABLE lock_tbl3 LOW PRIORITY;
+ROLLBACK;
+
 -- Child tables are locked without granting explicit permission to do so as
 -- long as we have permission to lock the parent.
 GRANT UPDATE ON TABLE lock_tbl1 TO regress_rol_lock1;

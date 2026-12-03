@@ -367,6 +367,9 @@ instance of the same lock type (eg, there's no penalty to acquire a read
 lock twice).  Note that a process never conflicts with itself, eg one
 can obtain read lock when one already holds exclusive lock.
 
+A request made without LOW PRIORITY that conflicts only with waiting
+requests made with it can also be granted immediately.
+
 2. Otherwise the process joins the lock's wait queue.  Normally it will
 be added to the end of the queue, but there is an exception: if the
 process already holds locks on this same lockable object that conflict
@@ -378,12 +381,14 @@ the check in ProcSleep and avoid a deadlock timeout delay in this case.)
 Note special case when inserting before the end of the queue: if the
 process's request does not conflict with any existing lock nor any
 waiting request before its insertion point, then go ahead and grant the
-lock without waiting.
+lock without waiting.  A process that would go to the end of the queue may
+instead be placed ahead of LOW PRIORITY waiters at the end.
 
 When a lock is released, the lock release routine (ProcLockWakeup) scans
 the lock object's wait queue.  Each waiter is awoken if (a) its request
 does not conflict with already-granted locks, and (b) its request does
-not conflict with the requests of prior un-wakable waiters.  Rule (b)
+not conflict with the requests of prior un-wakable waiters (a request
+made without LOW PRIORITY ignores those made with it).  Rule (b)
 ensures that conflicting requests are granted in order of arrival. There
 are cases where a later waiter must be allowed to go in front of
 conflicting earlier waiters to avoid deadlock, but it is not
@@ -427,7 +432,7 @@ edge.
 
 2. If a process A is behind a process B in some lock's wait queue, and
 their requested locks conflict, then we must say that A waits for B, since
-ProcLockWakeup will never awaken A before B.  This creates additional
+ProcLockWakeup normally won't awaken A before B.  This creates additional
 edges in the WFG.  We call these "soft" edges, as opposed to the "hard"
 edges induced by locks already held.  Note that if B already holds any
 locks conflicting with A's request, then their relationship is a hard edge

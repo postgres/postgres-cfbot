@@ -122,6 +122,13 @@ extern PGDLLIMPORT int MyXactFlags;
 #define XACT_FLAGS_PIPELINING					(1U << 3)
 
 /*
+ * XACT_FLAGS_LOCKEDTABLE - set when LOCK TABLE has locked a table, even if the
+ * lock was later released by ROLLBACK TO.  We don't allow LOCK TABLE ... LOW
+ * PRIORITY in that case.
+ */
+#define XACT_FLAGS_LOCKEDTABLE					(1U << 4)
+
+/*
  *	start- and end-of-transaction callbacks for dynamically loaded modules
  */
 typedef enum

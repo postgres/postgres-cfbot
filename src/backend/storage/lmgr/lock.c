@@ -423,6 +423,8 @@ static ProcWaitStatus WaitOnLock(LOCALLOCK *locallock, ResourceOwner owner);
 static void waitonlock_error_callback(void *arg);
 static void ReleaseLockIfHeld(LOCALLOCK *locallock, bool sessionLock);
 static void LockReassignOwner(LOCALLOCK *locallock, ResourceOwner parent);
+static bool LockCheckWaiterConflicts(LockMethod lockMethodTable,
+									 LOCKMODE lockmode, LOCK *lock);
 static bool UnGrantLock(LOCK *lock, LOCKMODE lockmode,
 						PROCLOCK *proclock, LockMethod lockMethodTable);
 static void CleanUpLock(LOCK *lock, PROCLOCK *proclock,
@@ -837,7 +839,7 @@ LockAcquire(const LOCKTAG *locktag,
 			bool dontWait)
 {
 	return LockAcquireExtended(locktag, lockmode, sessionLock, dontWait,
-							   true, NULL, false);
+							   true, NULL, false, false);
 }
 
 /*
@@ -864,7 +866,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
 					bool dontWait,
 					bool reportMemoryError,
 					LOCALLOCK **locallockp,
-					bool logLockFailure)
+					bool logLockFailure,
+					bool lowPriority)
 {
 	LOCKMETHODID lockmethodid = locktag->locktag_lockmethodid;
 	LockMethod	lockMethodTable;
@@ -1006,7 +1009,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
 		!RecoveryInProgress() &&
 		XLogStandbyInfoActive())
 	{
-		LogAccessExclusiveLockPrepare();
+		if (!lowPriority)
+			LogAccessExclusiveLockPrepare();
 		log_lock = true;
 	}
 
@@ -1134,12 +1138,16 @@ LockAcquireExtended(const LOCKTAG *locktag,
 	locallock->lock = lock;
 
 	/*
-	 * If lock requested conflicts with locks requested by waiters, must join
-	 * wait queue.  Otherwise, check for conflict with already-held locks.
-	 * (That's last because most complex check.)
+	 * If lock requested conflicts with locks requested by waiters (excluding
+	 * low-priority waiters if this request is allowed to pass them), must
+	 * join wait queue.  Otherwise, check for conflict with already-held
+	 * locks.  (That's last because most complex check.)
 	 */
 	if (lockMethodTable->conflictTab[lockmode] & lock->waitMask)
-		found_conflict = true;
+		found_conflict = lowPriority || lock->nLowPriorityWaiters == 0 ||
+			(dontWait && AmAutoVacuumWorkerProcess()) ||
+			LockCheckConflicts(lockMethodTable, lockmode, lock, proclock) ||
+			LockCheckWaiterConflicts(lockMethodTable, lockmode, lock);
 	else
 		found_conflict = LockCheckConflicts(lockMethodTable, lockmode,
 											lock, proclock);
@@ -1157,7 +1165,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
 		 * case, because JoinWaitQueue() may discover that we can acquire the
 		 * lock immediately after all.
 		 */
-		waitResult = JoinWaitQueue(locallock, lockMethodTable, dontWait);
+		waitResult = JoinWaitQueue(locallock, lockMethodTable, dontWait,
+								   lowPriority);
 	}
 
 	if (waitResult == PROC_WAIT_STATUS_ERROR)
@@ -1368,6 +1377,7 @@ SetupLockInTable(LockMethod lockMethodTable, PGPROC *proc,
 		dclist_init(&lock->waitProcs);
 		lock->nRequested = 0;
 		lock->nGranted = 0;
+		lock->nLowPriorityWaiters = 0;
 		MemSet(lock->requested, 0, sizeof(int) * MAX_LOCKMODES);
 		MemSet(lock->granted, 0, sizeof(int) * MAX_LOCKMODES);
 		LOCK_PRINT("LockAcquire: new", lock, lockmode);
@@ -1564,6 +1574,30 @@ RemoveLocalLock(LOCALLOCK *locallock)
 	 * Indicate that the lock is released for certain types of locks
 	 */
 	CheckAndSetLockHeld(locallock, false);
+}
+
+static bool
+LockCheckWaiterConflicts(LockMethod lockMethodTable, LOCKMODE lockmode,
+						 LOCK *lock)
+{
+	int			conflictMask = lockMethodTable->conflictTab[lockmode];
+	int			nOrdinary = dclist_count(&lock->waitProcs) - lock->nLowPriorityWaiters;
+	dlist_iter	iter;
+
+	dclist_foreach(iter, &lock->waitProcs)
+	{
+		PGPROC	   *proc = dlist_container(PGPROC, waitLink, iter.cur);
+
+		if (nOrdinary == 0)
+			break;
+		if (proc->waitLowPriority)
+			continue;
+		if (conflictMask & LOCKBIT_ON(proc->waitLockMode))
+			return true;
+		nOrdinary--;
+	}
+
+	return false;
 }
 
 /*
@@ -1822,6 +1856,7 @@ CleanUpLock(LOCK *lock, PROCLOCK *proclock,
 		 */
 		LOCK_PRINT("CleanUpLock: deleting", lock, 0);
 		Assert(dlist_is_empty(&lock->procLocks));
+		Assert(lock->nLowPriorityWaiters == 0);
 		if (!hash_search_with_hash_value(LockMethodLockHash,
 										 &(lock->tag),
 										 hashcode,
@@ -2101,6 +2136,8 @@ RemoveFromWaitQueue(PGPROC *proc, uint32 hashcode)
 
 	/* Remove proc from lock's wait queue */
 	dclist_delete_from_thoroughly(&waitLock->waitProcs, &proc->waitLink);
+	if (proc->waitLowPriority)
+		waitLock->nLowPriorityWaiters--;
 
 	/* Undo increments of request counts by waiting process */
 	Assert(waitLock->nRequested > 0);
@@ -4423,6 +4460,7 @@ lock_twophase_recover(FullTransactionId fxid, uint16 info,
 		dclist_init(&lock->waitProcs);
 		lock->nRequested = 0;
 		lock->nGranted = 0;
+		lock->nLowPriorityWaiters = 0;
 		MemSet(lock->requested, 0, sizeof(int) * MAX_LOCKMODES);
 		MemSet(lock->granted, 0, sizeof(int) * MAX_LOCKMODES);
 		LOCK_PRINT("lock_twophase_recover: new", lock, lockmode);

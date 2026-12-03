@@ -858,6 +858,31 @@ ReplicationSlotRelease(void)
 	}
 }
 
+bool
+ReplicationSlotOwnedBySession(void)
+{
+	bool		owned = false;
+
+	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+	for (int i = 0; i < max_replication_slots + max_repack_replication_slots; i++)
+	{
+		ReplicationSlot *s = &ReplicationSlotCtl->replication_slots[i];
+
+		if (!s->in_use)
+			continue;
+
+		SpinLockAcquire(&s->mutex);
+		owned = (s->active_proc == MyProcNumber);
+		SpinLockRelease(&s->mutex);
+
+		if (owned)
+			break;
+	}
+	LWLockRelease(ReplicationSlotControlLock);
+
+	return owned;
+}
+
 /*
  * Cleanup temporary slots created in current session.
  *

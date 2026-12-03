@@ -21,7 +21,7 @@ PostgreSQL documentation
 
  <refsynopsisdiv>
 <synopsis>
-LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] [, ...] [ IN <replaceable class="parameter">lockmode</replaceable> MODE ] [ NOWAIT ]
+LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] [, ...] [ IN <replaceable class="parameter">lockmode</replaceable> MODE ] [ NOWAIT | LOW PRIORITY ]
 
 <phrase>where <replaceable class="parameter">lockmode</replaceable> is one of:</phrase>
 
@@ -158,6 +158,21 @@ LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] 
      </para>
     </listitem>
    </varlistentry>
+
+   <varlistentry>
+    <term><literal>LOW PRIORITY</literal></term>
+    <listitem>
+     <para>
+      Specifies that <command>LOCK TABLE</command> should wait at low
+      priority: while it waits, a later lock request without this option
+      that conflicts only with low-priority requests can be granted without
+      waiting for it.  While the request waits, autovacuum normally skips the
+      table.  Only one table can be locked, before any query or other
+      <command>LOCK TABLE</command> in the transaction, while holding no other
+      lock, replication origin or slot.
+     </para>
+    </listitem>
+   </varlistentry>
   </variablelist>
  </refsect1>
 
@@ -266,6 +281,8 @@ COMMIT WORK;
    <productname>PostgreSQL</productname> lock modes and the
    <command>LOCK TABLE</command> syntax are compatible with those
    present in <productname>Oracle</productname>.
+   <literal>LOW PRIORITY</literal> is a <productname>PostgreSQL</productname>
+   extension.
   </para>
  </refsect1>
 </refentry>

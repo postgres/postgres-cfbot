@@ -1198,7 +1198,8 @@ AuxiliaryPidGetProc(int pid)
  * NOTES: The process queue is now a priority queue for locking.
  */
 ProcWaitStatus
-JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
+JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
+			  bool lowPriority)
 {
 	LOCKMODE	lockmode = locallock->tag.mode;
 	LOCK	   *lock = locallock->lock;
@@ -1314,7 +1315,8 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 				break;
 			}
 			/* Nope, so advance to next waiter */
-			aheadRequests |= LOCKBIT_ON(proc->waitLockMode);
+			if (!proc->waitLowPriority)
+				aheadRequests |= LOCKBIT_ON(proc->waitLockMode);
 		}
 	}
 
@@ -1332,6 +1334,23 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 	if (dontWait)
 		return PROC_WAIT_STATUS_ERROR;
 
+	if (!lowPriority && !dclist_is_empty(waitQueue))
+	{
+		PGPROC	   *proc = insert_before;
+
+		if (proc == NULL)
+			proc = dclist_tail_element(PGPROC, waitLink, waitQueue);
+
+		while (proc->waitLowPriority)
+		{
+			insert_before = proc;
+			if (!dclist_has_prev(waitQueue, &proc->waitLink))
+				break;
+			proc = dlist_container(PGPROC, waitLink,
+								   dclist_prev_node(waitQueue, &proc->waitLink));
+		}
+	}
+
 	/*
 	 * Insert self into queue, at the position determined above.
 	 */
@@ -1341,12 +1360,15 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 		dclist_push_tail(waitQueue, &MyProc->waitLink);
 
 	lock->waitMask |= LOCKBIT_ON(lockmode);
+	if (lowPriority)
+		lock->nLowPriorityWaiters++;
 
 	/* Set up wait information in PGPROC object, too */
 	MyProc->heldLocks = myProcHeldLocks;
 	MyProc->waitLock = lock;
 	MyProc->waitProcLock = proclock;
 	MyProc->waitLockMode = lockmode;
+	MyProc->waitLowPriority = lowPriority;
 
 	MyProc->waitStatus = PROC_WAIT_STATUS_WAITING;
 
@@ -1840,6 +1862,8 @@ ProcWakeup(PGPROC *proc, ProcWaitStatus waitStatus)
 
 	/* Remove process from wait queue */
 	dclist_delete_from_thoroughly(&proc->waitLock->waitProcs, &proc->waitLink);
+	if (proc->waitLowPriority)
+		proc->waitLock->nLowPriorityWaiters--;
 
 	/* Clean up process' state and pass it the ok/fail signal */
 	proc->waitLock = NULL;
@@ -1863,6 +1887,7 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 {
 	dclist_head *waitQueue = &lock->waitProcs;
 	LOCKMASK	aheadRequests = 0;
+	LOCKMASK	lowPriorityRequests = 0;
 	dlist_mutable_iter miter;
 
 	if (dclist_is_empty(waitQueue))
@@ -1872,12 +1897,14 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 	{
 		PGPROC	   *proc = dlist_container(PGPROC, waitLink, miter.cur);
 		LOCKMODE	lockmode = proc->waitLockMode;
+		LOCKMASK	conflictMask = lockMethodTable->conflictTab[lockmode];
 
 		/*
 		 * Waken if (a) doesn't conflict with requests of earlier waiters, and
 		 * (b) doesn't conflict with already-held locks.
 		 */
-		if ((lockMethodTable->conflictTab[lockmode] & aheadRequests) == 0 &&
+		if ((conflictMask & aheadRequests) == 0 &&
+			!(proc->waitLowPriority && (conflictMask & lowPriorityRequests)) &&
 			!LockCheckConflicts(lockMethodTable, lockmode, lock,
 								proc->waitProcLock))
 		{
@@ -1892,7 +1919,10 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 			 * Lock conflicts: Don't wake, but remember requested mode for
 			 * later checks.
 			 */
-			aheadRequests |= LOCKBIT_ON(lockmode);
+			if (proc->waitLowPriority)
+				lowPriorityRequests |= LOCKBIT_ON(lockmode);
+			else
+				aheadRequests |= LOCKBIT_ON(lockmode);
 		}
 	}
 }
