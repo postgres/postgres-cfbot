@@ -363,9 +363,16 @@ REPACK [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] USING
     the <literal>ACCESS EXCLUSIVE</literal> lock is requested.
     Once that lock is obtained, a final pass over any remaining captured
     concurrent data changes is done and the files are swapped.
-    Thus the lock is typically held for a short time, depending
-    on the amount of changes accumulated while the lock was being
-    waited for.
+    Thus the lock is typically held for a short time.
+   </para>
+
+   <para>
+    <command>REPACK</command> does not queue for the <literal>ACCESS
+    EXCLUSIVE</literal> lock, because other transactions that want to use
+    the table would have to wait behind it.  Instead, it checks whether the
+    lock is available, and while it is not, it applies the data changes that
+    take place meanwhile and checks again.  <xref linkend="guc-lock-timeout"/>,
+    if set, limits how long it keeps trying.
    </para>
 
    <para>
