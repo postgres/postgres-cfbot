@@ -175,6 +175,40 @@ is($result, qq(2|2|2), 'check initial data was copied to subscriber');
 
 test_streaming($node_publisher, $node_subscriber, $appname, 0);
 
+# Verify that changes skipped for a relation that is not in the subscription
+# are reported once per sync state, not once per streamed transaction.  The
+# publisher sends the relation again for each streamed transaction.
+#
+# A table that is published but never refreshed on the subscriber has no
+# pg_subscription_rel row at all, so its changes are discarded.
+$node_publisher->safe_psql('postgres', "CREATE TABLE test_tab_3 (a int)");
+$node_subscriber->safe_psql('postgres', "CREATE TABLE test_tab_3 (a int)");
+$node_publisher->safe_psql('postgres',
+	"ALTER PUBLICATION tap_pub ADD TABLE test_tab_3");
+
+my $offset = -s $node_subscriber->logfile;
+
+# Each INSERT is a separate transaction, large enough to be streamed given
+# logical_decoding_work_mem = 64kB.
+foreach (1 .. 3)
+{
+	$node_publisher->safe_psql('postgres',
+		"INSERT INTO test_tab_3 SELECT * FROM generate_series(1, 5000)");
+}
+$node_publisher->wait_for_catchup($appname);
+
+my $log =
+  PostgreSQL::Test::Utils::slurp_file($node_subscriber->logfile, $offset);
+my $count = () =
+  $log =~
+  /LOG: ( [A-Z0-9]+:)? skipping changes for relation "public\.test_tab_3"/g;
+is($count, 1, 'skipped streamed transactions are reported once');
+
+$result =
+  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM test_tab_3");
+is($result, qq(0),
+	'changes for a relation not in the subscription are discarded');
+
 ######################################
 # Test using streaming mode 'parallel'
 ######################################
@@ -201,6 +235,35 @@ $node_subscriber->safe_psql('postgres', q{SELECT 1});
 
 test_streaming($node_publisher, $node_subscriber, $appname, 1);
 
+# Verify that a parallel apply worker reports changes it does not apply.
+#
+# test_tab_3 still has no pg_subscription_rel row.  GetSubscriptionRelations()
+# only returns rows that exist, so such a table is invisible to
+# AllTablesyncsReady().  As a result, pa_can_start() still hands the streamed
+# transaction to a parallel apply worker, which then discards every change
+# for the table.
+my $pa_offset = -s $node_subscriber->logfile;
+
+# This INSERT is large enough to be streamed, given
+# logical_decoding_work_mem = 64kB.
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO test_tab_3 SELECT * FROM generate_series(1, 5000)");
+
+# The bgw_type in log_line_prefix's %b distinguishes the parallel apply worker
+# ("logical replication parallel worker") from the leader ("logical replication
+# apply worker"), so this pins the report to the parallel path specifically.
+$node_subscriber->wait_for_log(
+	qr/logical replication parallel worker\[\d+\] LOG: ( [A-Z0-9]+:)? skipping changes for relation "public\.test_tab_3".*\n.*DETAIL: ( [A-Z0-9]+:)? The published relation is not included in subscription "tap_sub"\./,
+	$pa_offset);
+
+$node_publisher->wait_for_catchup($appname);
+
+$result =
+  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM test_tab_3");
+is($result, qq(0),
+	'parallel apply worker discards changes for a relation not in the subscription'
+);
+
 # Test that the deadlock is detected among the leader and parallel apply
 # workers.
 
@@ -216,7 +279,7 @@ my $h = $node_publisher->background_psql('postgres', on_error_stop => 0);
 # Confirm if a deadlock between the leader apply worker and the parallel apply
 # worker can be detected.
 
-my $offset = -s $node_subscriber->logfile;
+$offset = -s $node_subscriber->logfile;
 
 $h->query_safe(
 	q{
