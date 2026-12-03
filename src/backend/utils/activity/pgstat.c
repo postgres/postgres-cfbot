@@ -42,9 +42,11 @@
  * protected by a dedicated lwlock.
  *
  * Most stats updates are first accumulated locally in each process as pending
- * entries, then later flushed to shared memory (just after commit, or by
- * idle-timeout). This practically eliminates contention on individual stats
- * entries. For most kinds of variable-numbered pending stats data is stored
+ * entries, then later flushed to shared memory (just after commit, by
+ * idle-timeout, or, for the statistics that do not depend on the outcome of
+ * the transaction, at statement boundaries within it, see
+ * pgstat_report_stat_in_xact()). This practically eliminates contention on
+ * individual stats entries. For most kinds of variable-numbered pending stats data is stored
  * in PgStat_EntryRef->pending. All entries with pending data are in the
  * pgStatPending list. Pending statistics updates are flushed out by
  * pgstat_report_stat().
@@ -105,6 +107,7 @@
 
 #include "access/xact.h"
 #include "lib/dshash.h"
+#include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -204,6 +207,7 @@ static inline bool pgstat_is_kind_valid(PgStat_Kind kind);
 
 bool		pgstat_track_counts = false;
 int			pgstat_fetch_consistency = PGSTAT_FETCH_CONSISTENCY_CACHE;
+bool		pgstat_flush_in_transaction = true;
 
 
 /* ----------
@@ -249,6 +253,12 @@ static dlist_head pgStatPending = DLIST_STATIC_INIT(pgStatPending);
  * PGSTAT_MIN_INTERVAL. Useful in test scripts.
  */
 static bool pgStatForceNextFlush = false;
+
+/*
+ * Time of the last flush within a transaction, or of backend start, for
+ * pgstat_report_stat_in_xact().
+ */
+static instr_time pgStatLastInXactFlush;
 
 /* Set while pgstat_report_stat() flushes pending entries. */
 static bool pgStatFlushInProgress = false;
@@ -728,6 +738,9 @@ pgstat_initialize(void)
 		kind_info->init_backend_cb();
 	}
 
+	/* Start the interval for flushes within a transaction */
+	INSTR_TIME_SET_CURRENT_FAST(pgStatLastInXactFlush);
+
 	/* Set up a process-exit hook to clean up */
 	before_shmem_exit(pgstat_shutdown_hook, 0);
 
@@ -889,7 +902,12 @@ pgstat_report_stat_internal(bool force, bool nowait)
 	}
 	PG_END_TRY();
 
-	last_flush = now;
+	/*
+	 * In-transaction flushes don't advance last_flush or pending_since, so
+	 * that they don't delay the flush at transaction end.
+	 */
+	if (IsCompletelyOutOfTransaction())
+		last_flush = now;
 
 	/* Let the caller know when to retry after a partial flush. */
 	if (partial_flush)
@@ -898,7 +916,7 @@ pgstat_report_stat_internal(bool force, bool nowait)
 		Assert(!force || !IsCompletelyOutOfTransaction());
 
 		/* remember since when stats have been pending */
-		if (pending_since == 0)
+		if (pending_since == 0 && IsCompletelyOutOfTransaction())
 			pending_since = now;
 
 		return PGSTAT_IDLE_INTERVAL;
@@ -906,6 +924,50 @@ pgstat_report_stat_internal(bool force, bool nowait)
 
 	pending_since = 0;
 	pgstat_report_fixed = false;
+
+	return 0;
+}
+
+/*
+ * Flush the pending stats that needn't wait for the current transaction to
+ * end, at most once per PGSTAT_MIN_INTERVAL unless forced.  Called at
+ * statement boundaries within a transaction, and forced when the idle stats
+ * update timeout fires while idle in one.  Like pgstat_report_stat(), returns
+ * PGSTAT_IDLE_INTERVAL if it's too soon, so the caller can arm that timeout.
+ *
+ * Only elapsed time is needed, so use instr_time rather than
+ * GetCurrentTimestamp().  The flush doesn't wait for locks, so it can't delay
+ * the response to the statement, and holds off cancel interrupts, so a cancel
+ * can't abort the idle transaction.
+ */
+long
+pgstat_report_stat_in_xact(bool force)
+{
+	instr_time	now;
+	instr_time	elapsed;
+
+	if (!pgstat_flush_in_transaction)
+		return 0;
+
+	INSTR_TIME_SET_CURRENT_FAST(now);
+	elapsed = now;
+	INSTR_TIME_SUBTRACT(elapsed, pgStatLastInXactFlush);
+
+	/* a negative interval means timing_clock_source changed; restart */
+	if (INSTR_TIME_GET_NANOSEC(elapsed) < 0)
+	{
+		pgStatLastInXactFlush = now;
+		return PGSTAT_IDLE_INTERVAL;
+	}
+
+	if (!force && INSTR_TIME_GET_MILLISEC(elapsed) < PGSTAT_MIN_INTERVAL)
+		return PGSTAT_IDLE_INTERVAL;
+
+	pgStatLastInXactFlush = now;
+
+	HOLD_CANCEL_INTERRUPTS();
+	(void) pgstat_report_stat_internal(true, true);
+	RESUME_CANCEL_INTERRUPTS();
 
 	return 0;
 }
