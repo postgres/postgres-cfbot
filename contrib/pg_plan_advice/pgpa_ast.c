@@ -49,10 +49,14 @@ pgpa_cstring_advice_tag(pgpa_advice_tag_type advice_tag)
 			return "INDEX_SCAN";
 		case PGPA_TAG_JOIN_ORDER:
 			return "JOIN_ORDER";
+		case PGPA_TAG_MERGE_JOIN:
+			return "MERGE_JOIN";
 		case PGPA_TAG_MERGE_JOIN_MATERIALIZE:
 			return "MERGE_JOIN_MATERIALIZE";
 		case PGPA_TAG_MERGE_JOIN_PLAIN:
 			return "MERGE_JOIN_PLAIN";
+		case PGPA_TAG_NESTED_LOOP:
+			return "NESTED_LOOP";
 		case PGPA_TAG_NESTED_LOOP_MATERIALIZE:
 			return "NESTED_LOOP_MATERIALIZE";
 		case PGPA_TAG_NESTED_LOOP_MEMOIZE:
@@ -150,12 +154,16 @@ pgpa_parse_advice_tag(const char *tag, bool *fail)
 				return PGPA_TAG_JOIN_ORDER;
 			break;
 		case 'm':
+			if (strcmp(tag, "merge_join") == 0)
+				return PGPA_TAG_MERGE_JOIN;
 			if (strcmp(tag, "merge_join_materialize") == 0)
 				return PGPA_TAG_MERGE_JOIN_MATERIALIZE;
 			if (strcmp(tag, "merge_join_plain") == 0)
 				return PGPA_TAG_MERGE_JOIN_PLAIN;
 			break;
 		case 'n':
+			if (strcmp(tag, "nested_loop") == 0)
+				return PGPA_TAG_NESTED_LOOP;
 			if (strcmp(tag, "nested_loop_materialize") == 0)
 				return PGPA_TAG_NESTED_LOOP_MATERIALIZE;
 			if (strcmp(tag, "nested_loop_memoize") == 0)
