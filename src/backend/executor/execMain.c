@@ -44,6 +44,7 @@
 #include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/partition.h"
+#include "commands/explain_running.h"
 #include "commands/matview.h"
 #include "commands/trigger.h"
 #include "executor/executor.h"
@@ -323,6 +324,7 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	DestReceiver *dest;
 	bool		sendTuples;
 	MemoryContext oldcontext;
+	QueryDesc  *oldQueryDesc;
 
 	/* sanity checks */
 	Assert(queryDesc != NULL);
@@ -334,6 +336,15 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 
 	/* caller must ensure the query's snapshot is active */
 	Assert(GetActiveSnapshot() == estate->es_snapshot);
+
+	/*
+	 * Save current QueryDesc here to enable retrieval of the currently
+	 * running queryDesc for nested queries.  If an error is thrown, the
+	 * QueryDesc and any unfulfilled plan logging request are cleaned up by
+	 * (sub)transaction abort.
+	 */
+	oldQueryDesc = GetCurrentQueryDesc();
+	SetCurrentQueryDesc(queryDesc);
 
 	/*
 	 * Switch into per-query memory context
@@ -397,6 +408,14 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 		InstrStop(queryDesc->query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
+
+	SetCurrentQueryDesc(oldQueryDesc);
+
+	/*
+	 * Hand any unfulfilled plan logging request over to the outer query
+	 * level, if any; otherwise discard it.
+	 */
+	LogQueryPlanAtExecutorExit(oldQueryDesc);
 }
 
 /* ----------------------------------------------------------------
@@ -427,6 +446,7 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 {
 	EState	   *estate;
 	MemoryContext oldcontext;
+	QueryDesc  *oldQueryDesc;
 
 	/* sanity checks */
 	Assert(queryDesc != NULL);
@@ -438,6 +458,15 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 
 	/* This should be run once and only once per Executor instance */
 	Assert(!estate->es_finished);
+
+	/*
+	 * Save current QueryDesc here to enable retrieval of the currently
+	 * running queryDesc for nested queries.  If an error is thrown, the
+	 * QueryDesc and any unfulfilled plan logging request are cleaned up by
+	 * (sub)transaction abort.
+	 */
+	oldQueryDesc = GetCurrentQueryDesc();
+	SetCurrentQueryDesc(queryDesc);
 
 	/* Switch into per-query memory context */
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
@@ -459,6 +488,14 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	MemoryContextSwitchTo(oldcontext);
 
 	estate->es_finished = true;
+
+	SetCurrentQueryDesc(oldQueryDesc);
+
+	/*
+	 * Hand any unfulfilled plan logging request over to the outer query
+	 * level, if any; otherwise discard it.
+	 */
+	LogQueryPlanAtExecutorExit(oldQueryDesc);
 }
 
 /* ----------------------------------------------------------------
