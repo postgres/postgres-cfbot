@@ -435,6 +435,7 @@ static void get_setop_query(Node *setOp, Query *query,
 static Node *get_rule_sortgroupclause(Index ref, List *tlist,
 									  bool force_colno,
 									  deparse_context *context);
+static bool grouping_ref_needs_colno(Index ref, List *tlist);
 static void get_rule_groupingset(GroupingSet *gset, List *targetlist,
 								 bool omit_parens, deparse_context *context);
 static void get_rule_orderby(List *orderList, List *targetList,
@@ -6650,6 +6651,38 @@ get_rule_sortgroupclause(Index ref, List *tlist, bool force_colno,
 }
 
 /*
+ * Must a grouping set item be printed as a column number?
+ *
+ * When parsed again, an item printed as an expression binds to the first
+ * targetlist entry with an equal expression.  If that is an earlier entry
+ * than the one the item refers to, the item would move to that column.
+ * Grouping sets null each column separately, so that changes the query's
+ * results.
+ */
+static bool
+grouping_ref_needs_colno(Index ref, List *tlist)
+{
+	TargetEntry *tle = get_sortgroupref_tle(ref, tlist);
+	ListCell   *l;
+
+	/* resjunk entries have no column number */
+	if (tle->resjunk)
+		return false;
+
+	foreach(l, tlist)
+	{
+		TargetEntry *other = (TargetEntry *) lfirst(l);
+
+		if (other == tle)
+			break;
+		if (equal(strip_implicit_coercions((Node *) other->expr),
+				  tle->expr))
+			return true;
+	}
+	return false;
+}
+
+/*
  * Display a GroupingSet
  */
 static void
@@ -6678,7 +6711,8 @@ get_rule_groupingset(GroupingSet *gset, List *targetlist,
 
 					appendStringInfoString(buf, sep);
 					get_rule_sortgroupclause(ref, targetlist,
-											 false, context);
+											 grouping_ref_needs_colno(ref, targetlist),
+											 context);
 					sep = ", ";
 				}
 
