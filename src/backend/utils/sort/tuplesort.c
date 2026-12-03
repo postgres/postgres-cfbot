@@ -680,6 +680,7 @@ tuplesort_begin_batch(Tuplesortstate *state)
 	state->status = TSS_INITIAL;
 	state->bounded = false;
 	state->boundUsed = false;
+	state->base.boundedRoot = NULL;
 
 	state->availMem = state->allowedMem;
 
@@ -2534,6 +2535,7 @@ make_bounded_heap(Tuplesortstate *state)
 
 	Assert(state->memtupcount == state->bound);
 	state->status = TSS_BOUNDED;
+	state->base.boundedRoot = &state->memtuples[0];
 }
 
 /*
@@ -2572,6 +2574,7 @@ sort_bounded_heap(Tuplesortstate *state)
 
 	state->status = TSS_SORTEDINMEM;
 	state->boundUsed = true;
+	state->base.boundedRoot = NULL;
 }
 
 
