@@ -28,6 +28,7 @@
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/freespace.h"
+#include "storage/proc.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -241,6 +242,31 @@ static bool heap_page_will_set_vm(PruneState *prstate, PruneReason reason,
 
 
 /*
+ * Relation that heap_page_prune_opt() leaves alone in the transaction with
+ * local ID prune_opt_disabled_lxid; see heap_page_prune_opt_disable().
+ */
+static Oid	prune_opt_disabled_relid = InvalidOid;
+static LocalTransactionId prune_opt_disabled_lxid = InvalidLocalTransactionId;
+
+/*
+ * Keep heap_page_prune_opt() from pruning relation relid in this backend,
+ * until this is called with InvalidOid or the current transaction ends.
+ *
+ * This is for a caller that holds a lock that keeps everybody else from
+ * pruning or vacuuming the relation, and needs its tuples to stay put even
+ * if they become removable meanwhile.  Only one relation can be excluded at
+ * a time.  If the caller fails before re-enabling pruning, the relation is
+ * not pruned by this backend until the end of the transaction, which is
+ * harmless.
+ */
+void
+heap_page_prune_opt_disable(Oid relid)
+{
+	prune_opt_disabled_relid = relid;
+	prune_opt_disabled_lxid = MyProc->vxid.lxid;
+}
+
+/*
  * Optionally prune and repair fragmentation in the specified page.
  *
  * This is an opportunistic function.  It will perform housekeeping
@@ -283,6 +309,12 @@ heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
 	 * soon anyway, so this is no particular loss.
 	 */
 	if (RecoveryInProgress())
+		return;
+
+	/* See heap_page_prune_opt_disable() */
+	if (unlikely(OidIsValid(prune_opt_disabled_relid)) &&
+		RelationGetRelid(relation) == prune_opt_disabled_relid &&
+		MyProc->vxid.lxid == prune_opt_disabled_lxid)
 		return;
 
 	/*
