@@ -128,6 +128,8 @@ extern void heap_toast_delete(Relation rel, HeapTuple oldtup,
  * ----------
  */
 extern HeapTuple toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc);
+extern HeapTuple toast_flatten_tuple_extended(HeapTuple tup, TupleDesc tupleDesc,
+											  bool omit_dropped);
 
 /* ----------
  * toast_flatten_tuple_to_datum -

@@ -354,6 +354,18 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
 HeapTuple
 toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
 {
+	return toast_flatten_tuple_extended(tup, tupleDesc, false);
+}
+
+/*
+ * Like toast_flatten_tuple(), but if omit_dropped is true, set all dropped
+ * columns to NULL in the new tuple.  This avoids fetching dropped external
+ * values and copying dropped inline values into a full replica identity.
+ */
+HeapTuple
+toast_flatten_tuple_extended(HeapTuple tup, TupleDesc tupleDesc,
+							 bool omit_dropped)
+{
 	HeapTuple	new_tuple;
 	int			numAttrs = tupleDesc->natts;
 	int			i;
@@ -371,10 +383,19 @@ toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
 
 	for (i = 0; i < numAttrs; i++)
 	{
-		/*
-		 * Look at non-null varlena attributes
-		 */
-		if (!toast_isnull[i] && TupleDescCompactAttr(tupleDesc, i)->attlen == -1)
+		CompactAttribute *att;
+
+		if (toast_isnull[i])
+			continue;
+
+		att = TupleDescCompactAttr(tupleDesc, i);
+		if (omit_dropped && att->attisdropped)
+		{
+			toast_isnull[i] = true;
+			continue;
+		}
+
+		if (att->attlen == -1)
 		{
 			varlena    *new_value;
 
