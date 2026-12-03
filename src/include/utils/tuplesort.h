@@ -216,6 +216,9 @@ typedef struct
 
 	bool		tuples;			/* Can SortTuple.tuple ever be set? */
 
+	/* Root of the full bounded heap during input, or NULL. */
+	SortTuple  *boundedRoot;
+
 	void	   *arg;			/* Specific information for the sort variant */
 } TuplesortPublic;
 
