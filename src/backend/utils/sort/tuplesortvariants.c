@@ -28,6 +28,7 @@
 #include "catalog/index.h"
 #include "catalog/pg_collation.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
 #include "pg_trace.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
@@ -740,6 +741,30 @@ tuplesort_begin_datum(Oid datumType, Oid sortOperator, Oid sortCollation,
 }
 
 /*
+ * Check whether the full bounded heap would discard an input with this
+ * leading key.
+ */
+static inline bool
+bounded_discard(TuplesortPublic *base, Datum datum1, bool isnull1)
+{
+	MemoryContext oldcontext;
+	int			compare;
+
+	/* bounded sorts never use abbreviated keys */
+	Assert(base->sortKeys->abbrev_converter == NULL);
+
+	oldcontext = MemoryContextSwitchTo(base->sortcontext);
+	compare = ApplySortComparator(datum1, isnull1,
+								  base->boundedRoot->datum1,
+								  base->boundedRoot->isnull1,
+								  base->sortKeys);
+	MemoryContextSwitchTo(oldcontext);
+
+	/* the heap is in reverse sort order; later keys may break a tie */
+	return compare < 0 || (compare == 0 && base->nKeys == 1);
+}
+
+/*
  * Accept one tuple while collecting input data for sort.
  *
  * Note that the input data is always copied; the caller need not save it.
@@ -940,13 +965,12 @@ tuplesort_putgintuple(Tuplesortstate *state, GinTuple *tuple, Size size)
 /*
  * Accept one Datum while collecting input data for sort.
  *
- * If the Datum is pass-by-ref type, the value will be copied.
+ * If the Datum is pass-by-ref type, the value will be copied if it is kept.
  */
 void
 tuplesort_putdatum(Tuplesortstate *state, Datum val, bool isNull)
 {
 	TuplesortPublic *base = TuplesortstateGetPublic(state);
-	MemoryContext oldcontext = MemoryContextSwitchTo(base->tuplecontext);
 	TuplesortDatumArg *arg = (TuplesortDatumArg *) base->arg;
 	SortTuple	stup;
 	Size		tuplen;
@@ -976,6 +1000,15 @@ tuplesort_putdatum(Tuplesortstate *state, Datum val, bool isNull)
 	}
 	else
 	{
+		MemoryContext oldcontext;
+
+		if (base->boundedRoot != NULL && bounded_discard(base, val, false))
+		{
+			CHECK_FOR_INTERRUPTS();
+			return;
+		}
+
+		oldcontext = MemoryContextSwitchTo(base->tuplecontext);
 		stup.isnull1 = false;
 		stup.datum1 = datumCopy(val, false, arg->datumTypeLen);
 		stup.tuple = DatumGetPointer(stup.datum1);
@@ -987,13 +1020,12 @@ tuplesort_putdatum(Tuplesortstate *state, Datum val, bool isNull)
 										   arg->datumTypeLen));
 		else
 			tuplen = GetMemoryChunkSpace(stup.tuple);
+		MemoryContextSwitchTo(oldcontext);
 	}
 
 	tuplesort_puttuple_common(state, &stup,
 							  base->tuples &&
 							  base->sortKeys->abbrev_converter && !isNull, tuplen);
-
-	MemoryContextSwitchTo(oldcontext);
 }
 
 /*
