@@ -1342,6 +1342,8 @@ shdepDropOwned(List *roleids, DropBehavior behavior)
 	Relation	sdepRel;
 	ListCell   *cell;
 	ObjectAddresses *deleteobjs;
+	List	   *deldefacls = NIL;	/* default ACLs in deleteobjs, for fast
+									 * lookup */
 
 	deleteobjs = new_object_addresses();
 
@@ -1452,6 +1454,17 @@ shdepDropOwned(List *roleids, DropBehavior behavior)
 					if (sdepForm->classid != AuthMemRelationId)
 					{
 						/*
+						 * Skip default ACLs already scheduled for deletion.
+						 * Dropping them also removes this role's privileges,
+						 * so there is no need to revoke them; doing so could
+						 * delete them early and make the scheduled deletion
+						 * fail.
+						 */
+						if (sdepForm->classid == DefaultAclRelationId &&
+							list_member_oid(deldefacls, sdepForm->objid))
+							break;
+
+						/*
 						 * Lock tablespaces before updating their catalog
 						 * tuple.
 						 */
@@ -1496,6 +1509,8 @@ shdepDropOwned(List *roleids, DropBehavior behavior)
 							break;
 						}
 						add_exact_object_address(&obj, deleteobjs);
+						if (obj.classId == DefaultAclRelationId)
+							deldefacls = lappend_oid(deldefacls, obj.objectId);
 					}
 					break;
 				case SHARED_DEPENDENCY_INITACL:
@@ -1533,6 +1548,7 @@ shdepDropOwned(List *roleids, DropBehavior behavior)
 	table_close(sdepRel, RowExclusiveLock);
 
 	free_object_addresses(deleteobjs);
+	list_free(deldefacls);
 }
 
 /*
