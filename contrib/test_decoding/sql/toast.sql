@@ -289,6 +289,23 @@ SELECT pg_column_size(toasted_key) > 2^16 FROM toasted_several;
 
 SELECT regexp_replace(data, '^(.{100}).*(.{100})$', '\1..\2') FROM pg_logical_slot_peek_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');
 
+-- The dropped key alone would add 100000 bytes to the old row in WAL.
+BEGIN;
+ALTER TABLE toasted_several DROP COLUMN toasted_key;
+DO $$
+DECLARE
+    plan json;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, WAL, FORMAT JSON) DELETE FROM toasted_several'
+      INTO plan;
+    IF (plan->0->'Plan'->>'WAL Bytes')::bigint -
+       (plan->0->'Plan'->>'WAL FPI Bytes')::bigint >= 100000 THEN
+        RAISE EXCEPTION 'DELETE logged the dropped value';
+    END IF;
+END
+$$;
+ROLLBACK;
+
 -- test update of a toasted key without changing it
 UPDATE toasted_several SET toasted_col1 = toasted_key;
 UPDATE toasted_several SET toasted_col2 = toasted_col1;
