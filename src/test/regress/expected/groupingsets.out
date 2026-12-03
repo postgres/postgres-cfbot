@@ -748,6 +748,35 @@ select pg_get_viewdef('gstest_view'::regclass, true);
    GROUP BY ROLLUP((a, b, c), (c, d));
 (1 row)
 
+-- Grouping set items over output columns with equal expressions must be
+-- printed as column numbers.  Printed as expressions, they would all bind
+-- to the first such column when parsed again, which changes the results.
+create temp view gstest_view_dup as select a as x, a as y, count(*)
+  from gstest2 group by 2, rollup (1, 2);
+select pg_get_viewdef('gstest_view_dup'::regclass, true);
+       pg_get_viewdef        
+-----------------------------
+  SELECT a AS x,            +
+     a AS y,                +
+     count(*) AS count      +
+    FROM gstest2            +
+   GROUP BY 2, ROLLUP(a, 2);
+(1 row)
+
+do $$
+begin
+  execute 'create temp view gstest_view_dup2 as '
+    || pg_get_viewdef('gstest_view_dup'::regclass);
+end $$;
+-- should return no rows
+(select * from gstest_view_dup except all select * from gstest_view_dup2)
+union all
+(select * from gstest_view_dup2 except all select * from gstest_view_dup);
+ x | y | count 
+---+---+-------
+(0 rows)
+
+drop view gstest_view_dup2, gstest_view_dup;
 -- Nested queries with 3 or more levels of nesting
 select(select (select grouping(a,b) from (values (1)) v2(c)) from (values (1,2)) v1(a,b) group by (a,b)) from (values(6,7)) v3(e,f) GROUP BY ROLLUP(e,f);
  grouping 
