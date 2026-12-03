@@ -94,6 +94,7 @@ static volatile sig_atomic_t got_deadlock_timeout;
 static void RemoveProcFromArray(int code, Datum arg);
 static void ProcKill(int code, Datum arg);
 static void AuxiliaryProcKill(int code, Datum arg);
+static LOCKMASK LockGroupHeldLocks(LOCK *lock, PGPROC *groupLeader);
 static bool LockGroupGainsWaiter(LockMethod lockMethodTable,
 								 dclist_head *waitQueue,
 								 dlist_node *start, LOCKMODE lockmode,
@@ -1202,6 +1203,7 @@ AuxiliaryPidGetProc(int pid)
  */
 ProcWaitStatus
 JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
+			  bool lowPriority, bool skipLowPriority,
 			  bool *groupGainsWaiter)
 {
 	LOCKMODE	lockmode = locallock->tag.mode;
@@ -1217,6 +1219,7 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
 	PGPROC	   *leader = MyProc->lockGroupLeader;
 
 	Assert(LWLockHeldByMeInMode(partitionLock, LW_EXCLUSIVE));
+	Assert(!(lowPriority && skipLowPriority));
 
 	/*
 	 * Set bitmask of locks this process already holds on this object.
@@ -1238,19 +1241,7 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
 	myProcHeldLocks = proclock->holdMask;
 	myHeldLocks = myProcHeldLocks;
 	if (leader != NULL)
-	{
-		dlist_iter	iter;
-
-		dlist_foreach(iter, &lock->procLocks)
-		{
-			PROCLOCK   *otherproclock;
-
-			otherproclock = dlist_container(PROCLOCK, lockLink, iter.cur);
-
-			if (otherproclock->groupLeader == leader)
-				myHeldLocks |= otherproclock->holdMask;
-		}
-	}
+		myHeldLocks = LockGroupHeldLocks(lock, leader);
 
 	/*
 	 * Determine where to add myself in the wait queue.
@@ -1323,7 +1314,8 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
 				break;
 			}
 			/* Nope, so advance to next waiter */
-			aheadRequests |= LOCKBIT_ON(proc->waitLockMode);
+			if (!(skipLowPriority && proc->waitLowPriority))
+				aheadRequests |= LOCKBIT_ON(proc->waitLockMode);
 		}
 	}
 
@@ -1341,6 +1333,22 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
 	if (dontWait)
 		return PROC_WAIT_STATUS_ERROR;
 
+	if (insert_before == NULL && skipLowPriority)
+	{
+		dlist_iter	riter;
+
+		dclist_reverse_foreach(riter, waitQueue)
+		{
+			PGPROC	   *proc = dlist_container(PGPROC, waitLink, riter.cur);
+
+			if (!proc->waitLowPriority ||
+				(lockMethodTable->conflictTab[lockmode] &
+				 LockGroupHeldLocks(lock, proc->waitProcLock->groupLeader)))
+				break;
+			insert_before = proc;
+		}
+	}
+
 	/*
 	 * Insert self into queue, at the position determined above.
 	 */
@@ -1350,16 +1358,36 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
 		dclist_push_tail(waitQueue, &MyProc->waitLink);
 
 	lock->waitMask |= LOCKBIT_ON(lockmode);
+	if (lowPriority)
+		lock->nLowPriorityWaiters++;
 
 	/* Set up wait information in PGPROC object, too */
 	MyProc->heldLocks = myProcHeldLocks;
 	MyProc->waitLock = lock;
 	MyProc->waitProcLock = proclock;
 	MyProc->waitLockMode = lockmode;
+	MyProc->waitLowPriority = lowPriority;
 
 	MyProc->waitStatus = PROC_WAIT_STATUS_WAITING;
 
 	return PROC_WAIT_STATUS_WAITING;
+}
+
+static LOCKMASK
+LockGroupHeldLocks(LOCK *lock, PGPROC *groupLeader)
+{
+	LOCKMASK	heldLocks = 0;
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &lock->procLocks)
+	{
+		PROCLOCK   *proclock = dlist_container(PROCLOCK, lockLink, iter.cur);
+
+		if (proclock->groupLeader == groupLeader)
+			heldLocks |= proclock->holdMask;
+	}
+
+	return heldLocks;
 }
 
 /*
@@ -1852,6 +1880,11 @@ ProcWakeup(PGPROC *proc, ProcWaitStatus waitStatus)
 
 	/* Remove process from wait queue */
 	dclist_delete_from_thoroughly(&proc->waitLock->waitProcs, &proc->waitLink);
+	if (proc->waitLowPriority)
+	{
+		Assert(proc->waitLock->nLowPriorityWaiters > 0);
+		proc->waitLock->nLowPriorityWaiters--;
+	}
 
 	/* Clean up process' state and pass it the ok/fail signal */
 	proc->waitLock = NULL;
@@ -2222,4 +2255,31 @@ BecomeLockGroupMember(PGPROC *leader, int pid)
 	LWLockRelease(leader_lwlock);
 
 	return ok;
+}
+
+bool
+LockGroupHasOtherMembers(LWLock *partitionLock)
+{
+	LWLock	   *leader_lwlock = LockHashPartitionLockByProc(MyProc);
+	bool		result;
+
+	Assert(MyProc->lockGroupLeader == MyProc);
+	Assert(LWLockHeldByMeInMode(partitionLock, LW_EXCLUSIVE));
+
+	if (leader_lwlock > partitionLock)
+		LWLockAcquire(leader_lwlock, LW_SHARED);
+	else if (leader_lwlock < partitionLock)
+	{
+		LWLockRelease(partitionLock);
+		LWLockAcquire(leader_lwlock, LW_SHARED);
+		LWLockAcquire(partitionLock, LW_EXCLUSIVE);
+	}
+
+	Assert(!dlist_has_prev(&MyProc->lockGroupMembers, &MyProc->lockGroupLink));
+	result = dlist_has_next(&MyProc->lockGroupMembers, &MyProc->lockGroupLink);
+
+	if (leader_lwlock != partitionLock)
+		LWLockRelease(leader_lwlock);
+
+	return result;
 }

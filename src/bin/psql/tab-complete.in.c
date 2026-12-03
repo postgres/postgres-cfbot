@@ -4886,12 +4886,12 @@ match_previous_words(int pattern_id,
 		COMPLETE_WITH_SCHEMA_QUERY(Query_for_list_of_tables);
 	/* For the following, handle the case of a single table only for now */
 
-	/* Complete LOCK [TABLE] [ONLY] <table> with IN or NOWAIT */
+	/* Complete LOCK [TABLE] [ONLY] <table> with IN, NOWAIT or LOW PRIORITY */
 	else if (Matches("LOCK", MatchAnyExcept("TABLE|ONLY")) ||
 			 Matches("LOCK", "TABLE", MatchAnyExcept("ONLY")) ||
 			 Matches("LOCK", "ONLY", MatchAny) ||
 			 Matches("LOCK", "TABLE", "ONLY", MatchAny))
-		COMPLETE_WITH("IN", "NOWAIT");
+		COMPLETE_WITH("IN", "NOWAIT", "LOW PRIORITY");
 
 	/* Complete LOCK [TABLE] [ONLY] <table> IN with a lock mode */
 	else if (Matches("LOCK", MatchAnyN, "IN"))
@@ -4913,9 +4913,12 @@ match_previous_words(int pattern_id,
 		COMPLETE_WITH("MODE", "ROW EXCLUSIVE MODE",
 					  "UPDATE EXCLUSIVE MODE");
 
-	/* Complete LOCK [TABLE] [ONLY] <table> [IN lockmode MODE] with "NOWAIT" */
+	/* Complete LOCK ... IN lockmode MODE with NOWAIT or LOW PRIORITY */
 	else if (Matches("LOCK", MatchAnyN, "MODE"))
-		COMPLETE_WITH("NOWAIT");
+		COMPLETE_WITH("NOWAIT", "LOW PRIORITY");
+
+	else if (Matches("LOCK", MatchAnyN, "LOW"))
+		COMPLETE_WITH("PRIORITY");
 
 /* MERGE --- can be inside EXPLAIN */
 	else if (TailMatches("MERGE"))
