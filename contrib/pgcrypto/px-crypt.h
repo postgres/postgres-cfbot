@@ -69,6 +69,10 @@
 /* Maximum number of rounds of shacrypt.  */
 #define PX_SHACRYPT_ROUNDS_MAX 999999999
 
+/* Maximum length of the rounds value echoed in clamp NOTICEs.  */
+#define PX_SHACRYPT_ROUNDS_PRINT_MAX \
+	((int) sizeof(CppAsString2(PX_SHACRYPT_ROUNDS_MAX)))
+
 /*
  * main interface
  */
