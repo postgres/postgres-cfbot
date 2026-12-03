@@ -1458,6 +1458,47 @@ select '0x_42F'::jsonpath;
 ERROR:  syntax error at end of jsonpath input
 LINE 1: select '0x_42F'::jsonpath;
                ^
+-- a comment directly after an unquoted word must not drop the word
+select 'strict/**/$.a'::jsonpath;
+   jsonpath   
+--------------
+ strict $."a"
+(1 row)
+
+select 'strict/* comment */$.a'::jsonpath;
+   jsonpath   
+--------------
+ strict $."a"
+(1 row)
+
+select '$.a/**/.b'::jsonpath;
+ jsonpath  
+-----------
+ $."a"."b"
+(1 row)
+
+select '$.a/**/'::jsonpath;
+ jsonpath 
+----------
+ $."a"
+(1 row)
+
+select '$.a.type/**/()'::jsonpath;
+   jsonpath   
+--------------
+ $."a".type()
+(1 row)
+
+select '$ ? (@ == true/**/)'::jsonpath;
+   jsonpath    
+---------------
+ $?(@ == true)
+(1 row)
+
+select 'abc/**/1'::jsonpath;
+ERROR:  syntax error at end of jsonpath input
+LINE 1: select 'abc/**/1'::jsonpath;
+               ^
 -- test non-error-throwing API
 SELECT str as jsonpath,
        pg_input_is_valid(str,'jsonpath') as ok,
