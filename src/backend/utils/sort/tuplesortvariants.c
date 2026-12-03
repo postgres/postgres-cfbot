@@ -767,20 +767,36 @@ bounded_discard(TuplesortPublic *base, Datum datum1, bool isnull1)
 /*
  * Accept one tuple while collecting input data for sort.
  *
- * Note that the input data is always copied; the caller need not save it.
+ * Note that the input data is copied if it is kept; the caller need not save
+ * it.
  */
 void
 tuplesort_puttupleslot(Tuplesortstate *state, TupleTableSlot *slot)
 {
 	TuplesortPublic *base = TuplesortstateGetPublic(state);
-	MemoryContext oldcontext = MemoryContextSwitchTo(base->tuplecontext);
+	MemoryContext oldcontext;
 	TupleDesc	tupDesc = (TupleDesc) base->arg;
 	SortTuple	stup;
 	MinimalTuple tuple;
 	HeapTupleData htup;
 	Size		tuplen;
 
+	/* in a bounded sort, avoid copying a tuple that would be discarded */
+	if (base->boundedRoot != NULL)
+	{
+		bool		isnull1;
+		Datum		datum1 = slot_getattr(slot, base->sortKeys[0].ssup_attno,
+										  &isnull1);
+
+		if (bounded_discard(base, datum1, isnull1))
+		{
+			CHECK_FOR_INTERRUPTS();
+			return;
+		}
+	}
+
 	/* copy the tuple into sort storage */
+	oldcontext = MemoryContextSwitchTo(base->tuplecontext);
 	tuple = ExecCopySlotMinimalTuple(slot);
 	stup.tuple = tuple;
 	/* set up first-column key value */
