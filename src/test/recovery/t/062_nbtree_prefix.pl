@@ -69,6 +69,25 @@ INSERT INTO pfx_mc
          '/path/segment/' || repeat('y', 64) || '/' || g
   FROM generate_series(20001, 40000) g ORDER BY random();
 
+-- Coded-space leaf split (_bt_prefix_split_page).  A bulk build lays out coded
+-- leaves with several distinct shared prefixes, so a leaf holds many groups;
+-- random-order inserts into those leaves then split them non-rightmost, which
+-- takes the coded-space path: it copies coded members verbatim into each half,
+-- remaps their groups, and splits inside a group (the boundary group's anchor
+-- is copied to both halves).  Replaying those splits under
+-- wal_consistency_checking fails on any byte divergence between the primary's
+-- halves and redo's, which is the test of the shared routine.
+CREATE TABLE pfx_cs (u text COLLATE "C");
+INSERT INTO pfx_cs
+  SELECT 'https://cdn.example.com/assets/' || chr(97 + (g % 20)) ||
+         '/bundle/' || lpad((g / 20)::text, 10, '0') || '/chunk'
+  FROM generate_series(1, 40000) g;
+CREATE INDEX pfx_cs_u ON pfx_cs (u) WITH (prefix_compression = on);
+INSERT INTO pfx_cs
+  SELECT 'https://cdn.example.com/assets/' || chr(97 + (g % 20)) ||
+         '/bundle/' || lpad((g / 20)::text, 10, '0') || '/chunkz' || g
+  FROM generate_series(1, 40000) g ORDER BY random();
+
 -- Duplicates in random order: deduplication of coded pages, then posting
 -- list splits on them.
 CREATE TABLE pfx_dup (u text COLLATE "C", n int);
@@ -171,6 +190,7 @@ SELECT count(*), md5(string_agg(u || n, '|' ORDER BY u, n)) FROM pfx_dup;
 SELECT count(*) FROM pfx_upd WHERE u = 'https://example.com/x/00000007';
 SELECT count(*), md5(string_agg(a || E'\x1f' || b, '|' ORDER BY a, b))
   FROM pfx_mc;
+SELECT count(u), md5(string_agg(u, '|' ORDER BY u)) FROM pfx_cs;
 };
 is( $standby->safe_psql('postgres', $query),
 	$primary->safe_psql('postgres', $query),
@@ -216,13 +236,29 @@ SELECT payload FROM pfx_unique
 }
 
 foreach my $idx (qw(pfx_url_u pfx_url_u_id pfx_dup_u pfx_upd_u pfx_unique_u
-	pfx_mc_ab))
+	pfx_mc_ab pfx_cs_u))
 {
 	is( $standby->safe_psql(
 			'postgres', "SELECT bt_index_check('$idx', true)"),
 		'',
 		"amcheck on standby: $idx");
 }
+
+# The coded-space split test must have produced coded leaves; otherwise the
+# random-order inserts never exercised _bt_prefix_split_page and its group
+# remap.  The workload loads 20 distinct prefixes into bulk-built coded leaves,
+# so those leaves hold several groups, and the random inserts split them
+# non-rightmost through the coded-space routine.
+ok( $primary->safe_psql(
+		'postgres', q{
+SELECT count(*) > 0
+  FROM generate_series(1,
+       (pg_relation_size('pfx_cs_u') /
+        current_setting('block_size')::int)::int - 1) b,
+       LATERAL bt_page_stats('pfx_cs_u', b) s
+ WHERE s.type = 'l' AND (s.btpo_flags & 512) <> 0;
+}) eq 't',
+	'coded-space split test produced coded leaves');
 
 # The two-varlena-column index must have coded leaves that carry a nonzero
 # fully-shared leading span; otherwise the replay above never exercised the

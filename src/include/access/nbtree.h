@@ -1486,6 +1486,19 @@ extern OffsetNumber _bt_prefix_findsplitloc(Relation rel, Page page,
 											bool *newitemonleft);
 extern void _bt_prefix_recount(Page page);
 extern void _bt_prefix_note_insert(Page page, IndexTuple coded);
+extern OffsetNumber _bt_prefix_coded_findsplitloc(Relation rel, Page page,
+												  IndexTuple newitem,
+												  OffsetNumber newitemoff,
+												  IndexTuple nposting,
+												  OffsetNumber origpagepostingoff,
+												  bool *newitemonleft);
+extern bool _bt_prefix_split_page(Page origpage, OffsetNumber firstrightoff,
+								  bool newitemonleft, IndexTuple newitem,
+								  OffsetNumber newitemoff, IndexTuple nposting,
+								  OffsetNumber origpagepostingoff,
+								  IndexTuple lefthighkey,
+								  IndexTuple righthighkey,
+								  Page leftpage, Page rightpage);
 
 /*
  * prototypes for functions in nbtvalidate.c

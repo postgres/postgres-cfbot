@@ -176,11 +176,24 @@ typedef struct xl_btree_split
  * so the primary logs the layout after the fixed record (XLH_SPLIT_LEFT_DESC)
  * as a uint16 natts followed by natts BTPrefixAttr.  This keeps redo off the
  * catalog without a full-page image.
+ *
+ * XLH_SPLIT_CODED_DIRECT marks a split the primary performed in coded space
+ * (see _bt_prefix_split_page): the left half is copied from the coded original,
+ * remapping groups, decoding nothing but the one firstright the left high key
+ * needs.  firstrightoff and newitemoff are then the original coded page's
+ * offsets (directory item at BTPageGetPrefixOff, data from P_FIRSTDATAKEY),
+ * and redo rebuilds the left half by calling the same routine on the original
+ * page (the right half was logged verbatim, as for any coded right half).  The
+ * flag is chosen page-only (the primary sets it only on a non-rightmost leaf
+ * when the coded split succeeds), so primary and redo agree which path ran.
+ * Without it, XLH_SPLIT_ORIG_CODED marks a coded original split by the
+ * decode-reform path, whose offsets are into the decoded sequence.
  */
 #define XLH_SPLIT_ORIG_CODED	0x01
 #define XLH_SPLIT_LEFT_CODED	0x02
 #define XLH_SPLIT_RIGHT_CODED	0x04
 #define XLH_SPLIT_LEFT_DESC		0x08
+#define XLH_SPLIT_CODED_DIRECT	0x10
 
 /*
  * When page is deduplicated, consecutive groups of tuples with equal keys are

@@ -233,6 +233,7 @@ BTPrefixAttr
 BTPrefixCode
 BTPrefixDir
 BTPrefixDirHdr
+BTPrefixHalf
 BTPrefixPageEst
 BTPrefixSplice
 BTPrefixSplit

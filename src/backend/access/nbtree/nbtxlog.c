@@ -369,10 +369,16 @@ btree_xlog_split(bool newitemonleft, XLogReaderState *record)
 
 		/*
 		 * The original page's data items, as plain tuples.  For a coded page
-		 * (XLH_SPLIT_ORIG_CODED) the record's offsets are into the decoded
-		 * sequence, which starts at the prefix directory's offset.
+		 * split by the decode-reform path (XLH_SPLIT_ORIG_CODED without
+		 * XLH_SPLIT_CODED_DIRECT) the record's offsets are into the decoded
+		 * sequence, which starts at the prefix directory's offset, so the
+		 * items are decoded here.  A coded-space split
+		 * (XLH_SPLIT_CODED_DIRECT) rebuilds the left half from the coded page
+		 * directly and decodes nothing; its offsets are the coded page's own
+		 * (data from P_FIRSTDATAKEY).
 		 */
-		if (xlrec->flags & XLH_SPLIT_ORIG_CODED)
+		if ((xlrec->flags & XLH_SPLIT_ORIG_CODED) &&
+			!(xlrec->flags & XLH_SPLIT_CODED_DIRECT))
 		{
 			IndexTuple	dhikey;
 			Size		dhikeysz;
@@ -383,6 +389,11 @@ btree_xlog_split(bool newitemonleft, XLogReaderState *record)
 			if (dhikey)
 				pfree(dhikey);
 			firstdata = BTPageGetPrefixOff(oopaque);
+		}
+		else if (xlrec->flags & XLH_SPLIT_CODED_DIRECT)
+		{
+			Assert(P_HASPREFIX(oopaque));
+			firstdata = P_FIRSTDATAKEY(oopaque);
 		}
 		else
 			firstdata = P_FIRSTDATAKEY(oopaque);
@@ -403,15 +414,29 @@ btree_xlog_split(bool newitemonleft, XLogReaderState *record)
 			if (xlrec->postingoff != 0)
 			{
 				IndexTuple	oposting;
+				IndexTuple	decoded = NULL;
 
 				/* Posting list must be at offset number before new item's */
 				replacepostingoff = OffsetNumberPrev(xlrec->newitemoff);
 
 				/* Use mutable, aligned newitem copy in _bt_swap_posting() */
 				newitem = CopyIndexTuple(newitem);
-				oposting = ORIG_ITEM(replacepostingoff);
+
+				/*
+				 * _bt_swap_posting needs the plain original posting tuple.  A
+				 * coded-space split rebuilds from the still-coded page, so
+				 * decode that one member; the decode-reform path already
+				 * decoded it.
+				 */
+				if (xlrec->flags & XLH_SPLIT_CODED_DIRECT)
+					oposting = decoded =
+						_bt_prefix_decode_copy(origpage, replacepostingoff);
+				else
+					oposting = ORIG_ITEM(replacepostingoff);
 				nposting = _bt_swap_posting(newitem, oposting,
 											xlrec->postingoff);
+				if (decoded)
+					pfree(decoded);
 			}
 		}
 
@@ -427,39 +452,49 @@ btree_xlog_split(bool newitemonleft, XLogReaderState *record)
 
 		Assert(datalen == 0);
 
-		/* Collect the left half's items, in item number order */
-		litems = palloc(sizeof(IndexTuple) * (MaxIndexTuplesPerPage * 2 + 1));
-		for (off = firstdata; off < xlrec->firstrightoff; off++)
+		/*
+		 * A coded-space split rebuilds the left half from the coded original
+		 * with the same routine the primary used, so it collects no item
+		 * list.  The other paths collect the left half's items in item-number
+		 * order.
+		 */
+		if (xlrec->flags & XLH_SPLIT_CODED_DIRECT)
+			litems = NULL;
+		else
 		{
-			/* Add replacement posting list when required */
-			if (off == replacepostingoff)
+			litems = palloc(sizeof(IndexTuple) * (MaxIndexTuplesPerPage * 2 + 1));
+			for (off = firstdata; off < xlrec->firstrightoff; off++)
 			{
-				Assert(newitemonleft ||
-					   xlrec->firstrightoff == xlrec->newitemoff);
-				litems[nlitems++] = nposting;
-				continue;		/* don't insert oposting */
+				/* Add replacement posting list when required */
+				if (off == replacepostingoff)
+				{
+					Assert(newitemonleft ||
+						   xlrec->firstrightoff == xlrec->newitemoff);
+					litems[nlitems++] = nposting;
+					continue;	/* don't insert oposting */
+				}
+
+				/* add the new item if it was inserted on left page */
+				else if (newitemonleft && off == xlrec->newitemoff)
+					litems[nlitems++] = newitem;
+
+				litems[nlitems++] = ORIG_ITEM(off);
 			}
 
-			/* add the new item if it was inserted on left page */
-			else if (newitemonleft && off == xlrec->newitemoff)
+			/* cope with possibility that newitem goes at the end */
+			if (newitemonleft && off == xlrec->newitemoff)
 				litems[nlitems++] = newitem;
 
-			litems[nlitems++] = ORIG_ITEM(off);
+			/*
+			 * The left half holds one item per original offset in [firstdata,
+			 * firstrightoff), plus newitem when it landed on the left; a
+			 * replaced posting list does not change the count.  A mismatch
+			 * means redo disagrees with the primary about the split.
+			 */
+			Assert(nlitems == (xlrec->firstrightoff - firstdata) +
+				   (newitemonleft ? 1 : 0));
 		}
-
-		/* cope with possibility that newitem goes at the end */
-		if (newitemonleft && off == xlrec->newitemoff)
-			litems[nlitems++] = newitem;
 #undef ORIG_ITEM
-
-		/*
-		 * The left half holds one item per original offset in [firstdata,
-		 * firstrightoff), plus newitem when it landed on the left; a replaced
-		 * posting list does not change the count.  A mismatch means redo
-		 * disagrees with the primary about the split.
-		 */
-		Assert(nlitems == (xlrec->firstrightoff - firstdata) +
-			   (newitemonleft ? 1 : 0));
 
 		/*
 		 * To retain the same physical order of the tuples that they had, we
@@ -479,7 +514,24 @@ btree_xlog_split(bool newitemonleft, XLogReaderState *record)
 		oopaque->btpo_next = rightpagenumber;
 		oopaque->btpo_cycleid = 0;
 
-		if (xlrec->flags & XLH_SPLIT_LEFT_CODED)
+		if (xlrec->flags & XLH_SPLIT_CODED_DIRECT)
+		{
+			/*
+			 * Rebuild the left half from the coded original with the same
+			 * routine the primary used, so the two produce byte-identical
+			 * pages (wal_consistency_checking verifies this).  The record's
+			 * offsets are the coded page's own.  The right half was already
+			 * restored verbatim from the WAL (block 1), so pass rightpage
+			 * NULL and rebuild only the left.
+			 */
+			if (!_bt_prefix_split_page(origpage, xlrec->firstrightoff,
+									   newitemonleft, newitem,
+									   xlrec->newitemoff, nposting,
+									   replacepostingoff, left_hikey,
+									   NULL, leftpage, NULL))
+				elog(ERROR, "failed to replay coded split of left page");
+		}
+		else if (xlrec->flags & XLH_SPLIT_LEFT_CODED)
 		{
 			/*
 			 * Lay out the coded left half as _bt_split did.  The coding rule
@@ -533,7 +585,8 @@ btree_xlog_split(bool newitemonleft, XLogReaderState *record)
 
 		/* btree_redo resets opCtx per record, freeing the decoded items */
 		PageRestoreTempPage(leftpage, origpage);
-		pfree(litems);
+		if (litems)
+			pfree(litems);
 
 		PageSetLSN(origpage, lsn);
 		MarkBufferDirty(buf);

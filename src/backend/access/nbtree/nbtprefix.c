@@ -1964,3 +1964,649 @@ _bt_prefix_findsplitloc(Relation rel, Page page, IndexTuple *ditems,
 	*newitemonleft = true;
 	return mn + best - 1;
 }
+
+/*
+ * Code of a coded member, right after its IndexTupleData header.  A coded
+ * member stored on a page always has its BTPrefixCode here (pivots and the
+ * directory item never reach the coded-split helpers).
+ */
+static inline BTPrefixCode *
+_bt_prefix_member_code(IndexTuple coded)
+{
+	return (BTPrefixCode *) ((char *) coded + sizeof(IndexTupleData));
+}
+
+/*
+ * _bt_prefix_coded_findsplitloc
+ *		Choose a split point for non-rightmost coded leaf `page' without
+ *		decoding, using the coded member sizes on the page.
+ *
+ * The coded-space counterpart of the non-rightmost case of
+ * _bt_prefix_findsplitloc: it ranks candidates by each half's decoded size,
+ * read from the members' cached orig_info, and decodes nothing.  Returns
+ * firstrightoff (a coded offset) and sets *newitemonleft, or
+ * InvalidOffsetNumber when no point works (the caller then splits the existing
+ * items alone, or falls back to the decode-reform path).
+ *
+ * A candidate's left half is the coded members at coded offsets
+ * [P_FIRSTDATAKEY, k), its right half [k, max], with newitem placed at
+ * newitemoff when it falls in the half.  The left half's new high key is
+ * charged as firstright plus a heap TID; the right half keeps the old high
+ * key.  A candidate is legal when (a) each half's DECODED content fits one
+ * plain page (so both halves stay plain-placeable, what a re-inserted-into
+ * non-rightmost left half needs), and (b) each half's CODED content (its
+ * directory of verbatim anchor blobs, its coded members, its high key) fits
+ * one physical page, so _bt_prefix_split_page is guaranteed to lay the halves
+ * out and the caller never has to abort a committed coded split.  The most
+ * even legal point wins.  Only the primary calls this; a rightmost split keeps
+ * the decode-reform path so it can re-anchor the finalized left half densely.
+ *
+ * The coded-fit check needs each half's touched-group set: a group's anchor
+ * blob is copied into whichever half holds any of its members.  first[]/last[]
+ * record each group's first and last member position in the combined item
+ * sequence, so a running pass can add a group's anchor to the left half's
+ * directory when k passes its first member and drop it from the right half's
+ * when k passes its last.
+ */
+OffsetNumber
+_bt_prefix_coded_findsplitloc(Relation rel, Page page,
+							  IndexTuple newitem, OffsetNumber newitemoff,
+							  IndexTuple nposting,
+							  OffsetNumber origpagepostingoff,
+							  bool *newitemonleft)
+{
+	BTPageOpaque opaque = BTPageGetOpaque(page);
+	char	   *srcdir = _bt_prefix_diritem(page);
+	BTPrefixDirHdr *hdr = (BTPrefixDirHdr *) srcdir;
+	int			srcgroups = hdr->ngroups;
+	int			natts = hdr->natts;
+	OffsetNumber mn = P_FIRSTDATAKEY(opaque);
+	OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+	bool		hasnew = OffsetNumberIsValid(newitemoff);
+	int			n = maxoff - mn + 1;	/* existing items */
+	int			nall = n + (hasnew ? 1 : 0);
+	int			newpos = hasnew ? newitemoff - mn : -1;
+	Size		usable = BLCKSZ - SizeOfPageHeaderData -
+		MAXALIGN(sizeof(BTPageOpaqueData));
+	Size		hikeysz;
+	Size	   *dec = palloc(sizeof(Size) * nall);	/* decoded size + line ptr */
+	Size	   *cod = palloc(sizeof(Size) * nall);	/* coded size + line ptr */
+	uint16	   *grp = palloc(sizeof(uint16) * nall);	/* each item's group */
+	Size	   *blob = palloc(sizeof(Size) * srcgroups);	/* anchor blob sizes */
+	int		   *first = palloc(sizeof(int) * srcgroups);	/* first/last member */
+	int		   *last = palloc(sizeof(int) * srcgroups); /* position per group */
+	Size		totaldec = 0;
+	Size		totalcod = 0;
+	Size		accdec = 0;
+	Size		acccod = 0;
+	Size		leftanchor = 0; /* anchor blobs in the left half's dir */
+	int			leftgroups = 0;
+	Size		rightanchor = 0;	/* anchor blobs in the right half's dir */
+	int			rightgroups = 0;
+	int			best = -1;
+	Size		bestdelta = SIZE_MAX;
+
+	Assert(!P_RIGHTMOST(opaque));
+	hikeysz = MAXALIGN(ItemIdGetLength(PageGetItemId(page, P_HIKEY))) +
+		sizeof(ItemIdData);
+	for (int g = 0; g < srcgroups; g++)
+	{
+		BTPrefixAnchorDisk *ad = _bt_prefix_anchor(srcdir, g);
+
+		blob[g] = MAXALIGN(MAXALIGN(sizeof(BTPrefixAnchorDisk)) + ad->repsz);
+		first[g] = -1;
+		last[g] = -1;
+	}
+
+	/*
+	 * Each item's decoded and coded size and group, new item spliced at
+	 * newpos.  A replacement posting list (posting split) is nposting coded
+	 * against the displaced member's group, so its sizes come from that.  The
+	 * new item is coded against its neighbor's group.  Record each group's
+	 * first and last position for the coded-fit pass.
+	 */
+	for (int k = 0, i = 0; k < nall; k++)
+	{
+		uint16		g;
+
+		if (k == newpos)
+		{
+			OffsetNumber nb = (newitemoff <= maxoff && newitemoff >= mn) ?
+				newitemoff : maxoff;
+			IndexTuple	ncoded = (IndexTuple) PageGetItem(page,
+														  PageGetItemId(page, nb));
+			BTPrefixAnchorDisk *ad;
+			BTPrefixSplit split;
+
+			g = _bt_prefix_member_code(ncoded)->group;
+			ad = _bt_prefix_anchor(srcdir, g);
+			_bt_prefix_walk(natts ? hdr->attrs : NULL, natts,
+							_bt_prefix_anchor_rep(ad), newitem, &split);
+			cod[k] = _bt_prefix_coded_size(newitem, _bt_prefix_shared(&split)) +
+				sizeof(ItemIdData);
+			dec[k] = MAXALIGN(IndexTupleSize(newitem)) + sizeof(ItemIdData);
+		}
+		else
+		{
+			OffsetNumber off = mn + i;
+			IndexTuple	coded = (IndexTuple) PageGetItem(page,
+														 PageGetItemId(page, off));
+
+			g = _bt_prefix_member_code(coded)->group;
+			if (off == origpagepostingoff)
+			{
+				BTPrefixAnchorDisk *ad = _bt_prefix_anchor(srcdir, g);
+				BTPrefixSplit split;
+
+				_bt_prefix_walk(natts ? hdr->attrs : NULL, natts,
+								_bt_prefix_anchor_rep(ad), nposting, &split);
+				cod[k] = _bt_prefix_coded_size(nposting,
+											   _bt_prefix_shared(&split)) +
+					sizeof(ItemIdData);
+				dec[k] = MAXALIGN(IndexTupleSize(nposting)) + sizeof(ItemIdData);
+			}
+			else
+			{
+				cod[k] = MAXALIGN(IndexTupleSize(coded)) + sizeof(ItemIdData);
+				dec[k] = _bt_prefix_plain_size(coded) + sizeof(ItemIdData);
+			}
+			i++;
+		}
+		grp[k] = g;
+		if (first[g] < 0)
+			first[g] = k;
+		last[g] = k;
+		totaldec += dec[k];
+		totalcod += cod[k];
+	}
+
+	/* The right half starts holding every group's anchor. */
+	for (int g = 0; g < srcgroups; g++)
+	{
+		if (first[g] >= 0)
+		{
+			rightanchor += blob[g];
+			rightgroups++;
+		}
+	}
+
+	/* split before position k: left = [0,k), right = [k,nall) */
+	for (int k = 1; k < nall; k++)
+	{
+		uint16		g = grp[k - 1];
+		Size		leftdec,
+					rightdec;
+		Size		leftcod,
+					rightcod;
+		Size		delta;
+
+		accdec += dec[k - 1];
+		acccod += cod[k - 1];
+
+		/* item k-1 just entered the left half: its group joins the left dir */
+		if (first[g] == k - 1)
+		{
+			leftanchor += blob[g];
+			leftgroups++;
+		}
+		/* and leaves the right half's dir once its last member is on the left */
+		if (last[g] == k - 1)
+		{
+			rightanchor -= blob[g];
+			rightgroups--;
+		}
+
+		/* left charges its new high key as firstright plus a heap TID */
+		leftdec = accdec + dec[k] + MAXALIGN(sizeof(ItemPointerData));
+		rightdec = (totaldec - accdec) + hikeysz;
+		if (leftdec > usable || rightdec > usable)
+			continue;
+
+		/*
+		 * Each half's coded size must fit one physical page, so
+		 * _bt_prefix_split_page is guaranteed to lay it out.  The left half
+		 * charges its new high key as the untruncated firstright (a
+		 * conservative upper bound); the right half keeps the old high key.
+		 * The directory holds a verbatim anchor blob per group the half
+		 * touches.
+		 */
+		leftcod = _bt_prefix_diritem_size(natts, leftgroups, leftanchor) +
+			sizeof(ItemIdData) + acccod + cod[k] + sizeof(ItemIdData);
+		rightcod = _bt_prefix_diritem_size(natts, rightgroups, rightanchor) +
+			sizeof(ItemIdData) + (totalcod - acccod) + hikeysz;
+		if (leftcod > usable || rightcod > usable)
+			continue;
+
+		delta = leftdec > rightdec ? leftdec - rightdec : rightdec - leftdec;
+		if (delta < bestdelta)
+		{
+			bestdelta = delta;
+			best = k;
+		}
+	}
+
+	pfree(dec);
+	pfree(cod);
+	pfree(grp);
+	pfree(blob);
+	pfree(first);
+	pfree(last);
+
+	if (best < 0)
+	{
+		/*
+		 * No point keeps both halves placeable coded.  With a new item the
+		 * caller falls back to the decode-reform path (which re-anchors and
+		 * can place content a verbatim-copy coded half could not); without
+		 * one it still returns Invalid so the caller falls back too.
+		 */
+		return InvalidOffsetNumber;
+	}
+
+	/* map combined position back to (firstrightoff, newitemonleft) */
+	if (!hasnew || best <= newpos)
+	{
+		*newitemonleft = false;
+		return mn + best;
+	}
+	*newitemonleft = true;
+	return mn + best - 1;
+}
+
+/*
+ * One half of a coded-space split, assembled in memory before it is laid out
+ * on a page.  The members are pointers either into the source page (copied
+ * verbatim) or to a freshly coded newitem/nposting; group[] is each member's
+ * ORIGINAL group index, remapped to a per-half index at layout time.
+ */
+typedef struct BTPrefixHalf
+{
+	IndexTuple	hikey;			/* high key, or NULL (rightmost right half) */
+	Size		hikeysz;		/* MAXALIGN'd high key size */
+	int			nitems;			/* data members */
+	IndexTuple *items;			/* [nitems] coded members, in key order */
+	uint16	   *group;			/* [nitems] each member's original group */
+	bool	   *owned;			/* [nitems] true if items[i] is palloc'd here */
+} BTPrefixHalf;
+
+/*
+ * Lay `half' out on `page' (already _bt_pageinit'd with its opaque area set),
+ * copying coded members verbatim and rewriting only each member's group to a
+ * per-half index.  The half's directory holds verbatim copies of exactly the
+ * anchor blobs its members reference, packed in ascending original-group
+ * order so the layout is fully deterministic (primary and redo agree byte for
+ * byte).  `srcdir' is the source page's directory item; `natts'/`attrs' its
+ * key-column layout, copied into the half's header unchanged.
+ *
+ * Returns false, leaving `page' unspecified, if the half's directory or coded
+ * members do not fit one physical page, so the caller can fall back to the
+ * decode-reform split.  The caller sets LSN and prune XID.
+ */
+static bool
+_bt_prefix_layout_half(Page page, BTPrefixHalf *half, char *srcdir,
+					   const BTPrefixAttr *attrs, int natts)
+{
+	BTPrefixDirHdr *srchdr = (BTPrefixDirHdr *) srcdir;
+	int			srcgroups = srchdr->ngroups;
+	int		   *newindex = palloc(sizeof(int) * srcgroups);
+	int		   *origgroup;		/* [ng] original index of per-half group g */
+	int			ng = 0;
+	Size		total;
+	Size	   *anchoroff;
+	char	   *buf;
+	IndexTuple	diritem;
+	BTPrefixDirHdr *hdr;
+	uint16	   *offarr;
+	OffsetNumber diroff;
+	OffsetNumber newoff;
+	bool		ok = true;
+
+	/* Which original groups does this half touch, in ascending order? */
+	for (int g = 0; g < srcgroups; g++)
+		newindex[g] = -1;
+	origgroup = palloc(sizeof(int) * srcgroups);
+	for (int i = 0; i < half->nitems; i++)
+	{
+		int			g = half->group[i];
+
+		if (newindex[g] < 0)
+			newindex[g] = 0;	/* seen; fill the real index below */
+	}
+	for (int g = 0; g < srcgroups; g++)
+	{
+		if (newindex[g] < 0)
+			continue;
+		newindex[g] = ng;
+		origgroup[ng] = g;
+		ng++;
+	}
+	Assert(ng >= 1 && ng <= srcgroups);
+
+	/* Size the directory: header + anchoroff[] + verbatim anchor blobs. */
+	total = _bt_prefix_diritem_size(natts, ng, 0);
+	anchoroff = palloc(sizeof(Size) * ng);
+	for (int g = 0; g < ng; g++)
+	{
+		BTPrefixAnchorDisk *ad = _bt_prefix_anchor(srcdir, origgroup[g]);
+		Size		blob = MAXALIGN(MAXALIGN(sizeof(BTPrefixAnchorDisk)) +
+									ad->repsz);
+
+		anchoroff[g] = total;
+		total += blob;
+	}
+
+	if (total > INDEX_SIZE_MASK)
+	{
+		pfree(newindex);
+		pfree(origgroup);
+		pfree(anchoroff);
+		return false;
+	}
+
+	/* Build the directory item verbatim from the source anchors. */
+	buf = palloc0(total);
+	diritem = (IndexTuple) buf;
+	ItemPointerSetInvalid(&diritem->t_tid);
+	diritem->t_info = (unsigned short) total;
+	hdr = (BTPrefixDirHdr *) buf;
+	hdr->ngroups = (uint16) ng;
+	hdr->decodedsz = 0;
+	hdr->maxdecoded = 0;
+	hdr->natts = (uint16) natts;
+	for (int i = 0; i < natts; i++)
+		hdr->attrs[i] = attrs[i];
+	offarr = _bt_prefix_anchoroff(hdr);
+	for (int g = 0; g < ng; g++)
+	{
+		BTPrefixAnchorDisk *src = _bt_prefix_anchor(srcdir, origgroup[g]);
+		Size		blob = MAXALIGN(sizeof(BTPrefixAnchorDisk)) + src->repsz;
+
+		offarr[g] = (uint16) anchoroff[g];
+		memcpy(buf + anchoroff[g], src, blob);
+	}
+
+	/* High key first, then the directory item, then the coded members. */
+	if (half->hikey &&
+		PageAddItem(page, half->hikey, half->hikeysz, P_HIKEY, false, false) ==
+		InvalidOffsetNumber)
+		ok = false;
+
+	diroff = BTPageGetPrefixOff(BTPageGetOpaque(page));
+	if (ok && PageAddItem(page, diritem, total, diroff, false, false) ==
+		InvalidOffsetNumber)
+		ok = false;
+	newoff = OffsetNumberNext(diroff);
+
+	for (int i = 0; ok && i < half->nitems; i++)
+	{
+		IndexTuple	member = half->items[i];
+		Size		membersz = IndexTupleSize(member);
+		IndexTuple	copy;
+
+		/*
+		 * Copy the member and rewrite only its group index.  A verbatim copy
+		 * keeps the residual, null bitmap, orig_info, and any posting list
+		 * byte for byte, so it decodes identically against the copied anchor
+		 * blob now at a new per-half index.
+		 */
+		copy = (IndexTuple) palloc(membersz);
+		memcpy(copy, member, membersz);
+		_bt_prefix_member_code(copy)->group = (uint16) newindex[half->group[i]];
+		if (PageAddItem(page, copy, membersz, newoff, false, false) ==
+			InvalidOffsetNumber)
+			ok = false;
+		newoff = OffsetNumberNext(newoff);
+		pfree(copy);
+	}
+
+	pfree(diritem);
+	pfree(newindex);
+	pfree(origgroup);
+	pfree(anchoroff);
+	if (!ok)
+		return false;
+
+	BTPageGetOpaque(page)->btpo_flags |= BTP_PREFIX;
+	_bt_prefix_recount(page);
+	return true;
+}
+
+/*
+ * Code plain tuple `itup' (newitem or a replacement posting) into the group of
+ * the member at original offset `neighbor' on `origpage', returning a palloc'd
+ * coded tuple and setting *group to that original group index, or NULL if the
+ * coded form does not fit INDEX_SIZE_MASK.  `neighbor' is the coded member
+ * `itup' displaces; `itup' shares the key of or sorts next to it, so it codes
+ * against the same anchor the current insert/recode path would use.
+ */
+static IndexTuple
+_bt_prefix_code_into(Page origpage, char *srcdir, const BTPrefixAttr *attrs,
+					 int natts, OffsetNumber neighbor, IndexTuple itup,
+					 uint16 *group)
+{
+	IndexTuple	ncoded = (IndexTuple) PageGetItem(origpage,
+												  PageGetItemId(origpage, neighbor));
+	int			g = _bt_prefix_member_code(ncoded)->group;
+	BTPrefixAnchorDisk *ad = _bt_prefix_anchor(srcdir, g);
+
+	*group = (uint16) g;
+	return _bt_prefix_encode_against(attrs, natts, _bt_prefix_anchor_rep(ad),
+									 itup, g);
+}
+
+/*
+ * Collect one half's coded members (offsets [lo, hi] in the source page's
+ * coded offset space), substituting newitem and nposting where the split
+ * places them, into `half'.  Returns false if coding a substituted item
+ * overflows INDEX_SIZE_MASK (the caller falls back).  `thisisleft' tells which
+ * half this is; `newitemoff'/`origpagepostingoff' are coded offsets, or
+ * InvalidOffsetNumber when not applicable to this split.
+ */
+static bool
+_bt_prefix_collect_half(Page origpage, char *srcdir, const BTPrefixAttr *attrs,
+						int natts, OffsetNumber lo, OffsetNumber hi,
+						bool thisisleft, bool newitemonleft,
+						IndexTuple newitem, OffsetNumber newitemoff,
+						IndexTuple nposting, OffsetNumber origpagepostingoff,
+						IndexTuple hikey, Size hikeysz, BTPrefixHalf *half)
+{
+	int			cap = (hi >= lo ? hi - lo + 1 : 0) + 1;
+	int			k = 0;
+	bool		wantnew = OffsetNumberIsValid(newitemoff) &&
+		(newitemonleft == thisisleft);
+
+	half->hikey = hikey;
+	half->hikeysz = hikeysz;
+	half->items = palloc(sizeof(IndexTuple) * cap);
+	half->group = palloc(sizeof(uint16) * cap);
+	half->owned = palloc0(sizeof(bool) * cap);
+
+	/*
+	 * Keep nitems in step with k so a mid-way failure frees exactly the owned
+	 * items coded so far (_bt_prefix_free_half reads nitems).
+	 */
+	half->nitems = 0;
+
+	for (OffsetNumber off = lo; off <= hi; off = OffsetNumberNext(off))
+	{
+		IndexTuple	coded;
+		uint16		g;
+
+		/* newitem is placed before the existing item at newitemoff */
+		if (wantnew && off == newitemoff)
+		{
+			IndexTuple	c = _bt_prefix_code_into(origpage, srcdir, attrs,
+												 natts, off, newitem, &g);
+
+			if (c == NULL)
+			{
+				half->nitems = k;
+				return false;
+			}
+			half->items[k] = c;
+			half->group[k] = g;
+			half->owned[k] = true;
+			k++;
+			wantnew = false;
+		}
+
+		if (off == origpagepostingoff)
+		{
+			IndexTuple	c = _bt_prefix_code_into(origpage, srcdir, attrs,
+												 natts, off, nposting, &g);
+
+			if (c == NULL)
+			{
+				half->nitems = k;
+				return false;
+			}
+			half->items[k] = c;
+			half->group[k] = g;
+			half->owned[k] = true;
+			k++;
+			continue;
+		}
+
+		coded = (IndexTuple) PageGetItem(origpage, PageGetItemId(origpage, off));
+		half->items[k] = coded;
+		half->group[k] = _bt_prefix_member_code(coded)->group;
+		half->owned[k] = false;
+		k++;
+	}
+
+	/* newitem lands at the very end of its half */
+	if (wantnew)
+	{
+		OffsetNumber nb = hi >= lo ? hi : (OffsetNumber) (lo - 1);
+		IndexTuple	c;
+		uint16		g;
+
+		Assert(nb >= P_FIRSTDATAKEY(BTPageGetOpaque(origpage)));
+		c = _bt_prefix_code_into(origpage, srcdir, attrs, natts, nb, newitem,
+								 &g);
+		if (c == NULL)
+		{
+			half->nitems = k;
+			return false;
+		}
+		half->items[k] = c;
+		half->group[k] = g;
+		half->owned[k] = true;
+		k++;
+	}
+
+	half->nitems = k;
+	return true;
+}
+
+/* Free a half's palloc'd arrays and any newitem/nposting it coded. */
+static void
+_bt_prefix_free_half(BTPrefixHalf *half)
+{
+	for (int i = 0; i < half->nitems; i++)
+	{
+		if (half->owned[i])
+			pfree(half->items[i]);
+	}
+	pfree(half->items);
+	pfree(half->group);
+	pfree(half->owned);
+}
+
+/*
+ * _bt_prefix_split_page
+ *		Split coded leaf `origpage' in coded space, filling `leftpage' and
+ *		`rightpage'.
+ *
+ * The canonical coded-space split, used by both the primary (_bt_split) and
+ * WAL redo (btree_xlog_split) so the two produce byte-identical halves.  It
+ * works from `origpage' and the split parameters alone (page-only), copying
+ * coded members verbatim into each half and remapping each member's group,
+ * building each half's directory from verbatim anchor-blob copies, and
+ * decoding nothing (the one decode a split needs, firstright for the left
+ * high key, is done by the caller and passed in as `lefthighkey').
+ *
+ * Offsets are in `origpage's coded offset space: the directory item is at
+ * BTPageGetPrefixOff, data items run from P_FIRSTDATAKEY to the max offset.
+ * The left half is [P_FIRSTDATAKEY, firstrightoff); the right half is
+ * [firstrightoff, max].  `newitem' (plain, or NULL) is placed at `newitemoff'
+ * on the side `newitemonleft' selects; `nposting' (plain, or NULL) replaces
+ * the member at `origpagepostingoff' for a coinciding posting list split.
+ * Substituted items are coded individually against the anchor of the group
+ * they displace.  `lefthighkey' is the already-truncated left high key;
+ * `righthighkey' is the old high key (NULL on a rightmost page), copied to the
+ * right half verbatim.
+ *
+ * `leftpage' and `rightpage' must be _bt_pageinit'd with their opaque areas
+ * set (BTP_LEAF, links, level); this sets BTP_PREFIX and the cached sizes on
+ * each.  Returns false, leaving the pages unspecified, when the coded split
+ * cannot be done (a substituted item will not code, or a half will not fit one
+ * page); the caller then falls back to the decode-reform split.  The decision
+ * is page-only, so primary and redo agree on which path ran.
+ *
+ * `rightpage' may be NULL: WAL redo already restored the right half from the
+ * record (it was logged verbatim), so it rebuilds only the left half and skips
+ * the right.  The primary passes both and relies on the right-half build to
+ * confirm it fits before committing to the coded split.
+ */
+bool
+_bt_prefix_split_page(Page origpage, OffsetNumber firstrightoff,
+					  bool newitemonleft, IndexTuple newitem,
+					  OffsetNumber newitemoff, IndexTuple nposting,
+					  OffsetNumber origpagepostingoff,
+					  IndexTuple lefthighkey, IndexTuple righthighkey,
+					  Page leftpage, Page rightpage)
+{
+	BTPageOpaque oopaque = BTPageGetOpaque(origpage);
+	OffsetNumber firstdata = P_FIRSTDATAKEY(oopaque);
+	OffsetNumber maxoff = PageGetMaxOffsetNumber(origpage);
+	char	   *srcdir = _bt_prefix_diritem(origpage);
+	int			natts;
+	const BTPrefixAttr *attrs = _bt_prefix_page_layout(srcdir, &natts);
+	BTPrefixHalf left,
+				right;
+	Size		lhksz = MAXALIGN(IndexTupleSize(lefthighkey));
+	Size		rhksz = righthighkey ? MAXALIGN(IndexTupleSize(righthighkey)) : 0;
+	bool		ok;
+
+	Assert(P_HASPREFIX(oopaque) && P_ISLEAF(oopaque));
+	Assert(firstrightoff > firstdata && firstrightoff <= maxoff + 1);
+
+	if (!_bt_prefix_collect_half(origpage, srcdir, attrs, natts,
+								 firstdata, OffsetNumberPrev(firstrightoff),
+								 true, newitemonleft, newitem, newitemoff,
+								 nposting, origpagepostingoff,
+								 lefthighkey, lhksz, &left) ||
+		left.nitems == 0)
+	{
+		_bt_prefix_free_half(&left);
+		return false;
+	}
+
+	/* WAL redo restored the right half already; build only the left. */
+	if (rightpage == NULL)
+	{
+		ok = _bt_prefix_layout_half(leftpage, &left, srcdir, attrs, natts);
+		_bt_prefix_free_half(&left);
+		return ok;
+	}
+
+	if (!_bt_prefix_collect_half(origpage, srcdir, attrs, natts,
+								 firstrightoff, maxoff,
+								 false, newitemonleft, newitem, newitemoff,
+								 nposting, origpagepostingoff,
+								 righthighkey, rhksz, &right) ||
+		right.nitems == 0)
+	{
+		_bt_prefix_free_half(&left);
+		_bt_prefix_free_half(&right);
+		return false;
+	}
+
+	ok = _bt_prefix_layout_half(leftpage, &left, srcdir, attrs, natts) &&
+		_bt_prefix_layout_half(rightpage, &right, srcdir, attrs, natts);
+
+	_bt_prefix_free_half(&left);
+	_bt_prefix_free_half(&right);
+	return ok;
+}

@@ -1640,6 +1640,10 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	bool		origprefix = false; /* was origpage a coded prefix page? */
 	bool		origprefix_array = false;	/* using decoded-item array path? */
 	bool		leftformcoded = false;	/* form the left half coded directly? */
+	bool		codeddirect = false;	/* split coded origpage in coded
+										 * space? */
+	IndexTuple	codedrighthikey = NULL; /* old high key, for the coded-direct
+										 * right half (NULL rightmost) */
 	BTPrefixAttr prefixattrs[INDEX_MAX_KEYS];	/* key-column layout for
 												 * coding */
 	int			prefixnatts = 0;
@@ -1661,6 +1665,8 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	OffsetNumber origpagepostingoff;
 	OffsetNumber maxoff;
 	OffsetNumber i;
+	IndexTuple	codedfirstright = NULL; /* decoded firstright (coded split) */
+	IndexTuple	codedlastleft = NULL;	/* decoded lastleft (coded split) */
 	bool		newitemonleft,
 				isleaf,
 				isrightmost;
@@ -1688,29 +1694,74 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	origpagenumber = BufferGetBlockNumber(buf);
 
 	/*
-	 * A coded (BTP_PREFIX) leaf is split on its decoded items.  There are two
-	 * ways to lay the halves out.
+	 * A coded (BTP_PREFIX) leaf is split directly in coded space when it can:
+	 * _bt_prefix_split_page copies each coded member verbatim into its half,
+	 * remapping only the member's group, and builds each half's directory
+	 * from verbatim anchor-blob copies, decoding nothing but the one
+	 * firstright the left high key needs.  _bt_prefix_coded_findsplitloc
+	 * picks the point from the coded sizes, honoring the split-fit invariant
+	 * (see _bt_prefix_split_needed).  Both the primary here and WAL redo
+	 * route through _bt_prefix_split_page, so they produce byte-identical
+	 * halves.
 	 *
-	 * When the decoded items fit one plain page and the page is not
-	 * rightmost, split a plain scratch copy, so that _bt_findsplitloc and its
-	 * heap TID tiebreak at duplicate boundaries apply unchanged, then build
-	 * both halves plain and code each as a whole page at the end.
-	 *
-	 * A rightmost leaf, or a page whose decoded items exceed one plain page,
-	 * takes the decoded-item array path: _bt_prefix_findsplitloc chooses the
-	 * point.  On a rightmost page it packs the finalized left half to
-	 * fillfactor measured in coded bytes, which lets the left half's decoded
-	 * content run up to 2*usable; that left half cannot be built as a plain
-	 * page, so it is formed coded directly with _bt_prefix_form_page, exactly
-	 * as redo does (see btree_xlog_split).  The right half still fits one
-	 * plain page and is built plain then coded.
+	 * The coded-space split falls back to the proven decode-reform path
+	 * (below) when it cannot lay a half out (a half's directory plus coded
+	 * members overflow a page).  The fall back is decided page-only, so redo
+	 * agrees which path ran (XLH_SPLIT_CODED_DIRECT).  The decode-reform path
+	 * has two layouts: a non-rightmost page whose decoded items fit one plain
+	 * page is split on a plain scratch copy (so _bt_findsplitloc's heap TID
+	 * tiebreak at duplicate boundaries applies unchanged), then both halves
+	 * are built plain and coded as whole pages; a rightmost leaf or a page
+	 * whose decoded items exceed one plain page takes the decoded-item array
+	 * path, choosing the point with _bt_prefix_findsplitloc and forming the
+	 * (possibly dense) left half coded directly with _bt_prefix_form_page.
 	 */
 	if (P_HASPREFIX(oopaque))
 	{
 		origprefix = true;
 		prefixnatts = _bt_prefix_build_layout(rel, prefixattrs);
 
-		if (!isrightmost)
+		/*
+		 * Try the coded-space split first, for a non-rightmost leaf.
+		 * _bt_prefix_coded_findsplitloc picks a split point in the coded
+		 * page's own offset space and returns InvalidOffsetNumber when no
+		 * point keeps both halves within one page both decoded and coded; it
+		 * verifies the coded fit (directory plus members), so
+		 * _bt_prefix_split_page below is guaranteed to lay the halves out.
+		 * When no coded point exists, fall through to the decode-reform path,
+		 * which re-anchors and can place content a verbatim-copy coded half
+		 * could not.
+		 *
+		 * A rightmost split finalizes its left half and must pack it densely
+		 * (fillfactor measured in coded, not decoded, bytes).  That needs
+		 * re-anchoring the left half's groups, which the coded-space split
+		 * does not do (it copies members verbatim against their insert-time
+		 * anchors), so a rightmost split keeps the decode-reform path, which
+		 * re-anchors.  A non-rightmost left half is re-inserted into, so its
+		 * density matters less, and copying members verbatim avoids the O(N)
+		 * decode.
+		 */
+		if (isleaf && !isrightmost)
+		{
+			OffsetNumber crightoff;
+			bool		conleft;
+
+			crightoff = _bt_prefix_coded_findsplitloc(rel, origpage,
+													  newitem, newitemoff,
+													  nposting,
+													  postingoff != 0 ?
+													  OffsetNumberPrev(newitemoff) :
+													  InvalidOffsetNumber,
+													  &conleft);
+			if (OffsetNumberIsValid(crightoff))
+			{
+				codeddirect = true;
+				firstrightoff = crightoff;
+				newitemonleft = conleft;
+			}
+		}
+
+		if (!codeddirect && !isrightmost)
 		{
 			Page		plain;
 
@@ -1738,7 +1789,7 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 		 * the left half by coded size) and whenever the plain scratch copy
 		 * did not fit one page (origpage was not switched to the scratch).
 		 */
-		if (isrightmost || origpage == origbufpage)
+		if (!codeddirect && (isrightmost || origpage == origbufpage))
 		{
 			IndexTuple	dhikey;
 			Size		dhikeysz;
@@ -1783,7 +1834,11 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	 * newitem the firstright tuple, though, so this case isn't a special
 	 * case.
 	 */
-	if (origprefix_array)
+	if (codeddirect)
+	{
+		/* firstrightoff and newitemonleft were chosen in coded space above */
+	}
+	else if (origprefix_array)
 	{
 		firstrightoff = _bt_prefix_findsplitloc(rel, origpage, ditems,
 												newitem, prefixattrs, prefixnatts,
@@ -1901,7 +1956,21 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	else
 	{
 		/* existing item at firstrightoff becomes firstright */
-		if (origprefix_array)
+		if (codeddirect)
+		{
+			/*
+			 * The coded split decodes exactly this one item for the left high
+			 * key.  A coinciding posting split replaces it with nposting,
+			 * which is already plain.
+			 */
+			if (firstrightoff == origpagepostingoff)
+				firstright = nposting;
+			else
+				firstright = codedfirstright =
+					_bt_prefix_decode_copy(origpage, firstrightoff);
+			itemsz = IndexTupleSize(firstright);
+		}
+		else if (origprefix_array)
 		{
 			firstright = ditems[firstrightoff - P_FIRSTDATAKEY(oopaque)];
 			itemsz = IndexTupleSize(firstright);
@@ -1933,7 +2002,15 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 			/* existing item before firstrightoff becomes lastleft */
 			lastleftoff = OffsetNumberPrev(firstrightoff);
 			Assert(lastleftoff >= P_FIRSTDATAKEY(oopaque));
-			if (origprefix_array)
+			if (codeddirect)
+			{
+				if (lastleftoff == origpagepostingoff)
+					lastleft = nposting;
+				else
+					lastleft = codedlastleft =
+						_bt_prefix_decode_copy(origpage, lastleftoff);
+			}
+			else if (origprefix_array)
 				lastleft = ditems[lastleftoff - P_FIRSTDATAKEY(oopaque)];
 			else
 			{
@@ -1989,7 +2066,7 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	Assert(BTreeTupleGetNAtts(lefthighkey, rel) <=
 		   IndexRelationGetNumberOfKeyAttributes(rel));
 	Assert(itemsz == MAXALIGN(IndexTupleSize(lefthighkey)));
-	if (!leftformcoded &&
+	if (!leftformcoded && !codeddirect &&
 		PageAddItem(leftpage, lefthighkey, itemsz, afterleftoff, false, false) == InvalidOffsetNumber)
 		elog(ERROR, "failed to add high key to the left sibling"
 			 " while splitting block %u of index \"%s\"",
@@ -2068,7 +2145,15 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 		Assert(BTreeTupleGetNAtts(righthighkey, rel) > 0);
 		Assert(BTreeTupleGetNAtts(righthighkey, rel) <=
 			   IndexRelationGetNumberOfKeyAttributes(rel));
-		if (PageAddItem(rightpage, righthighkey, itemsz, afterrightoff, false, false) == InvalidOffsetNumber)
+
+		/*
+		 * The coded-space split copies the old high key to the right half
+		 * itself (via _bt_prefix_split_page); keep a pointer to it and skip
+		 * the plain add here.
+		 */
+		if (codeddirect)
+			codedrighthikey = righthighkey;
+		else if (PageAddItem(rightpage, righthighkey, itemsz, afterrightoff, false, false) == InvalidOffsetNumber)
 		{
 			elog(ERROR, "failed to add high key to the right sibling"
 				 " while splitting block %u of index \"%s\"",
@@ -2091,43 +2176,75 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	 *
 	 * Note: we *must* insert at least the right page's items in item-number
 	 * order, for the benefit of _bt_restore_page().
+	 *
+	 * The coded-space split builds both halves with _bt_prefix_split_page
+	 * instead, copying coded members verbatim, so it skips the transfer loop.
 	 */
-	for (i = P_FIRSTDATAKEY(oopaque); i <= maxoff; i = OffsetNumberNext(i))
+	if (!codeddirect)
 	{
-		IndexTuple	dataitem;
+		for (i = P_FIRSTDATAKEY(oopaque); i <= maxoff; i = OffsetNumberNext(i))
+		{
+			IndexTuple	dataitem;
 
-		if (origprefix_array)
-		{
-			dataitem = ditems[i - P_FIRSTDATAKEY(oopaque)];
-			itemsz = IndexTupleSize(dataitem);
-		}
-		else
-		{
-			itemid = PageGetItemId(origpage, i);
-			itemsz = ItemIdGetLength(itemid);
-			dataitem = (IndexTuple) PageGetItem(origpage, itemid);
-		}
-
-		/* replace original item with nposting due to posting split? */
-		if (!origprefix_array && i == origpagepostingoff)
-		{
-			Assert(BTreeTupleIsPosting(dataitem));
-			Assert(itemsz == MAXALIGN(IndexTupleSize(nposting)));
-			dataitem = nposting;
-		}
-
-		/* does new item belong before this one? */
-		else if (i == newitemoff)
-		{
-			if (newitemonleft)
+			if (origprefix_array)
 			{
-				Assert(newitemoff <= firstrightoff);
-				if (leftformcoded)
-					litems[nlitems++] = newitem;
-				else if (!_bt_pgaddtup(leftpage, newitemsz, newitem, afterleftoff,
-									   false))
+				dataitem = ditems[i - P_FIRSTDATAKEY(oopaque)];
+				itemsz = IndexTupleSize(dataitem);
+			}
+			else
+			{
+				itemid = PageGetItemId(origpage, i);
+				itemsz = ItemIdGetLength(itemid);
+				dataitem = (IndexTuple) PageGetItem(origpage, itemid);
+			}
+
+			/* replace original item with nposting due to posting split? */
+			if (!origprefix_array && i == origpagepostingoff)
+			{
+				Assert(BTreeTupleIsPosting(dataitem));
+				Assert(itemsz == MAXALIGN(IndexTupleSize(nposting)));
+				dataitem = nposting;
+			}
+
+			/* does new item belong before this one? */
+			else if (i == newitemoff)
+			{
+				if (newitemonleft)
 				{
-					elog(ERROR, "failed to add new item to the left sibling"
+					Assert(newitemoff <= firstrightoff);
+					if (leftformcoded)
+						litems[nlitems++] = newitem;
+					else if (!_bt_pgaddtup(leftpage, newitemsz, newitem, afterleftoff,
+										   false))
+					{
+						elog(ERROR, "failed to add new item to the left sibling"
+							 " while splitting block %u of index \"%s\"",
+							 origpagenumber, RelationGetRelationName(rel));
+					}
+					afterleftoff = OffsetNumberNext(afterleftoff);
+				}
+				else
+				{
+					Assert(newitemoff >= firstrightoff);
+					if (!_bt_pgaddtup(rightpage, newitemsz, newitem, afterrightoff,
+									  afterrightoff == minusinfoff))
+					{
+						elog(ERROR, "failed to add new item to the right sibling"
+							 " while splitting block %u of index \"%s\"",
+							 origpagenumber, RelationGetRelationName(rel));
+					}
+					afterrightoff = OffsetNumberNext(afterrightoff);
+				}
+			}
+
+			/* decide which page to put it on */
+			if (i < firstrightoff)
+			{
+				if (leftformcoded)
+					litems[nlitems++] = dataitem;
+				else if (!_bt_pgaddtup(leftpage, itemsz, dataitem, afterleftoff, false))
+				{
+					elog(ERROR, "failed to add old item to the left sibling"
 						 " while splitting block %u of index \"%s\"",
 						 origpagenumber, RelationGetRelationName(rel));
 				}
@@ -2135,11 +2252,10 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 			}
 			else
 			{
-				Assert(newitemoff >= firstrightoff);
-				if (!_bt_pgaddtup(rightpage, newitemsz, newitem, afterrightoff,
+				if (!_bt_pgaddtup(rightpage, itemsz, dataitem, afterrightoff,
 								  afterrightoff == minusinfoff))
 				{
-					elog(ERROR, "failed to add new item to the right sibling"
+					elog(ERROR, "failed to add old item to the right sibling"
 						 " while splitting block %u of index \"%s\"",
 						 origpagenumber, RelationGetRelationName(rel));
 				}
@@ -2147,49 +2263,43 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 			}
 		}
 
-		/* decide which page to put it on */
-		if (i < firstrightoff)
+		/* Handle case where newitem goes at the end of rightpage */
+		if (placenewitem && i <= newitemoff)
 		{
-			if (leftformcoded)
-				litems[nlitems++] = dataitem;
-			else if (!_bt_pgaddtup(leftpage, itemsz, dataitem, afterleftoff, false))
-			{
-				elog(ERROR, "failed to add old item to the left sibling"
-					 " while splitting block %u of index \"%s\"",
-					 origpagenumber, RelationGetRelationName(rel));
-			}
-			afterleftoff = OffsetNumberNext(afterleftoff);
-		}
-		else
-		{
-			if (!_bt_pgaddtup(rightpage, itemsz, dataitem, afterrightoff,
+			/*
+			 * Can't have newitemonleft here; that would imply we were told to
+			 * put *everything* on the left page, which cannot fit (if it
+			 * could, we'd not be splitting the page).
+			 */
+			Assert(!newitemonleft && newitemoff == maxoff + 1);
+			if (!_bt_pgaddtup(rightpage, newitemsz, newitem, afterrightoff,
 							  afterrightoff == minusinfoff))
 			{
-				elog(ERROR, "failed to add old item to the right sibling"
+				elog(ERROR, "failed to add new item to the right sibling"
 					 " while splitting block %u of index \"%s\"",
 					 origpagenumber, RelationGetRelationName(rel));
 			}
 			afterrightoff = OffsetNumberNext(afterrightoff);
 		}
 	}
-
-	/* Handle case where newitem goes at the end of rightpage */
-	if (placenewitem && i <= newitemoff)
+	else
 	{
 		/*
-		 * Can't have newitemonleft here; that would imply we were told to put
-		 * *everything* on the left page, which cannot fit (if it could, we'd
-		 * not be splitting the page).
+		 * Coded-space split: copy coded members verbatim into each half,
+		 * remapping their groups, and build each half's directory from
+		 * verbatim anchor-blob copies.  origbufpage is the real coded page,
+		 * so the offsets are in its coded offset space.  The chooser already
+		 * verified that both halves fit coded, so _bt_prefix_split_page
+		 * cannot fail here; the check guards against a disagreement between
+		 * the two.
 		 */
-		Assert(!newitemonleft && newitemoff == maxoff + 1);
-		if (!_bt_pgaddtup(rightpage, newitemsz, newitem, afterrightoff,
-						  afterrightoff == minusinfoff))
-		{
-			elog(ERROR, "failed to add new item to the right sibling"
-				 " while splitting block %u of index \"%s\"",
+		if (!_bt_prefix_split_page(origbufpage, firstrightoff, newitemonleft,
+								   placenewitem ? newitem : NULL, newitemoff,
+								   postingoff != 0 ? nposting : NULL,
+								   origpagepostingoff, lefthighkey,
+								   codedrighthikey, leftpage, rightpage))
+			elog(ERROR, "failed to lay out coded split of block %u of index \"%s\"",
 				 origpagenumber, RelationGetRelationName(rel));
-		}
-		afterrightoff = OffsetNumberNext(afterrightoff);
 	}
 
 	/*
@@ -2241,9 +2351,10 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	/*
 	 * Both halves were built plain but may have inherited BTP_PREFIX from a
 	 * coded original page.  Code them here, before the critical section,
-	 * because coding pallocs.
+	 * because coding pallocs.  The coded-space split already built both
+	 * halves coded (_bt_prefix_split_page), so skip this.
 	 */
-	if (isleaf)
+	if (isleaf && !codeddirect)
 	{
 		ropaque->btpo_flags &= ~BTP_PREFIX;
 		if (leftformcoded)
@@ -2368,13 +2479,19 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 		 * A coded original page is described to redo in its decoded offset
 		 * space (see XLH_SPLIT_ORIG_CODED).  The plain-scratch path already
 		 * works there; the decoded-array path works in the coded page's
-		 * offsets, one past the directory item.
+		 * offsets, one past the directory item.  The coded-space split
+		 * (XLH_SPLIT_CODED_DIRECT) keeps the original coded page's own
+		 * offsets (directory item at BTPageGetPrefixOff, data from
+		 * P_FIRSTDATAKEY), so firstrightoff/newitemoff are logged unchanged
+		 * and redo rebuilds the left half with _bt_prefix_split_page.
 		 */
 		xlrec.flags = 0;
 		if (origprefix)
 		{
 			xlrec.flags |= XLH_SPLIT_ORIG_CODED;
-			if (origprefix_array)
+			if (codeddirect)
+				xlrec.flags |= XLH_SPLIT_CODED_DIRECT;
+			else if (origprefix_array)
 			{
 				xlrec.firstrightoff--;
 				xlrec.newitemoff--;
@@ -2498,6 +2615,10 @@ _bt_split(Relation rel, Relation heaprel, BTScanInsert itup_key, Buffer buf,
 	/* be tidy */
 	if (isleaf)
 		pfree(lefthighkey);
+	if (codedfirstright)
+		pfree(codedfirstright);
+	if (codedlastleft)
+		pfree(codedlastleft);
 	if (ditems)
 	{
 		/* nposting belongs to the caller; free the decoded copy it displaced */
