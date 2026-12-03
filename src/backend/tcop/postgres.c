@@ -530,6 +530,18 @@ ProcessClientReadInterrupt(bool blocked)
 			ProcessNotifyInterrupt(true);
 
 		/*
+		 * ProcessInterrupts() only reports stats when completely out of a
+		 * transaction.  Within an open, non-aborted one, handle the idle
+		 * stats update timeout here, outside catchup and notify processing.
+		 */
+		if (pgstat_flush_in_transaction &&
+			IdleStatsUpdateTimeoutPending && IsTransactionState())
+		{
+			IdleStatsUpdateTimeoutPending = false;
+			(void) pgstat_report_stat_in_xact(true);
+		}
+
+		/*
 		 * Processing a catchup or notify interrupt can run a transaction.  If
 		 * the idle stats update timeout fired while we were in it,
 		 * ProcessInterrupts() did not report the stats because we were not
@@ -4775,6 +4787,39 @@ PostgresMain(const char *dbname, const char *username)
 			}
 			else if (IsTransactionOrTransactionBlock())
 			{
+				if (pgstat_flush_in_transaction)
+				{
+					long		stats_timeout;
+					bool		stats_force = IdleStatsUpdateTimeoutPending;
+
+					/*
+					 * Flush stats that needn't wait for the transaction to
+					 * end, right away if the idle stats update timeout
+					 * already fired.  As below, arm the timeout if it's too
+					 * soon, so that they're flushed if we stay idle, and
+					 * disarm it after a flush.
+					 */
+					IdleStatsUpdateTimeoutPending = false;
+					stats_timeout = pgstat_report_stat_in_xact(stats_force);
+					if (stats_timeout > 0)
+					{
+#ifdef USE_INJECTION_POINTS
+						/* allow tests to shorten the wait */
+						if (IS_INJECTION_POINT_ATTACHED("in-transaction-stats-short-interval"))
+							stats_timeout = 1000;
+#endif
+						if (!get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+							enable_timeout_after(IDLE_STATS_UPDATE_TIMEOUT,
+												 stats_timeout);
+					}
+					else
+					{
+						/* flushed, no need for the timeout */
+						if (get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+							disable_timeout(IDLE_STATS_UPDATE_TIMEOUT, false);
+					}
+				}
+
 				set_ps_display("idle in transaction");
 				pgstat_report_activity(STATE_IDLEINTRANSACTION, NULL);
 
