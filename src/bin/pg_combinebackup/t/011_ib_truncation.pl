@@ -1,8 +1,9 @@
 # Copyright (c) 2025-2026, PostgreSQL Global Development Group
 #
-# This test aims to validate two things: (1) that the calculated truncation
-# block never exceeds the segment size and (2) that the correct limit block
-# length is calculated for the VM fork.
+# This test aims to validate three things: (1) that the calculated truncation
+# block never exceeds the segment size, (2) that the correct limit block
+# length is calculated for the VM fork, and (3) that truncating and regrowing
+# a relation with unwritten zero-filled blocks does not restore stale blocks.
 
 use strict;
 use warnings FATAL => 'all';
@@ -13,7 +14,12 @@ use Test::More;
 # Initialize primary node
 my $primary = PostgreSQL::Test::Cluster->new('primary');
 $primary->init(has_archiving => 1, allows_streaming => 1);
-$primary->append_conf('postgresql.conf', 'summarize_wal = on');
+# Raise shared_buffers above the 1MB test default so COPY can extend
+# relations by multiple blocks at once.
+$primary->append_conf('postgresql.conf', <<EOF);
+summarize_wal = on
+shared_buffers = 2048
+EOF
 $primary->start;
 
 # Backup locations
@@ -115,7 +121,56 @@ my $restored_count =
 is($restored_count, $rows_after_truncation,
 	'Restored backup has correct row count');
 
-$primary->stop;
 $restored->stop;
+
+# Now truncate t to two blocks and regrow it via COPY with a low fillfactor so
+# that COPY bulk-extends an extra unwritten zero-filled block.  Combining a
+# single incremental backup with the full backup must zero-fill that block
+# rather than copying a pre-truncation block from the full backup, while
+# preserving the relation's block length.
+my $pad =
+  '0123456789ABCDEF0123456789ABCDEF' x int($block_size / (2 * 32));
+my $t_relpath =
+  $primary->safe_psql('postgres', "SELECT pg_relation_filepath('t');");
+(my $t_inc_relpath = $t_relpath) =~ s{([^/]+)$}{INCREMENTAL.$1};
+
+$primary->safe_psql('postgres', <<EOF);
+ALTER TABLE t SET (fillfactor = 10);
+DELETE FROM t WHERE id > 2;
+VACUUM (TRUNCATE) t;
+COPY t FROM STDIN;
+100	$pad
+\\.
+EOF
+
+$t_blocks = $primary->safe_psql('postgres',
+	"SELECT pg_relation_size('t') / $block_size;");
+is($t_blocks, '4', 'COPY bulk extension left a trailing zero-filled block');
+
+$primary->backup('incr2',
+	backup_options => [ '--incremental', "$full_backup/backup_manifest" ]);
+$primary->stop;
+
+ok(-f "$backup_path/incr2/$t_inc_relpath",
+	'truncated and regrown relation was backed up incrementally');
+
+my $restored2 = PostgreSQL::Test::Cluster->new('node3');
+$restored2->init_from_backup($primary, 'incr2',
+	combine_with_prior => ['full']);
+$restored2->start();
+
+my $restored2_rows = $restored2->safe_psql(
+	'postgres',
+	"SELECT count(*),
+		count(*) FILTER (WHERE id BETWEEN 3 AND $target_rows)
+	FROM t;");
+is($restored2_rows, '3|0',
+	'restored backup does not retain rows from truncated blocks');
+my $restored2_blocks = $restored2->safe_psql('postgres',
+	"SELECT pg_relation_size('t') / $block_size;");
+is($restored2_blocks, '4',
+	'restored backup preserves relation block length');
+
+$restored2->stop;
 
 done_testing();
