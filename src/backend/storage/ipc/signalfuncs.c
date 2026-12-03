@@ -52,6 +52,9 @@ static int
 pg_signal_backend(int pid, int sig)
 {
 	PGPROC	   *proc = BackendPidGetProc(pid);
+	PGPROC	   *leader;
+	Oid			roleId;
+	BackendType backendType;
 
 	/*
 	 * BackendPidGetProc returns NULL if the pid isn't valid; but by the time
@@ -78,17 +81,43 @@ pg_signal_backend(int pid, int sig)
 	}
 
 	/*
+	 * An autovacuum worker and a bgworker with no user name advertise no
+	 * role, but the parallel workers they launch advertise the bootstrap
+	 * superuser.  Check such a parallel worker as its leader, so that whoever
+	 * may signal the leader may signal its parallel workers as well.  That
+	 * doesn't let anyone stop a process they couldn't already stop, since a
+	 * leader that errors out or exits terminates its parallel workers.
+	 * TerminateOtherDBBackends() does the same.
+	 *
+	 * lockGroupLeader can be reset concurrently when the target exits, so
+	 * read it only once.  A parallel worker joins its lock group before it
+	 * advertises a role, and the leader's PGPROC isn't reused until the last
+	 * member of the group has exited.
+	 */
+	leader = proc->lockGroupLeader;
+	if (leader != NULL && leader != proc && !OidIsValid(leader->roleId))
+	{
+		roleId = leader->roleId;
+		backendType = leader->backendType;
+	}
+	else
+	{
+		roleId = proc->roleId;
+		backendType = proc->backendType;
+	}
+
+	/*
 	 * Only allow superusers to signal superuser-owned backends.  Any process
 	 * not advertising a role might have the importance of a superuser-owned
 	 * backend, so treat it that way.  As an exception, we allow roles with
 	 * privileges of pg_signal_autovacuum_worker to signal autovacuum workers
-	 * (which do not advertise a role).
+	 * (which do not advertise a role) and their parallel workers.
 	 *
 	 * Otherwise, users can signal backends for roles they have privileges of.
 	 */
-	if (!OidIsValid(proc->roleId) || superuser_arg(proc->roleId))
+	if (!OidIsValid(roleId) || superuser_arg(roleId))
 	{
-		if (proc->backendType == B_AUTOVAC_WORKER)
+		if (backendType == B_AUTOVAC_WORKER)
 		{
 			if (!has_privs_of_role(GetUserId(), ROLE_PG_SIGNAL_AUTOVACUUM_WORKER))
 				return SIGNAL_BACKEND_NOAUTOVAC;
@@ -96,7 +125,7 @@ pg_signal_backend(int pid, int sig)
 		else if (!superuser())
 			return SIGNAL_BACKEND_NOSUPERUSER;
 	}
-	else if (!has_privs_of_role(GetUserId(), proc->roleId) &&
+	else if (!has_privs_of_role(GetUserId(), roleId) &&
 			 !has_privs_of_role(GetUserId(), ROLE_PG_SIGNAL_BACKEND))
 		return SIGNAL_BACKEND_NOPERMISSION;
 
