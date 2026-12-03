@@ -292,6 +292,15 @@ select '0o_273'::jsonpath;
 select '0x_42F'::jsonpath;
 
 
+-- a comment directly after an unquoted word must not drop the word
+select 'strict/**/$.a'::jsonpath;
+select 'strict/* comment */$.a'::jsonpath;
+select '$.a/**/.b'::jsonpath;
+select '$.a/**/'::jsonpath;
+select '$.a.type/**/()'::jsonpath;
+select '$ ? (@ == true/**/)'::jsonpath;
+select 'abc/**/1'::jsonpath;
+
 -- test non-error-throwing API
 
 SELECT str as jsonpath,
