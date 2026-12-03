@@ -1111,10 +1111,22 @@ pgpa_planner_apply_join_path_advice(JoinType jointype, uint64 *pgs_mask_p,
 				jo_deny_indexes = bms_add_member(jo_deny_indexes, i);
 			else if (restrict_method)
 			{
+				/*
+				 * Positive tags that specify the same join-method family are
+				 * combined by intersection, so that an umbrella tag like
+				 * NESTED_LOOP can be narrowed by a specific tag like
+				 * NESTED_LOOP_PLAIN rather than conflicting with it.  Tags
+				 * from disjoint families still conflict.
+				 */
 				jm_indexes = bms_add_member(jm_indexes, i);
-				if (join_mask != 0 && join_mask != my_join_mask)
-					jm_pos_conflict = true;
-				join_mask = my_join_mask;
+				if (join_mask == 0)
+					join_mask = my_join_mask;
+				else
+				{
+					if ((join_mask & my_join_mask) == 0)
+						jm_pos_conflict = true;
+					join_mask &= my_join_mask;
+				}
 			}
 			continue;
 		}
@@ -1308,10 +1320,14 @@ pgpa_join_strategy_mask_from_advice_tag(pgpa_advice_tag_type tag)
 	{
 		case PGPA_TAG_FOREIGN_JOIN:
 			return PGS_FOREIGNJOIN;
+		case PGPA_TAG_MERGE_JOIN:
+			return PGS_MERGEJOIN_ANY;
 		case PGPA_TAG_MERGE_JOIN_PLAIN:
 			return PGS_MERGEJOIN_PLAIN;
 		case PGPA_TAG_MERGE_JOIN_MATERIALIZE:
 			return PGS_MERGEJOIN_MATERIALIZE;
+		case PGPA_TAG_NESTED_LOOP:
+			return PGS_NESTLOOP_ANY;
 		case PGPA_TAG_NESTED_LOOP_PLAIN:
 			return PGS_NESTLOOP_PLAIN;
 		case PGPA_TAG_NESTED_LOOP_MATERIALIZE:

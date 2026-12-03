@@ -923,6 +923,13 @@ pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_HASH_JOIN,
 											 relids);
+		case PGPA_TAG_MERGE_JOIN:
+			return pgpa_walker_contains_join(walker,
+											 JSTRAT_MERGE_JOIN_PLAIN,
+											 relids) ||
+				pgpa_walker_contains_join(walker,
+										  JSTRAT_MERGE_JOIN_MATERIALIZE,
+										  relids);
 		case PGPA_TAG_MERGE_JOIN_MATERIALIZE:
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_MERGE_JOIN_MATERIALIZE,
@@ -931,6 +938,16 @@ pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_MERGE_JOIN_PLAIN,
 											 relids);
+		case PGPA_TAG_NESTED_LOOP:
+			return pgpa_walker_contains_join(walker,
+											 JSTRAT_NESTED_LOOP_PLAIN,
+											 relids) ||
+				pgpa_walker_contains_join(walker,
+										  JSTRAT_NESTED_LOOP_MATERIALIZE,
+										  relids) ||
+				pgpa_walker_contains_join(walker,
+										  JSTRAT_NESTED_LOOP_MEMOIZE,
+										  relids);
 		case PGPA_TAG_NESTED_LOOP_MATERIALIZE:
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_NESTED_LOOP_MATERIALIZE,

@@ -192,3 +192,34 @@ COMMIT;
 
 DROP TABLE no_join_fact;
 DROP TABLE no_join_dim;
+
+-- Positive group tags: NESTED_LOOP and MERGE_JOIN accept any variant.
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'NESTED_LOOP(d)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM join_fact f JOIN join_dim d ON f.dim_id = d.id;
+SET LOCAL pg_plan_advice.advice = 'MERGE_JOIN(d)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM join_fact f JOIN join_dim d ON f.dim_id = d.id;
+COMMIT;
+
+-- A specific tag narrows its group tag rather than conflicting with it.
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'NESTED_LOOP(d) NESTED_LOOP_PLAIN(d)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM join_fact f JOIN join_dim d ON f.dim_id = d.id;
+COMMIT;
+
+-- Group tags from disjoint families conflict, as do group tags and NO_ tags
+-- that overlap them.  A NO_ tag for an unrelated method does not conflict.
+BEGIN;
+SET LOCAL pg_plan_advice.advice = 'NESTED_LOOP(d) MERGE_JOIN(d)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM join_fact f JOIN join_dim d ON f.dim_id = d.id;
+SET LOCAL pg_plan_advice.advice = 'NESTED_LOOP(d) NO_NESTED_LOOP_PLAIN(d)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM join_fact f JOIN join_dim d ON f.dim_id = d.id;
+SET LOCAL pg_plan_advice.advice = 'NESTED_LOOP(d) NO_HASH_JOIN(d)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+	SELECT * FROM join_fact f JOIN join_dim d ON f.dim_id = d.id;
+COMMIT;
