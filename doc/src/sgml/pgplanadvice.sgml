@@ -438,7 +438,9 @@ join_method_name(<replaceable>join_method_item</replaceable> [ ... ])
 
 <phrase>where <replaceable>join_method_name</replaceable> is:</phrase>
 
-{ MERGE_JOIN_MATERIALIZE | MERGE_JOIN_PLAIN | NESTED_LOOP_MATERIALIZE | NESTED_LOOP_MEMOIZE | NESTED_LOOP_PLAIN | HASH_JOIN }
+{ MERGE_JOIN | MERGE_JOIN_MATERIALIZE | MERGE_JOIN_PLAIN |
+  NESTED_LOOP | NESTED_LOOP_MATERIALIZE | NESTED_LOOP_MEMOIZE | NESTED_LOOP_PLAIN |
+  HASH_JOIN }
 
 <phrase>and <replaceable>join_method_item</replaceable> is:</phrase>
 
@@ -457,6 +459,24 @@ join_method_name(<replaceable>join_method_item</replaceable> [ ... ])
     <literal>HASH_JOIN((a b))</literal> means that the join product of
     <literal>a</literal> and <literal>b</literal> should appear together
     on the inner side of a single hash join.
+   </para>
+
+   <para>
+    For nested-loop and merge-join, a group form and a specific form are
+    available. <literal>NESTED_LOOP(t)</literal> requires <literal>t</literal>
+    on the inner side of a nested-loop join of any variant (plain,
+    materialize, or memoize), while <literal>NESTED_LOOP_PLAIN(t)</literal>
+    requires the plain variant specifically; <literal>MERGE_JOIN(t)</literal>
+    and <literal>MERGE_JOIN_PLAIN(t)</literal> work the same way for the two
+    merge-join variants. <literal>HASH_JOIN</literal> has only one form.
+   </para>
+
+   <para>
+    If several positive join method tags apply to the same relation, they are
+    combined by intersection, so a specific tag narrows a group tag rather
+    than conflicting with it: <literal>NESTED_LOOP(t)
+    NESTED_LOOP_PLAIN(t)</literal> requires the plain variant specifically.
+    Tags that name disjoint join methods still conflict with each other.
    </para>
 
    <para>
