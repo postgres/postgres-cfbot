@@ -67,6 +67,8 @@ SELECT count(*) > 0 AS has_data FROM pg_stat_statements;
 AlTER EXTENSION pg_stat_statements UPDATE TO '1.13';
 \d pg_stat_statements
 SELECT count(*) > 0 AS has_data FROM pg_stat_statements;
+-- pg_stat_statements_info has fewer columns before 1.14
+SELECT dealloc >= 0 AS has_dealloc FROM pg_stat_statements_info;
 
 -- Before 1.14, these functions are PARALLEL SAFE, and work in a worker
 SET max_parallel_workers_per_gather = 2;
@@ -83,5 +85,9 @@ FROM pg_proc
 WHERE oid IN ('pg_stat_statements(boolean)'::regprocedure,
               'pg_stat_statements_reset(oid, oid, bigint, boolean)'::regprocedure)
 ORDER BY oid::regprocedure::text COLLATE "C";
+
+-- Memory of query texts and texts skipped in pg_stat_statements_info in 1.14
+\d pg_stat_statements_info
+SELECT query_text_memory > 0 AS has_memory FROM pg_stat_statements_info;
 
 DROP EXTENSION pg_stat_statements;
