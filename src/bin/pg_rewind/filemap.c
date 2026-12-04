@@ -30,8 +30,10 @@
 #include "catalog/pg_tablespace_d.h"
 #include "common/file_utils.h"
 #include "common/hashfn_unstable.h"
+#include "common/relpath.h"
 #include "common/string.h"
 #include "datapagemap.h"
+#include "fe_utils/simple_list.h"
 #include "filemap.h"
 #include "pg_rewind.h"
 
@@ -54,6 +56,9 @@
 #define FILEHASH_INITIAL_SIZE	1000
 
 static filehash_hash *filehash;
+
+/* Directories of the databases created in the target since the divergence */
+static SimpleStringList target_created_dbs = {NULL, NULL};
 
 static file_content_type_t getFileContentType(const char *path);
 static char *datasegpath(RelFileLocator rlocator, ForkNumber forknum,
@@ -338,6 +343,36 @@ process_target_file(const char *path, file_type_t type, size_t size,
 	entry->target_type = type;
 	entry->target_size = size;
 	entry->target_link_target = link_target ? pg_strdup(link_target) : NULL;
+}
+
+/*
+ * This callback gets called while we read the WAL in the target, for every
+ * database that has been created in the target system.
+ */
+void
+process_target_wal_database_create(Oid tablespace_id, Oid db_id)
+{
+	char	   *path = GetDatabasePath(db_id, tablespace_id);
+
+	simple_string_list_append(&target_created_dbs, path);
+	pfree(path);
+}
+
+/*
+ * Is the file in a database that was created in the target system?
+ */
+static bool
+in_target_created_database(const char *path)
+{
+	for (SimpleStringListCell *cell = target_created_dbs.head; cell; cell = cell->next)
+	{
+		size_t		len = strlen(cell->val);
+
+		if (strncmp(path, cell->val, len) == 0 && path[len] == '/')
+			return true;
+	}
+
+	return false;
 }
 
 /*
@@ -867,6 +902,16 @@ decide_file_action(file_entry_t *entry, XLogSegNo last_common_segno)
 				/*
 				 * It's a non-data file that we have no special processing
 				 * for. Copy it in toto.
+				 */
+				return FILE_ACTION_COPY;
+			}
+			else if (in_target_created_database(path))
+			{
+				/*
+				 * It's a data file of a database that was created in the
+				 * target, and a database with the same OID exists in the
+				 * source.  Neither the size of the file nor the target's WAL
+				 * tells which blocks differ, so copy it in toto.
 				 */
 				return FILE_ACTION_COPY;
 			}
