@@ -3365,10 +3365,39 @@ dbase_redo(XLogReaderState *record)
 		char	   *src_path;
 		char	   *dst_path;
 		char	   *parent_path;
+		char		versionfile[MAXPGPATH];
 		struct stat st;
 
 		src_path = GetDatabasePath(xlrec->src_db_id, xlrec->src_tablespace_id);
 		dst_path = GetDatabasePath(xlrec->db_id, xlrec->tablespace_id);
+
+		/*
+		 * The source directory can be missing if a later record has dropped
+		 * it.  Create an empty one so that copydir below doesn't fail.  The
+		 * directory will be dropped soon by recovery.  Do this before
+		 * removing the target, as it fails once consistency is reached.
+		 */
+		if (stat(src_path, &st) < 0 && errno == ENOENT)
+			recovery_create_dbdir(src_path, false);
+
+		/*
+		 * A source without PG_VERSION is such a directory, or a copy of one
+		 * made by an earlier record.  A target that exists is then the only
+		 * copy of the database.  Keep it instead of replacing it.
+		 */
+		snprintf(versionfile, sizeof(versionfile), "%s/PG_VERSION", src_path);
+		if (!reachedConsistency &&
+			stat(versionfile, &st) < 0 && errno == ENOENT &&
+			stat(dst_path, &st) == 0 && S_ISDIR(st.st_mode) &&
+			!directory_is_empty(dst_path))
+		{
+			elog(DEBUG1,
+				 "keeping database directory \"%s\" because source directory \"%s\" has no PG_VERSION file",
+				 dst_path, src_path);
+			pfree(src_path);
+			pfree(dst_path);
+			return;
+		}
 
 		/*
 		 * Our theory for replaying a CREATE is to forcibly drop the target
@@ -3401,15 +3430,6 @@ dbase_redo(XLogReaderState *record)
 			recovery_create_dbdir(parent_path, true);
 		}
 		pfree(parent_path);
-
-		/*
-		 * There's a case where the copy source directory is missing for the
-		 * same reason above.  Create the empty source directory so that
-		 * copydir below doesn't fail.  The directory will be dropped soon by
-		 * recovery.
-		 */
-		if (stat(src_path, &st) < 0 && errno == ENOENT)
-			recovery_create_dbdir(src_path, false);
 
 		/*
 		 * Force dirty buffers out to disk, to ensure source database is
