@@ -29,6 +29,8 @@ sub test_tablespace
 			CREATE DATABASE template_db IS_TEMPLATE = true;
 			SELECT pg_create_physical_replication_slot('slot', true);
 		]);
+	$node_primary->safe_psql('template_db',
+		'CREATE TABLE tt AS SELECT 1 AS a');
 	my $backup_name = 'my_backup';
 	$node_primary->backup($backup_name);
 
@@ -63,7 +65,7 @@ sub test_tablespace
 	$query =~ s/<STRATEGY>/$strategy/g;
 
 	$node_primary->safe_psql('postgres', $query);
-	$node_primary->wait_for_catchup($node_standby, 'write');
+	$node_primary->wait_for_catchup($node_standby, 'replay');
 
 	# show "create missing directory" log message
 	$node_standby->safe_psql('postgres',
@@ -72,6 +74,13 @@ sub test_tablespace
 	# Should restart ignoring directory creation error.
 	is($node_standby->start(fail_ok => 1),
 		1, "standby node started for $strategy");
+
+	# The databases that were not dropped must have survived the replay.
+	$node_standby->poll_query_until('postgres', 'SELECT 1', '1');
+	is($node_standby->safe_psql('newdb', 'SELECT a FROM tt'),
+		'1', "copied database is intact for $strategy");
+	is($node_standby->safe_psql('moveme_db', 'SELECT 1'),
+		'1', "moved database is intact for $strategy");
 	$node_standby->stop('immediate');
 }
 

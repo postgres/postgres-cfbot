@@ -3371,6 +3371,33 @@ dbase_redo(XLogReaderState *record)
 		dst_path = GetDatabasePath(xlrec->db_id, xlrec->tablespace_id);
 
 		/*
+		 * The source directory can be missing if a later record has dropped
+		 * it.  Create an empty one so that copydir below doesn't fail.  The
+		 * directory will be dropped soon by recovery.  Do this before
+		 * removing the target, as it fails once consistency is reached.
+		 */
+		if (stat(src_path, &st) < 0 && errno == ENOENT)
+		{
+			recovery_create_dbdir(src_path, false);
+
+			/*
+			 * A target that exists is then the only copy of the database.
+			 * Keep it instead of replacing it with an empty directory.
+			 */
+			if (!reachedConsistency &&
+				stat(dst_path, &st) == 0 && S_ISDIR(st.st_mode) &&
+				!directory_is_empty(dst_path))
+			{
+				elog(DEBUG1,
+					 "keeping database directory \"%s\" because source directory \"%s\" was missing",
+					 dst_path, src_path);
+				pfree(src_path);
+				pfree(dst_path);
+				return;
+			}
+		}
+
+		/*
 		 * Our theory for replaying a CREATE is to forcibly drop the target
 		 * subdirectory if present, then re-copy the source data. This may be
 		 * more work than needed, but it is simple to implement.
@@ -3401,15 +3428,6 @@ dbase_redo(XLogReaderState *record)
 			recovery_create_dbdir(parent_path, true);
 		}
 		pfree(parent_path);
-
-		/*
-		 * There's a case where the copy source directory is missing for the
-		 * same reason above.  Create the empty source directory so that
-		 * copydir below doesn't fail.  The directory will be dropped soon by
-		 * recovery.
-		 */
-		if (stat(src_path, &st) < 0 && errno == ENOENT)
-			recovery_create_dbdir(src_path, false);
 
 		/*
 		 * Force dirty buffers out to disk, to ensure source database is
