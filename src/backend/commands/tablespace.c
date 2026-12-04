@@ -55,6 +55,7 @@
 #include "access/reloptions.h"
 #include "access/tableam.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
 #include "catalog/binary_upgrade.h"
@@ -1554,6 +1555,13 @@ tblspc_redo(XLogReaderState *record)
 
 		/* Close all smgr fds in all backends. */
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
+
+		/*
+		 * Update the minimum recovery point to cover this record before
+		 * removing the directories, for the same reason as in
+		 * xact_redo_commit().
+		 */
+		XLogFlush(record->EndRecPtr);
 
 		/*
 		 * If we issued a WAL record for a drop tablespace it implies that

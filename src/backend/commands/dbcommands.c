@@ -3487,6 +3487,12 @@ dbase_redo(XLogReaderState *record)
 		/* Close all smgr fds in all backends. */
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
 
+		/*
+		 * Update the minimum recovery point to cover this record before
+		 * removing the files, for the same reason as in xact_redo_commit().
+		 */
+		XLogFlush(record->EndRecPtr);
+
 		for (i = 0; i < xlrec->ntablespaces; i++)
 		{
 			dst_path = GetDatabasePath(xlrec->db_id, xlrec->tablespace_ids[i]);

@@ -142,4 +142,63 @@ while ($max_attempts-- >= 0)
 }
 ok($max_attempts > 0, "invalid directory creation is detected");
 
+# Ensure that a standby can restart if it crashes between the replay of
+# XLOG_TBLSPC_DROP and the commit record of DROP TABLESPACE.  This needs a
+# tablespace outside the data directory, as the check for leftover
+# directories in pg_tblspc is only a warning with in-place tablespaces.
+
+my $tempdir = PostgreSQL::Test::Utils::tempdir_short;
+mkdir("$tempdir/ts_primary");
+
+$node_primary = PostgreSQL::Test::Cluster->new('primary3');
+$node_primary->init(allows_streaming => 1);
+$node_primary->start;
+$node_primary->safe_psql('postgres',
+	"CREATE TABLESPACE ts1 LOCATION '$tempdir/ts_primary'");
+$tspoid = $node_primary->safe_psql('postgres',
+	"SELECT oid FROM pg_tablespace WHERE spcname = 'ts1'");
+$node_primary->backup($backup_name,
+	backup_options =>
+	  ["--tablespace-mapping=$tempdir/ts_primary=$tempdir/ts_backup"]);
+
+$node_standby = PostgreSQL::Test::Cluster->new('standby4');
+$node_standby->init_from_backup(
+	$node_primary, $backup_name,
+	has_streaming => 1,
+	tablespace_map => { $tspoid => "$tempdir/ts_standby" });
+
+# Find the record to stop at.
+my $start_lsn = $node_primary->lsn('insert');
+$node_primary->safe_psql(
+	'postgres', q[
+		CREATE DATABASE db1 WITH TABLESPACE ts1;
+		DROP DATABASE db1;
+		DROP TABLESPACE ts1;
+	]);
+my ($stdout, $stderr) = run_command(
+	[
+		'pg_waldump',
+		'--path' => $node_primary->data_dir . '/pg_wal',
+		'--rmgr' => 'Tablespace',
+		'--start' => $start_lsn,
+		'--end' => $node_primary->lsn('flush'),
+	]);
+$stdout =~ /lsn: ([0-9A-F]+\/[0-9A-F]+), .*desc: DROP /
+  or die "could not find the XLOG_TBLSPC_DROP record";
+
+# Replay up to this record, and crash.
+$node_standby->append_conf(
+	'postgresql.conf', qq[
+recovery_target_lsn = '$1'
+recovery_target_action = 'pause'
+]);
+$node_standby->start;
+$node_standby->poll_query_until('postgres',
+	"SELECT pg_get_wal_replay_pause_state() = 'paused'");
+$node_standby->stop('immediate');
+
+$node_standby->append_conf('postgresql.conf', "recovery_target_lsn = ''");
+is($node_standby->start(fail_ok => 1),
+	1, "standby node started after crash in DROP TABLESPACE");
+
 done_testing();
