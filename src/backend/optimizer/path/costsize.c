@@ -4527,8 +4527,11 @@ final_cost_hashjoin(PlannerInfo *root, HashPath *path,
 														hashclauses,
 														&innerbucketsize);
 
-		/* Pass through the remaining clauses */
-		foreach(hcl, otherclauses)
+		/*
+		 * Estimate the MCV frequency using all hash clauses.  The extended
+		 * ndistinct statistics above only estimate the bucket size.
+		 */
+		foreach(hcl, hashclauses)
 		{
 			RestrictInfo *restrictinfo = lfirst_node(RestrictInfo, hcl);
 			Selectivity thisbucketsize;
@@ -4578,7 +4581,9 @@ final_cost_hashjoin(PlannerInfo *root, HashPath *path,
 				thismcvfreq = restrictinfo->left_mcvfreq;
 			}
 
-			if (innerbucketsize > thisbucketsize)
+			/* Use the per-clause bucket size only for the remaining clauses. */
+			if (innerbucketsize > thisbucketsize &&
+				list_member_ptr(otherclauses, restrictinfo))
 				innerbucketsize = thisbucketsize;
 			/* Disregard zero for MCV freq, it means we have no data */
 			if (thismcvfreq > 0.0 && innermcvfreq > thismcvfreq)
