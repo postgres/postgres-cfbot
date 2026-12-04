@@ -41,6 +41,8 @@ extern void BufFileClose(BufFile *file);
 pg_nodiscard extern size_t BufFileRead(BufFile *file, void *ptr, size_t size);
 extern void BufFileReadExact(BufFile *file, void *ptr, size_t size);
 extern size_t BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK);
+extern size_t BufFilePeekBackward(BufFile *file, void *ptr, size_t size,
+								  size_t skip);
 extern void BufFileWrite(BufFile *file, const void *ptr, size_t size);
 extern int	BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence);
 extern void BufFileTell(BufFile *file, int *fileno, pgoff_t *offset);

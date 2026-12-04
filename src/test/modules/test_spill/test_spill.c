@@ -236,6 +236,43 @@ op_wide_run(BufFileSpillStress *s)
 }
 
 static void
+op_peek(BufFileSpillStress *s)
+{
+	int64		skip = rnd(s, 0, 16);
+	int64		size = rnd_len(s, s->pos - s->base - skip);
+	size_t		got;
+	int			fileno;
+	pgoff_t		offset;
+
+	/* At the start of the file a peek returns nothing, even with a skip */
+	if (s->pos == 0)
+	{
+		snprintf(s->lastop, sizeof(s->lastop), "peek at the start");
+		if (BufFilePeekBackward(s->f, s->rbuf, 1 + skip, skip) != 0)
+			FAIL(s, "peek returned data");
+		return;
+	}
+	if (size <= 0 || s->pos - skip > s->size)
+		return;
+	snprintf(s->lastop, sizeof(s->lastop), "peek " INT64_FORMAT " skip " INT64_FORMAT
+			 " at " INT64_FORMAT, size, skip, s->pos);
+	got = BufFilePeekBackward(s->f, s->rbuf, size, skip);
+	if ((int64) got != size)
+		FAIL(s, "peek returned %zu, expected " INT64_FORMAT, got, size);
+	BufFileTell(s->f, &fileno, &offset);
+	if ((int64) fileno * SEGSIZE + offset != s->pos)
+		FAIL(s, "peek moved the position");
+	for (int64 i = 0; i < size; i++)
+	{
+		int64		p = s->pos - skip - size + i;
+
+		if (s->rbuf[i] != m_byte(s, p))
+			FAIL(s, "peeked byte at " INT64_FORMAT " is %d, expected %d",
+				 p, s->rbuf[i], m_byte(s, p));
+	}
+}
+
+static void
 op_tell(BufFileSpillStress *s)
 {
 	int			fileno;
@@ -412,7 +449,7 @@ stress_one(BufFileSpillStress *s, int nops)
 		else if (c < 780)
 			op_tell(s);
 		else if (c < 880)
-			op_read(s);
+			op_peek(s);
 		else if (c < 900)
 			op_verify(s);
 		else if (c < 960)
@@ -800,6 +837,75 @@ check_truncate_temp_segment_end(void)
 	return ok;
 }
 
+/* Whether a backward peek raises an error, run in a subtransaction */
+static bool
+peek_errors(BufFile *f, size_t size, size_t skip)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	bool		errored = false;
+	char		buf[16];
+
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+	PG_TRY();
+	{
+		(void) BufFilePeekBackward(f, buf, size, skip);
+		ReleaseCurrentSubTransaction();
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		errored = true;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	return errored;
+}
+
+/*
+ * A backward peek at the start of the file returns 0, and one that reaches
+ * the start returns the bytes, neither moving the position
+ */
+static bool
+check_peek_at_start(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[10];
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 0, SEEK_SET);
+	ok = BufFilePeekBackward(f, buf, 4, 0) == 0 &&
+		BufFilePeekBackward(f, buf, 4, 7) == 0 && tell_pos(f) == 0;
+	BufFileSeek(f, 0, 5, SEEK_SET);
+	ok = ok && BufFilePeekBackward(f, buf, 3, 2) == 3 &&
+		memcmp(buf, "012", 3) == 0 && tell_pos(f) == 5;
+	BufFileClose(f);
+	return ok;
+}
+
+/*
+ * A backward peek that begins before the start of the file raises an error,
+ * and the file reads as before
+ */
+static bool
+check_peek_outside_fails(void)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	BufFileSeek(f, 0, 3, SEEK_SET);
+	ok = peek_errors(f, 4, 0) && peek_errors(f, 2, 2);
+	ok = ok && reads_as(f, 0, 10, "0123456789", 10, NULL, 0);
+	BufFileClose(f);
+	return ok;
+}
+
 /*
  * Cutting a fileset file back inside data not written out yet that spans the
  * end of a segment leaves the file that long
@@ -924,6 +1030,8 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 		put_check(rsinfo, "truncate_fileset_unwritten_across_segments",
 				  check_truncate_fileset_unwritten());
 	}
+	put_check(rsinfo, "peek_at_start_returns_zero", check_peek_at_start());
+	put_check(rsinfo, "peek_outside_file_fails", check_peek_outside_fails());
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);

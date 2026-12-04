@@ -17,7 +17,10 @@
  * when the buffer is filled or emptied.  This is an even bigger win
  * for virtual Files than for ordinary kernel files, since reducing the
  * frequency with which a virtual File is touched reduces "thrashing"
- * of opening/closing file descriptors.
+ * of opening/closing file descriptors.  The exceptions are what is left
+ * of a read once the buffer is used up, when that is a block or more, and
+ * what a backward read cannot take from the buffer, which go straight into
+ * the caller's memory.
  *
  * Note that BufFile structs are allocated with palloc(), and therefore
  * will go away automatically at query/transaction end.  Since the underlying
@@ -428,6 +431,69 @@ BufFileClose(BufFile *file)
 }
 
 /*
+ * BufFileReadAt
+ *
+ * Read up to 'size' bytes into 'dest' from 'offset' of component file
+ * 'fileno', stopping at its end.  Returns the number of bytes read.  The
+ * BufFile's position and buffer are not touched.
+ */
+static size_t
+BufFileReadAt(BufFile *file, int fileno, pgoff_t offset, void *dest,
+			  size_t size)
+{
+	File		thisfile = file->files[fileno];
+	instr_time	io_start;
+	instr_time	io_time;
+	ssize_t		rc;
+
+	if (track_io_timing)
+		INSTR_TIME_SET_CURRENT(io_start);
+	else
+		INSTR_TIME_SET_ZERO(io_start);
+
+	/*
+	 * Read whatever we can get, up to 'size'.
+	 */
+	rc = FileRead(thisfile,
+				  dest,
+				  size,
+				  offset,
+				  WAIT_EVENT_BUFFILE_READ);
+	if (rc < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not read file \"%s\": %m",
+						FilePathName(thisfile))));
+
+	if (track_io_timing)
+	{
+		INSTR_TIME_SET_CURRENT(io_time);
+		INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_read_time, io_time, io_start);
+	}
+
+	return rc;
+}
+
+/*
+ * BufFileLoadDirect
+ *
+ * Read straight into 'dest', bypassing the buffer, and count the blocks
+ * starting within [offset, offset + bytes read).  Consecutive direct reads
+ * then count each block once however the requests divide it; this equals one
+ * per buffer load only for block-aligned reads.
+ */
+static size_t
+BufFileLoadDirect(BufFile *file, int fileno, pgoff_t offset, void *dest,
+				  size_t size)
+{
+	size_t		nread = BufFileReadAt(file, fileno, offset, dest, size);
+
+	pgBufferUsage.temp_blks_read += (offset + nread + BLCKSZ - 1) / BLCKSZ -
+		(offset + BLCKSZ - 1) / BLCKSZ;
+	return nread;
+}
+
+/*
  * BufFileLoadBuffer
  *
  * Load some data into buffer, if possible, starting from curOffset.
@@ -437,54 +503,10 @@ BufFileClose(BufFile *file)
 static void
 BufFileLoadBuffer(BufFile *file)
 {
-	File		thisfile;
-	instr_time	io_start;
-	instr_time	io_time;
-	ssize_t		rc;
-
-	/*
-	 * Advance to next component file if necessary and possible.
-	 */
-	if (file->curOffset >= MAX_PHYSICAL_FILESIZE &&
-		file->curFile + 1 < file->numFiles)
-	{
-		file->curFile++;
-		file->curOffset = 0;
-	}
-
-	thisfile = file->files[file->curFile];
-
-	if (track_io_timing)
-		INSTR_TIME_SET_CURRENT(io_start);
-	else
-		INSTR_TIME_SET_ZERO(io_start);
-
-	/*
-	 * Read whatever we can get, up to a full bufferload.
-	 */
-	rc = FileRead(thisfile,
-				  file->buffer.data,
-				  sizeof(file->buffer.data),
-				  file->curOffset,
-				  WAIT_EVENT_BUFFILE_READ);
-	if (rc < 0)
-	{
-		file->nbytes = 0;
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not read file \"%s\": %m",
-						FilePathName(thisfile))));
-	}
-
-	file->nbytes = rc;
-
-	if (track_io_timing)
-	{
-		INSTR_TIME_SET_CURRENT(io_time);
-		INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_read_time, io_time, io_start);
-	}
-
 	/* we choose not to advance curOffset here */
+	file->nbytes = BufFileReadAt(file, file->curFile, file->curOffset,
+								 file->buffer.data,
+								 sizeof(file->buffer.data));
 
 	if (file->nbytes > 0)
 		pgBufferUsage.temp_blks_read++;
@@ -620,6 +642,36 @@ BufFileReadCommon(BufFile *file, void *ptr, size_t size, bool exact, bool eofOK)
 			file->curOffset += file->pos;
 			file->pos = 0;
 			file->nbytes = 0;
+
+			/*
+			 * Advance to next component file if necessary and possible.
+			 */
+			if (file->curOffset >= MAX_PHYSICAL_FILESIZE &&
+				file->curFile + 1 < file->numFiles)
+			{
+				file->curFile++;
+				file->curOffset = 0;
+			}
+
+			/*
+			 * Once the buffer is used up, read a remainder of a block or more
+			 * straight into the caller's memory.  That includes its last
+			 * partial block, which would cost a read through the buffer as
+			 * well.
+			 */
+			if (size >= BLCKSZ)
+			{
+				nthistime = BufFileLoadDirect(file, file->curFile,
+											  file->curOffset, ptr, size);
+				if (nthistime == 0)
+					break;		/* no more data available */
+				file->curOffset += nthistime;
+				ptr = (char *) ptr + nthistime;
+				size -= nthistime;
+				nread += nthistime;
+				continue;
+			}
+
 			BufFileLoadBuffer(file);
 			if (file->nbytes <= 0)
 				break;			/* no more data available */
@@ -678,6 +730,121 @@ size_t
 BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK)
 {
 	return BufFileReadCommon(file, ptr, size, true, eofOK);
+}
+
+/*
+ * BufFilePeekBackward
+ *
+ * Read exactly 'size' bytes that end 'skip' bytes before the current
+ * position, without moving the position unless a read fails.  Returns
+ * 'size', or 0 if the position is the start of the file.  It is an error
+ * for the request to begin before the start of the file.
+ *
+ * This is for a caller walking backward through records.  'skip' covers
+ * trailing bytes that the caller's next step back reads again, such as
+ * tuplestore's length word after each tuple.  Records much smaller than a
+ * block cost one read per block.
+ */
+size_t
+BufFilePeekBackward(BufFile *file, void *ptr, size_t size, size_t skip)
+{
+	size_t		left = size;
+	int			fileno;
+	pgoff_t		end;
+
+	BufFileFlush(file);
+
+	if (file->curFile == 0 && file->curOffset + file->pos == 0)
+		return 0;
+
+	/*
+	 * If the request and skip fit in one block but are not all in the buffer,
+	 * refill with the block that ends at the position, rather than the one
+	 * starting there that a forward read loads, so the records before it are
+	 * read from this buffer too.  What is there is dropped.
+	 */
+	if (file->pos < skip + size && skip + size <= BLCKSZ)
+	{
+		int			nload;
+
+		end = file->curOffset + file->pos;
+
+		/* At the start of a component file, go to the previous one's end */
+		if (end == 0)
+		{
+			Assert(file->curFile > 0);	/* position 0 returned above */
+			file->curFile--;
+			end = MAX_PHYSICAL_FILESIZE;
+		}
+		nload = Min(end, BLCKSZ);
+		file->curOffset = end - nload;
+		file->pos = 0;
+		file->nbytes = 0;
+		BufFileLoadBuffer(file);
+		if (file->nbytes < nload)
+		{
+			/*
+			 * Past the end of the file, as after a seek there; leave the
+			 * buffer empty and read the request directly below.
+			 */
+			file->curOffset = end;
+			file->nbytes = 0;
+		}
+		else
+			file->pos = nload;
+	}
+
+	/* The buffer holds the tail of the request, if it reaches that far */
+	if (file->pos > skip)
+	{
+		size_t		inbuf = Min(left, (size_t) file->pos - skip);
+
+		left -= inbuf;
+		memcpy((char *) ptr + left,
+			   file->buffer.data + file->pos - skip - inbuf, inbuf);
+	}
+
+	/*
+	 * Read the part not in the buffer straight from the file.  The buffer
+	 * holds what is just before the position, which the next step reads
+	 * again, so it is left as it is.  'end' is where that part ends, negative
+	 * if that is before the start of the component file.
+	 */
+	fileno = file->curFile;
+	end = file->curOffset + Min((pgoff_t) file->pos - (pgoff_t) skip, 0);
+	while (left > 0)
+	{
+		size_t		nthistime;
+		size_t		nread;
+
+		/* At or before the start of a component file, go to the previous one */
+		if (end <= 0)
+		{
+			if (fileno == 0)
+				break;
+			fileno--;
+			end += MAX_PHYSICAL_FILESIZE;
+			continue;
+		}
+		nthistime = Min(left, (size_t) end);
+		nread = BufFileLoadDirect(file, fileno, end - nthistime,
+								  (char *) ptr + left - nthistime, nthistime);
+		left -= nread;
+		if (nread != nthistime)
+			break;
+		end -= nthistime;
+	}
+
+	if (left > 0)
+		ereport(ERROR,
+				errcode_for_file_access(),
+				file->name ?
+				errmsg("could not read from file set \"%s\": read only %zu of %zu bytes",
+					   file->name, size - left, size) :
+				errmsg("could not read from temporary file: read only %zu of %zu bytes",
+					   size - left, size));
+
+	return size;
 }
 
 /*
