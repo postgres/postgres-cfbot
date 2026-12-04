@@ -504,14 +504,14 @@ Datum
 box_send(PG_FUNCTION_ARGS)
 {
 	BOX		   *box = PG_GETARG_BOX_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendfloat8(&buf, box->high.x);
-	pq_sendfloat8(&buf, box->high.y);
-	pq_sendfloat8(&buf, box->low.x);
-	pq_sendfloat8(&buf, box->low.y);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendfloat8(buf, box->high.x);
+	pq_sendfloat8(buf, box->high.y);
+	pq_sendfloat8(buf, box->low.x);
+	pq_sendfloat8(buf, box->low.y);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
@@ -1107,13 +1107,13 @@ Datum
 line_send(PG_FUNCTION_ARGS)
 {
 	LINE	   *line = PG_GETARG_LINE_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendfloat8(&buf, line->A);
-	pq_sendfloat8(&buf, line->B);
-	pq_sendfloat8(&buf, line->C);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendfloat8(buf, line->A);
+	pq_sendfloat8(buf, line->B);
+	pq_sendfloat8(buf, line->C);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
@@ -1575,18 +1575,18 @@ Datum
 path_send(PG_FUNCTION_ARGS)
 {
 	PATH	   *path = PG_GETARG_PATH_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	int32		i;
 
-	pq_begintypsend(&buf);
-	pq_sendbyte(&buf, path->closed ? 1 : 0);
-	pq_sendint32(&buf, path->npts);
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendbyte(buf, path->closed ? 1 : 0);
+	pq_sendint32(buf, path->npts);
 	for (i = 0; i < path->npts; i++)
 	{
-		pq_sendfloat8(&buf, path->p[i].x);
-		pq_sendfloat8(&buf, path->p[i].y);
+		pq_sendfloat8(buf, path->p[i].x);
+		pq_sendfloat8(buf, path->p[i].y);
 	}
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
@@ -1919,12 +1919,12 @@ Datum
 point_send(PG_FUNCTION_ARGS)
 {
 	Point	   *pt = PG_GETARG_POINT_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendfloat8(&buf, pt->x);
-	pq_sendfloat8(&buf, pt->y);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendfloat8(buf, pt->x);
+	pq_sendfloat8(buf, pt->y);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
@@ -2173,14 +2173,14 @@ Datum
 lseg_send(PG_FUNCTION_ARGS)
 {
 	LSEG	   *ls = PG_GETARG_LSEG_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendfloat8(&buf, ls->p[0].x);
-	pq_sendfloat8(&buf, ls->p[0].y);
-	pq_sendfloat8(&buf, ls->p[1].x);
-	pq_sendfloat8(&buf, ls->p[1].y);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendfloat8(buf, ls->p[0].x);
+	pq_sendfloat8(buf, ls->p[0].y);
+	pq_sendfloat8(buf, ls->p[1].x);
+	pq_sendfloat8(buf, ls->p[1].y);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
@@ -3594,17 +3594,17 @@ Datum
 poly_send(PG_FUNCTION_ARGS)
 {
 	POLYGON    *poly = PG_GETARG_POLYGON_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	int32		i;
 
-	pq_begintypsend(&buf);
-	pq_sendint32(&buf, poly->npts);
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint32(buf, poly->npts);
 	for (i = 0; i < poly->npts; i++)
 	{
-		pq_sendfloat8(&buf, poly->p[i].x);
-		pq_sendfloat8(&buf, poly->p[i].y);
+		pq_sendfloat8(buf, poly->p[i].x);
+		pq_sendfloat8(buf, poly->p[i].y);
 	}
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
@@ -4829,13 +4829,13 @@ Datum
 circle_send(PG_FUNCTION_ARGS)
 {
 	CIRCLE	   *circle = PG_GETARG_CIRCLE_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendfloat8(&buf, circle->center.x);
-	pq_sendfloat8(&buf, circle->center.y);
-	pq_sendfloat8(&buf, circle->radius);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendfloat8(buf, circle->center.x);
+	pq_sendfloat8(buf, circle->center.y);
+	pq_sendfloat8(buf, circle->radius);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 

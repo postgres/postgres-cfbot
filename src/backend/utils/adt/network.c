@@ -265,23 +265,23 @@ cidr_recv(PG_FUNCTION_ARGS)
  *		network_send		- converts inet to binary format
  */
 static bytea *
-network_send(inet *addr, bool is_cidr)
+network_send(FunctionCallInfo fcinfo, inet *addr, bool is_cidr)
 {
-	StringInfoData buf;
+	StringInfo	buf;
 	char	   *addrptr;
 	int			nb,
 				i;
 
-	pq_begintypsend(&buf);
-	pq_sendbyte(&buf, ip_family(addr));
-	pq_sendbyte(&buf, ip_bits(addr));
-	pq_sendbyte(&buf, is_cidr);
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendbyte(buf, ip_family(addr));
+	pq_sendbyte(buf, ip_bits(addr));
+	pq_sendbyte(buf, is_cidr);
 	nb = ip_addrsize(addr);
-	pq_sendbyte(&buf, nb);
+	pq_sendbyte(buf, nb);
 	addrptr = (char *) ip_addr(addr);
 	for (i = 0; i < nb; i++)
-		pq_sendbyte(&buf, addrptr[i]);
-	return pq_endtypsend(&buf);
+		pq_sendbyte(buf, addrptr[i]);
+	return pq_endtypsend_fcinfo(fcinfo, buf);
 }
 
 Datum
@@ -289,7 +289,7 @@ inet_send(PG_FUNCTION_ARGS)
 {
 	inet	   *addr = PG_GETARG_INET_PP(0);
 
-	PG_RETURN_BYTEA_P(network_send(addr, false));
+	PG_RETURN_BYTEA_P(network_send(fcinfo, addr, false));
 }
 
 Datum
@@ -297,7 +297,7 @@ cidr_send(PG_FUNCTION_ARGS)
 {
 	inet	   *addr = PG_GETARG_INET_PP(0);
 
-	PG_RETURN_BYTEA_P(network_send(addr, true));
+	PG_RETURN_BYTEA_P(network_send(fcinfo, addr, true));
 }
 
 
