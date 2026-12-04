@@ -1535,6 +1535,14 @@ MemoryContextAllocAligned(MemoryContext context,
 #endif
 
 	/*
+	 * For a size near SIZE_MAX the additions above wrap around, which would
+	 * turn an invalid request into a small valid one.  Reject that here;
+	 * MemoryContextAllocExtended() rejects any other size that is too large.
+	 */
+	if (unlikely(alloc_size < size))
+		elog(ERROR, "invalid memory alloc request size %zu", size);
+
+	/*
 	 * Perform the actual allocation, but do not pass down MCXT_ALLOC_ZERO.
 	 * This ensures that wasted bytes beyond the aligned chunk do not become
 	 * DEFINED.
