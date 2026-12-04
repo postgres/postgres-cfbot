@@ -540,6 +540,12 @@ static char *generate_qualified_type_name(Oid typid);
 static text *string_to_text(char *str);
 static char *flatten_reloptions(Oid relid);
 void		get_reloptions(StringInfo buf, Datum reloptions);
+static void get_json_transform_value(Node *value, deparse_context *context,
+									 bool showimplicit);
+static void get_json_transform_behavior(StringInfo buf,
+										JsonTransformBehavior behavior,
+										JsonTransformBehavior default_behavior,
+										const char *label);
 static void get_json_path_spec(Node *path_spec, deparse_context *context,
 							   bool showimplicit);
 static void get_json_table_columns(TableFunc *tf, JsonTablePathScan *scan,
@@ -10662,6 +10668,9 @@ get_rule_expr(Node *node, deparse_context *context,
 					case JSON_VALUE_OP:
 						appendStringInfoString(buf, "JSON_VALUE(");
 						break;
+					case JSON_TRANSFORM_OP:
+						appendStringInfoString(buf, "JSON_TRANSFORM(");
+						break;
 					default:
 						elog(ERROR, "unrecognized JsonExpr op: %d",
 							 (int) jexpr->op);
@@ -10671,7 +10680,60 @@ get_rule_expr(Node *node, deparse_context *context,
 
 				appendStringInfoString(buf, ", ");
 
-				get_json_path_spec(jexpr->path_spec, context, showimplicit);
+				if (jexpr->action)
+				{
+					switch (jexpr->action->op)
+					{
+						case TRANSFORM_INSERT:
+							appendStringInfoString(buf, "INSERT ");
+							break;
+						case TRANSFORM_REMOVE:
+							appendStringInfoString(buf, "REMOVE ");
+							break;
+						case TRANSFORM_RENAME:
+							appendStringInfoString(buf, "RENAME ");
+							break;
+						case TRANSFORM_REPLACE:
+							appendStringInfoString(buf, "REPLACE ");
+							break;
+						default:
+							elog(ERROR, "unrecognized JsonTransform op: %d",
+								 (int) jexpr->action->op);
+					}
+
+					get_json_path_spec(jexpr->action->pathspec, context, showimplicit);
+					if (jexpr->action->op == TRANSFORM_RENAME)
+					{
+						/*
+						 * The grammar takes only a bare string literal here,
+						 * so print the text Const without the ::text
+						 * decoration.
+						 */
+						Const	   *newname = castNode(Const, jexpr->action->value_expr);
+
+						appendStringInfoString(buf, " = ");
+						simple_quote_literal(buf,
+											 TextDatumGetCString(newname->constvalue));
+					}
+					else if (jexpr->action->op != TRANSFORM_REMOVE)
+					{
+						appendStringInfoString(buf, " = ");
+						get_json_transform_value(jexpr->action->value_expr,
+												 context, showimplicit);
+					}
+
+					get_json_transform_behavior(buf, jexpr->action->on_existing,
+												JSON_TRANSFORM_BEHAVIOR_ERROR,
+												"EXISTING");
+					get_json_transform_behavior(buf, jexpr->action->on_missing,
+												JSON_TRANSFORM_BEHAVIOR_IGNORE,
+												"MISSING");
+					get_json_transform_behavior(buf, jexpr->action->on_null,
+												JSON_TRANSFORM_BEHAVIOR_NULL,
+												"NULL");
+				}
+				else
+					get_json_path_spec(jexpr->path_spec, context, showimplicit);
 
 				if (jexpr->passing_values)
 				{
@@ -10694,15 +10756,18 @@ get_rule_expr(Node *node, deparse_context *context,
 					}
 				}
 
-				if (jexpr->op != JSON_EXISTS_OP ||
-					jexpr->returning->typid != BOOLOID)
+				/* JSON_TRANSFORM has no RETURNING or ON EMPTY/ERROR clauses */
+				if (jexpr->op != JSON_TRANSFORM_OP &&
+					(jexpr->op != JSON_EXISTS_OP ||
+					 jexpr->returning->typid != BOOLOID))
 					get_json_returning(jexpr->returning, context->buf,
 									   jexpr->op == JSON_QUERY_OP);
 
-				get_json_expr_options(jexpr, context,
-									  jexpr->op != JSON_EXISTS_OP ?
-									  JSON_BEHAVIOR_NULL :
-									  JSON_BEHAVIOR_FALSE);
+				if (jexpr->op != JSON_TRANSFORM_OP)
+					get_json_expr_options(jexpr, context,
+										  jexpr->op != JSON_EXISTS_OP ?
+										  JSON_BEHAVIOR_NULL :
+										  JSON_BEHAVIOR_FALSE);
 
 				appendStringInfoChar(buf, ')');
 			}
@@ -11788,6 +11853,89 @@ get_json_path_spec(Node *path_spec, deparse_context *context, bool showimplicit)
 		get_const_expr((Const *) path_spec, context, -1);
 	else
 		get_rule_expr(path_spec, context, showimplicit);
+}
+
+/*
+ * get_json_transform_value	- deparse the value of a JSON_TRANSFORM INSERT or
+ * REPLACE
+ *
+ * Parse analysis leaves either a plain expression or, when the value needs
+ * formatting or coercion to jsonb, a JsonValueExpr.  For the latter, print
+ * the raw expression followed by the FORMAT clause, the way the user wrote
+ * them: the FORMAT clause must stay outside any parentheses, or the result
+ * does not parse.
+ *
+ * A non-constant expression is parenthesized: a function call followed by
+ * "IGNORE ON ..." would otherwise be read back as the start of IGNORE NULLS.
+ */
+static void
+get_json_transform_value(Node *value, deparse_context *context,
+						 bool showimplicit)
+{
+	JsonValueExpr *jve = NULL;
+	Node	   *raw = value;
+
+	if (IsA(value, JsonValueExpr))
+	{
+		jve = (JsonValueExpr *) value;
+		raw = (Node *) jve->raw_expr;
+	}
+
+	if (IsA(raw, Const))
+		get_rule_expr(raw, context, showimplicit);
+	else
+	{
+		appendStringInfoChar(context->buf, '(');
+		get_rule_expr(raw, context, showimplicit);
+		appendStringInfoChar(context->buf, ')');
+	}
+	if (jve)
+		get_json_format(jve->format, context->buf);
+}
+
+/*
+ * get_json_transform_behavior	- deparse one JSON_TRANSFORM ON clause
+ *
+ * Emits " <behavior> ON <label>" (e.g. " ERROR ON MISSING").  Like
+ * get_json_expr_options(), a clause equal to its implicit default is omitted.
+ * The defaults do not depend on the action, so the caller passes the one for
+ * this label.  The resolved behavior is JSON_TRANSFORM_BEHAVIOR_UNSPECIFIED
+ * for clauses that do not apply to the action, in which case nothing is
+ * emitted either, so the caller can invoke this for any action.
+ */
+static void
+get_json_transform_behavior(StringInfo buf, JsonTransformBehavior behavior,
+							JsonTransformBehavior default_behavior,
+							const char *label)
+{
+	const char *kw;
+
+	if (behavior == default_behavior)
+		return;
+
+	switch (behavior)
+	{
+		case JSON_TRANSFORM_BEHAVIOR_UNSPECIFIED:
+			return;
+		case JSON_TRANSFORM_BEHAVIOR_ERROR:
+			kw = "ERROR";
+			break;
+		case JSON_TRANSFORM_BEHAVIOR_IGNORE:
+			kw = "IGNORE";
+			break;
+		case JSON_TRANSFORM_BEHAVIOR_NULL:
+			kw = "NULL";
+			break;
+		case JSON_TRANSFORM_BEHAVIOR_REMOVE:
+			kw = "REMOVE";
+			break;
+		default:
+			elog(ERROR, "unrecognized JSON_TRANSFORM behavior: %d",
+				 (int) behavior);
+			kw = NULL;			/* keep compiler quiet */
+	}
+
+	appendStringInfo(buf, " %s ON %s", kw, label);
 }
 
 /*
