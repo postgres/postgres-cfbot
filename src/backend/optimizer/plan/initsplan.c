@@ -244,7 +244,8 @@ add_other_rels_to_query(PlannerInfo *root)
 /*
  * build_base_rel_tlists
  *	  Add targetlist entries for each var needed in the query's final tlist
- *	  (and HAVING clause, if any) to the appropriate base relations.
+ *	  (and HAVING clause and row pattern DEFINE clauses, if any) to the
+ *	  appropriate base relations.
  *
  * We mark such vars as needed by "relation 0" to ensure that they will
  * propagate up through all join plan steps.
@@ -278,6 +279,35 @@ build_base_rel_tlists(PlannerInfo *root, List *final_tlist)
 			add_vars_to_targetlist(root, having_vars,
 								   bms_make_singleton(0));
 			list_free(having_vars);
+		}
+	}
+
+	/*
+	 * A row pattern DEFINE clause is not in the target list, so nothing above
+	 * has asked for the columns it reads.  The WindowAgg evaluates it all the
+	 * same, and setrefs.c has to resolve it against the window's input, so
+	 * mark those columns needed here and let them propagate up through the
+	 * join steps the way the target list's own columns do.
+	 */
+	foreach_node(WindowClause, wc, root->parse->windowClause)
+	{
+		List	   *define_vars;
+
+		if (wc->defineClause == NIL)
+			continue;
+
+		/*
+		 * PVC_INCLUDE_PLACEHOLDERS is the only flag needed: DEFINE rejects
+		 * aggregates, window functions and subqueries at parse time.
+		 */
+		define_vars = pull_var_clause((Node *) wc->defineClause,
+									  PVC_INCLUDE_PLACEHOLDERS);
+
+		if (define_vars != NIL)
+		{
+			add_vars_to_targetlist(root, define_vars,
+								   bms_make_singleton(0));
+			list_free(define_vars);
 		}
 	}
 }
@@ -696,7 +726,7 @@ setup_eager_aggregation(PlannerInfo *root)
 
 	/*
 	 * Collect aggregate expressions and plain Vars that appear in the
-	 * targetlist and havingQual.
+	 * targetlist, havingQual and DEFINE clauses.
 	 */
 	create_agg_clause_infos(root);
 
@@ -743,7 +773,8 @@ is_partial_agg_memory_risky(PlannerInfo *root)
 /*
  * create_agg_clause_infos
  *	  Search the targetlist and havingQual for Aggrefs and plain Vars, and
- *	  create an AggClauseInfo for each Aggref node.
+ *	  DEFINE clauses for plain Vars, and create an AggClauseInfo for each
+ *	  Aggref node.
  */
 static void
 create_agg_clause_infos(PlannerInfo *root)
@@ -779,6 +810,27 @@ create_agg_clause_infos(PlannerInfo *root)
 		{
 			tlist_exprs = list_concat(tlist_exprs, having_exprs);
 			list_free(having_exprs);
+		}
+	}
+
+	/*
+	 * The WindowAgg above reads DEFINE's columns, so they must not count as
+	 * used only within aggregates.  The parser rejects aggregates in DEFINE,
+	 * so plain Vars are all there is to collect.
+	 */
+	foreach_node(WindowClause, wc, root->parse->windowClause)
+	{
+		List	   *define_exprs;
+
+		if (wc->defineClause == NIL)
+			continue;
+
+		define_exprs = pull_var_clause((Node *) wc->defineClause,
+									   PVC_RECURSE_PLACEHOLDERS);
+		if (define_exprs != NIL)
+		{
+			tlist_exprs = list_concat(tlist_exprs, define_exprs);
+			list_free(define_exprs);
 		}
 	}
 
