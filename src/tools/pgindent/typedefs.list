@@ -3106,6 +3106,7 @@ TSConfigInfo
 TSDictInfo
 TSDictionaryCacheEntry
 TSExecuteCallback
+TSFilePos
 TSLexeme
 TSParserCacheEntry
 TSParserInfo

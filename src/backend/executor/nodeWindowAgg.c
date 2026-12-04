@@ -1154,6 +1154,9 @@ prepare_tuplestore(WindowAggState *winstate)
 	/* Create new tuplestore */
 	winstate->buffer = tuplestore_begin_heap(false, false, work_mem);
 
+	/* Frames and window functions often move to rows far away */
+	tuplestore_use_position_index(winstate->buffer);
+
 	/*
 	 * Set up read pointers for the tuplestore.  The current pointer doesn't
 	 * need BACKWARD capability, but the per-window-function read pointers do,

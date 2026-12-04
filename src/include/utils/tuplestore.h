@@ -50,6 +50,7 @@ extern Tuplestorestate *tuplestore_begin_heap(bool randomAccess,
 											  int maxKBytes);
 
 extern void tuplestore_set_eflags(Tuplestorestate *state, int eflags);
+extern void tuplestore_use_position_index(Tuplestorestate *state);
 
 extern void tuplestore_puttupleslot(Tuplestorestate *state,
 									TupleTableSlot *slot);
