@@ -19,11 +19,11 @@
  * methods).  The routines in this file are used for allocating and
  * binding to shared memory data structures.
  *
- * This module provides facilities to allocate fixed-size structures in shared
- * memory, for things like variables shared between all backend processes.
- * Each such structure has a string name to identify it, specified when it is
- * requested.  shmem_hash.c provides a shared hash table implementation on top
- * of that.
+ * This module provides facilities to allocate fixed-size as well as resizable
+ * structures in shared memory, for things like variables shared between all
+ * backend processes. Each such structure has a string name to identify it,
+ * specified when it is requested.  shmem_hash.c provides a shared hash table
+ * implementation on top of fixed-size structures.
  *
  * Shared memory areas should usually not be allocated after postmaster
  * startup, although we do allow small allocations later for the benefit of
@@ -102,6 +102,26 @@
  * (*options->ptr), and calls the attach_fn callback, if any, for additional
  * per-backend setup.
  *
+ * Resizable shared memory structures
+ * ----------------------------------
+ *
+ * In order to allocate resizable shared memory structures, set
+ * ShmemRequestStructOpts::maximum_size to the maximum size that the structure
+ * can grow to.  The address space for the maximum size will be reserved at
+ * startup, but memory is allocated or freed as the structure grows or shrinks
+ * respectively. ShmemRequestStructOpts::size should be set to the initial size
+ * of the structure, which is the amount of memory allocated at the startup.
+ * Optionally, ShmemRequestStructOpts::minimum_size can be set to the minimum
+ * size that the structure can shrink to. After startup, the structure can be
+ * resized by calling ShmemResizeStruct(). ShmemResizeStruct() enforces that the
+ * new size is within [minimum_size, maximum_size]. Equal bounds are allowed,
+ * but describe a fixed-size structure that cannot be resized.
+ *
+ * Since the memory available for allocating shared structures after startup is
+ * limited, it does not make much sense to support creating resizable shared
+ * structures after startup. It can be changed later if we find a compelling use
+ * case.
+ *
  * Legacy ShmemInitStruct()/ShmemInitHash() functions
  * --------------------------------------------------
  *
@@ -128,7 +148,7 @@
 
 #include "postgres.h"
 
-#include <unistd.h>
+#include "utils/injection_point.h"
 
 #include "access/slru.h"
 #include "common/int.h"
@@ -172,6 +192,20 @@ typedef struct
 
 	/* InitShmemIndexEntry() sets this pointer when the area is allocated */
 	ShmemIndexEnt *index_entry;
+
+#ifdef USE_ASSERT_CHECKING
+
+	/*
+	 * Used only for validating planned memory layout of shared memory
+	 * requests at the startup.
+	 */
+	PGShmemSubsegment *subsegment;	/* Memory subsegment this request is
+									 * planned to be allocated in. */
+	Size		planned_offset; /* Offset within the shared memory segment
+								 * where this request is planned to be
+								 * allocated. */
+#endif
+
 } ShmemRequest;
 
 static List *pending_shmem_requests;	/* List of ShmemRequests */
@@ -277,6 +311,10 @@ typedef struct ShmemIndexEnt
 	Size		size;			/* # bytes requested for the structure */
 	Size		allocated_size; /* # bytes actually allocated */
 	bool		initialized;	/* has the init callback been run? */
+	Size		minimum_size;	/* the minimum size the structure can shrink
+								 * to */
+	Size		maximum_size;	/* the maximum size the structure can grow to */
+	Size		reserved_space; /* the total address space reserved */
 } ShmemIndexEnt;
 
 /* To get reliable results for NUMA inquiry we need to "touch pages" once */
@@ -286,6 +324,7 @@ static void CallShmemCallbacksAfterStartup(const ShmemCallbacks *callbacks);
 static void ProcessShmemRequestsAfterStartup(const ShmemCallbacks *callbacks);
 static void InitShmemIndexEntry(ShmemRequest *request);
 static bool AttachShmemIndexEntry(ShmemRequest *request, bool missing_ok);
+static void ShmemProtectStructInternal(ShmemIndexEnt *entry);
 
 Datum		pg_numa_available(PG_FUNCTION_ARGS);
 
@@ -352,7 +391,7 @@ ShmemRequestInternal(ShmemStructOpts *options, ShmemRequestKind kind)
 	if (shmem_request_state != SRS_REQUESTING)
 		elog(ERROR, "ShmemRequestStruct can only be called from a shmem_request callback");
 
-	/* Check the options */
+	/* Check the options: name */
 	if (options->name == NULL)
 		elog(ERROR, "shared memory request is missing 'name' option");
 
@@ -361,13 +400,72 @@ ShmemRequestInternal(ShmemStructOpts *options, ShmemRequestKind kind)
 		if (ShmemIndex == NULL)
 			elog(ERROR, "SHMEM_ATTACH_UNKNOWN_SIZE cannot be used during startup");
 	}
-	else if (options->size <= 0)
-		elog(ERROR, "invalid size %zd for shared memory request for \"%s\"",
-			 options->size, options->name);
 
+	/* Check options: alignment */
 	if (options->alignment != 0 && pg_nextpower2_size_t(options->alignment) != options->alignment)
 		elog(ERROR, "invalid alignment %zu for shared memory request for \"%s\"",
 			 options->alignment, options->name);
+
+	/*
+	 * Check options: sizes, only if the request may end up creating a
+	 * structure.
+	 */
+	if (options->size != SHMEM_ATTACH_UNKNOWN_SIZE)
+	{
+		if (options->size <= 0)
+			elog(ERROR, "invalid size %zd for shared memory request for \"%s\"",
+				 options->size, options->name);
+		if (options->minimum_size < 0)
+			elog(ERROR, "invalid minimum_size %zd for shared memory request for \"%s\"",
+				 options->minimum_size, options->name);
+		if (options->maximum_size < 0)
+			elog(ERROR, "invalid maximum_size %zd for shared memory request for \"%s\"",
+				 options->maximum_size, options->name);
+
+#ifndef HAVE_RESIZABLE_SHMEM
+		if (options->maximum_size > 0 || options->minimum_size > 0)
+			elog(ERROR, "resizable shared memory is not supported on this platform");
+#else
+		if ((options->maximum_size > 0 || options->minimum_size > 0) &&
+			shared_memory_type != SHMEM_TYPE_MMAP)
+			elog(ERROR, "resizable shared memory requires shared_memory_type = mmap");
+#endif
+
+		/* For a resizable structure max >= size >= min. */
+		if (options->maximum_size > 0)
+		{
+			if (options->size > options->maximum_size)
+				elog(ERROR, "resizable shared memory structure \"%s\" should have size (%zd) less than or equal to maximum size (%zd)",
+					 options->name, options->size, options->maximum_size);
+			if (options->size < options->minimum_size)
+				elog(ERROR, "resizable shared memory structure \"%s\" should have size (%zd) greater than or equal to minimum size (%zd)",
+					 options->name, options->size, options->minimum_size);
+			if (options->minimum_size > options->maximum_size)
+				elog(ERROR, "resizable shared memory structure \"%s\" should have minimum size (%zd) less than or equal to maximum size (%zd)",
+					 options->name, options->minimum_size, options->maximum_size);
+
+			/*
+			 * A structure with equal minimum and maximum bounds is
+			 * practically a fixed-size allocation with no room to grow or
+			 * shrink. The shared memory index identifies fixed-size
+			 * structures by equal bounds, and the resize and protection
+			 * routines rely on that convention. Normalize the request so that
+			 * layout planning and allocation also treat it as fixed-size,
+			 * rather than introducing a separate category for resizable
+			 * structures with no permitted size change.
+			 */
+			if (options->minimum_size == options->maximum_size)
+			{
+				ereport(WARNING,
+						errmsg("shared memory structure \"%s\" has equal minimum and maximum sizes",
+							   options->name),
+						errdetail("The request will be treated as a fixed-size allocation of %zd bytes.",
+								  options->size));
+				options->minimum_size = 0;
+				options->maximum_size = 0;
+			}
+		}
+	}
 
 	/* Check that it's not already registered in this process */
 	foreach_ptr(ShmemRequest, existing, pending_shmem_requests)
@@ -383,42 +481,138 @@ ShmemRequestInternal(ShmemStructOpts *options, ShmemRequestKind kind)
 	request = palloc_object(ShmemRequest);
 	request->options = options;
 	request->kind = kind;
+#ifdef USE_ASSERT_CHECKING
+	request->subsegment = NULL;
+	request->planned_offset = 0;
+#endif
 	request->index_entry = NULL;
 	pending_shmem_requests = lappend(pending_shmem_requests, request);
 	MemoryContextSwitchTo(oldcontext);
 }
 
 /*
- *	ShmemGetRequestedSize() --- estimate the total size of all registered shared
- *                              memory structures.
+ * ShmemPlanRequestedLayout() --- lay out registered shared memory requests into
+ * subsegments.
  *
- * This is called at postmaster startup, before the shared memory segment has
- * been created.
+ * Arrange the shared memory requests into subsegments each ending at the only
+ * resizable structure in it except maybe the final subsegment which may not
+ * contain one. For each subsegment calculate its starting offset within the
+ * shared memory segment, its minimum end offset, maximum offset and the offset
+ * where the subsegment will end at the startup.
+ *
+ * Since the shared memory is allocated in pages, the actual amount of the memory
+ * allocated against a subsegment depends upon the page size, we do not attempt
+ * to calculate it precisely here when the page size to be used is not yet known.
+ *
+ * This is called at postmaster startup or server restart, before the shared
+ * memory segment has been created.
+ *
+ *
+ * The returned list may be freed after the requested structures have been
+ * initialized.
  */
-size_t
-ShmemGetRequestedSize(void)
+List *
+ShmemPlanRequestedLayout(void)
 {
-	size_t		size;
+	List	   *subsegments = NIL;
+	PGShmemSubsegment *segment = palloc0(sizeof(PGShmemSubsegment));
+	Size		offset;
 
-	/* memory needed for the ShmemIndex */
-	size = hash_estimate_size(list_length(pending_shmem_requests) + SHMEM_INDEX_ADDITIONAL_SIZE,
-							  sizeof(ShmemIndexEnt));
-	size = CACHELINEALIGN(size);
+	Assert(shmem_request_state == SRS_REQUESTING);
+
+	/*
+	 * The header, allocator, and ShmemIndex precede the requested areas. This
+	 * needs to agree with the InitShmemAllocator()
+	 */
+	offset = CACHELINEALIGN(MAXALIGN(sizeof(PGShmemHeader)) +
+							sizeof(ShmemAllocatorData));
+	offset = add_size(offset,
+					  hash_estimate_size(list_length(pending_shmem_requests) +
+										 SHMEM_INDEX_ADDITIONAL_SIZE,
+										 sizeof(ShmemIndexEnt)));
+	segment->minimum_end = segment->initial_end = segment->maximum_end = offset;
 
 	/* memory needed for all the requested areas */
 	foreach_ptr(ShmemRequest, request, pending_shmem_requests)
 	{
-		size_t		alignment = request->options->alignment;
+		Size		alignment = request->options->alignment;
+		Size		req_min;
+		Size		req_max;
+		Size		req_initial = request->options->size;
+		Size		padding;
+
+		if (request->options->maximum_size > 0)
+		{
+			req_min = request->options->minimum_size;
+			req_max = request->options->maximum_size;
+		}
+		else
+		{
+			req_min = req_initial;
+			req_max = req_initial;
+		}
 
 		/* pad the start address for alignment like ShmemAllocRaw() does */
 		if (alignment < PG_CACHE_LINE_SIZE)
 			alignment = PG_CACHE_LINE_SIZE;
-		size = TYPEALIGN(alignment, size);
 
-		size = add_size(size, request->options->size);
+		/* Padding to align the start of the requested area */
+		padding = TYPEALIGN(alignment, offset) - offset;
+
+		offset = add_size(offset, padding);
+#ifdef USE_ASSERT_CHECKING
+
+		/*
+		 * Link every request to the subsegment where the requested structure
+		 * will reside. This reference is used later to validate that the
+		 * structure is allocated as planned.
+		 */
+		request->subsegment = segment;
+		request->planned_offset = offset;
+#endif
+
+		/*
+		 * Update the subsegment ends accounting for the padding for this
+		 * structure.  Padding affects all the sizes since it shifts the start
+		 * of the structure.
+		 */
+		segment->initial_end = add_size(offset, req_initial);
+		segment->minimum_end = add_size(offset, req_min);
+		segment->maximum_end = add_size(offset, req_max);
+		offset = segment->maximum_end;
+
+		/*
+		 * A resizable structure must be the last structure in the subsegment.
+		 * Validate the sizes and start a new subsegment.
+		 */
+		if (request->options->maximum_size > 0)
+		{
+			Assert(segment->minimum_end >= segment->start &&
+				   segment->initial_end > segment->start);
+			Assert(segment->maximum_end >= segment->initial_end);
+			Assert(segment->maximum_end >= segment->minimum_end);
+			subsegments = lappend(subsegments, segment);
+
+			segment = palloc0(sizeof(PGShmemSubsegment));
+			segment->start = offset;
+			segment->minimum_end = segment->initial_end =
+				segment->maximum_end = offset;
+		}
+		else
+		{
+			/* Totals of fixed-size structures should match exactly. */
+			Assert(segment->initial_end == segment->maximum_end &&
+				   segment->initial_end == segment->minimum_end);
+		}
 	}
 
-	return size;
+	/* Ignore the last subsegment if it does not contain any structures. */
+	if (segment->initial_end > segment->start)
+		return lappend(subsegments, segment);
+	else
+		pfree(segment);
+
+	return subsegments;
 }
 
 /*
@@ -442,6 +636,11 @@ ShmemInitRequested(void)
 	 */
 	foreach_ptr(ShmemRequest, request, pending_shmem_requests)
 	{
+		/*
+		 * These requests should know which memory subsegment they are going
+		 * into.
+		 */
+		Assert(request->subsegment != NULL);
 		InitShmemIndexEntry(request);
 	}
 
@@ -528,10 +727,19 @@ InitShmemIndexEntry(ShmemRequest *request)
 	ShmemIndexEnt *index_entry;
 	bool		found;
 	size_t		allocated_size;
+	size_t		requested_size;
 	void	   *structPtr;
 
 	/* Size must be known at this point. */
 	Assert(request->options->size != SHMEM_ATTACH_UNKNOWN_SIZE);
+	Assert(request->options->size > 0);
+
+	/*
+	 * Resizable shared memory areas cannot be created after the startup, see
+	 * the comment at the top of this file for details.
+	 */
+	Assert(request->options->maximum_size == 0 ||
+		   shmem_request_state == SRS_INITIALIZING);
 
 	/* look it up in the shmem index */
 	index_entry = (ShmemIndexEnt *)
@@ -548,10 +756,14 @@ InitShmemIndexEntry(ShmemRequest *request)
 	}
 
 	/*
-	 * We inserted the entry to the shared memory index.  Allocate requested
-	 * amount of shared memory for it, and initialize the index entry.
+	 * We inserted the entry to the shared memory index. Allocate requested
+	 * amount of address space in the shared memory segment for it, and do
+	 * basic initialization. Structures requested during startup already have
+	 * enough memory pages allocated to cover their initial sizes.
 	 */
-	structPtr = ShmemAllocRaw(request->options->size,
+	requested_size = request->options->maximum_size > 0 ?
+		request->options->maximum_size : request->options->size;
+	structPtr = ShmemAllocRaw(requested_size,
 							  request->options->alignment,
 							  &allocated_size);
 	if (structPtr == NULL)
@@ -560,20 +772,90 @@ InitShmemIndexEntry(ShmemRequest *request)
 		hash_search(ShmemIndex, name, HASH_REMOVE, NULL);
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
-				 errmsg("not enough shared memory for data structure"
+				 errmsg("not enough shared memory space for data structure"
 						" \"%s\" (%zd bytes requested)",
-						name, request->options->size)));
+						name, requested_size)));
 	}
+
+#ifdef USE_ASSERT_CHECKING
+
+	/*
+	 * Make sure that the shared structures requested at the startup ended up
+	 * being allocated as planned. Late requests and legacy ShmemInitStruct()
+	 * allocations have no planning phase, even when the latter are made
+	 * during startup.
+	 */
+	if (request->subsegment != NULL)
+	{
+		Assert(shmem_request_state == SRS_INITIALIZING);
+		Assert(structPtr == (char *) ShmemBase + request->planned_offset);
+		Assert(request->planned_offset >= request->subsegment->start);
+
+		/* A resizable structure must be the last structure in the subsegment. */
+		if (request->options->maximum_size > 0)
+		{
+			Assert(request->planned_offset + request->options->minimum_size ==
+				   request->subsegment->minimum_end);
+			Assert(request->planned_offset + request->options->size ==
+				   request->subsegment->initial_end);
+			Assert(request->planned_offset + requested_size ==
+				   request->subsegment->maximum_end);
+		}
+		else
+		{
+			Assert(request->planned_offset + request->options->size <=
+				   request->subsegment->initial_end);
+			Assert(request->planned_offset + requested_size <=
+				   request->subsegment->maximum_end);
+		}
+	}
+	else
+		Assert(request->planned_offset == 0);
+#endif
+
 	index_entry->size = request->options->size;
 	index_entry->allocated_size = allocated_size;
 	index_entry->location = structPtr;
+	index_entry->reserved_space = allocated_size;
+
+	/*
+	 * A failure in next steps may leave the entry without properly
+	 * initializing it. Mark it uninitialized for now.
+	 */
+	index_entry->initialized = false;
+	if (request->options->maximum_size > 0)
+	{
+		Size		page_size = pg_get_shmem_pagesize();
+		char	   *start;
+		char	   *end;
+
+		index_entry->minimum_size = request->options->minimum_size;
+		index_entry->maximum_size = request->options->maximum_size;
+
+		Assert(index_entry->maximum_size >= index_entry->size);
+		Assert(index_entry->reserved_space >= index_entry->maximum_size);
+
+		start = (char *) TYPEALIGN(page_size,
+								   (char *) structPtr + index_entry->size);
+		end = (char *) TYPEALIGN_DOWN(page_size,
+									  (char *) structPtr + index_entry->maximum_size);
+		start = Min(start, end);
+
+		/* Adjust the allocated size to exclude the unused memory pages. */
+		index_entry->allocated_size = index_entry->reserved_space - (end - start);
+	}
+	else
+	{
+		index_entry->minimum_size = request->options->size;
+		index_entry->maximum_size = request->options->size;
+	}
 
 	/*
 	 * The area is considered fully initialized only after the subsystem's
 	 * init callback has been called.  For now, perform only basic
-	 * initialization based on the kind of shmem area it is.
+	 * initialization based on the kind of shmem area it is and leave the
+	 * entry marked as uninitialized.
 	 */
-	index_entry->initialized = false;
 	switch (request->kind)
 	{
 		case SHMEM_KIND_STRUCT:
@@ -633,15 +915,49 @@ AttachShmemIndexEntry(ShmemRequest *request, bool missing_ok)
 				(errmsg("cannot attach to shared memory struct \"%s\" because it was not fully initialized",
 						request->options->name)));
 
-	/* Check that the size in the index matches the request */
-	if (index_entry->size != request->options->size &&
-		request->options->size != SHMEM_ATTACH_UNKNOWN_SIZE)
+	/* Check sizes unless the caller requested attachment without size checks. */
+	if (request->options->size != SHMEM_ATTACH_UNKNOWN_SIZE)
 	{
-		ereport(ERROR,
-				(errmsg("shared memory struct \"%s\" was created with"
-						" different size: existing %zu, requested %zd",
-						name, index_entry->size, request->options->size)));
+		if (index_entry->size != request->options->size)
+		{
+			ereport(ERROR,
+					(errmsg("shared memory struct \"%s\" was created with"
+							" different size: existing %zu, requested %zd",
+							name, index_entry->size, request->options->size)));
+		}
+
+		/*
+		 * For resizable structures, also check that minimum_size and
+		 * maximum_size match. For fixed-size structures, these are derived
+		 * (set to size) in the index entry and not meaningful in the request.
+		 */
+		if (request->options->maximum_size > 0)
+		{
+			if (index_entry->minimum_size != request->options->minimum_size)
+			{
+				ereport(ERROR,
+						errmsg("shared memory struct \"%s\" was created with"
+							   " different minimum_size: existing %zu, requested %zd",
+							   name, index_entry->minimum_size,
+							   request->options->minimum_size));
+			}
+
+			if (index_entry->maximum_size != request->options->maximum_size)
+			{
+				ereport(ERROR,
+						errmsg("shared memory struct \"%s\" was created with"
+							   " different maximum_size: existing %zu, requested %zd",
+							   name, index_entry->maximum_size,
+							   request->options->maximum_size));
+			}
+		}
+		else if (index_entry->minimum_size != index_entry->maximum_size)
+			elog(ERROR, "shared memory struct \"%s\" was created as resizable, but requested as fixed-size",
+				 name);
 	}
+
+	if (index_entry->minimum_size != index_entry->maximum_size)
+		ShmemProtectStructInternal(index_entry);
 
 	/*
 	 * Re-establish the caller's pointer variable, or do other actions to
@@ -667,12 +983,330 @@ AttachShmemIndexEntry(ShmemRequest *request, bool missing_ok)
 }
 
 /*
+ * ShmemResizeStruct() --- resize a resizable shared memory structure.
+ *
+ * The new size must be within [minimum_size, maximum_size].  If the structure
+ * is being shrunk, the memory pages that are no longer needed are freed. If
+ * the structure is being expanded, the memory pages that are needed to cover the
+ * new size are allocated.
+ *
+ * The caller must ensure that no other backend is accessing the part of the
+ * structure between the old size and the new size while this function is
+ * running. It should also ensure that all backends that may access the
+ * structure have observed the new size before they access the range between
+ * the old size and the new size.
+ *
+ * If we can not allocate memory pages when expanding the structure, this
+ * function will return false. On success it returns true.
+ */
+bool
+ShmemResizeStruct(const char *name, Size new_size)
+{
+#ifndef HAVE_RESIZABLE_SHMEM
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+	pg_unreachable();
+#else
+	ShmemIndexEnt *result;
+	bool		found;
+	Size		page_size = pg_get_shmem_pagesize();
+	char	   *new_end;
+	char	   *old_end;
+	char	   *reserved_end;
+	bool		success = true;
+
+	Assert(new_size > 0);
+
+	/*
+	 * Resizable shared memory structures are only supported with mmap'ed
+	 * memory.
+	 */
+	Assert(shared_memory_type == SHMEM_TYPE_MMAP);
+
+	/*
+	 * If INJECTION_POINT declaration leads to loading injection_point
+	 * library, it will allocate its shared memory structure taking
+	 * ShmemIndexLock. This can lead to a self deadlock. Load the injection
+	 * point before taking ShmemIndexLock, so that we can use the cached entry
+	 * later.
+	 */
+	INJECTION_POINT_LOAD("shmem-allocate");
+
+	/* look it up in the shmem index */
+	LWLockAcquire(ShmemIndexLock, LW_EXCLUSIVE);
+	result = (ShmemIndexEnt *) hash_search(ShmemIndex, name, HASH_FIND, &found);
+	if (!found)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("shmem struct \"%s\" is not initialized", name));
+
+	Assert(result);
+
+	if (result->minimum_size == result->maximum_size)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("shared memory struct \"%s\" is not resizable", name));
+
+	if (new_size < result->minimum_size)
+		ereport(ERROR,
+				errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+				errmsg("cannot shrink shared memory structure \"%s\" below minimum size"
+					   "(requested %zu bytes, minimum %zu bytes)",
+					   name, new_size, result->minimum_size));
+
+	if (result->maximum_size < new_size)
+		ereport(ERROR,
+				errcode(ERRCODE_INSUFFICIENT_RESOURCES),
+				errmsg("not enough address space is reserved for resizing structure \"%s\""
+					   " (required %zu bytes, reserved %zu bytes)",
+					   name, new_size, result->maximum_size));
+
+	/*
+	 * Memory is allocated in pages. Calculate the new and old end addresses
+	 * of the structure aligned to page boundaries.  When expanding, we
+	 * allocate any memory pages between the old end and the new end.  When
+	 * shrinking, release memory pages beyond the new end, upto the old end.
+	 * If the maximal end of the structure is not page aligned, the page
+	 * containing maximal end of the structure always remains allocated as the
+	 * page will contain the next structure.
+	 */
+	new_end = (char *) TYPEALIGN(page_size, (char *) result->location + new_size);
+	old_end = (char *) TYPEALIGN(page_size, (char *) result->location + result->size);
+	reserved_end = (char *) TYPEALIGN_DOWN(page_size,
+										   (char *) result->location + result->maximum_size);
+	new_end = Min(new_end, reserved_end);
+	old_end = Min(old_end, reserved_end);
+	if (new_size < result->size)
+	{
+		if (old_end > new_end)
+		{
+			if (!PGSharedMemoryEnsureFreed(new_end, old_end - new_end))
+				ereport(ERROR,
+						errcode(ERRCODE_SYSTEM_ERROR),
+						errmsg("could not free %zu bytes of shared memory from structure \"%s\"",
+							   result->size - new_size, name));
+		}
+	}
+	else if (new_size > result->size)
+	{
+		if (new_end > old_end)
+		{
+			ShmemIndexEnt entry_copy = *result;
+
+			/*
+			 * Allocating memory pages in the expanded range may require the
+			 * corresponding address space to have read-write access.
+			 */
+			entry_copy.size = new_size;
+			ShmemProtectStructInternal(&entry_copy);
+
+			if (!PGSharedMemoryEnsureAllocated(old_end, new_end - old_end))
+			{
+				ShmemProtectStructInternal(result);
+				ereport(WARNING,
+						errcode(ERRCODE_OUT_OF_MEMORY),
+						errmsg("could not allocate %zu bytes of shared memory to structure \"%s\"",
+							   new_size - result->size, name));
+				success = false;
+			}
+		}
+	}
+
+	/* Update shmem index entry. */
+	if (success)
+	{
+		result->size = new_size;
+		Assert(result->maximum_size >= result->size);
+		Assert(result->reserved_space >= result->maximum_size);
+		result->allocated_size = result->reserved_space - (reserved_end - new_end);
+	}
+
+	LWLockRelease(ShmemIndexLock);
+
+	return success;
+#endif
+}
+
+/*
+ * ShmemProtectStruct() --- protect the unused portion of the given resizable
+ * structure.
+ *
+ * Makes the region beyond the current size up to maximum_size inaccessible, and
+ * ensures the region up to the current size is readable and writable. Depending
+ * upon the platform, the protection honours the page boundaries. So it may be
+ * more permissible than strictly needed.
+ *
+ * This function only affects the calling backend's address space. After each
+ * ShmemResizeStruct(), every backend that may access the structure should call
+ * this function before its next access. When backends are still in the middle
+ * of that round of ShmemProtectStruct() calls, ShmemResizeStruct() should not
+ * be called.
+ */
+void
+ShmemProtectStruct(const char *name)
+{
+#ifndef HAVE_RESIZABLE_SHMEM
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+#else
+	ShmemIndexEnt *result;
+	bool		found;
+
+	LWLockAcquire(ShmemIndexLock, LW_SHARED);
+
+	result = (ShmemIndexEnt *) hash_search(ShmemIndex, name, HASH_FIND, &found);
+	if (!found)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("shmem struct \"%s\" is not initialized", name));
+
+	if (result->minimum_size == result->maximum_size)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("shared memory struct \"%s\" is not resizable", name));
+
+	ShmemProtectStructInternal(result);
+
+	LWLockRelease(ShmemIndexLock);
+#endif
+}
+
+/*
+ * ShmemProtectStructInternal --- same as ShmemProtectStruct()
+ *
+ * ..., but called when the ShmemIndexEnt of the struct is available. The caller
+ * should hold ShmemIndexLock if required.
+ */
+static void
+ShmemProtectStructInternal(ShmemIndexEnt *entry)
+{
+#ifndef HAVE_RESIZABLE_SHMEM
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+#else
+	Size		page_size = pg_get_shmem_pagesize();
+	char	   *rw_start;
+	char	   *rw_end;
+	char	   *prot_end;
+
+	Assert(shared_memory_type == SHMEM_TYPE_MMAP);
+	Assert(entry->minimum_size != entry->maximum_size);
+
+	/* Make at least [location, location+size) readable and writable */
+	rw_start = (char *) TYPEALIGN_DOWN(page_size, entry->location);
+	rw_end = (char *) TYPEALIGN(page_size,
+								(char *) entry->location + entry->size);
+
+	/*
+	 * Make remaining portion inaccessible while making sure that the portion
+	 * after maximum_size is not affected since it may be used by other
+	 * structures.
+	 */
+	prot_end = (char *) TYPEALIGN_DOWN(page_size,
+									   (char *) entry->location + entry->maximum_size);
+
+	if (!PGSharedMemoryProtect(rw_start, rw_end, prot_end))
+		ereport(ERROR,
+				errcode(ERRCODE_SYSTEM_ERROR),
+				errmsg("could not protect shared memory structure \"%s\"", entry->key));
+#endif
+}
+
+/*
+ * ShmemProtectResizableStructsInPM() --- make resizable shared memory structures
+ * inaccessible to the postmaster.
+ *
+ * As the resizable structures undergo resizing the memory protection in the
+ * postmaster will become stale as there is no way for subsystems, especially the
+ * extensions, to update the protections in the postmaster. Forked backends will
+ * inherit the stale protection. Till they refresh it, they may gain access to
+ * the address space which may not have memory backing it.  Hence just make the
+ * resizable structures inaccessible to the Postmaster so that a backend
+ * accessing them without adjusting their protection to the current size would
+ * fault.
+ *
+ * XXX: This assumes that the postmaster will not attempt to access any
+ * resizable structures after this point. In case this assumption changes, we
+ * need to rethink the memory protection strategy for resizable structures in the
+ * postmaster.
+ */
+void
+ShmemProtectResizableStructsInPM(void)
+{
+#ifdef HAVE_RESIZABLE_SHMEM
+	HASH_SEQ_STATUS status;
+	ShmemIndexEnt *entry;
+
+	Assert(IsPostmasterEnvironment && !IsUnderPostmaster);
+
+	hash_seq_init(&status, ShmemIndex);
+	while ((entry = (ShmemIndexEnt *) hash_seq_search(&status)) != NULL)
+	{
+		/*
+		 * Use a copy with size set to 0 to apply postmaster protections
+		 * without changing the size recorded in the shared index.
+		 */
+		if (entry->minimum_size != entry->maximum_size)
+		{
+			ShmemIndexEnt entry_copy = *entry;
+
+			entry_copy.size = 0;
+			ShmemProtectStructInternal(&entry_copy);
+		}
+	}
+#endif
+}
+
+/*
+ * ShmemReprotectResizableStructs() --- re-apply protections to every
+ * resizable shmem structure at a backend startup.
+ *
+ * A new backend inherits protections from the postmaster. This is called early
+ * in backend startup to make the structures accessible according to their
+ * current sizes.
+ */
+void
+ShmemReprotectResizableStructs(void)
+{
+#ifdef HAVE_RESIZABLE_SHMEM
+	HASH_SEQ_STATUS status;
+	ShmemIndexEnt *entry;
+
+	/* Not intended for the postmaster itself. */
+	Assert(IsUnderPostmaster || !IsPostmasterEnvironment);
+
+	/*
+	 * In a standalone backend protections are applied when the shared memory
+	 * is created. It never inherits protections from the postmaster. Hence
+	 * reapplication is not needed.
+	 */
+	if (!IsUnderPostmaster)
+		return;
+
+	LWLockAcquire(ShmemIndexLock, LW_SHARED);
+	hash_seq_init(&status, ShmemIndex);
+	while ((entry = (ShmemIndexEnt *) hash_seq_search(&status)) != NULL)
+	{
+		if (entry->minimum_size != entry->maximum_size)
+			ShmemProtectStructInternal(entry);
+	}
+	LWLockRelease(ShmemIndexLock);
+#endif
+}
+
+/*
  *	InitShmemAllocator() --- set up basic pointers to shared memory.
  *
  * Called at postmaster or stand-alone backend startup, to initialize the
  * allocator's data structure in the shared memory segment.  In EXEC_BACKEND,
  * this is also called at backend startup, to set up pointers to the
  * already-initialized data structure.
+ *
+ * The memory layout here needs to agree with the memory layout expected by
+ * ShmemPlanRequestedLayout().
  */
 void
 InitShmemAllocator(PGShmemHeader *seghdr)
@@ -703,6 +1337,7 @@ InitShmemAllocator(PGShmemHeader *seghdr)
 	 */
 	Assert(seghdr == (void *) MAXALIGN(seghdr));
 	Assert(seghdr->content_offset == MAXALIGN(seghdr->content_offset));
+	Assert(seghdr->content_offset == MAXALIGN(sizeof(PGShmemHeader)));
 
 	/*
 	 * Allocations after this point should go through ShmemAlloc, which
@@ -772,6 +1407,9 @@ InitShmemAllocator(PGShmemHeader *seghdr)
 		Assert(!found);
 		result->size = ShmemAllocator->index_size;
 		result->allocated_size = ShmemAllocator->index_size;
+		result->minimum_size = result->size;
+		result->maximum_size = result->size;
+		result->reserved_space = result->allocated_size;
 		result->location = ShmemAllocator->index;
 		result->initialized = true;
 	}
@@ -1037,6 +1675,11 @@ ProcessShmemRequestsAfterStartup(const ShmemCallbacks *callbacks)
 						(errmsg("cannot attach to shared memory struct \"%s\" because it does not exist",
 								request->options->name),
 						 errdetail("SHMEM_ATTACH_UNKNOWN_SIZE can only be used to attach to an existing shared memory structure.")));
+			if (request->options->maximum_size > 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot create resizable shared memory structure \"%s\" after startup",
+								request->options->name)));
 			notfound_any = true;
 		}
 	}
@@ -1148,7 +1791,7 @@ ShmemInitStruct(const char *name, Size size, bool *foundPtr)
 Datum
 pg_get_shmem_allocations(PG_FUNCTION_ARGS)
 {
-#define PG_GET_SHMEM_SIZES_COLS 4
+#define PG_GET_SHMEM_SIZES_COLS 7
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	HASH_SEQ_STATUS hstat;
 	ShmemIndexEnt *ent;
@@ -1170,7 +1813,20 @@ pg_get_shmem_allocations(PG_FUNCTION_ARGS)
 		values[1] = Int64GetDatum((char *) ent->location - (char *) ShmemSegHdr);
 		values[2] = Int64GetDatum(ent->size);
 		values[3] = Int64GetDatum(ent->allocated_size);
-		named_allocated += ent->allocated_size;
+		values[4] = Int64GetDatum(ent->minimum_size);
+		values[5] = Int64GetDatum(ent->maximum_size);
+		values[6] = Int64GetDatum(ent->reserved_space);
+
+		/*
+		 * Anonymous areas are allocated in the area remaining after all named
+		 * areas have been allocated. Thus the amount of shared memory
+		 * allocated for anonymous areas can be calculated as the total amount
+		 * of space allocated minus the amount of space allocated for named
+		 * areas. The amount of free shared memory at the end of the segment
+		 * can be calculated as the total size of the segment minus the total
+		 * amount of space allocated.
+		 */
+		named_allocated += ent->reserved_space;
 
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
 							 values, nulls);
@@ -1181,6 +1837,9 @@ pg_get_shmem_allocations(PG_FUNCTION_ARGS)
 	nulls[1] = true;
 	values[2] = Int64GetDatum(ShmemAllocator->free_offset - named_allocated);
 	values[3] = values[2];
+	values[4] = values[2];
+	values[5] = values[2];
+	values[6] = values[2];
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 
 	/* output as-of-yet unused shared memory */
@@ -1189,6 +1848,9 @@ pg_get_shmem_allocations(PG_FUNCTION_ARGS)
 	nulls[1] = false;
 	values[2] = Int64GetDatum(ShmemSegHdr->totalsize - ShmemAllocator->free_offset);
 	values[3] = values[2];
+	values[4] = values[2];
+	values[5] = values[2];
+	values[6] = values[2];
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 
 	LWLockRelease(ShmemIndexLock);
@@ -1367,32 +2029,19 @@ pg_get_shmem_allocations_numa(PG_FUNCTION_ARGS)
 }
 
 /*
- * Determine the memory page size used for the shared memory segment.
+ * Return the memory page size used to create the main shared memory segment.
  *
- * If the shared segment was allocated using huge pages, returns the size of
- * a huge page. Otherwise returns the size of regular memory page.
+ * This function avoids exposing the ShmemSegHdr structure directly.
  *
  * This should be used only after shared memory has been initialized.
  */
 Size
 pg_get_shmem_pagesize(void)
 {
-	Size		os_page_size;
-#ifdef WIN32
-	SYSTEM_INFO sysinfo;
+	Assert(ShmemSegHdr != NULL);
+	Assert(ShmemSegHdr->page_size > 0);
 
-	GetSystemInfo(&sysinfo);
-	os_page_size = sysinfo.dwPageSize;
-#else
-	os_page_size = sysconf(_SC_PAGESIZE);
-#endif
-
-	Assert(huge_pages_status != HUGE_PAGES_UNKNOWN);
-
-	if (huge_pages_status == HUGE_PAGES_ON)
-		GetHugePageSize(&os_page_size, NULL);
-
-	return os_page_size;
+	return ShmemSegHdr->page_size;
 }
 
 Datum

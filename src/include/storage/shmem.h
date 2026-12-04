@@ -45,9 +45,9 @@ typedef struct ShmemStructOpts
 	/*
 	 * Requested size of the shmem allocation.
 	 *
-	 * When attaching to an existing allocation, the size must match the size
-	 * given when the shmem region was allocated.  This cross-check can be
-	 * disabled specifying SHMEM_ATTACH_UNKNOWN_SIZE.
+	 * When attaching, the supplied size and resizable bounds must match the
+	 * existing structure. Specify SHMEM_ATTACH_UNKNOWN_SIZE to attach without
+	 * checking any sizes; the structure must already exist.
 	 */
 	ssize_t		size;
 
@@ -56,6 +56,22 @@ typedef struct ShmemStructOpts
 	 * boundary.  Must be a power of two.
 	 */
 	size_t		alignment;
+
+	/*
+	 * Minimum size this structure can shrink to. Should be set to 0 for
+	 * fixed-size structures. Ignored when size is SHMEM_ATTACH_UNKNOWN_SIZE.
+	 */
+	ssize_t		minimum_size;
+
+	/*
+	 * Maximum size this structure can grow upto in future. The memory is not
+	 * allocated right away but the corresponding address space is reserved so
+	 * that memory can be mapped to it when the structure grows. Typically
+	 * should be used for large resizable structures which need several pages
+	 * worth of contiguous memory. Should be set to 0 for fixed-size
+	 * structures. Ignored when size is SHMEM_ATTACH_UNKNOWN_SIZE.
+	 */
+	ssize_t		maximum_size;
 
 	/*
 	 * When the shmem area is initialized or attached to, pointer to it is
@@ -163,11 +179,16 @@ typedef struct ShmemCallbacks
  * this flag is set, it is allowed and the callbacks are called immediately to
  * initialize or attach to the requested shared memory areas.  This is not
  * used by any built-in subsystems, but extensions may find it useful.
+ * Resizable structures can only be attached to, not created, after startup.
  */
 #define SHMEM_CALLBACKS_ALLOW_AFTER_STARTUP		0x00000001
 
 extern void RegisterShmemCallbacks(const ShmemCallbacks *callbacks);
 extern bool ShmemAddrIsValid(const void *addr);
+extern bool ShmemResizeStruct(const char *name, Size new_size);
+extern void ShmemProtectStruct(const char *name);
+extern void ShmemProtectResizableStructsInPM(void);
+extern void ShmemReprotectResizableStructs(void);
 
 /*
  * These macros provide syntactic sugar for calling the underlying functions
