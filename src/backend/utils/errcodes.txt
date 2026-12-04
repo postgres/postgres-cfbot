@@ -230,6 +230,9 @@ Section: Class 22 - Data Exception
 2203E    E    ERRCODE_TOO_MANY_JSON_OBJECT_MEMBERS                           too_many_json_object_members
 2203F    E    ERRCODE_SQL_JSON_SCALAR_REQUIRED                               sql_json_scalar_required
 2203G    E    ERRCODE_SQL_JSON_ITEM_CANNOT_BE_CAST_TO_TARGET_TYPE            sql_json_item_cannot_be_cast_to_target_type
+22050    E    ERRCODE_TARGET_IN_JSON_TRANSFORM_ALREADY_EXISTS                target_in_json_transform_already_exists
+22051    E    ERRCODE_NULL_IN_REPLACEMENT_VALUE_OF_JSON_TRANSFORM_NOT_ALLOWED null_in_replacement_value_of_json_transform_not_allowed
+22052    E    ERRCODE_TARGET_IN_JSON_TRANSFORM_DOES_NOT_EXIST                target_in_json_transform_does_not_exist
 
 Section: Class 23 - Integrity Constraint Violation
 

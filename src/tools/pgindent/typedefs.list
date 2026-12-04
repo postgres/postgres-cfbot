@@ -1492,6 +1492,13 @@ JsonTablePlanJoinType
 JsonTablePlanType
 JsonTableSiblingJoin
 JsonTokenType
+JsonTransformAction
+JsonTransformBehavior
+JsonTransformBehaviorClause
+JsonTransformBehaviorTarget
+JsonTransformExprState
+JsonTransformOp
+JsonTransformStep
 JsonTransformStringValuesAction
 JsonTypeCategory
 JsonUniqueBuilderState
