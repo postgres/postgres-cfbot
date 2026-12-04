@@ -1,0 +1,87 @@
+test_spill
+==========
+
+Tests for the code that spills to temporary files when work_mem runs out:
+BufFile, tuplestore, and the window clauses, cursors and other callers that
+use them.  Except for t/001_semantics.pl, they are too slow, or depend too
+much on the build, to run by default, and run only when PG_TEST_EXTRA names
+them.
+
+t/001_semantics.pl runs by default.  It checks BufFile behaviors that the
+stress test does not reach, such as the memory a file holds, and that a
+tuplestore stays usable after a put fails on temp_file_limit, and fails if
+any does not hold.  The checks that write near the 1GB end of a segment,
+which takes that much disk where files are not sparse, run only with
+PG_TEST_EXTRA=spill_stress.
+
+t/002_stress.pl runs with PG_TEST_EXTRA=spill_stress.  Random operations on
+temporary and fileset BufFiles are checked against an in-memory model, near
+the start of a file and around the end of its first 1GB segment; the latter
+writes about 1GB per seed.  Random calls on a tuplestore that stays in memory
+and one that spills are checked against each other.  SPILL_STRESS_SEEDS,
+SPILL_STRESS_BOUNDARY_SEEDS and SPILL_STRESS_OPS set its size.  The first
+failure of each row is recorded with the statement that repeats it.
+
+t/003_window.pl runs with PG_TEST_EXTRA=spill_stress.  Random window queries
+(frame mode, bounds, exclusion, partitioning and function) and fixed cursor,
+CTE, transition table, many read pointer and wide hash join scenarios must
+give the same results with work_mem 64kB, where they spill, and 1GB.
+SPILL_WINDOW_QUERIES and SPILL_WINDOW_SEED set the random queries.
+
+t/004_bench.pl runs with PG_TEST_EXTRA=spill_bench, best in a build without
+assertions.  It times queries that spill; SPILL_BENCH_RUNS sets the runs per
+case.  Cases are named by area:
+
+    W   window frames that move: max and sum over ROWS frames, a random lag
+    L   lag and lead, from one pair to 140, one case with a LIMIT above
+    C   a held cursor moved with FETCH ABSOLUTE, RELATIVE, MOVE and FIRST,
+        and FETCH PRIOR/NEXT pairs across block boundaries
+    F   FETCH NEXT (odd) and PRIOR (even) loops over a held cursor
+    T   CTEs of large tuples, 5kB to 64kB
+    A   hash aggregation that spills
+    H   hash join; H3 to H5 set temp_file_extra_buffers, where it exists
+    R   a CTE read by both sides of a merge join, one side ahead of the
+        other by a group of equal keys
+    M   a merge join whose inner side goes back over groups of equal keys
+        spilled to a file
+    S   sorts and other plain scans, as controls
+
+Each test writes a summary as aligned text, named <kind>-<label>.txt, under
+its tmp_check directory (testrun/test_spill/<test>/data in a meson build),
+or under SPILL_RESULT_DIR, an existing directory given by an absolute path,
+as the tests run in a directory of their own.  SPILL_LABEL sets the label,
+"run" by default; give each run its own label when collecting several in
+one SPILL_RESULT_DIR.  For example, bench-run.txt:
+
+    # test_spill bench
+    # label    run
+    # version  PostgreSQL 20devel on aarch64-darwin, ...
+    # when     2026-12-03 22:40:00
+    # runs     5
+
+    case  median_ms  ...  result    description
+    W1        132.5  ...  4f1c2a9b  window max, 2000 PRECEDING, 4k rows, 64kB
+    F2         36.4  ...  9d03e7aa  FETCH PRIOR loop, 200k x 100B, 64kB
+
+The columns left out here are min_ms, max_ms, temp_read and temp_written.
+
+"result" is a digest of the query results, to see that versions agree.
+Compare two such files with "diff -y".  To measure each step of a patch
+series in a build directory "bld", from the commit that adds this module on,
+collecting the results under the build directory, which git ignores and the
+rebase leaves alone (testrun/ would not do, as each run clears its test's
+directory):
+
+    mkdir -p bld/spill
+    git rebase -x 'ninja -C bld && meson test -C bld -q --suite setup &&
+        PG_TEST_EXTRA=spill_bench SPILL_RESULT_DIR=$PWD/bld/spill \
+        SPILL_LABEL=$(git rev-parse --short HEAD) \
+        meson test -C bld --suite test_spill --timeout-multiplier 0' \
+        <the commit before it>
+
+The benchmark can take longer than meson's time limit for a test, which
+--timeout-multiplier 0 turns off.
+
+Times vary from run to run.  To compare steps, measure the series several
+times, each time starting from a different step, and compare the medians
+over those rounds.

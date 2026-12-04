@@ -351,6 +351,7 @@ BtreeLastVisibleEntry
 BtreeLevel
 Bucket
 BufFile
+BufFileSpillStress
 Buffer
 BufferAccessStrategy
 BufferAccessStrategyType
@@ -3279,6 +3280,7 @@ TuplesortPublic
 TuplesortSpaceType
 Tuplesortstate
 Tuplestorestate
+TupstoreSpillStress
 TwoPhaseCallback
 TwoPhaseFileHeader
 TwoPhaseLockRecord
