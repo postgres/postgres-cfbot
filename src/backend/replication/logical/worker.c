@@ -551,8 +551,7 @@ static XLogRecPtr last_flushpos = InvalidXLogRecPtr;
 typedef struct SubXactInfo
 {
 	TransactionId xid;			/* XID of the subxact */
-	int			fileno;			/* file number in the buffile */
-	pgoff_t		offset;			/* offset in the file */
+	int64		pos;			/* position in the buffile */
 } SubXactInfo;
 
 /* Sub-transaction data for the current streaming transaction */
@@ -2100,8 +2099,7 @@ stream_abort_internal(TransactionId xid, TransactionId subxid)
 								O_RDWR, false);
 
 		/* OK, truncate the file at the right offset */
-		BufFileTruncateFileSet(fd, subxact_data.subxacts[subidx].fileno,
-							   subxact_data.subxacts[subidx].offset);
+		BufFileTruncatePos(fd, subxact_data.subxacts[subidx].pos);
 		BufFileClose(fd);
 
 		/* discard the subxacts added later */
@@ -2282,13 +2280,11 @@ apply_handle_stream_abort(StringInfo s)
  * Ensure that the passed location is fileset's end.
  */
 static void
-ensure_last_message(FileSet *stream_fileset, TransactionId xid, int fileno,
-					pgoff_t offset)
+ensure_last_message(FileSet *stream_fileset, TransactionId xid, int64 pos)
 {
 	char		path[MAXPGPATH];
 	BufFile    *fd;
-	int			last_fileno;
-	pgoff_t		last_offset;
+	int64		last_pos;
 
 	Assert(!IsTransactionState());
 
@@ -2298,14 +2294,13 @@ ensure_last_message(FileSet *stream_fileset, TransactionId xid, int fileno,
 
 	fd = BufFileOpenFileSet(stream_fileset, path, O_RDONLY, false);
 
-	BufFileSeek(fd, 0, 0, SEEK_END);
-	BufFileTell(fd, &last_fileno, &last_offset);
+	last_pos = BufFileSize(fd);
 
 	BufFileClose(fd);
 
 	end_replication_step();
 
-	if (last_fileno != fileno || last_offset != offset)
+	if (last_pos != pos)
 		elog(ERROR, "unexpected message left in streaming transaction's changes file \"%s\"",
 			 path);
 }
@@ -2322,8 +2317,7 @@ apply_spooled_messages(FileSet *stream_fileset, TransactionId xid,
 	char	   *buffer = NULL;
 	MemoryContext oldcxt;
 	ResourceOwner oldowner;
-	int			fileno;
-	pgoff_t		offset;
+	int64		pos;
 
 	if (!am_parallel_apply_worker())
 		maybe_start_skipping_changes(lsn);
@@ -2397,7 +2391,7 @@ apply_spooled_messages(FileSet *stream_fileset, TransactionId xid,
 		/* and finally read the data into the buffer */
 		BufFileReadExact(stream_fd, buffer, len);
 
-		BufFileTell(stream_fd, &fileno, &offset);
+		pos = BufFileTellPos(stream_fd);
 
 		/* init a stringinfo using the buffer and call apply_dispatch */
 		initReadOnlyStringInfo(&s2, buffer, len);
@@ -2420,7 +2414,7 @@ apply_spooled_messages(FileSet *stream_fileset, TransactionId xid,
 		 */
 		if (!stream_fd)
 		{
-			ensure_last_message(stream_fileset, xid, fileno, offset);
+			ensure_last_message(stream_fileset, xid, pos);
 			break;
 		}
 
@@ -5513,15 +5507,15 @@ subxact_info_add(TransactionId xid)
 								  subxact_data.nsubxacts_max);
 	}
 
+	/* The array is written out as it is, so zero the padding too */
+	memset(&subxacts[subxact_data.nsubxacts], 0, sizeof(SubXactInfo));
 	subxacts[subxact_data.nsubxacts].xid = xid;
 
 	/*
 	 * Get the current offset of the stream file and store it as offset of
 	 * this subxact.
 	 */
-	BufFileTell(stream_fd,
-				&subxacts[subxact_data.nsubxacts].fileno,
-				&subxacts[subxact_data.nsubxacts].offset);
+	subxacts[subxact_data.nsubxacts].pos = BufFileTellPos(stream_fd);
 
 	subxact_data.nsubxacts++;
 	subxact_data.subxacts = subxacts;
@@ -5608,7 +5602,7 @@ stream_open_file(Oid subid, TransactionId xid, bool first_segment)
 		 */
 		stream_fd = BufFileOpenFileSet(MyLogicalRepWorker->stream_fileset,
 									   path, O_RDWR, false);
-		BufFileSeek(stream_fd, 0, 0, SEEK_END);
+		BufFileSeekPos(stream_fd, 0, SEEK_END);
 	}
 
 	MemoryContextSwitchTo(oldcxt);
