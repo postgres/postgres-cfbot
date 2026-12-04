@@ -351,6 +351,7 @@ BtreeLastVisibleEntry
 BtreeLevel
 Bucket
 BufFile
+BufFileBuffer
 BufFileSpillStress
 Buffer
 BufferAccessStrategy
@@ -2381,6 +2382,7 @@ Point
 Pointer
 PolicyInfo
 Pool
+PoolModel
 PopulateArrayContext
 PopulateArrayState
 PopulateRecordCache
@@ -3281,6 +3283,7 @@ TuplesortPublic
 TuplesortSpaceType
 Tuplesortstate
 Tuplestorestate
+TupstoreSpillBuf
 TupstoreSpillStress
 TwoPhaseCallback
 TwoPhaseFileHeader

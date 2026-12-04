@@ -187,9 +187,11 @@ end$$;
 
 set work_mem = '64kB';
 set temp_file_limit = '100kB';
+set temp_file_extra_buffers = 1;
 select count(*) > 1 as kept, count(*) filter (where t = 'done') as done,
   count(*) filter (where length(t) not in (4, 1000)) as bad
   from trap_spill() t;
+reset temp_file_extra_buffers;
 reset temp_file_limit;
 reset work_mem;
 

@@ -32,12 +32,25 @@
 
 typedef struct BufFile BufFile;
 
+/* GUC */
+extern PGDLLIMPORT int temp_file_extra_buffers;
+
 /*
  * prototypes for functions in buffile.c
  */
 
 extern BufFile *BufFileCreateTemp(bool interXact);
 extern void BufFileClose(BufFile *file);
+extern void BufFileLimitBuffers(BufFile *file, int nbufs);
+extern void BufFileUseSteppingStones(BufFile *file);
+extern void BufFileStartWalk(BufFile *file, int64 blkno);
+extern int64 BufFileRestBlock(BufFile *file);
+extern int64 BufFileTellBlock(BufFile *file);
+extern bool BufFileHoldBlock(BufFile *file, int64 blkno);
+extern void BufFileUnholdBlock(BufFile *file, int64 blkno);
+#ifdef USE_ASSERT_CHECKING
+extern int	BufFileCountHolds(BufFile *file, int64 blkno);
+#endif
 pg_nodiscard extern size_t BufFileRead(BufFile *file, void *ptr, size_t size);
 extern void BufFileReadExact(BufFile *file, void *ptr, size_t size);
 extern size_t BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK);
