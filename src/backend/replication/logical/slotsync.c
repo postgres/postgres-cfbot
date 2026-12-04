@@ -448,11 +448,15 @@ update_local_synced_slot(RemoteSlot *remote_slot, Oid remote_dbid)
 	 * advance. We do not take ProcArrayLock or similar since we only advance
 	 * xmin here and there's not much harm done by a concurrent computation
 	 * missing that.
+	 *
+	 * Publish the local catalog_xmin saved above. Local decoding may leave it
+	 * older than the remote slot's catalog_xmin. Publishing the remote value
+	 * could allow removal of catalog tuples still needed locally.
 	 */
 	if (updated_xmin_or_lsn)
 	{
 		SpinLockAcquire(&slot->mutex);
-		slot->effective_catalog_xmin = remote_slot->catalog_xmin;
+		slot->effective_catalog_xmin = slot->data.catalog_xmin;
 		SpinLockRelease(&slot->mutex);
 
 		ReplicationSlotsComputeRequiredXmin(false);
