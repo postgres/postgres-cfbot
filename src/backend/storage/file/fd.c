@@ -3451,6 +3451,23 @@ RemovePgTempRelationFiles(const char *tsdirname)
 
 	while ((de = ReadDirExtended(ts_dir, tsdirname, LOG)) != NULL)
 	{
+		/* Remove what an interrupted copy of a database has left behind */
+		if (strncmp(de->d_name,
+					PG_TEMP_DBCOPY_PREFIX,
+					strlen(PG_TEMP_DBCOPY_PREFIX)) == 0)
+		{
+			snprintf(dbspace_path, sizeof(dbspace_path), "%s/%s",
+					 tsdirname, de->d_name);
+			RemovePgTempFilesInDir(dbspace_path, false, true);
+
+			if (rmdir(dbspace_path) < 0)
+				ereport(LOG,
+						(errcode_for_file_access(),
+						 errmsg("could not remove directory \"%s\": %m",
+								dbspace_path)));
+			continue;
+		}
+
 		/*
 		 * We're only interested in the per-database directories, which have
 		 * numeric names.  Note that this code will also (properly) ignore "."
