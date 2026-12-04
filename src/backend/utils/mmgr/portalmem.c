@@ -358,6 +358,9 @@ PortalCreateHoldStore(Portal portal)
 		tuplestore_begin_heap(portal->cursorOptions & CURSOR_OPT_SCROLL,
 							  true, work_mem);
 
+	/* MOVE and FETCH can skip many rows */
+	tuplestore_use_position_index(portal->holdStore);
+
 	MemoryContextSwitchTo(oldcxt);
 }
 

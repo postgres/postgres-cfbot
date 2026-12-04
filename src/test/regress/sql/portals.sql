@@ -249,6 +249,156 @@ SELECT name, statement, is_holdable, is_binary, is_scrollable FROM pg_cursors;
 
 CLOSE foo25ns;
 
+-- MOVE in a NO SCROLL holdable cursor that fetched rows before commit
+BEGIN;
+
+DECLARE foo32 NO SCROLL CURSOR WITH HOLD FOR SELECT i FROM generate_series(1, 10) i;
+
+FETCH 3 FROM foo32;
+
+COMMIT;
+
+MOVE FORWARD 2 IN foo32;
+\echo :ROW_COUNT
+
+FETCH FROM foo32;
+
+MOVE FORWARD 20 IN foo32;
+\echo :ROW_COUNT
+
+MOVE FORWARD 20 IN foo32;
+\echo :ROW_COUNT
+
+CLOSE foo32;
+
+-- MOVE and FETCH positioning in a holdable cursor, including past either end
+BEGIN;
+
+DECLARE foo27 SCROLL CURSOR WITH HOLD FOR SELECT i FROM generate_series(1, 10) i;
+
+COMMIT;
+
+MOVE FORWARD 3 IN foo27;
+
+FETCH FROM foo27;
+
+MOVE FORWARD 20 IN foo27;
+\echo :ROW_COUNT
+
+FETCH BACKWARD FROM foo27;
+
+MOVE BACKWARD 4 IN foo27;
+
+FETCH FROM foo27;
+
+MOVE BACKWARD 20 IN foo27;
+\echo :ROW_COUNT
+
+FETCH FROM foo27;
+
+MOVE FORWARD ALL IN foo27;
+\echo :ROW_COUNT
+
+MOVE BACKWARD ALL IN foo27;
+\echo :ROW_COUNT
+
+-- MOVE BACKWARD from the end past the start by a count, as ALL rewinds
+MOVE FORWARD ALL IN foo27;
+MOVE BACKWARD 20 IN foo27;
+\echo :ROW_COUNT
+
+FETCH ABSOLUTE 7 FROM foo27;
+
+FETCH RELATIVE -5 FROM foo27;
+
+FETCH ABSOLUTE 20 FROM foo27;
+
+FETCH RELATIVE -3 FROM foo27;
+
+-- MOVE BACKWARD by the current row's number, which goes just past the start
+FETCH ABSOLUTE 5 FROM foo27;
+
+MOVE BACKWARD 5 IN foo27;
+\echo :ROW_COUNT
+
+FETCH FROM foo27;
+
+CLOSE foo27;
+
+-- The same in a holdable cursor whose rows spilled to disk
+SET work_mem = '64kB';
+BEGIN;
+DECLARE foo28 SCROLL CURSOR WITH HOLD FOR SELECT i FROM generate_series(1, 20000) i;
+-- Rows wider than a block, skipped over and read backward
+DECLARE foo29 SCROLL CURSOR WITH HOLD FOR
+  SELECT i, repeat('x', CASE WHEN i % 3 = 0 THEN 9000 ELSE 300 END) AS p
+  FROM generate_series(1, 300) i;
+DECLARE foo30 SCROLL CURSOR WITH HOLD FOR SELECT i FROM generate_series(1, 0) i;
+-- A row count that is not a multiple of the rows between index entries
+DECLARE foo31 SCROLL CURSOR WITH HOLD FOR SELECT i FROM generate_series(1, 20003) i;
+COMMIT;
+RESET work_mem;
+
+MOVE FORWARD 15000 IN foo28;
+\echo :ROW_COUNT
+FETCH FROM foo28;
+
+MOVE BACKWARD 12345 IN foo28;
+FETCH FROM foo28;
+
+FETCH ABSOLUTE 19999 FROM foo28;
+
+MOVE BACKWARD 30000 IN foo28;
+\echo :ROW_COUNT
+
+MOVE FORWARD ALL IN foo28;
+\echo :ROW_COUNT
+FETCH RELATIVE -1 FROM foo28;
+
+-- From the end of the file, back by a few rows
+MOVE FORWARD ALL IN foo28;
+MOVE BACKWARD 3 IN foo28;
+\echo :ROW_COUNT
+FETCH FROM foo28;
+
+FETCH ABSOLUTE 20003 FROM foo31;
+FETCH ABSOLUTE 2660 FROM foo31;
+FETCH RELATIVE -3 FROM foo31;
+FETCH ABSOLUTE -2 FROM foo31;
+MOVE BACKWARD 17343 IN foo31;
+\echo :ROW_COUNT
+FETCH FROM foo31;
+
+MOVE FORWARD 100 IN foo29;
+\echo :ROW_COUNT
+FETCH FROM foo29 \gset
+SELECT :i AS i, length(:'p') AS len;
+MOVE BACKWARD 50 IN foo29;
+\echo :ROW_COUNT
+FETCH FROM foo29 \gset
+SELECT :i AS i, length(:'p') AS len;
+
+MOVE FORWARD ALL IN foo29;
+FETCH BACKWARD FROM foo29 \gset
+SELECT :i AS i, length(:'p') AS len;
+FETCH BACKWARD FROM foo29 \gset
+SELECT :i AS i, length(:'p') AS len;
+FETCH BACKWARD FROM foo29 \gset
+SELECT :i AS i, length(:'p') AS len;
+FETCH BACKWARD FROM foo29 \gset
+SELECT :i AS i, length(:'p') AS len;
+
+-- An empty holdable cursor
+MOVE FORWARD 5 IN foo30;
+\echo :ROW_COUNT
+MOVE BACKWARD 5 IN foo30;
+\echo :ROW_COUNT
+
+CLOSE foo28;
+CLOSE foo29;
+CLOSE foo30;
+CLOSE foo31;
+
 --
 -- ROLLBACK should close holdable cursors
 --

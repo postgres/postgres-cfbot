@@ -1170,6 +1170,40 @@ RunFromStore(Portal portal, ScanDirection direction, uint64 count,
 	{
 		/* do nothing except start/stop the destination */
 	}
+	else if (dest == None_Receiver)
+	{
+		/*
+		 * Nothing to send, so move the read position without fetching rows,
+		 * and count the rows a fetch loop would have returned.
+		 */
+		bool		forward = ScanDirectionIsForward(direction);
+		MemoryContext oldcontext;
+		int64		before;
+		bool		more;
+
+		oldcontext = MemoryContextSwitchTo(portal->holdContext);
+		before = tuplestore_tell(portal->holdStore);
+		more = tuplestore_skiptuples(portal->holdStore,
+									 count ? (int64) count : PG_INT64_MAX,
+									 forward);
+		MemoryContextSwitchTo(oldcontext);
+
+		if (more)
+			current_tuple_count = count;
+		else if (forward)
+		{
+			/* ran to EOF; no move starts there, so Max() is only a guard */
+			int64		total = tuplestore_tuple_count(portal->holdStore);
+
+			current_tuple_count = Max(total - before, 0);
+		}
+		else
+		{
+			/* ran back to the start; leaving the first row gives no row */
+			Assert(tuplestore_tell(portal->holdStore) == 0);
+			current_tuple_count = Max(before - 1, 0);
+		}
+	}
 	else
 	{
 		bool		forward = ScanDirectionIsForward(direction);
