@@ -58,6 +58,12 @@ sub run_test
 	standby_psql('DROP DATABASE tmpl');
 	standby_psql('ALTER DATABASE moved SET TABLESPACE ts');
 
+	# Change the source of a copy afterwards, the copy must not get the change.
+	standby_psql(
+		'CREATE DATABASE copied TEMPLATE inprimary STRATEGY file_copy');
+	standby_psql('INSERT INTO inprimary_tab VALUES (1)', 'inprimary');
+	standby_psql('CHECKPOINT');
+
 	# The clusters are now diverged.
 
 	RewindTest::run_pg_rewind($test_mode);
@@ -67,6 +73,7 @@ sub run_test
 		'SELECT datname FROM pg_database ORDER BY 1',
 		qq(beforepromotion
 cloned
+copied
 inprimary
 moved
 postgres
@@ -80,6 +87,10 @@ template1
 		'1', 'cloned database is intact');
 	is($node_primary->safe_psql('moved', 'SELECT a FROM moved_tab'),
 		'1', 'moved database is intact');
+	is( $node_primary->safe_psql(
+			'copied', 'SELECT count(*) FROM inprimary_tab'),
+		'0',
+		'copied database has no later changes');
 
 	# Permissions on PGDATA should have group permissions
   SKIP:
