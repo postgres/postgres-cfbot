@@ -416,7 +416,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 %type <list>	DefACLOptionList
 %type <ival>	import_qualification_type
 %type <importqual> import_qualification
-%type <node>	vacuum_relation
+%type <node>	vacuum_relation vacuum_statistics
 %type <selectlimit> opt_select_limit select_limit limit_clause
 
 %type <list>	parse_toplevel stmtmulti routine_body_stmt_list
@@ -453,6 +453,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 				transform_element_list transform_type_list
 				TriggerTransitions TriggerReferencing
 				vacuum_relation_list opt_vacuum_relation_list
+				vacuum_statistics_list
 				drop_option_list pub_obj_list pub_all_obj_type_list
 				pub_except_obj_list opt_pub_except_clause
 
@@ -4840,6 +4841,13 @@ stats_param:	ColId
 					$$ = makeNode(StatsElem);
 					$$->name = $1;
 					$$->expr = NULL;
+				}
+			| ColId indirection
+				{
+					/* Table-qualified column reference (e.g., tbl.col) */
+					$$ = makeNode(StatsElem);
+					$$->name = NULL;
+					$$->expr = (Node *) makeColumnRef($1, $2, @1, yyscanner);
 				}
 			| func_expr_windowless
 				{
@@ -12251,6 +12259,15 @@ AnalyzeStmt: analyze_keyword opt_utility_option_list opt_vacuum_relation_list
 					n->is_vacuumcmd = false;
 					$$ = (Node *) n;
 				}
+			| analyze_keyword opt_utility_option_list STATISTICS vacuum_statistics_list
+				{
+					VacuumStmt *n = makeNode(VacuumStmt);
+
+					n->options = $2;
+					n->rels = $4;
+					n->is_vacuumcmd = false;
+					$$ = (Node *) n;
+				}
 		;
 
 analyze_keyword:
@@ -12292,6 +12309,23 @@ vacuum_relation_list:
 			vacuum_relation
 					{ $$ = list_make1($1); }
 			| vacuum_relation_list ',' vacuum_relation
+					{ $$ = lappend($1, $3); }
+		;
+
+vacuum_statistics:
+			any_name
+				{
+					VacuumRelation *n = makeVacuumRelation(NULL, InvalidOid, NIL);
+
+					n->stxname = $1;
+					$$ = (Node *) n;
+				}
+		;
+
+vacuum_statistics_list:
+			vacuum_statistics
+					{ $$ = list_make1($1); }
+			| vacuum_statistics_list ',' vacuum_statistics
 					{ $$ = lappend($1, $3); }
 		;
 

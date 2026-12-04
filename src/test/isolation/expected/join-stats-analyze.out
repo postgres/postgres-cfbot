@@ -1,0 +1,43 @@
+Parsed test spec with 2 sessions
+
+starting permutation: lock_dim analyze_stats alter_dim commit built
+step lock_dim: 
+	BEGIN;
+	LOCK dim IN ACCESS EXCLUSIVE MODE;
+
+step analyze_stats: ANALYZE STATISTICS join_stat; <waiting ...>
+step alter_dim: ALTER TABLE dim ALTER COLUMN label TYPE varchar(20);
+step commit: COMMIT;
+s2: WARNING:  skipping analyze of statistics object "join_stat" --- statistics object no longer exists
+step analyze_stats: <... completed>
+step built: 
+	SELECT d.stxdmcv IS NOT NULL AS built
+	FROM pg_statistic_ext s
+	LEFT JOIN pg_statistic_ext_data d ON (d.stxoid = s.oid)
+	WHERE s.stxname = 'join_stat';
+
+built
+-----
+f    
+(1 row)
+
+
+starting permutation: lock_dim analyze_stats_skip commit built
+step lock_dim: 
+	BEGIN;
+	LOCK dim IN ACCESS EXCLUSIVE MODE;
+
+s2: WARNING:  skipping analyze of statistics object "join_stat" --- lock not available
+step analyze_stats_skip: ANALYZE (SKIP_LOCKED) STATISTICS join_stat;
+step commit: COMMIT;
+step built: 
+	SELECT d.stxdmcv IS NOT NULL AS built
+	FROM pg_statistic_ext s
+	LEFT JOIN pg_statistic_ext_data d ON (d.stxoid = s.oid)
+	WHERE s.stxname = 'join_stat';
+
+built
+-----
+f    
+(1 row)
+

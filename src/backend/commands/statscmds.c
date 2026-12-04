@@ -14,6 +14,7 @@
  */
 #include "postgres.h"
 
+#include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/table.h"
@@ -23,18 +24,23 @@
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_operator.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
+#include "catalog/pg_statistic_ext_rel.h"
 #include "commands/comment.h"
 #include "commands/defrem.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
+#include "statistics/extended_stats_internal.h"
 #include "statistics/statistics.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
@@ -44,7 +50,16 @@
 
 static char *ChooseExtendedStatisticName(const char *name1, const char *name2,
 										 const char *label, Oid namespaceid);
-static char *ChooseExtendedStatisticNameAddition(List *exprs, Oid relid);
+static char *ChooseExtendedStatisticNameAddition(List *exprs, Oid relid,
+												 List *joinrels);
+static void check_join_stats_rel(Relation rel);
+static void check_join_stats_indexes(CreateStatsStmt *stmt, List *rels);
+static void check_join_stats_columns(CreateStatsStmt *stmt, List *stxexprs);
+static void StoreStatisticsRelations(Oid statoid, List *relids);
+static List *DeleteStatisticsRelations(Oid statoid);
+static void record_join_stats_dependencies(const ObjectAddress *myself,
+										   CreateStatsStmt *stmt,
+										   List *stxexprs);
 
 /*
  *		CREATE STATISTICS
@@ -52,8 +67,9 @@ static char *ChooseExtendedStatisticNameAddition(List *exprs, Oid relid);
  * relids is a list of OIDs of relations specified in the FROM clause, on which
  * the statistics object is defined. We identify the target by the passed-in
  * OID rather than re-resolving stmt->relations by name, so that we operate
- * on exactly the relation the caller looked up. Only a single relation is
- * supported for now.
+ * on exactly the relation the caller looked up.  For join statistics, relids
+ * lists the tables by position, as parse analysis stored them in
+ * stmt->joinrels.
  */
 ObjectAddress
 CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
@@ -87,17 +103,22 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 	bool		requested_type = false;
 	ListCell   *cell;
 	ListCell   *cell2;
+	ListCell   *lc;
+	bool		isjoin = false;
+	List	   *join_rels = NIL;
 
 	Assert(IsA(stmt, CreateStatsStmt));
 
 	/*
-	 * Currently, we only allow the FROM clause to be a single simple table,
-	 * but later we'll probably allow multiple tables and JOIN syntax.  The
-	 * grammar and the loop below are already prepared for that, but examining
+	 * The FROM clause is a single simple table, or the inner joins of join
+	 * statistics, with relids listing their tables by position.  Examining
 	 * the FROM clause is the caller's job, so all we do here is assert that
 	 * the caller rejected what we can't support.
 	 */
-	Assert(list_length(relids) == 1);
+	Assert(list_length(stmt->relations) == 1);
+	isjoin = IsA(linitial(stmt->relations), JoinExpr);
+	Assert(isjoin ? list_length(relids) >= 2 : list_length(relids) == 1);
+	Assert(!isjoin || stmt->transformed);
 
 	foreach(cell, relids)
 	{
@@ -108,15 +129,21 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 		 * not interfere with currently executing plans.  So it should be
 		 * enough to take only ShareUpdateExclusiveLock on relation,
 		 * conflicting with ANALYZE and other DDL that sets statistical
-		 * information, but not with normal queries.
+		 * information, but not with normal queries.  Join statistics only
+		 * read their tables, which parse analysis locked as a query would.
 		 */
-		rel = relation_open(relid, ShareUpdateExclusiveLock);
+		rel = relation_open(relid, isjoin ? NoLock : ShareUpdateExclusiveLock);
 
-		/* Restrict to allowed relation types */
+		/*
+		 * Restrict to allowed relation types.  XXX Join statistics do not
+		 * support partitioned tables yet: ANALYZE cannot probe one through
+		 * its index, and the planner does not choose between join statistics
+		 * with and without the partitions.
+		 */
 		if (rel->rd_rel->relkind != RELKIND_RELATION &&
 			rel->rd_rel->relkind != RELKIND_MATVIEW &&
 			rel->rd_rel->relkind != RELKIND_FOREIGN_TABLE &&
-			rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+			(isjoin || rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE))
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 					 errmsg("cannot define statistics for relation \"%s\"",
@@ -127,10 +154,30 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 		 * You must own the relation to create stats on it. Skip check if
 		 * caller doesn't want it.
 		 */
-		if (check_rights &&
+		if (check_rights && !isjoin &&
 			!object_ownercheck(RelationRelationId, RelationGetRelid(rel), stxowner))
 			aclcheck_error(ACLCHECK_NOT_OWNER, get_relkind_objtype(rel->rd_rel->relkind),
 						   RelationGetRelationName(rel));
+
+		/*
+		 * Join statistics belong to none of their tables.  Their owner needs
+		 * MAINTAIN on every table, the privilege ANALYZE and the statistics
+		 * import functions require, as the statistics change the plans of
+		 * queries on all of them, and SELECT, as ANALYZE STATISTICS computes
+		 * the statistics from their rows as the owner.
+		 */
+		if (check_rights && isjoin)
+		{
+			AclResult	aclresult;
+
+			aclresult = pg_class_aclcheck(relid, stxowner, ACL_MAINTAIN);
+			if (aclresult == ACLCHECK_OK)
+				aclresult = pg_class_aclcheck(relid, stxowner, ACL_SELECT);
+			if (aclresult != ACLCHECK_OK)
+				aclcheck_error(aclresult,
+							   get_relkind_objtype(rel->rd_rel->relkind),
+							   RelationGetRelationName(rel));
+		}
 
 		/*
 		 * Conflict log tables are system-managed tables used internally for
@@ -152,27 +199,55 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 					 errmsg("permission denied: \"%s\" is a system catalog",
 							RelationGetRelationName(rel))));
+
+		if (isjoin)
+		{
+			check_join_stats_rel(rel);
+			join_rels = lappend(join_rels, rel);
+		}
 	}
 
-	Assert(rel);
+	/* Join statistics belong to none of their tables: stxrelid is 0 */
+	if (isjoin)
+	{
+		rel = NULL;
+		relid = InvalidOid;
+	}
 
 	/*
 	 * If the node has a name, split it up and determine creation namespace.
-	 * If not, put the object in the same namespace as the relation, and cons
-	 * up a name for it.  (This can happen either via "CREATE STATISTICS ..."
-	 * or via "CREATE TABLE ... (LIKE)".)
+	 * If not, put the object in the same namespace as the relation, for join
+	 * statistics the first table, and cons up a name for it.  (This can
+	 * happen either via "CREATE STATISTICS ..." or via "CREATE TABLE ...
+	 * (LIKE)".)
 	 */
 	if (stmt->defnames)
 		namespaceId = QualifiedNameGetCreationNamespace(stmt->defnames,
 														&namestr);
 	else
 	{
-		namespaceId = RelationGetNamespace(rel);
-		namestr = ChooseExtendedStatisticName(RelationGetRelationName(rel),
-											  ChooseExtendedStatisticNameAddition(stmt->exprs,
-																				  relid),
-											  "stat",
-											  namespaceId);
+		namespaceId = RelationGetNamespace(isjoin ?
+										   (Relation) linitial(join_rels) :
+										   rel);
+
+		/*
+		 * Join stats have no single relation to use as a name prefix, so the
+		 * qualified column list is the whole name.
+		 */
+		if (isjoin)
+			namestr = ChooseExtendedStatisticName(ChooseExtendedStatisticNameAddition(stmt->exprs,
+																					  relid,
+																					  relids),
+												  NULL,
+												  "stat",
+												  namespaceId);
+		else
+			namestr = ChooseExtendedStatisticName(RelationGetRelationName(rel),
+												  ChooseExtendedStatisticNameAddition(stmt->exprs,
+																					  relid,
+																					  NIL),
+												  "stat",
+												  namespaceId);
 	}
 	namestrcpy(&stxname, namestr);
 
@@ -208,7 +283,10 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 					(errcode(ERRCODE_DUPLICATE_OBJECT),
 					 errmsg("statistics object \"%s\" already exists, skipping",
 							namestr)));
-			relation_close(rel, NoLock);
+			if (rel)
+				relation_close(rel, NoLock);
+			foreach(lc, join_rels)
+				relation_close((Relation) lfirst(lc), NoLock);
 			return InvalidObjectAddress;
 		}
 
@@ -252,6 +330,12 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 			HeapTuple	atttuple;
 			Form_pg_attribute attForm;
 			TypeCacheEntry *type;
+
+			/* Join stats require table-qualified column names */
+			if (isjoin)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_COLUMN_REFERENCE),
+						 errmsg("join statistics require table-qualified column names")));
 
 			attname = selem->name;
 
@@ -308,18 +392,27 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 
 			/*
 			 * Disallow data types without a less-than operator in
-			 * multivariate statistics.
+			 * multivariate statistics.  Join stats always need this because
+			 * the MCV builder requires a sort operator.
 			 */
-			if (numcols > 1)
+			if (isjoin || numcols > 1)
 			{
+				Oid			col_relid;
+
 				type = lookup_type_cache(var->vartype, TYPECACHE_LT_OPR);
 				if (type->lt_opr == InvalidOid)
+				{
+					if (isjoin)
+						col_relid = list_nth_oid(relids, var->varno - 1);
+					else
+						col_relid = relid;
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							 errmsg("cannot create multivariate statistics on column \"%s\"",
-									get_attname(relid, var->varattno, false)),
+									get_attname(col_relid, var->varattno, false)),
 							 errdetail("The type %s has no default btree operator class.",
 									   format_type_be(var->vartype))));
+				}
 			}
 
 			stxexprs = lappend(stxexprs, (Node *) var);
@@ -330,15 +423,21 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 			Node	   *expr = selem->expr;
 			Oid			atttype;
 			TypeCacheEntry *type;
-			Bitmapset  *expr_attrs = NULL;
+			Bitmapset  *attnums = NULL;
 			int			k;
 
 			Assert(expr != NULL);
 
-			pull_varattnos(expr, 1, &expr_attrs);
+			/* Join stats only support simple column references */
+			if (isjoin)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("join statistics do not support expressions")));
+
+			pull_varattnos(expr, 1, &attnums);
 
 			k = -1;
-			while ((k = bms_next_member(expr_attrs, k)) >= 0)
+			while ((k = bms_next_member(attnums, k)) >= 0)
 			{
 				AttrNumber	attnum = k + FirstLowInvalidHeapAttributeNumber;
 
@@ -378,11 +477,22 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 	}
 
 	/*
+	 * For join statistics, check the columns and indexes.
+	 * transformStatsStmt() already resolved and checked the join conditions.
+	 */
+	if (isjoin)
+	{
+		check_join_stats_columns(stmt, stxexprs);
+		check_join_stats_indexes(stmt, join_rels);
+	}
+
+	/*
 	 * Check that at least two columns were specified in the statement, or
 	 * that we're building statistics on a single expression (or virtual
-	 * generated column).
+	 * generated column).  Join statistics are exempt since single-column MCV
+	 * over a join captures cross-relation frequency data.
 	 */
-	if (numcols == 1)
+	if (numcols == 1 && !isjoin)
 	{
 		Node	   *single = (Node *) linitial(stxexprs);
 
@@ -431,9 +541,12 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 
 	/*
 	 * If no statistic type was specified, build them all (but only when the
-	 * statistics is defined on more than one column/expression).
+	 * statistics is defined on more than one column/expression).  Join
+	 * statistics support only MCV lists, on any number of columns.
 	 */
-	if ((!requested_type) && (numcols >= 2))
+	if (!requested_type && isjoin)
+		build_mcv = true;
+	else if (!requested_type && numcols >= 2)
 	{
 		build_ndistinct = true;
 		build_dependencies = true;
@@ -447,18 +560,22 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 	 * like expressions they get no pg_statistic row, so they need
 	 * per-expression stats).  Plain columns are skipped, since they already
 	 * have univariate statistics in pg_statistic.  These give good estimates
-	 * where per-clause estimates matter (e.g. functional dependencies).
+	 * where per-clause estimates matter (e.g. functional dependencies). Join
+	 * statistics cover plain columns only, so they build none.
 	 */
 	build_expressions = false;
-	foreach(cell, stxexprs)
+	if (!isjoin)
 	{
-		Node	   *expr = (Node *) lfirst(cell);
-
-		if (!IsA(expr, Var) ||
-			get_attgenerated(relid, ((Var *) expr)->varattno) == ATTRIBUTE_GENERATED_VIRTUAL)
+		foreach(cell, stxexprs)
 		{
-			build_expressions = true;
-			break;
+			Node	   *expr = (Node *) lfirst(cell);
+
+			if (!IsA(expr, Var) ||
+				get_attgenerated(relid, ((Var *) expr)->varattno) == ATTRIBUTE_GENERATED_VIRTUAL)
+			{
+				build_expressions = true;
+				break;
+			}
 		}
 	}
 
@@ -503,6 +620,15 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 					 errmsg("duplicate expression in statistics definition")));
 	}
 
+	/*
+	 * For join statistics, only MCV is currently supported.
+	 */
+	if (isjoin && (build_ndistinct || build_dependencies || build_expressions))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("join statistics support only the mcv kind"),
+				 errdetail("The ndistinct and dependencies kinds require a single table.")));
+
 	/* construct the char array of enabled statistic types */
 	ntypes = 0;
 	if (build_ndistinct)
@@ -540,12 +666,21 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 	values[Anum_pg_statistic_ext_stxkind - 1] = PointerGetDatum(stxkind);
 	values[Anum_pg_statistic_ext_stxexprs - 1] = exprsDatum;
 
+	if (isjoin)
+		values[Anum_pg_statistic_ext_stxjoinconds - 1] =
+			CStringGetTextDatum(nodeToString(stmt->joinconds));
+	else
+		nulls[Anum_pg_statistic_ext_stxjoinconds - 1] = true;
+
 	/* insert it into pg_statistic_ext */
 	htup = heap_form_tuple(statrel->rd_att, values, nulls);
 	CatalogTupleInsert(statrel, htup);
 	heap_freetuple(htup);
 
 	relation_close(statrel, RowExclusiveLock);
+
+	if (isjoin)
+		StoreStatisticsRelations(statoid, relids);
 
 	/*
 	 * We used to create the pg_statistic_ext_data tuple too, but it's not
@@ -556,17 +691,35 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 	InvokeObjectPostCreateHook(StatisticExtRelationId, statoid, 0);
 
 	/*
-	 * Invalidate relcache so that others see the new statistics object.
+	 * Invalidate relcache so that others see the new statistics object.  A
+	 * join statistics object can be found from each of its tables, so all of
+	 * them need it.
 	 */
-	CacheInvalidateRelcache(rel);
+	if (isjoin)
+	{
+		foreach(lc, join_rels)
+		{
+			Relation	jrel = (Relation) lfirst(lc);
 
-	relation_close(rel, NoLock);
+			CacheInvalidateRelcache(jrel);
+			relation_close(jrel, NoLock);
+		}
+	}
+	else
+	{
+		CacheInvalidateRelcache(rel);
+		relation_close(rel, NoLock);
+	}
 
 	/*
 	 * Add an AUTO dependency on each column used in the stats, so that the
 	 * stats object goes away if any or all of them get dropped.
 	 */
 	ObjectAddressSet(myself, StatisticExtRelationId, statoid);
+
+	/* For join statistics, record dependencies on the columns of every table */
+	if (isjoin)
+		record_join_stats_dependencies(&myself, stmt, stxexprs);
 
 	/*
 	 * If there are no dependencies on a column, give the statistics object an
@@ -587,16 +740,22 @@ CreateStatistics(List *relids, CreateStatsStmt *stmt, bool check_rights)
 
 	/*
 	 * Store dependencies on anything mentioned in statistics expressions,
-	 * just like we do for index expressions.
+	 * just like we do for index expressions.  For join stats, the explicit
+	 * dependency recording above handles columns across multiple relations,
+	 * as recordDependencyOnSingleRelExpr only works for a single relation's
+	 * Vars.
 	 */
-	if (check_rights)
-		CheckUsageOnTypesInSingleRelExpr((Node *) stxexprs, relid, GetUserId());
+	if (!isjoin)
+	{
+		if (check_rights)
+			CheckUsageOnTypesInSingleRelExpr((Node *) stxexprs, relid, GetUserId());
 
-	recordDependencyOnSingleRelExpr(&myself,
-									(Node *) stxexprs,
-									relid,
-									DEPENDENCY_NORMAL,
-									DEPENDENCY_AUTO, false);
+		recordDependencyOnSingleRelExpr(&myself,
+										(Node *) stxexprs,
+										relid,
+										DEPENDENCY_NORMAL,
+										DEPENDENCY_AUTO, false);
+	}
 
 	/*
 	 * Also add dependencies on namespace and owner.  These are required
@@ -778,10 +937,12 @@ void
 RemoveStatisticsById(Oid statsOid)
 {
 	Relation	relation;
-	Relation	rel;
+	Relation	rel = NULL;
 	HeapTuple	tup;
 	Form_pg_statistic_ext statext;
 	Oid			relid;
+	List	   *relids;
+	ListCell   *lc;
 
 	/*
 	 * Delete the pg_statistic_ext tuple.  Also send out a cache inval on the
@@ -803,21 +964,275 @@ RemoveStatisticsById(Oid statsOid)
 	 * both. We lock the user table first, to prevent other processes (e.g.
 	 * DROP STATISTICS) from removing the row concurrently.
 	 */
-	rel = table_open(relid, ShareUpdateExclusiveLock);
+	if (OidIsValid(relid))
+		rel = table_open(relid, ShareUpdateExclusiveLock);
 
 	RemoveStatisticsDataById(statsOid, true);
 	RemoveStatisticsDataById(statsOid, false);
 
-	CacheInvalidateRelcacheByRelid(relid);
+	/*
+	 * Join statistics have no table of their own to lock.  The lock on the
+	 * statistics object, which DROP STATISTICS and the deletion of dependent
+	 * objects take before getting here, keeps others from removing it.  Each
+	 * of their tables can find them, so each needs the cache inval.
+	 */
+	if (OidIsValid(relid))
+		CacheInvalidateRelcacheByRelid(relid);
+	else
+	{
+		relids = DeleteStatisticsRelations(statsOid);
+		foreach(lc, relids)
+			CacheInvalidateRelcacheByRelid(lfirst_oid(lc));
+	}
 
 	CatalogTupleDelete(relation, &tup->t_self);
 
 	ReleaseSysCache(tup);
 
 	/* Keep lock until the end of the transaction. */
-	table_close(rel, NoLock);
+	if (rel)
+		table_close(rel, NoLock);
 
 	table_close(relation, RowExclusiveLock);
+}
+
+/*
+ * check_join_stats_rel -
+ *		Check what only join statistics require of a table, beyond the
+ *		checks CreateStatistics() makes of every table.
+ */
+static void
+check_join_stats_rel(Relation rel)
+{
+	/*
+	 * XXX Tables with inheritance children are not supported yet, as the
+	 * sampling would not cover the children.  find_inheritance_children()
+	 * rather than has_subclass(), which stays true after the last child is
+	 * dropped.
+	 */
+	if (find_inheritance_children(RelationGetRelid(rel), NoLock) != NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("join statistics do not support tables with inheritance children"),
+				 errdetail("Table \"%s\" has inheritance children.",
+						   RelationGetRelationName(rel))));
+
+	/*
+	 * Join statistics are built by whoever runs ANALYZE STATISTICS or a
+	 * database-wide ANALYZE, in any session, and no session can read the
+	 * temporary tables of another.
+	 */
+	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("join statistics must not use temporary tables"),
+				 errdetail("Table \"%s\" is a temporary table.",
+						   RelationGetRelationName(rel))));
+}
+
+/*
+ * check_join_stats_indexes -
+ *		Warn about a join condition whose probed table has no index to
+ *		sample with.
+ *
+ * Sampling probes the later table of each condition from the earlier one,
+ * so that table needs an index on its join column.  The object is created
+ * anyway: ANALYZE skips it while there is no index and uses any suitable
+ * one it finds, so no dependency on an index is recorded.
+ */
+static void
+check_join_stats_indexes(CreateStatsStmt *stmt, List *rels)
+{
+	ListCell   *lc;
+
+	foreach(lc, stmt->joinconds)
+	{
+		OpExpr	   *opexpr = lfirst_node(OpExpr, lc);
+		Var		   *sampled_var;
+		Var		   *indexed_var;
+		bool		commuted;
+		Relation	indexed_rel;
+
+		join_stats_cond_sides(opexpr, &sampled_var, &indexed_var, &commuted);
+		indexed_rel = (Relation) list_nth(rels, indexed_var->varno - 1);
+
+		if (!OidIsValid(find_index_for_operator(indexed_rel,
+												indexed_var->varattno,
+												join_stats_probe_operator(opexpr,
+																		  commuted),
+												opexpr->inputcollid)))
+			ereport(WARNING,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("no suitable index on \"%s\" column \"%s\" for join statistics",
+							RelationGetRelationName(indexed_rel),
+							get_attname(RelationGetRelid(indexed_rel),
+										indexed_var->varattno, false)),
+					 errdetail("ANALYZE skips the statistics object while the table has no suitable index."),
+					 errhint("Create an index on the join column.")));
+	}
+}
+
+/*
+ * check_join_stats_columns -
+ *		Refuse the columns join statistics cannot be built on, in the column
+ *		list or in the join conditions.
+ *
+ * XXX A virtual generated column is an expression, as single-table
+ * statistics treat it, and join statistics do not support expressions yet.
+ */
+static void
+check_join_stats_columns(CreateStatsStmt *stmt, List *stxexprs)
+{
+	List	   *vars;
+	ListCell   *lc;
+
+	vars = list_concat(pull_var_clause((Node *) stmt->joinconds, 0),
+					   stxexprs);
+	foreach(lc, vars)
+	{
+		Var		   *var = lfirst_node(Var, lc);
+		Oid			key_relid;
+
+		key_relid = list_nth_oid(stmt->joinrels, var->varno - 1);
+
+		if (get_attgenerated(key_relid, var->varattno) == ATTRIBUTE_GENERATED_VIRTUAL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("statistics creation on virtual generated columns is not supported"),
+					 errdetail("Column \"%s\" of relation \"%s\" is a virtual generated column.",
+							   get_attname(key_relid, var->varattno, false),
+							   get_rel_name(key_relid))));
+	}
+}
+
+/*
+ * StoreStatisticsRelations -
+ *		Store the tables of a join statistics object in pg_statistic_ext_rel,
+ *		one row per position.
+ */
+static void
+StoreStatisticsRelations(Oid statoid, List *relids)
+{
+	Relation	relrel;
+	ListCell   *lc;
+
+	relrel = table_open(StatisticExtRelRelationId, RowExclusiveLock);
+
+	foreach(lc, relids)
+	{
+		Datum		values[Natts_pg_statistic_ext_rel];
+		bool		nulls[Natts_pg_statistic_ext_rel];
+		HeapTuple	tuple;
+
+		memset(nulls, false, sizeof(nulls));
+		values[Anum_pg_statistic_ext_rel_stxoid - 1] = ObjectIdGetDatum(statoid);
+		values[Anum_pg_statistic_ext_rel_stxrpos - 1] =
+			Int32GetDatum(foreach_current_index(lc) + 1);
+		values[Anum_pg_statistic_ext_rel_stxrrelid - 1] =
+			ObjectIdGetDatum(lfirst_oid(lc));
+
+		tuple = heap_form_tuple(RelationGetDescr(relrel), values, nulls);
+		CatalogTupleInsert(relrel, tuple);
+		heap_freetuple(tuple);
+	}
+
+	table_close(relrel, RowExclusiveLock);
+}
+
+/*
+ * DeleteStatisticsRelations -
+ *		Delete the pg_statistic_ext_rel rows of a join statistics object.
+ *
+ * Returns the OIDs of its tables.
+ */
+static List *
+DeleteStatisticsRelations(Oid statoid)
+{
+	Relation	relrel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *relids = NIL;
+
+	relrel = table_open(StatisticExtRelRelationId, RowExclusiveLock);
+	ScanKeyInit(&key,
+				Anum_pg_statistic_ext_rel_stxoid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(statoid));
+	scan = systable_beginscan(relrel, StatisticExtRelStxoidPosIndexId, true,
+							  NULL, 1, &key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_statistic_ext_rel form = (Form_pg_statistic_ext_rel) GETSTRUCT(tuple);
+
+		relids = lappend_oid(relids, form->stxrrelid);
+		CatalogTupleDelete(relrel, &tuple->t_self);
+	}
+	systable_endscan(scan);
+	table_close(relrel, RowExclusiveLock);
+
+	return relids;
+}
+
+/*
+ * record_join_stats_dependencies -
+ *		Record AUTO dependencies on the columns a join statistics object
+ *		uses, in its join conditions and its column list, and NORMAL ones on
+ *		the operators of its join conditions, as foreign keys have on theirs.
+ *
+ * recordDependencyOnSingleRelExpr() cannot be used, as the Vars belong to
+ * several relations.
+ */
+static void
+record_join_stats_dependencies(const ObjectAddress *myself,
+							   CreateStatsStmt *stmt, List *stxexprs)
+{
+	ObjectAddresses *addrs_auto;
+	ObjectAddresses *addrs_normal;
+	ObjectAddress referenced;
+	ListCell   *lc;
+
+	addrs_auto = new_object_addresses();
+	addrs_normal = new_object_addresses();
+
+	foreach(lc, stmt->joinconds)
+	{
+		OpExpr	   *opexpr = lfirst_node(OpExpr, lc);
+		Var		   *vars[2];
+
+		if (!join_stats_cond_vars((Node *) opexpr, &vars[0], &vars[1]))
+			elog(ERROR, "unexpected join statistics condition");
+		ObjectAddressSet(referenced, OperatorRelationId, opexpr->opno);
+		add_exact_object_address(&referenced, addrs_normal);
+		for (int j = 0; j < 2; j++)
+		{
+			/* varno N is joinrels[N-1] */
+			Assert(vars[j]->varno >= 1 &&
+				   vars[j]->varno <= list_length(stmt->joinrels));
+			ObjectAddressSubSet(referenced, RelationRelationId,
+								list_nth_oid(stmt->joinrels,
+											 vars[j]->varno - 1),
+								vars[j]->varattno);
+			add_exact_object_address(&referenced, addrs_auto);
+		}
+	}
+
+	foreach(lc, stxexprs)
+	{
+		Var		   *var = lfirst_node(Var, lc);
+
+		Assert(var->varno >= 1 &&
+			   var->varno <= list_length(stmt->joinrels));
+		ObjectAddressSubSet(referenced, RelationRelationId,
+							list_nth_oid(stmt->joinrels, var->varno - 1),
+							var->varattno);
+		add_exact_object_address(&referenced, addrs_auto);
+	}
+
+	record_object_address_dependencies(myself, addrs_auto, DEPENDENCY_AUTO);
+	record_object_address_dependencies(myself, addrs_normal, DEPENDENCY_NORMAL);
+	free_object_addresses(addrs_auto);
+	free_object_addresses(addrs_normal);
 }
 
 /*
@@ -872,6 +1287,12 @@ ChooseExtendedStatisticName(const char *name1, const char *name2,
  * names for it.  This will be passed to ChooseExtendedStatisticName along
  * with the parent table name and a suitable label.
  *
+ * For a join statistics object (joinrels != NIL) the columns are qualified
+ * with their relation name and the result is used as "name1" instead, since a
+ * bare column name would not identify which relation it came from.  The
+ * relation name is written only when it differs from the previous column's,
+ * so (t1.a, t1.b, t2.c, t2.d) gives t1_a_b_t2_c_d.
+ *
  * We know that less than NAMEDATALEN characters will actually be used,
  * so we can truncate the result once we've generated that many.
  *
@@ -879,16 +1300,18 @@ ChooseExtendedStatisticName(const char *name1, const char *name2,
  * ChooseIndexNameAddition.
  */
 static char *
-ChooseExtendedStatisticNameAddition(List *exprs, Oid relid)
+ChooseExtendedStatisticNameAddition(List *exprs, Oid relid, List *joinrels)
 {
 	char		buf[NAMEDATALEN * 2];
 	int			buflen = 0;
+	Oid			prevrelid = InvalidOid;
 	ListCell   *lc;
 
 	buf[0] = '\0';
 	foreach(lc, exprs)
 	{
 		StatsElem  *selem = (StatsElem *) lfirst(lc);
+		char		qualbuf[NAMEDATALEN * 2];
 		const char *name;
 
 		/* It should be one of these, but just skip if it happens not to be */
@@ -899,10 +1322,33 @@ ChooseExtendedStatisticNameAddition(List *exprs, Oid relid)
 
 		/*
 		 * A simple column reference resolves to a bare Var; use the column
-		 * name.
+		 * name.  For a join object, qualify it with the relation name when
+		 * the relation differs from the previous column's.
 		 */
 		if (!name && selem->expr && IsA(selem->expr, Var))
-			name = get_attname(relid, ((Var *) selem->expr)->varattno, true);
+		{
+			Var		   *var = (Var *) selem->expr;
+			Oid			colrelid = joinrels ? list_nth_oid(joinrels, var->varno - 1) : relid;
+
+			name = get_attname(colrelid, var->varattno, true);
+
+			if (name && joinrels && colrelid != prevrelid)
+			{
+				char	   *relname = get_rel_name(colrelid);
+
+				if (relname)
+				{
+					snprintf(qualbuf, sizeof(qualbuf), "%s_%s", relname, name);
+					name = qualbuf;
+				}
+				else
+					name = NULL;	/* defensive: fall back to "expr" */
+			}
+
+			prevrelid = name ? colrelid : InvalidOid;
+		}
+		else
+			prevrelid = InvalidOid;
 
 		/*
 		 * We use fixed 'expr' for expressions, which have empty column names.
@@ -952,4 +1398,41 @@ StatisticsGetRelation(Oid statId, bool missing_ok)
 	result = stx->stxrelid;
 	ReleaseSysCache(tuple);
 	return result;
+}
+
+/*
+ * StatisticsGetJoinRelations -
+ *		Get the tables of a join statistics object, by position.
+ *
+ * Returns NIL for statistics on a single table.
+ */
+List *
+StatisticsGetJoinRelations(Oid statId)
+{
+	Relation	relrel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *relids = NIL;
+
+	relrel = table_open(StatisticExtRelRelationId, AccessShareLock);
+	ScanKeyInit(&key,
+				Anum_pg_statistic_ext_rel_stxoid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(statId));
+	scan = systable_beginscan(relrel, StatisticExtRelStxoidPosIndexId, true,
+							  NULL, 1, &key);
+
+	/* the index returns the rows in position order */
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_statistic_ext_rel form = (Form_pg_statistic_ext_rel) GETSTRUCT(tuple);
+
+		Assert(form->stxrpos == list_length(relids) + 1);
+		relids = lappend_oid(relids, form->stxrrelid);
+	}
+	systable_endscan(scan);
+	table_close(relrel, AccessShareLock);
+
+	return relids;
 }

@@ -10354,8 +10354,12 @@ ATExecAddStatistics(AlteredTableInfo *tab, Relation rel,
 	/* The owner must be set to the original statistics owner */
 	Assert(OidIsValid(stmt->owner));
 
-	address = CreateStatistics(list_make1_oid(RelationGetRelid(rel)),
-							   stmt, !is_rebuild);
+	/* join statistics are created on all the tables of their join */
+	if (stmt->joinrels != NIL)
+		address = CreateStatistics(stmt->joinrels, stmt, !is_rebuild);
+	else
+		address = CreateStatistics(list_make1_oid(RelationGetRelid(rel)),
+								   stmt, !is_rebuild);
 
 	return address;
 }
@@ -16873,6 +16877,14 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 		Oid			relid;
 
 		relid = StatisticsGetRelation(oldId, false);
+
+		/*
+		 * Join statistics belong to none of their tables.  Re-create them on
+		 * the table being altered.  Their other tables are locked as for
+		 * CREATE STATISTICS, when the definition is parsed again.
+		 */
+		if (!OidIsValid(relid))
+			relid = tab->relid;
 
 		/*
 		 * As above, make sure we have lock on the statistics object's table

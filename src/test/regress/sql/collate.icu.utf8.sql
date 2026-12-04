@@ -766,6 +766,60 @@ INSERT INTO test_arbiter_ci VALUES ('ABC', 'fourth')
   DO SELECT RETURNING *;  -- error
 SELECT x, y FROM test_arbiter_ci;
 DROP TABLE test_arbiter_ci;
+
+-- Join statistics must not sample the join through an index that differs
+-- from the join condition in collation
+CREATE TABLE test_join_mcv_ci (x text COLLATE case_insensitive);
+INSERT INTO test_join_mcv_ci SELECT x FROM test3ci;
+CREATE TABLE test_join_mcv_ci_inner (x text COLLATE case_insensitive);
+INSERT INTO test_join_mcv_ci_inner SELECT x FROM test1ci;
+CREATE INDEX test_join_mcv_ci_inner_c ON test_join_mcv_ci_inner (x COLLATE "C");
+CREATE STATISTICS test_join_mcv_ci_stats (mcv) ON t2.x
+  FROM test_join_mcv_ci t1 JOIN test_join_mcv_ci_inner t2 ON (t1.x = t2.x);  -- warning
+ANALYZE STATISTICS test_join_mcv_ci_stats;  -- warning
+SELECT m.values, m.frequency FROM pg_statistic_ext s
+  JOIN pg_statistic_ext_data d ON (d.stxoid = s.oid),
+  pg_mcv_list_items(d.stxdmcv) m
+WHERE s.stxname = 'test_join_mcv_ci_stats' ORDER BY m.values;
+CREATE INDEX test_join_mcv_ci_inner_ci ON test_join_mcv_ci_inner (x);
+ANALYZE STATISTICS test_join_mcv_ci_stats;
+SELECT m.values, m.frequency FROM pg_statistic_ext s
+  JOIN pg_statistic_ext_data d ON (d.stxoid = s.oid),
+  pg_mcv_list_items(d.stxdmcv) m
+WHERE s.stxname = 'test_join_mcv_ci_stats' ORDER BY m.values;
+DROP TABLE test_join_mcv_ci, test_join_mcv_ci_inner;
+
+-- Join statistics describe the join in the collation of its condition, so
+-- they are not used for a join of the same columns in another collation
+CREATE FUNCTION test_join_mcv_rows(query text) RETURNS int
+LANGUAGE plpgsql AS $$
+DECLARE
+  plan json;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || query INTO plan;
+  RETURN (plan->0->'Plan'->>'Plan Rows')::int;
+END
+$$;
+CREATE TABLE test_join_mcv_coll (x text COLLATE case_insensitive);
+CREATE TABLE test_join_mcv_coll_dim (x text COLLATE case_insensitive PRIMARY KEY);
+INSERT INTO test_join_mcv_coll_dim
+  SELECT chr(ascii('a') + g) FROM generate_series(0, 9) g;
+-- 90 rows of 'A', which joins 'a' only case-insensitively, and one row of
+-- each lowercase letter
+INSERT INTO test_join_mcv_coll SELECT 'A' FROM generate_series(1, 90);
+INSERT INTO test_join_mcv_coll SELECT x FROM test_join_mcv_coll_dim;
+ANALYZE test_join_mcv_coll, test_join_mcv_coll_dim;
+CREATE STATISTICS test_join_mcv_coll_stats (mcv) ON d.x
+  FROM test_join_mcv_coll f JOIN test_join_mcv_coll_dim d ON (f.x = d.x);
+ANALYZE STATISTICS test_join_mcv_coll_stats;
+-- case-insensitively, 'a' is 91 of the 100 joined rows
+SELECT test_join_mcv_rows('SELECT * FROM test_join_mcv_coll f
+  JOIN test_join_mcv_coll_dim d ON (f.x = d.x) WHERE d.x = ''a''');
+-- in "C", only the one 'a' row joins it
+SELECT test_join_mcv_rows('SELECT * FROM test_join_mcv_coll f
+  JOIN test_join_mcv_coll_dim d ON (f.x = d.x COLLATE "C") WHERE d.x = ''a''');
+DROP TABLE test_join_mcv_coll, test_join_mcv_coll_dim;
+DROP FUNCTION test_join_mcv_rows(text);
 SELECT string_to_array('ABC,DEF,GHI' COLLATE case_insensitive, ',', 'abc');
 SELECT string_to_array('ABCDEFGHI' COLLATE case_insensitive, NULL, 'b');
 
