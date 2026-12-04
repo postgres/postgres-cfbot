@@ -644,6 +644,10 @@ struct PlannerInfo
 	bool		hasRecursion;
 	/* true if any base relation has join statistics */
 	bool		hasJoinStats;
+	/* true once join_mcv_candidates is built */
+	bool		joinMCVCandidatesBuilt;
+	/* join statistics of pairs of base relations, see join_mcv.c */
+	List	   *join_mcv_candidates pg_node_attr(read_write_ignore);
 	/* true if a planner extension may replan this subquery */
 	bool		assumeReplanning;
 

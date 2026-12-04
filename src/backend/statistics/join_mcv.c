@@ -1113,39 +1113,38 @@ clauses_have_join_condition(List *clauses,
 }
 
 /*
- * stat_describes_join -
- *	  Does a stat describe the join of first_rel and other_rel being
- *	  estimated?
+ * stat_join_condition -
+ *	  Can a stat describe the join of first_rel and other_rel?
  *
- * The stat's condition must be among clauses, the join clauses estimated at
- * this step, and the query must have no other join condition between the two
- * relations.  Those are counted from the planner's data rather than from
- * clauses, since a caller may estimate only some of them, such as the
- * clauses of a foreign key.  Requiring the condition among the step's
- * clauses is what applies a stat exactly once: a clause pushed down into a
- * parameterized path is estimated there, and is absent from the join above
- * it.
+ * The query must have no other join condition between the two relations
+ * than the stat's.  Those are counted from the planner's data rather than
+ * from the clauses of a join step, since a caller may estimate only some of
+ * them, such as the clauses of a foreign key.  Whether a step's clauses
+ * enforce the stat's condition is left to clauses_have_join_condition(), as
+ * it is the only part that depends on the step.
  *
- * Sets *first_key and *other_key to the columns of the stat's condition.
+ * Sets *first_key and *other_key to the columns of the stat's condition,
+ * *opno to its operator for the (first, other) order, and *collid to its
+ * collation.
  *
  * XXX Several conditions would need each of the stat's conditions matched to
  * a distinct join condition of the query, and composite key lookups in
  * ANALYZE.
  */
 static bool
-stat_describes_join(PlannerInfo *root,
+stat_join_condition(PlannerInfo *root,
 					StatisticExtInfo *stat,
 					RelOptInfo *first_rel,
 					RelOptInfo *other_rel,
-					List *clauses,
 					AttrNumber *first_key,
-					AttrNumber *other_key)
+					AttrNumber *other_key,
+					Oid *opno,
+					Oid *collid)
 {
 	OpExpr	   *cond;
 	Var		   *first_var;
 	Var		   *other_var;
 	bool		commuted;
-	Oid			opno;
 
 	if (list_length(stat->joinconds) != 1)
 		return false;
@@ -1155,19 +1154,15 @@ stat_describes_join(PlannerInfo *root,
 	Assert(first_var->varno == 1 && other_var->varno == 2);
 
 	/* the operator for the (first, other) order */
-	opno = commuted ? get_commutator(cond->opno) : cond->opno;
-	if (!OidIsValid(opno))
+	*opno = commuted ? get_commutator(cond->opno) : cond->opno;
+	if (!OidIsValid(*opno))
 		return false;
 
+	*collid = cond->inputcollid;
 	*first_key = first_var->varattno;
 	*other_key = other_var->varattno;
 
-	if (count_relevant_joinclauses(root, first_rel, other_rel) != 1)
-		return false;
-
-	return clauses_have_join_condition(clauses, first_rel, other_rel,
-									   *first_key, *other_key, opno,
-									   cond->inputcollid);
+	return count_relevant_joinclauses(root, first_rel, other_rel) == 1;
 }
 
 /*
@@ -1210,204 +1205,250 @@ join_mcv_combine_selectivities(Selectivity join_sel,
 }
 
 /*
- * join_mcv_pair_selectivities
- *		Estimate the selectivity of the filters covered by join MCV
- *		statistics, within the join and in the tables.
- *
- * Searches the statlists of a pair of base relations for a join stat that
- * describes their join, given the join clauses being estimated.  *joinsel is
- * set to the share of the join that satisfies the filters the stat covers,
- * and *relssel to the product, over the two relations, of the selectivity of
- * each relation's covered filters.  The caller combines the two with its
- * estimate of the join clause using join_mcv_combine_selectivities().
- * Uncovered filters need nothing here, as they are already reflected in the
- * relations' rows.
- *
- * Returns false if no join stat applies.  *joinsel may be 0, when a stat
- * storing every combination in the join has none matching the filters.
+ * A join stat that may correct the join of first_rel with other_rel, with
+ * everything about it that does not depend on the join step: the filters it
+ * covers and their selectivities.  Whether a step's clauses enforce its join
+ * condition is left to check at each step.
  */
-static bool
-join_mcv_pair_selectivities(PlannerInfo *root,
-							RelOptInfo *baserel1,
-							RelOptInfo *baserel2,
-							List *clauses,
-							Selectivity *joinsel,
-							Selectivity *relssel)
+typedef struct JoinMCVCandidate
 {
-	RelOptInfo *rels[2];
-	int			r;
-	Selectivity best_join_sel = 0.0;
-	Selectivity best_rels_sel = 0.0;
-	int			best_ncovered = 0;
+	Relids		relids;			/* first_rel and other_rel */
+	RelOptInfo *first_rel;
+	RelOptInfo *other_rel;
+	AttrNumber	first_key;		/* columns of the stat's join condition */
+	AttrNumber	other_key;
+	Oid			opno;			/* its operator, for the (first, other) order */
+	Oid			collid;			/* and its collation */
+	bool		full;			/* covers all filters of both relations */
+	bool		usable_partial; /* not ruled out by the one-row floor */
+	int			ncovered;		/* number of filters covered */
+	Selectivity covered_join_sel;
+	Selectivity covered_rels_sel;
+} JoinMCVCandidate;
 
-	if (baserel1->rtekind != RTE_RELATION || baserel2->rtekind != RTE_RELATION)
-		return false;
+/*
+ * build_join_mcv_candidate
+ *		Compute whether a join stat may correct the join of first_rel, as its
+ *		first table, with other_rel, at any join step.
+ *
+ * Returns NULL if it cannot.  The candidate is allocated in cxt.  Scratch
+ * allocations stay in the current memory context.
+ */
+static JoinMCVCandidate *
+build_join_mcv_candidate(PlannerInfo *root,
+						 StatisticExtInfo *stat,
+						 RelOptInfo *first_rel,
+						 RelOptInfo *other_rel,
+						 MemoryContext cxt)
+{
+	RangeTblEntry *first_rte = root->simple_rte_array[first_rel->relid];
+	RangeTblEntry *other_rte = root->simple_rte_array[other_rel->relid];
+	JoinStatRel statrels[2];
+	List	   *filters;
+	Selectivity covered_join_sel;
+	Selectivity covered_rels_sel;
+	Selectivity mcv_basesel;
+	Selectivity mcv_totalsel;
+	AttrNumber	first_key;
+	AttrNumber	other_key;
+	Oid			opno;
+	Oid			collid;
+	int			ncovered;		/* number of filters the stat covers */
+	int			nfilters;		/* total baserestrictinfo clauses on both rels */
+	int			i;
+	MemoryContext oldcxt;
+	JoinMCVCandidate *cand;
 
-	/* The floors on the covered selectivities below divide by tuples */
-	if (baserel1->tuples <= 0 || baserel2->tuples <= 0)
-		return false;
-
-	rels[0] = baserel1;
-	rels[1] = baserel2;
+	/* Skip non-join and non-MCV stats */
+	if (stat->joinrels == NIL || stat->kind != STATS_EXT_MCV)
+		return NULL;
 
 	/*
-	 * Try each relation as the first table of a stat.  A stat covering all
-	 * the filters is used at once, and otherwise the one covering the most.
+	 * Skip statistics with mismatching stxdinherit value.  The data describe
+	 * every table of the join, so both must match.
 	 */
-	for (r = 0; r < 2; r++)
+	if (stat->inherit != first_rte->inh ||
+		stat->inherit != other_rte->inh)
+		return NULL;
+
+	/*
+	 * Check that this stat joins first_rel, as its first table, to other_rel.
+	 * It is in the statlists of both, so it is checked once in each order,
+	 * and only one can match unless the two are the same table.
+	 */
+	if (list_length(stat->joinrels) != 2 ||
+		linitial_oid(stat->joinrels) != first_rte->relid ||
+		lsecond_oid(stat->joinrels) != other_rte->relid)
+		return NULL;
+
+	if (!stat_join_condition(root, stat, first_rel, other_rel,
+							 &first_key, &other_key, &opno, &collid))
+		return NULL;
+
+	/* the stat's definition numbers first_rel 1, the other table 2 */
+	statrels[0].rel = first_rel;
+	statrels[0].stat_varno = 1;
+	statrels[0].joinkey = first_key;
+	statrels[1].rel = other_rel;
+	statrels[1].stat_varno = 2;
+	statrels[1].joinkey = other_key;
+
+	/*
+	 * Which filters does it cover?  Without at least one, the stat cannot
+	 * improve on the standard join selectivity estimate.
+	 */
+	filters = NIL;
+	for (i = 0; i < lengthof(statrels); i++)
+		match_filters_for_rel(root, stat, statrels, lengthof(statrels),
+							  &statrels[i], &filters);
+	if (filters == NIL)
+		return NULL;
+	ncovered = list_length(filters);
+	nfilters = list_length(other_rel->baserestrictinfo) +
+		list_length(first_rel->baserestrictinfo);
+
+	/*
+	 * The selectivity of each relation's covered filters, through
+	 * clauselist_selectivity() so that single-table extended statistics are
+	 * used, as they were for the relation's rows.  It is at least one row, as
+	 * set_baserel_size_estimates() clamps the rows to at least one.  When the
+	 * covered filters are all of the relation's restrictions, this is that
+	 * clamp exactly.
+	 */
+	covered_rels_sel = 1.0;
+	for (i = 0; i < lengthof(statrels); i++)
 	{
-		RelOptInfo *first_rel = rels[r];
-		RelOptInfo *other_rel = rels[1 - r];
-		RangeTblEntry *first_rte = root->simple_rte_array[first_rel->relid];
-		RangeTblEntry *other_rte = root->simple_rte_array[other_rel->relid];
-		ListCell   *lc;
-		int			nfilters;	/* total baserestrictinfo clauses on both rels */
+		List	   *rinfos = NIL;
+		Selectivity sel = 1.0;
 
-		nfilters = list_length(other_rel->baserestrictinfo) +
-			list_length(first_rel->baserestrictinfo);
-
-		foreach(lc, first_rel->statlist)
+		foreach_ptr(JoinMCVFilter, filter, filters)
 		{
-			StatisticExtInfo *stat = (StatisticExtInfo *) lfirst(lc);
-			JoinStatRel statrels[2];
-			List	   *filters;
-			Selectivity covered_join_sel;
-			Selectivity covered_rels_sel;
-			Selectivity mcv_basesel;
-			Selectivity mcv_totalsel;
-			AttrNumber	first_key;
-			AttrNumber	other_key;
-			int			ncovered;	/* number of filters the stat covers */
-			int			i;
+			if (filter->rel == statrels[i].rel)
+				rinfos = lappend(rinfos, filter->rinfo);
+		}
+		if (rinfos != NIL)
+			sel = clauselist_selectivity(root, rinfos, 0, JOIN_INNER, NULL);
+		covered_rels_sel *= Max(sel, 1.0 / statrels[i].rel->tuples);
+	}
 
-			/* Skip non-join and non-MCV stats */
-			if (stat->joinrels == NIL || stat->kind != STATS_EXT_MCV)
-				continue;
+	/*
+	 * Combine the share of the join the matching items measure with the
+	 * standard estimate for the rest of the join, as
+	 * mcv_combine_selectivities() does for the single-table code. The
+	 * standard estimate here is covered_rels_sel, the share of the join the
+	 * filters select if they are unrelated to it.
+	 */
+	covered_join_sel = join_mcv_clauselist_selectivity(root, stat,
+													   statrels,
+													   lengthof(statrels),
+													   filters,
+													   &mcv_basesel,
+													   &mcv_totalsel);
+	covered_join_sel = mcv_combine_selectivities(covered_rels_sel,
+												 covered_join_sel,
+												 mcv_basesel,
+												 mcv_totalsel);
 
-			/*
-			 * Skip statistics with mismatching stxdinherit value.  The data
-			 * describe every table of the join, so both must match.
-			 */
-			if (stat->inherit != first_rte->inh ||
-				stat->inherit != other_rte->inh)
-				continue;
+	oldcxt = MemoryContextSwitchTo(cxt);
+	cand = palloc_object(JoinMCVCandidate);
+	cand->relids = bms_union(first_rel->relids, other_rel->relids);
+	MemoryContextSwitchTo(oldcxt);
 
-			/*
-			 * Check that this stat joins first_rel, as its first table, to
-			 * other_rel.  It is in the statlists of both, so it is checked
-			 * once in each order, and only one can match unless the two are
-			 * the same table.
-			 */
-			if (list_length(stat->joinrels) != 2 ||
-				linitial_oid(stat->joinrels) != first_rte->relid ||
-				lsecond_oid(stat->joinrels) != other_rte->relid)
-				continue;
+	cand->first_rel = first_rel;
+	cand->other_rel = other_rel;
+	cand->first_key = first_key;
+	cand->other_key = other_key;
+	cand->opno = opno;
+	cand->collid = collid;
+	cand->ncovered = ncovered;
+	cand->full = (ncovered >= nfilters);
+	cand->covered_join_sel = covered_join_sel;
+	cand->covered_rels_sel = covered_rels_sel;
 
-			if (!stat_describes_join(root, stat, first_rel, other_rel, clauses,
-									 &first_key, &other_key))
-				continue;
+	/*
+	 * With a relation's rows at the one-row floor, the uncovered filters are
+	 * seen only through that clamped value, so a partial result that raises
+	 * the estimate would divide out the covered filters alone and inflate it.
+	 * A result that lowers the estimate is kept: adding the uncovered filters
+	 * cannot make the covered ones more common in the join.
+	 */
+	cand->usable_partial = !(covered_join_sel > covered_rels_sel &&
+							 (other_rel->rows <= 1.0 ||
+							  first_rel->rows <= 1.0));
 
-			/* the stat's definition numbers first_rel 1, the other table 2 */
-			statrels[0].rel = first_rel;
-			statrels[0].stat_varno = 1;
-			statrels[0].joinkey = first_key;
-			statrels[1].rel = other_rel;
-			statrels[1].stat_varno = 2;
-			statrels[1].joinkey = other_key;
+	return cand;
+}
 
-			/*
-			 * Which filters does it cover?  Without at least one, the stat
-			 * cannot improve on the standard join selectivity estimate.
-			 */
-			filters = NIL;
-			for (i = 0; i < lengthof(statrels); i++)
-				match_filters_for_rel(root, stat, statrels, lengthof(statrels),
-									  &statrels[i], &filters);
-			if (filters == NIL)
-				continue;
-			ncovered = list_length(filters);
+/*
+ * get_join_mcv_candidates
+ *		Return the candidates for every pair of relations, computing and
+ *		remembering them on first use.
+ *
+ * Nothing the candidates depend on changes during the join search: the base
+ * relations' restrictions, sizes and statlists are fixed by then.  The list
+ * lives in the planner's own context, so GEQO, which builds each plan it
+ * evaluates in a context it then resets, reuses it.
+ *
+ * The candidates for a pair of relations are next to each other, those with
+ * the lower relid as their first table first, each in statlist order.
+ */
+static List *
+get_join_mcv_candidates(PlannerInfo *root)
+{
+	List	   *rels = NIL;
+	ListCell   *lc1;
+	ListCell   *lc2;
 
-			/*
-			 * The selectivity of each relation's covered filters, through
-			 * clauselist_selectivity() so that single-table extended
-			 * statistics are used, as they were for the relation's rows.  It
-			 * is at least one row, as set_baserel_size_estimates() clamps the
-			 * rows to at least one.  When the covered filters are all of the
-			 * relation's restrictions, this is that clamp exactly.
-			 */
-			covered_rels_sel = 1.0;
-			for (i = 0; i < lengthof(statrels); i++)
+	if (root->joinMCVCandidatesBuilt)
+		return root->join_mcv_candidates;
+
+	Assert(root->planner_cxt != NULL);
+
+	/* The floors on the covered selectivities divide by tuples */
+	for (int i = 1; i < root->simple_rel_array_size; i++)
+	{
+		RelOptInfo *rel = root->simple_rel_array[i];
+
+		if (rel == NULL || rel->rtekind != RTE_RELATION ||
+			rel->statlist == NIL || rel->tuples <= 0)
+			continue;
+		rels = lappend(rels, rel);
+	}
+
+	foreach(lc1, rels)
+	{
+		for_each_from(lc2, rels, foreach_current_index(lc1) + 1)
+		{
+			RelOptInfo *pair[2];
+
+			pair[0] = (RelOptInfo *) lfirst(lc1);
+			pair[1] = (RelOptInfo *) lfirst(lc2);
+
+			for (int r = 0; r < 2; r++)
 			{
-				List	   *rinfos = NIL;
-				Selectivity sel = 1.0;
-
-				foreach_ptr(JoinMCVFilter, filter, filters)
+				foreach_ptr(StatisticExtInfo, stat, pair[r]->statlist)
 				{
-					if (filter->rel == statrels[i].rel)
-						rinfos = lappend(rinfos, filter->rinfo);
+					JoinMCVCandidate *cand;
+					MemoryContext oldcxt;
+
+					cand = build_join_mcv_candidate(root, stat, pair[r],
+													pair[1 - r],
+													root->planner_cxt);
+					if (cand == NULL)
+						continue;
+
+					oldcxt = MemoryContextSwitchTo(root->planner_cxt);
+					root->join_mcv_candidates =
+						lappend(root->join_mcv_candidates, cand);
+					MemoryContextSwitchTo(oldcxt);
 				}
-				if (rinfos != NIL)
-					sel = clauselist_selectivity(root, rinfos, 0, JOIN_INNER,
-												 NULL);
-				covered_rels_sel *= Max(sel, 1.0 / statrels[i].rel->tuples);
-			}
-
-			/*
-			 * Combine the share of the join the matching items measure with
-			 * the standard estimate for the rest of the join, as
-			 * mcv_combine_selectivities() does for the single-table code. The
-			 * standard estimate here is covered_rels_sel, the share of the
-			 * join the filters select if they are unrelated to it.
-			 */
-			covered_join_sel = join_mcv_clauselist_selectivity(root, stat,
-															   statrels,
-															   lengthof(statrels),
-															   filters,
-															   &mcv_basesel,
-															   &mcv_totalsel);
-			covered_join_sel = mcv_combine_selectivities(covered_rels_sel,
-														 covered_join_sel,
-														 mcv_basesel,
-														 mcv_totalsel);
-
-			/* Full coverage: return immediately */
-			if (ncovered >= nfilters)
-			{
-				*joinsel = covered_join_sel;
-				*relssel = covered_rels_sel;
-				return true;
-			}
-
-			/* Partial coverage: save if better than previous best */
-			if (ncovered > best_ncovered)
-			{
-				/*
-				 * With a relation's rows at the one-row floor, the uncovered
-				 * filters are seen only through that clamped value, so a
-				 * result that raises the estimate would divide out the
-				 * covered filters alone and inflate it.  A result that lowers
-				 * the estimate is kept: adding the uncovered filters cannot
-				 * make the covered ones more common in the join.
-				 */
-				if (covered_join_sel > covered_rels_sel &&
-					(other_rel->rows <= 1.0 || first_rel->rows <= 1.0))
-					continue;
-
-				best_join_sel = covered_join_sel;
-				best_rels_sel = covered_rels_sel;
-				best_ncovered = ncovered;
 			}
 		}
 	}
 
-	if (best_ncovered > 0)
-	{
-		*joinsel = best_join_sel;
-		*relssel = best_rels_sel;
-		return true;
-	}
+	root->joinMCVCandidatesBuilt = true;
 
-	return false;
+	return root->join_mcv_candidates;
 }
 
 /*
@@ -1429,6 +1470,11 @@ join_mcv_pair_selectivities(PlannerInfo *root,
  * foreign key, generated by an EquivalenceClass, or pushed down into a
  * parameterized scan, which is then corrected instead of the join above it.
  * The corrections of the pairs are multiplied and the result clamped once.
+ *
+ * Of the candidates for one pair, one covering all the filters is used, and
+ * otherwise the one covering the most.  Ties go to the first in the list,
+ * whose order does not depend on the step, so the estimate of a join
+ * relation does not depend on the pair of inputs it is estimated for.
  */
 Selectivity
 join_mcv_join_selectivity(PlannerInfo *root,
@@ -1437,38 +1483,58 @@ join_mcv_join_selectivity(PlannerInfo *root,
 						  List *clauses,
 						  Selectivity join_sel)
 {
-	int			outer_relid = -1;
+	List	   *cands;
+	Relids		join_relids;
+	JoinMCVCandidate *best = NULL;
 
 	/* Nothing to search for if no relation of the query has join stats */
 	if (!root->hasJoinStats)
 		return join_sel;
 
-	while ((outer_relid = bms_next_member(outer_relids, outer_relid)) >= 0)
-	{
-		RelOptInfo *outer_rel = find_base_rel_ignore_join(root, outer_relid);
-		int			inner_relid = -1;
+	cands = get_join_mcv_candidates(root);
+	if (cands == NIL)
+		return join_sel;
 
-		if (outer_rel == NULL)
+	join_relids = bms_union(outer_relids, inner_relids);
+
+	foreach_ptr(JoinMCVCandidate, cand, cands)
+	{
+		/* only at a step joining the candidate's relations to each other */
+		if (!bms_is_subset(cand->relids, join_relids) ||
+			bms_is_subset(cand->relids, outer_relids) ||
+			bms_is_subset(cand->relids, inner_relids))
 			continue;
 
-		while ((inner_relid = bms_next_member(inner_relids, inner_relid)) >= 0)
+		if (!clauses_have_join_condition(clauses, cand->first_rel,
+										 cand->other_rel, cand->first_key,
+										 cand->other_key, cand->opno,
+										 cand->collid))
+			continue;
+
+		/* At the first candidate of the next pair, apply the previous pair's */
+		if (best != NULL && !bms_equal(cand->relids, best->relids))
 		{
-			RelOptInfo *inner_rel = find_base_rel_ignore_join(root, inner_relid);
-			Selectivity covered_join_sel;
-			Selectivity covered_rels_sel;
-
-			if (inner_rel == NULL)
-				continue;
-
-			if (join_mcv_pair_selectivities(root, outer_rel, inner_rel,
-											clauses,
-											&covered_join_sel,
-											&covered_rels_sel))
-				join_sel = join_mcv_combine_selectivities(join_sel,
-														  covered_join_sel,
-														  covered_rels_sel);
+			join_sel = join_mcv_combine_selectivities(join_sel,
+													  best->covered_join_sel,
+													  best->covered_rels_sel);
+			best = NULL;
 		}
+
+		/* Full coverage: nothing better for this pair */
+		if (best != NULL && best->full)
+			continue;
+
+		/* Full coverage, or partial coverage better than the previous best */
+		if (cand->full ||
+			(cand->usable_partial &&
+			 (best == NULL || cand->ncovered > best->ncovered)))
+			best = cand;
 	}
+
+	if (best != NULL)
+		join_sel = join_mcv_combine_selectivities(join_sel,
+												  best->covered_join_sel,
+												  best->covered_rels_sel);
 	CLAMP_PROBABILITY(join_sel);
 
 	return join_sel;
