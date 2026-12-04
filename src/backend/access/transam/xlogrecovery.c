@@ -1820,12 +1820,7 @@ PerformWalRecovery(void)
 			 * WAL was already written and flushed to disk, so write and flush
 			 * waiters can be woken at the replay position too.
 			 */
-			WaitLSNWakeup(WAIT_LSN_TYPE_STANDBY_REPLAY,
-						  XLogRecoveryCtl->lastReplayedEndRecPtr);
-			WaitLSNWakeup(WAIT_LSN_TYPE_STANDBY_WRITE,
-						  XLogRecoveryCtl->lastReplayedEndRecPtr);
-			WaitLSNWakeup(WAIT_LSN_TYPE_STANDBY_FLUSH,
-						  XLogRecoveryCtl->lastReplayedEndRecPtr);
+			WaitLSNWakeupAllStandby(XLogRecoveryCtl->lastReplayedEndRecPtr);
 
 			/* Exit loop if we reached inclusive recovery target */
 			if (recoveryStopsAfter(xlogreader))

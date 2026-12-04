@@ -6942,13 +6942,8 @@ StartupXLOG(void)
 	 */
 	WakeupCheckpointer();
 
-	/*
-	 * Wake up all waiters.  They need to report an error that recovery was
-	 * ended before reaching the target LSN.
-	 */
-	WaitLSNWakeup(WAIT_LSN_TYPE_STANDBY_REPLAY, InvalidXLogRecPtr);
-	WaitLSNWakeup(WAIT_LSN_TYPE_STANDBY_WRITE, InvalidXLogRecPtr);
-	WaitLSNWakeup(WAIT_LSN_TYPE_STANDBY_FLUSH, InvalidXLogRecPtr);
+	/* Wake all standby waiters so they can recheck after recovery ends. */
+	WaitLSNWakeupAllStandby(InvalidXLogRecPtr);
 
 	/*
 	 * Shutdown the recovery environment.  This must occur after
