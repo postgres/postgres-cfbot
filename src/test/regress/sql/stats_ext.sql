@@ -960,6 +960,46 @@ SELECT * FROM check_estimated_rows('SELECT * FROM functional_dependencies_multi 
 DROP TABLE functional_dependencies_multi;
 
 -- MCV lists
+-- NOT must not match NULL values in a multivariate MCV list.
+CREATE TABLE mcv_not_test (a boolean, b integer) WITH (autovacuum_enabled = off);
+INSERT INTO mcv_not_test
+SELECT CASE WHEN i <= 400 THEN false WHEN i <= 800 THEN NULL ELSE true END,
+       CASE WHEN i <= 800 THEN 1 ELSE 2 END
+FROM generate_series(1, 1000) AS s(i);
+CREATE STATISTICS mcv_not_stats (mcv) ON a, b FROM mcv_not_test;
+ANALYZE mcv_not_test;
+SELECT * FROM check_estimated_rows('SELECT * FROM mcv_not_test WHERE NOT a AND b = 1');
+SELECT * FROM check_estimated_rows('SELECT * FROM mcv_not_test WHERE NOT a OR b = 1');
+DROP STATISTICS mcv_not_stats;
+CREATE STATISTICS mcv_not_stats (mcv) ON (nullif(a, true)), b FROM mcv_not_test;
+ANALYZE mcv_not_test;
+SELECT * FROM check_estimated_rows('SELECT * FROM mcv_not_test WHERE NOT nullif(a, true) AND b = 1');
+DROP TABLE mcv_not_test;
+
+-- NOT must use the number of distinct values when grouping removes MCVs.
+CREATE TABLE not_grouped_test (a boolean, b integer) WITH (autovacuum_enabled = off);
+INSERT INTO not_grouped_test SELECT true, i FROM generate_series(1, 10000) AS g(i);
+ANALYZE not_grouped_test;
+SELECT * FROM check_estimated_rows('WITH s AS MATERIALIZED (SELECT DISTINCT a, b FROM not_grouped_test) SELECT * FROM s WHERE NOT a');
+DROP TABLE not_grouped_test;
+
+-- Boolean tests of NOT must preserve the three-valued logic of NULL.
+CREATE TABLE not_bool_test (id integer, deleted boolean) WITH (autovacuum_enabled = off);
+INSERT INTO not_bool_test
+SELECT i, CASE WHEN i <= 9500 THEN NULL WHEN i <= 9900 THEN true ELSE false END
+FROM generate_series(1, 10000) AS g(i);
+ANALYZE not_bool_test;
+SELECT * FROM check_estimated_rows('SELECT * FROM not_bool_test WHERE NOT deleted');
+CREATE VIEW not_bool_view AS SELECT id, NOT deleted AS active FROM not_bool_test;
+SELECT * FROM check_estimated_rows('SELECT * FROM not_bool_view WHERE active IS TRUE');
+SELECT * FROM check_estimated_rows('SELECT * FROM not_bool_view WHERE active IS NOT TRUE');
+SELECT * FROM check_estimated_rows('SELECT * FROM not_bool_view WHERE active IS FALSE');
+SELECT * FROM check_estimated_rows('SELECT * FROM not_bool_view WHERE active IS NOT FALSE');
+SELECT * FROM check_estimated_rows('SELECT * FROM not_bool_view WHERE active IS UNKNOWN');
+SELECT * FROM check_estimated_rows('SELECT * FROM not_bool_view WHERE active IS NOT UNKNOWN');
+DROP VIEW not_bool_view;
+DROP TABLE not_bool_test;
+
 CREATE TABLE mcv_lists (
     filler1 TEXT,
     filler2 NUMERIC,

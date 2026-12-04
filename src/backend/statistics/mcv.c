@@ -1890,12 +1890,37 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 
 			BoolExpr   *not_clause = ((BoolExpr *) clause);
 			List	   *not_args = not_clause->args;
+			Node	   *arg;
 
 			/* match/mismatch bitmap for each MCV item */
 			bool	   *not_matches = NULL;
 
 			Assert(not_args != NIL);
 			Assert(list_length(not_args) == 1);
+			arg = linitial(not_args);
+
+			if (IsA(arg, RelabelType))
+				arg = (Node *) ((RelabelType *) arg)->arg;
+
+			/*
+			 * For a bare boolean variable or expression, test for FALSE
+			 * directly.  Inverting a match bitmap would also match NULLs.
+			 */
+			if (!is_opclause(arg) && !IsA(arg, ScalarArrayOpExpr) &&
+				!IsA(arg, NullTest) && !IsA(arg, BoolExpr))
+			{
+				int			idx = mcv_match_expression(arg, keys, exprs, NULL);
+
+				for (uint32 i = 0; i < mcvlist->nitems; i++)
+				{
+					MCVItem    *item = &mcvlist->items[i];
+					bool		match = !item->isnull[idx] &&
+						!DatumGetBool(item->values[idx]);
+
+					matches[i] = RESULT_MERGE(matches[i], is_or, match);
+				}
+				continue;
+			}
 
 			/* build the match bitmap for the NOT-clause */
 			not_matches = mcv_get_match_bitmap(root, not_args, keys, exprs,
