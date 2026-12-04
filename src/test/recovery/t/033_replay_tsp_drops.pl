@@ -27,10 +27,12 @@ sub test_tablespace
 			CREATE TABLESPACE source_ts  LOCATION '';
 			CREATE TABLESPACE target_ts  LOCATION '';
 			CREATE DATABASE template_db IS_TEMPLATE = true;
+			CREATE DATABASE source_db;
 			SELECT pg_create_physical_replication_slot('slot', true);
 		]);
 	$node_primary->safe_psql('template_db',
 		'CREATE TABLE tt AS SELECT 1 AS a');
+	$node_primary->safe_psql('source_db', 'CREATE TABLE tt AS SELECT 1 AS a');
 	my $backup_name = 'my_backup';
 	$node_primary->backup($backup_name);
 
@@ -72,6 +74,14 @@ sub test_tablespace
 	$query =~ s/<STRATEGY>/$strategy/g;
 
 	$node_primary->safe_psql('postgres', $query);
+
+	# Copy a database, and change the source afterwards.  Replay of the
+	# second copy writes the change to disk in the standby.
+	$node_primary->safe_psql('postgres',
+		"CREATE DATABASE copy_db1 TEMPLATE source_db STRATEGY=$strategy");
+	$node_primary->safe_psql('source_db', 'INSERT INTO tt VALUES (2)');
+	$node_primary->safe_psql('postgres',
+		"CREATE DATABASE copy_db2 TEMPLATE source_db STRATEGY=$strategy");
 	$node_primary->wait_for_catchup($node_standby, 'replay');
 
 	# show "create missing directory" log message
@@ -92,6 +102,8 @@ sub test_tablespace
 		'1', "second copy of a template is intact for $strategy");
 	is($node_standby->safe_psql('movetwice_db', 'SELECT count(*) FROM tt'),
 		'2', "database moved twice is intact for $strategy");
+	is($node_standby->safe_psql('copy_db1', 'SELECT count(*) FROM tt'),
+		'1', "copied database has no later changes for $strategy");
 	$node_standby->stop('immediate');
 }
 
@@ -124,7 +136,13 @@ $node_standby->init_from_backup($node_primary, $backup_name,
 	has_streaming => 1);
 $node_standby->append_conf('postgresql.conf',
 	"allow_in_place_tablespaces = on");
+
+# A leftover of an interrupted database copy is removed at startup.
+my $tmpdir = $node_standby->data_dir . '/base/pgsql_tmp_dbcopy_99999';
+mkdir($tmpdir) or die "could not create directory $tmpdir: $!";
+append_to_file("$tmpdir/1", '');
 $node_standby->start;
+ok(!-e $tmpdir, 'leftover of a database copy is removed');
 
 # Make sure standby reached consistency and starts accepting connections
 $node_standby->poll_query_until('postgres', 'SELECT 1', '1');
