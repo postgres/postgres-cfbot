@@ -51,7 +51,10 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] STAT
   <para>
    Without a <replaceable class="parameter">table_and_columns</replaceable>
    list, <command>ANALYZE</command> processes every table and materialized view
-   in the current database that the current user has permission to analyze.
+   in the current database that the current user has permission to analyze,
+   and then every join statistics object (see
+   <xref linkend="sql-createstatistics"/>) whose tables the current user has
+   permission to analyze.
    With a list, <command>ANALYZE</command> processes only those table(s).
    It is further possible to give a list of column names for a table,
    in which case only the statistics for those columns are collected.
@@ -59,8 +62,8 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] STAT
 
   <para>
    The second form, <command>ANALYZE STATISTICS</command>, builds the named
-   join statistics objects (see <xref linkend="sql-createstatistics"/>).
-   <command>ANALYZE</command> of their tables does not build them.
+   join statistics objects.  <command>ANALYZE</command> of one of their
+   tables does not build them.
   </para>
  </refsect1>
 
@@ -241,8 +244,8 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] STAT
 
   <para>
    The autovacuum daemon does not build join statistics.  Run
-   <command>ANALYZE STATISTICS</command> after major changes in the contents
-   of their tables.
+   <command>ANALYZE STATISTICS</command>, or <command>ANALYZE</command> without
+   a list of tables, after major changes in the contents of their tables.
   </para>
 
   <para>

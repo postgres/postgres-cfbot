@@ -195,7 +195,8 @@ CREATE STATISTICS [ [ IF NOT EXISTS ] <replaceable class="parameter">statistics_
       <literal>FROM</literal> clause of <xref linkend="sql-select"/>.  The
       statistics object belongs to none of its tables.
       <link linkend="sql-analyze"><command>ANALYZE STATISTICS</command></link>
-      builds it, and <command>ANALYZE</command> of its tables does not.
+      builds it, as does <command>ANALYZE</command> without a list of tables,
+      but <command>ANALYZE</command> of one of its tables does not.
      </para>
     </listitem>
    </varlistentry>

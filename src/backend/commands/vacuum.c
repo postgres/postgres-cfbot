@@ -126,6 +126,7 @@ int			VacuumCostBalanceLocal = 0;
 static List *expand_vacuum_rel(VacuumRelation *vrel,
 							   MemoryContext vac_context, int options);
 static List *get_all_vacuum_rels(MemoryContext vac_context, int options);
+static List *get_all_join_statistics(MemoryContext vac_context);
 static void vac_truncate_clog(TransactionId frozenXID,
 							  MultiXactId minMulti,
 							  TransactionId lastSaneFrozenXid,
@@ -562,7 +563,23 @@ vacuum(List *relations, const VacuumParams *params, BufferAccessStrategy bstrate
 		relations = newrels;
 	}
 	else
+	{
 		relations = get_all_vacuum_rels(vac_context, params->options);
+
+		/*
+		 * Join statistics belong to none of the tables, so ANALYZE of every
+		 * table builds them too, after the tables.
+		 */
+		if (params->options & VACOPT_ANALYZE)
+		{
+			MemoryContext old_context;
+
+			old_context = MemoryContextSwitchTo(vac_context);
+			relations = list_concat(relations,
+									get_all_join_statistics(vac_context));
+			MemoryContextSwitchTo(old_context);
+		}
+	}
 
 	/*
 	 * Decide whether we need to start/commit our own transactions.
@@ -633,11 +650,10 @@ vacuum(List *relations, const VacuumParams *params, BufferAccessStrategy bstrate
 		{
 			VacuumRelation *vrel = lfirst_node(VacuumRelation, cur);
 
-			if (params->options & VACOPT_VACUUM)
+			/* statistics objects are only analyzed */
+			if ((params->options & VACOPT_VACUUM) &&
+				!OidIsValid(vrel->stxoid))
 			{
-				/* only ANALYZE takes statistics objects */
-				Assert(!OidIsValid(vrel->stxoid));
-
 				if (!vacuum_rel(vrel->oid, vrel->relation, *params, bstrategy,
 								isTopLevel))
 					continue;
@@ -1216,6 +1232,58 @@ get_all_vacuum_rels(MemoryContext vac_context, int options)
 	table_close(pgclass, AccessShareLock);
 
 	return vacrels;
+}
+
+/*
+ * Construct a list of VacuumRelations for all join statistics objects in the
+ * current database that the current user may analyze.  The list is built in
+ * vac_context.
+ */
+static List *
+get_all_join_statistics(MemoryContext vac_context)
+{
+	List	   *stxrels = NIL;
+	Relation	pgstatext;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	pgstatext = table_open(StatisticExtRelationId, AccessShareLock);
+
+	/* join statistics have no stxrelid */
+	ScanKeyInit(&key,
+				Anum_pg_statistic_ext_stxrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(InvalidOid));
+	scan = systable_beginscan(pgstatext, StatisticExtRelidIndexId, true,
+							  NULL, 1, &key);
+
+	while ((tuple = systable_getnext(scan)) != NULL)
+	{
+		Oid			stxoid = ((Form_pg_statistic_ext) GETSTRUCT(tuple))->oid;
+		MemoryContext oldcontext;
+		VacuumRelation *stxrel;
+
+		/* check permissions of the statistics object */
+		if (!vacuum_is_permitted_for_statistics(stxoid))
+			continue;
+
+		/*
+		 * Omit the name, since the user did not name the object and it
+		 * wouldn't be appropriate to complain about failing to lock or find
+		 * it later.
+		 */
+		oldcontext = MemoryContextSwitchTo(vac_context);
+		stxrel = makeVacuumRelation(NULL, InvalidOid, NIL);
+		stxrel->stxoid = stxoid;
+		stxrels = lappend(stxrels, stxrel);
+		MemoryContextSwitchTo(oldcontext);
+	}
+
+	systable_endscan(scan);
+	table_close(pgstatext, AccessShareLock);
+
+	return stxrels;
 }
 
 /*
