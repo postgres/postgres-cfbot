@@ -8749,10 +8749,11 @@ FROM pg_stat_get_backend_idset() AS backendid;
       arg1 is the number that are currently dirty and need to be written.</entry>
     </row>
     <row>
-     <entry><literal>buffer-sync-written</literal></entry>
-     <entry><literal>(int)</literal></entry>
-     <entry>Probe that fires after each buffer is written during checkpoint.
-      arg0 is the ID number of the buffer.</entry>
+     <entry><literal>buffers-sync-written</literal></entry>
+     <entry><literal>(unsigned int)</literal></entry>
+     <entry>Probe that fires after each batch of dirty buffers is written
+      during a checkpoint. arg0 is the number of buffers written in the
+      batch, which can be one.</entry>
     </row>
     <row>
      <entry><literal>buffer-sync-done</literal></entry>
@@ -8838,8 +8839,8 @@ FROM pg_stat_get_backend_idset() AS backendid;
     <row>
      <entry><literal>buffer-flush-start</literal></entry>
      <entry><literal>(ForkNumber, BlockNumber, Oid, Oid, Oid)</literal></entry>
-     <entry>Probe that fires before issuing any write request for a shared
-      buffer.
+     <entry>Probe that fires before writing a shared buffer outside a batch.
+      For batch writes, see <literal>buffers-flush-start</literal>.
       arg0 and arg1 contain the fork and block numbers of the page.
       arg2, arg3, and arg4 contain the tablespace, database, and relation OIDs
       identifying the relation.</entry>
@@ -8851,6 +8852,24 @@ FROM pg_stat_get_backend_idset() AS backendid;
       that this just reflects the time to pass the data to the kernel;
       it's typically not actually been written to disk yet.)
       The arguments are the same as for <literal>buffer-flush-start</literal>.</entry>
+    </row>
+    <row>
+     <entry><literal>buffers-flush-start</literal></entry>
+     <entry><literal>(ForkNumber, Oid, Oid, Oid, int, unsigned int)</literal></entry>
+     <entry>Probe that fires before writing a batch of shared buffers holding
+      consecutive blocks of a relation fork. arg0 is the fork number.
+      arg1 and arg2 are the tablespace and database OIDs, and arg3 is the
+      relation file number. arg4 is <symbol>INVALID_PROC_NUMBER</symbol> (-1)
+      for shared buffers. arg5 is the number of blocks in the batch, which
+      can be one.</entry>
+    </row>
+    <row>
+     <entry><literal>buffers-flush-done</literal></entry>
+     <entry><literal>(ForkNumber, Oid, Oid, Oid, int, unsigned int, BlockNumber)</literal></entry>
+     <entry>Probe that fires when the batch write completes. The data need
+      not yet be on disk. The first six arguments are the same as for
+      <literal>buffers-flush-start</literal>. arg6 is the block number of
+      the first block in the batch.</entry>
     </row>
     <row>
      <entry><literal>wal-buffer-write-dirty-start</literal></entry>
