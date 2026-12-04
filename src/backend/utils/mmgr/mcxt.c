@@ -1511,6 +1511,12 @@ MemoryContextAllocAligned(MemoryContext context,
 		return MemoryContextAllocExtended(context, size, flags);
 
 	/*
+	 * Validate 'size' before adding alignment overhead so that sizes near
+	 * SIZE_MAX cannot wrap around to a small alloc_size.
+	 */
+	MemoryContextCheckSize(context, size, flags);
+
+	/*
 	 * We implement aligned pointers by simply allocating enough memory for
 	 * the requested size plus the alignment and an additional "redirection"
 	 * MemoryChunk.  This additional MemoryChunk is required for operations
