@@ -18711,13 +18711,6 @@ dumpStatisticsExtStats(Archive *fout, const StatsExtInfo *statsextinfo)
 	if (!dopt->dumpStatistics)
 		return;
 
-	/*
-	 * XXX pg_restore_extended_stats() requires the table of the statistics,
-	 * which join statistics don't have, so their data is not dumped yet.
-	 */
-	if (statsextinfo->njointables > 0)
-		return;
-
 	if (!fout->is_prepared[PREPQUERY_DUMPEXTSTATSOBJSTATS])
 	{
 		PQExpBuffer pq = createPQExpBuffer();
@@ -18939,14 +18932,18 @@ dumpStatisticsExtStats(Archive *fout, const StatsExtInfo *statsextinfo)
 			appendPQExpBuffer(out, "\t'version', '%d'::integer,\n",
 							  fout->remoteVersion);
 
-			/* Relation information */
-			appendPQExpBufferStr(out, "\t'schemaname', ");
-			appendStringLiteralAH(out, tbinfo->dobj.namespace->dobj.name, fout);
-			appendPQExpBufferStr(out, ",\n\t'relname', ");
-			appendStringLiteralAH(out, tbinfo->dobj.name, fout);
+			/* Relation information, which join statistics don't have */
+			if (statsextinfo->njointables == 0)
+			{
+				appendPQExpBufferStr(out, "\t'schemaname', ");
+				appendStringLiteralAH(out, tbinfo->dobj.namespace->dobj.name, fout);
+				appendPQExpBufferStr(out, ",\n\t'relname', ");
+				appendStringLiteralAH(out, tbinfo->dobj.name, fout);
+				appendPQExpBufferStr(out, ",\n");
+			}
 
 			/* Extended statistics information */
-			appendPQExpBufferStr(out, ",\n\t'statistics_schemaname', ");
+			appendPQExpBufferStr(out, "\t'statistics_schemaname', ");
 			appendStringLiteralAH(out, statsextinfo->dobj.namespace->dobj.name, fout);
 			appendPQExpBufferStr(out, ",\n\t'statistics_name', ");
 			appendStringLiteralAH(out, statsextinfo->dobj.name, fout);
