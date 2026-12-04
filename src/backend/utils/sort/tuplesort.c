@@ -120,6 +120,24 @@
 #define INITIAL_MEMTUPSIZE Max(1024, \
 	ALLOCSET_SEPARATE_THRESHOLD / sizeof(SortTuple) + 1)
 
+/*
+ * Minimum buffer, in tuples, that a quickselect bounded sort keeps between
+ * prunes.  A prune does O(buffer) work to discard (buffer - bound) tuples, so
+ * the amortized cost per input tuple is O(buffer / (buffer - bound)); it stays
+ * near O(1) only while the buffer is comfortably larger than bound.  For a
+ * small bound, 2 * bound alone would prune after very few admissions and lose
+ * that amortization, so the buffer never drops below this floor.
+ *
+ * 1000 is chosen to fit inside the initial memtuples array (INITIAL_MEMTUPSIZE
+ * is at least 1024), so a small bound neither grows that array nor leaves it
+ * mostly idle.  The exact value is not critical: a larger floor helps the
+ * admit-heavy case and never hurts the reject-heavy one, where almost every
+ * input loses the first comparison and is never buffered.
+ */
+#define TOPN_SELECT_MIN_BUFFER 1000
+StaticAssertDecl(TOPN_SELECT_MIN_BUFFER < INITIAL_MEMTUPSIZE,
+				 "TOPN_SELECT_MIN_BUFFER must fit in the initial memtuples array");
+
 /* GUC variables */
 bool		trace_sort = false;
 
@@ -155,6 +173,9 @@ typedef enum
 {
 	TSS_INITIAL,				/* Loading tuples; still within memory limit */
 	TSS_BOUNDED,				/* Loading tuples into bounded-size heap */
+	TSS_BOUNDED_SELECT,			/* Loading tuples into a Max(2 * bound, 1000)
+								 * buffer that quickselect prunes back to
+								 * bound */
 	TSS_BUILDRUNS,				/* Loading tuples; writing to tape */
 	TSS_SORTEDINMEM,			/* Sort completed entirely in memory */
 	TSS_SORTEDONTAPE,			/* Sort completed, final run is on tape */
@@ -189,6 +210,8 @@ struct Tuplesortstate
 	bool		bounded;		/* did caller specify a maximum number of
 								 * tuples to return? */
 	bool		boundUsed;		/* true if we made use of a bounded heap */
+	bool		boundSelectUsed;	/* true if we made use of bounded
+									 * quickselect */
 	int			bound;			/* if bounded, the maximum number of tuples */
 	int64		tupleMem;		/* memory consumed by individual tuples.
 								 * storing this separately from what we track
@@ -460,6 +483,7 @@ static bool mergereadnext(Tuplesortstate *state, LogicalTape *srcTape, SortTuple
 static void dumptuples(Tuplesortstate *state, bool alltuples);
 static void make_bounded_heap(Tuplesortstate *state);
 static void sort_bounded_heap(Tuplesortstate *state);
+static void prune_bounded_select(Tuplesortstate *state);
 static void tuplesort_sort_memtuples(Tuplesortstate *state);
 static void tuplesort_heap_insert(Tuplesortstate *state, SortTuple *tuple);
 static void tuplesort_heap_replace_top(Tuplesortstate *state, SortTuple *tuple);
@@ -680,6 +704,7 @@ tuplesort_begin_batch(Tuplesortstate *state)
 	state->status = TSS_INITIAL;
 	state->bounded = false;
 	state->boundUsed = false;
+	state->boundSelectUsed = false;
 
 	state->availMem = state->allowedMem;
 
@@ -780,7 +805,7 @@ tuplesort_set_bound(Tuplesortstate *state, int64 bound)
 bool
 tuplesort_used_bound(Tuplesortstate *state)
 {
-	return state->boundUsed;
+	return state->boundUsed || state->boundSelectUsed;
 }
 
 /*
@@ -1149,6 +1174,22 @@ tuplesort_puttuple_common(Tuplesortstate *state, SortTuple *tuple,
 				(state->memtupcount > state->bound * 2 ||
 				 (state->memtupcount > state->bound && LACKMEM(state))))
 			{
+				/*
+				 * If 2 * bound tuples fit in memory, keep a buffer of them and
+				 * prune it back to bound with quickselect whenever it fills.
+				 */
+				if (state->bound > 0 && !LACKMEM(state))
+				{
+					if (trace_sort)
+						elog(LOG, "switching to bounded quickselect at %d tuples: %s",
+							 state->memtupcount,
+							 pg_rusage_show(&state->ru_start));
+					prune_bounded_select(state);
+					state->status = TSS_BOUNDED_SELECT;
+					MemoryContextSwitchTo(oldcontext);
+					return;
+				}
+
 				if (trace_sort)
 					elog(LOG, "switching to bounded heapsort at %d tuples: %s",
 						 state->memtupcount,
@@ -1200,6 +1241,37 @@ tuplesort_puttuple_common(Tuplesortstate *state, SortTuple *tuple,
 				free_sort_tuple(state, &state->memtuples[0]);
 				tuplesort_heap_replace_top(state, tuple);
 			}
+			break;
+
+		case TSS_BOUNDED_SELECT:
+
+			/*
+			 * memtuples[bound - 1] is the largest of the bound smallest
+			 * tuples seen so far, so nothing >= it can make the cut.
+			 */
+			if (COMPARETUP(state, tuple, &state->memtuples[state->bound - 1]) >= 0)
+			{
+				free_sort_tuple(state, tuple);
+				CHECK_FOR_INTERRUPTS();
+				break;
+			}
+			/* the buffer never outgrows the array; see TOPN_SELECT_MIN_BUFFER */
+			Assert(state->memtupcount < state->memtupsize);
+			state->memtuples[state->memtupcount++] = *tuple;
+
+			/*
+			 * Prune when the buffer fills.  The buffer is Max(2 * bound,
+			 * TOPN_SELECT_MIN_BUFFER) tuples, except that once work_mem is
+			 * full we prune at 2 * bound so the floor cannot push us further
+			 * over.  Either threshold leaves more than bound tuples to
+			 * discard per prune, so each prune costs O(buffer) for O(buffer)
+			 * tuples: O(1) amortized.  Like the heap, a bounded sort may still
+			 * exceed work_mem when later tuples are wider than earlier ones,
+			 * since bound of them must be kept.
+			 */
+			if (state->memtupcount > Max(state->bound * 2, TOPN_SELECT_MIN_BUFFER) ||
+				(LACKMEM(state) && state->memtupcount > state->bound * 2))
+				prune_bounded_select(state);
 			break;
 
 		case TSS_BUILDRUNS:
@@ -1325,6 +1397,18 @@ tuplesort_performsort(Tuplesortstate *state)
 			 * that sort_bounded_heap sets the correct state->status.
 			 */
 			sort_bounded_heap(state);
+			state->current = 0;
+			state->eof_reached = false;
+			state->markpos_offset = 0;
+			state->markpos_eof = false;
+			break;
+
+		case TSS_BOUNDED_SELECT:
+			if (state->memtupcount > state->bound)
+				prune_bounded_select(state);
+			tuplesort_sort_memtuples(state);
+			state->status = TSS_SORTEDINMEM;
+			state->boundSelectUsed = true;
 			state->current = 0;
 			state->eof_reached = false;
 			state->markpos_offset = 0;
@@ -2426,7 +2510,9 @@ tuplesort_get_stats(Tuplesortstate *state,
 	switch (state->maxSpaceStatus)
 	{
 		case TSS_SORTEDINMEM:
-			if (state->boundUsed)
+			if (state->boundSelectUsed)
+				stats->sortMethod = SORT_TYPE_TOP_N_QUICKSELECT;
+			else if (state->boundUsed)
 				stats->sortMethod = SORT_TYPE_TOP_N_HEAPSORT;
 			else
 				stats->sortMethod = SORT_TYPE_QUICKSORT;
@@ -2455,6 +2541,8 @@ tuplesort_method_name(TuplesortMethod m)
 			return "still in progress";
 		case SORT_TYPE_TOP_N_HEAPSORT:
 			return "top-N heapsort";
+		case SORT_TYPE_TOP_N_QUICKSELECT:
+			return "top-N quickselect";
 		case SORT_TYPE_QUICKSORT:
 			return "quicksort";
 		case SORT_TYPE_EXTERNAL_SORT:
@@ -2572,6 +2660,125 @@ sort_bounded_heap(Tuplesortstate *state)
 
 	state->status = TSS_SORTEDINMEM;
 	state->boundUsed = true;
+}
+
+/*
+ * Return the index of the median of memtuples[i], [j] and [k].
+ *
+ * This mirrors ST_MED3 in sort_template.h, but returns an index rather than a
+ * pointer so the caller can swap by position, and compares through COMPARETUP
+ * rather than an inlined comparator.
+ */
+static inline int
+med3_index(Tuplesortstate *state, int i, int j, int k)
+{
+	SortTuple  *a = state->memtuples;
+
+	return COMPARETUP(state, &a[i], &a[j]) < 0 ?
+		(COMPARETUP(state, &a[j], &a[k]) < 0 ? j :
+		 (COMPARETUP(state, &a[i], &a[k]) < 0 ? k : i)) :
+		(COMPARETUP(state, &a[j], &a[k]) > 0 ? j :
+		 (COMPARETUP(state, &a[i], &a[k]) < 0 ? i : k));
+}
+
+/*
+ * Rearrange memtuples[0 .. n-1] so that memtuples[k] holds the tuple it would
+ * hold if the array were sorted, with nothing larger before it and nothing
+ * smaller after it.
+ *
+ * Hoare partitioning stops on keys equal to the pivot, so runs of equal keys
+ * still split evenly.
+ */
+static void
+tuplesort_select(Tuplesortstate *state, int n, int k)
+{
+	SortTuple  *a = state->memtuples;
+	int			lo = 0;
+	int			hi = n - 1;
+
+	Assert(k >= 0 && k < n);
+
+	while (hi > lo)
+	{
+		int			len = hi - lo + 1;
+		int			mid = lo + len / 2;
+		int			p;
+		int			i;
+		int			j;
+		SortTuple	tmp;
+
+		CHECK_FOR_INTERRUPTS();
+
+		/* median of three, or pseudo-median of nine for larger ranges */
+		if (len > 40)
+		{
+			int			d = len / 8;
+
+			p = med3_index(state,
+						   med3_index(state, lo, lo + d, lo + 2 * d),
+						   med3_index(state, mid - d, mid, mid + d),
+						   med3_index(state, hi - 2 * d, hi - d, hi));
+		}
+		else
+			p = med3_index(state, lo, mid, hi);
+
+		tmp = a[lo];
+		a[lo] = a[p];
+		a[p] = tmp;
+
+		i = lo;
+		j = hi + 1;
+		for (;;)
+		{
+			while (COMPARETUP(state, &a[++i], &a[lo]) < 0)
+				if (i == hi)
+					break;
+			while (COMPARETUP(state, &a[lo], &a[--j]) < 0)
+				if (j == lo)
+					break;
+			if (i >= j)
+				break;
+			tmp = a[i];
+			a[i] = a[j];
+			a[j] = tmp;
+		}
+		tmp = a[lo];
+		a[lo] = a[j];
+		a[j] = tmp;
+
+		/* a[lo .. j-1] <= a[j] <= a[j+1 .. hi] */
+		if (j == k)
+			return;
+		if (j > k)
+			hi = j - 1;
+		else
+			lo = j + 1;
+	}
+}
+
+/*
+ * Keep only the bound smallest memtuples, leaving the largest of them at
+ * memtuples[bound - 1].
+ */
+static void
+prune_bounded_select(Tuplesortstate *state)
+{
+	Assert(state->bounded);
+	Assert(state->memtupcount > state->bound);
+	Assert(SERIAL(state));
+
+	/*
+	 * Partition so memtuples[bound - 1] is the bound'th smallest, with the
+	 * bound smallest tuples before it.  We do not re-scan the array to assert
+	 * the partition here: a prune runs on the hot path, many times per sort,
+	 * and tuplesort_sort_memtuples() already calls verify_memtuples_sorted()
+	 * on the final output under assertions.
+	 */
+	tuplesort_select(state, state->memtupcount, state->bound - 1);
+
+	for (int i = state->bound; i < state->memtupcount; i++)
+		free_sort_tuple(state, &state->memtuples[i]);
+	state->memtupcount = state->bound;
 }
 
 
