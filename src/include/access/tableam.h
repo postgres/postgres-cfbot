@@ -472,7 +472,11 @@ typedef struct TableAmRoutine
 	 *
 	 * The xs_getnext_slot callback is also responsible for whatever
 	 * bookkeeping its callers expect of an index scan, such as maintaining
-	 * instrumentation counters.
+	 * instrumentation counters.  If scan->instrument->table_instr is set, it
+	 * should make that the current instrumentation stack entry around its
+	 * accesses to the table (InstrPushStack/InstrPopStack), which EXPLAIN
+	 * then shows as "Table Buffers".  With a table AM that does not, EXPLAIN
+	 * only shows them as part of the scan node's buffer usage.
 	 */
 	void		(*index_scan_begin) (IndexScanDesc scan, uint32 flags);
 

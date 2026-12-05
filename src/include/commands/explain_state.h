@@ -54,8 +54,17 @@ typedef struct ExplainWorkersState
 typedef struct ExplainNodeInstrumentation
 {
 	bool		valid;			/* entry has been computed */
-	NodeInstrumentation combined;	/* combined leader + workers statistics;
-									 * buffer/WAL usage includes children */
+
+	/*
+	 * Leader and workers combined, with buffer/WAL usage including children.
+	 *
+	 * For index scans, the node's table accesses are counted in combined like
+	 * its index accesses.  table_bufusage holds the table accesses once more
+	 * by themselves, so that EXPLAIN can show them as a separate line.
+	 */
+	NodeInstrumentation combined;
+	BufferUsage table_bufusage;
+
 	/* per-worker details, present for nodes run by parallel workers */
 	int			num_workers;	/* length of the arrays below, 0 if none */
 	BufferUsage *worker_bufusage;	/* including children */

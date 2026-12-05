@@ -55,6 +55,10 @@ TriggerInstrumentation An entry per trigger, an Instrumentation that also
                        other relations it only measures time, and never goes
                        on the stack.
 
+An Instrumentation without any of these additions can be a child entry as
+well, to measure a part of a plan node separately, as index scans do for the
+table accesses made on their behalf (see InstrAllocChild).
+
 
 The Stack
 ---------
@@ -265,5 +269,5 @@ Rules
   Never compute anything from the counters of a child entry, e.g. those of
   a plan node, other than what is shown for it.
 
-* Allocate child entries with InstrAllocNode or InstrAllocTrigger, which
-  place them in their query entry's memory context.
+* Allocate child entries with InstrAllocNode, InstrAllocTrigger or
+  InstrAllocChild, which place them in their query entry's memory context.

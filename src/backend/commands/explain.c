@@ -156,7 +156,8 @@ static void show_instrumentation_count(const char *qlabel, int which,
 static void show_foreignscan_info(ForeignScanState *fsstate, ExplainState *es);
 static const char *explain_get_index_name(Oid indexId);
 static bool peek_buffer_usage(ExplainState *es, const BufferUsage *usage);
-static void show_buffer_usage(ExplainState *es, const BufferUsage *usage);
+static void show_buffer_usage(ExplainState *es, const BufferUsage *usage, const char *title);
+static void show_table_buffer_usage(PlanState *planstate, ExplainState *es);
 static void show_wal_usage(ExplainState *es, const WalUsage *usage);
 static void show_memory_counters(ExplainState *es,
 								 const MemoryContextCounters *mem_counters);
@@ -629,7 +630,7 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 		}
 
 		if (bufusage)
-			show_buffer_usage(es, bufusage);
+			show_buffer_usage(es, bufusage, NULL);
 
 		if (mem_counters)
 			show_memory_counters(es, mem_counters);
@@ -1062,7 +1063,7 @@ ExplainPrintSerialize(ExplainState *es, SerializeMetrics *metrics)
 		if (es->buffers && peek_buffer_usage(es, &metrics->bufferUsage))
 		{
 			es->indent++;
-			show_buffer_usage(es, &metrics->bufferUsage);
+			show_buffer_usage(es, &metrics->bufferUsage, NULL);
 			es->indent--;
 		}
 	}
@@ -1076,7 +1077,7 @@ ExplainPrintSerialize(ExplainState *es, SerializeMetrics *metrics)
 								BYTES_TO_KILOBYTES(metrics->bytesSent), es);
 		ExplainPropertyText("Format", format, es);
 		if (es->buffers)
-			show_buffer_usage(es, &metrics->bufferUsage);
+			show_buffer_usage(es, &metrics->bufferUsage, NULL);
 	}
 
 	ExplainCloseGroup("Serialization", "Serialization", true, es);
@@ -1206,7 +1207,7 @@ report_triggers(ResultRelInfo *rInfo, bool show_relname, ExplainState *es)
 			if (es->format == EXPLAIN_FORMAT_TEXT)
 				es->indent++;
 			if (es->buffers)
-				show_buffer_usage(es, &bufusage);
+				show_buffer_usage(es, &bufusage, NULL);
 			if (es->wal)
 				show_wal_usage(es, &walusage);
 			if (es->format == EXPLAIN_FORMAT_TEXT)
@@ -2042,6 +2043,8 @@ ExplainNode(PlanState *planstate, List *ancestors,
 				show_instrumentation_count("Rows Removed by Filter", 1,
 										   planstate, es);
 			show_indexscan_info(planstate, es);
+
+			show_table_buffer_usage(planstate, es);
 			break;
 		case T_IndexOnlyScan:
 			show_scan_qual(((IndexOnlyScan *) plan)->indexqual,
@@ -2056,6 +2059,8 @@ ExplainNode(PlanState *planstate, List *ancestors,
 				show_instrumentation_count("Rows Removed by Filter", 1,
 										   planstate, es);
 			show_indexscan_info(planstate, es);
+
+			show_table_buffer_usage(planstate, es);
 			break;
 		case T_BitmapIndexScan:
 			show_scan_qual(((BitmapIndexScan *) plan)->indexqualorig,
@@ -2361,7 +2366,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 
 	/* Show buffer/WAL usage, leader and workers combined, including children */
 	if (es->buffers && einstr)
-		show_buffer_usage(es, &einstr->combined.instr.bufusage);
+		show_buffer_usage(es, &einstr->combined.instr.bufusage, NULL);
 	if (es->wal && einstr)
 		show_wal_usage(es, &einstr->combined.instr.walusage);
 
@@ -2382,7 +2387,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 
 			ExplainOpenWorker(n, es);
 			if (es->buffers)
-				show_buffer_usage(es, &einstr->worker_bufusage[n]);
+				show_buffer_usage(es, &einstr->worker_bufusage[n], NULL);
 			if (es->wal)
 				show_wal_usage(es, &einstr->worker_walusage[n]);
 			ExplainCloseWorker(n, es);
@@ -4087,7 +4092,7 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 	{
 		for (int i = 0; i < SharedInfo->num_workers; ++i)
 		{
-			IndexScanInstrumentation *winstrument = &SharedInfo->winstrument[i];
+			IndexScanWorkerInstrumentation *winstrument = &SharedInfo->winstrument[i];
 
 			nsearches += winstrument->nsearches;
 			ntabletuplefetches += winstrument->ntabletuplefetches;
@@ -4463,10 +4468,27 @@ peek_buffer_usage(ExplainState *es, const BufferUsage *usage)
 }
 
 /*
+ * Show the buffer usage of the table accesses made on behalf of an index
+ * scan, which is tracked separately from that of the index.
+ */
+static void
+show_table_buffer_usage(PlanState *planstate, ExplainState *es)
+{
+	ExplainNodeInstrumentation *einstr;
+
+	if (!es->buffers || !planstate->instrument)
+		return;
+
+	einstr = ExplainGetNodeInstr(es, planstate);
+	Assert(einstr != NULL);
+	show_buffer_usage(es, &einstr->table_bufusage, "Table");
+}
+
+/*
  * Show buffer usage details.  This better be sync with peek_buffer_usage.
  */
 static void
-show_buffer_usage(ExplainState *es, const BufferUsage *usage)
+show_buffer_usage(ExplainState *es, const BufferUsage *usage, const char *title)
 {
 	if (es->format == EXPLAIN_FORMAT_TEXT)
 	{
@@ -4491,6 +4513,8 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 		if (has_shared || has_local || has_temp)
 		{
 			ExplainIndentText(es);
+			if (title)
+				appendStringInfo(es->str, "%s ", title);
 			appendStringInfoString(es->str, "Buffers:");
 
 			if (has_shared)
@@ -4546,6 +4570,8 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 		if (has_shared_timing || has_local_timing || has_temp_timing)
 		{
 			ExplainIndentText(es);
+			if (title)
+				appendStringInfo(es->str, "%s ", title);
 			appendStringInfoString(es->str, "I/O Timings:");
 
 			if (has_shared_timing)
@@ -4587,6 +4613,14 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 	}
 	else
 	{
+		char	   *buffers_title = NULL;
+
+		if (title)
+		{
+			buffers_title = psprintf("%s Buffers", title);
+			ExplainOpenGroup(buffers_title, buffers_title, true, es);
+		}
+
 		ExplainPropertyInteger("Shared Hit Blocks", NULL,
 							   usage->shared_blks_hit, es);
 		ExplainPropertyInteger("Shared Read Blocks", NULL,
@@ -4607,8 +4641,20 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 							   usage->temp_blks_read, es);
 		ExplainPropertyInteger("Temp Written Blocks", NULL,
 							   usage->temp_blks_written, es);
+
+		if (buffers_title)
+			ExplainCloseGroup(buffers_title, buffers_title, true, es);
+
 		if (track_io_timing)
 		{
+			char	   *timings_title = NULL;
+
+			if (title)
+			{
+				timings_title = psprintf("%s I/O Timings", title);
+				ExplainOpenGroup(timings_title, timings_title, true, es);
+			}
+
 			ExplainPropertyFloat("Shared I/O Read Time", "ms",
 								 INSTR_TIME_GET_MILLISEC(usage->shared_blk_read_time),
 								 3, es);
@@ -4627,6 +4673,9 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 			ExplainPropertyFloat("Temp I/O Write Time", "ms",
 								 INSTR_TIME_GET_MILLISEC(usage->temp_blk_write_time),
 								 3, es);
+
+			if (timings_title)
+				ExplainCloseGroup(timings_title, timings_title, true, es);
 		}
 	}
 }
@@ -5378,6 +5427,8 @@ ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
 	ExplainNodeInstrContext childctx;
 	ExplainNodeInstrumentation *einstr;
 	ExplainNodeInstrumentation *parent = ctx->parent;
+	Instrumentation *table_instr = NULL;
+	SharedIndexScanInstrumentation *table_shared = NULL;
 
 	if (planstate == NULL)
 		return false;
@@ -5402,6 +5453,32 @@ ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
 	 */
 	(void) ExecGetNodeInstr(planstate, &einstr->combined, true);
 
+	/* IndexScan/IndexOnlyScan track table access in a separate entry */
+	if (IsA(planstate, IndexScanState))
+	{
+		IndexScanState *iss = castNode(IndexScanState, planstate);
+
+		if (iss->iss_Instrument)
+			table_instr = iss->iss_Instrument->table_instr;
+		table_shared = iss->iss_SharedInfo;
+	}
+	else if (IsA(planstate, IndexOnlyScanState))
+	{
+		IndexOnlyScanState *ioss = castNode(IndexOnlyScanState, planstate);
+
+		if (ioss->ioss_Instrument)
+			table_instr = ioss->ioss_Instrument->table_instr;
+		table_shared = ioss->ioss_SharedInfo;
+	}
+
+	/* The table access is part of the node's usage, and shown on its own */
+	if (table_instr)
+	{
+		einstr->table_bufusage = table_instr->bufusage;
+		BufferUsageAdd(&einstr->combined.instr.bufusage, &table_instr->bufusage);
+		WalUsageAdd(&einstr->combined.instr.walusage, &table_instr->walusage);
+	}
+
 	/* Keep the per-worker buffer/WAL usage for the per-worker details */
 	if (planstate->worker_instrument)
 	{
@@ -5415,6 +5492,23 @@ ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
 		{
 			einstr->worker_bufusage[n] = w->instrument[n].instr.bufusage;
 			einstr->worker_walusage[n] = w->instrument[n].instr.walusage;
+		}
+
+		if (table_shared)
+		{
+			/* both are sized for the workers planned to be launched */
+			Assert(table_shared->num_workers == w->num_workers);
+
+			for (int n = 0; n < w->num_workers; n++)
+			{
+				IndexScanWorkerInstrumentation *winstr = &table_shared->winstrument[n];
+
+				BufferUsageAdd(&einstr->table_bufusage, &winstr->table_bufusage);
+				BufferUsageAdd(&einstr->combined.instr.bufusage, &winstr->table_bufusage);
+				WalUsageAdd(&einstr->combined.instr.walusage, &winstr->table_walusage);
+				BufferUsageAdd(&einstr->worker_bufusage[n], &winstr->table_bufusage);
+				WalUsageAdd(&einstr->worker_walusage[n], &winstr->table_walusage);
+			}
 		}
 	}
 

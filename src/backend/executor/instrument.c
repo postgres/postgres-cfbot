@@ -623,6 +623,27 @@ InstrAddNestedWorkerDiff(Instrumentation *entry,
 
 /* Node instrumentation handling */
 
+/*
+ * Allocate a child entry of a query entry, for measuring the buffer/WAL usage
+ * of a part of a plan node separately from the rest of it, e.g. the table
+ * accesses of an index scan.  The caller pushes it around the activity to
+ * measure (InstrPushStack/InstrPopStack), which must be while the plan node
+ * runs, and thereby while the query entry is running (see InstrQueryStart).
+ */
+Instrumentation *
+InstrAllocChild(QueryInstrumentation *qinstr, int instrument_options)
+{
+	Instrumentation *entry;
+
+	Assert(InstrNeedStack(instrument_options));
+
+	entry = MemoryContextAllocZero(InstrQueryGetContext(qinstr),
+								   sizeof(Instrumentation));
+	InstrInitChild(entry, instrument_options);
+
+	return entry;
+}
+
 /* Allocate new node instrumentation structure, as a child entry of 'qinstr' */
 NodeInstrumentation *
 InstrAllocNode(QueryInstrumentation *qinstr, int instrument_options,

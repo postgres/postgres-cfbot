@@ -808,7 +808,7 @@ ExecEndIndexScan(IndexScanState *node)
 	 */
 	if (node->iss_SharedInfo != NULL && IsParallelWorker())
 	{
-		IndexScanInstrumentation *winstrument;
+		IndexScanWorkerInstrumentation *winstrument;
 
 		Assert(ParallelWorkerNumber < node->iss_SharedInfo->num_workers);
 		winstrument = &node->iss_SharedInfo->winstrument[ParallelWorkerNumber];
@@ -821,6 +821,13 @@ ExecEndIndexScan(IndexScanState *node)
 		 */
 		winstrument->nsearches += node->iss_Instrument->nsearches;
 		Assert(node->iss_Instrument->ntabletuplefetches == 0);
+		if (node->iss_Instrument->table_instr)
+		{
+			BufferUsageAdd(&winstrument->table_bufusage,
+						   &node->iss_Instrument->table_instr->bufusage);
+			WalUsageAdd(&winstrument->table_walusage,
+						&node->iss_Instrument->table_instr->walusage);
+		}
 	}
 
 	/*
@@ -974,16 +981,33 @@ ExecInitIndexScan(IndexScan *node, EState *estate, int eflags)
 		ExecInitExprList(node->indexorderbyorig, (PlanState *) indexstate);
 
 	/*
+	 * Set up instrumentation of index scans if requested.  Like the node's
+	 * own instrumentation (see ExecInitNode), this must exist even when we
+	 * are only doing EXPLAIN, since EXPLAIN (BUFFERS) reads it regardless of
+	 * whether the plan was run.
+	 */
+	if (estate->es_instrument)
+	{
+		indexstate->iss_Instrument = palloc0_object(IndexScanInstrumentation);
+
+		/*
+		 * Track table and index access separately. We intentionally don't
+		 * collect timing (even if enabled), since we don't need it, and the
+		 * table AM calls InstrPushStack / InstrPopStack around its table
+		 * fetches (instead of the full InstrNode*) to reduce overhead.
+		 */
+		if ((estate->es_instrument & INSTRUMENT_BUFFERS) != 0)
+			indexstate->iss_Instrument->table_instr =
+				InstrAllocChild(estate->es_query_instr, INSTRUMENT_BUFFERS);
+	}
+
+	/*
 	 * If we are just doing EXPLAIN (ie, aren't going to run the plan), stop
 	 * here.  This allows an index-advisor plugin to EXPLAIN a plan containing
 	 * references to nonexistent indexes.
 	 */
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
 		return indexstate;
-
-	/* Set up instrumentation of index scans if requested */
-	if (estate->es_instrument)
-		indexstate->iss_Instrument = palloc0_object(IndexScanInstrumentation);
 
 	/* Open the index relation. */
 	lockmode = exec_rt_fetch(node->scan.scanrelid, estate)->rellockmode;
@@ -1785,7 +1809,7 @@ ExecIndexScanInstrumentEstimate(IndexScanState *node,
 	 * ExecIndexScanInstrumentInitDSM().
 	 */
 	size = add_size(offsetof(SharedIndexScanInstrumentation, winstrument),
-					mul_size(pcxt->nworkers, sizeof(IndexScanInstrumentation)));
+					mul_size(pcxt->nworkers, sizeof(IndexScanWorkerInstrumentation)));
 	shm_toc_estimate_chunk(&pcxt->estimator, size);
 	shm_toc_estimate_keys(&pcxt->estimator, 1);
 }
@@ -1803,13 +1827,14 @@ ExecIndexScanInstrumentInitDSM(IndexScanState *node,
 		return;
 
 	size = add_size(offsetof(SharedIndexScanInstrumentation, winstrument),
-					mul_size(pcxt->nworkers, sizeof(IndexScanInstrumentation)));
+					mul_size(pcxt->nworkers, sizeof(IndexScanWorkerInstrumentation)));
 	node->iss_SharedInfo =
 		(SharedIndexScanInstrumentation *) shm_toc_allocate(pcxt->toc, size);
 
 	/* Each per-worker area must start out as zeroes */
 	memset(node->iss_SharedInfo, 0, size);
 	node->iss_SharedInfo->num_workers = pcxt->nworkers;
+
 	shm_toc_insert(pcxt->toc,
 				   node->ss.ps.plan->plan_node_id +
 				   PARALLEL_KEY_SCAN_INSTRUMENT_OFFSET,
@@ -1850,7 +1875,7 @@ ExecIndexScanRetrieveInstrumentation(IndexScanState *node)
 
 	/* Create a copy of SharedInfo in backend-local memory */
 	size = offsetof(SharedIndexScanInstrumentation, winstrument) +
-		SharedInfo->num_workers * sizeof(IndexScanInstrumentation);
+		SharedInfo->num_workers * sizeof(IndexScanWorkerInstrumentation);
 	node->iss_SharedInfo = palloc(size);
 	memcpy(node->iss_SharedInfo, SharedInfo, size);
 }

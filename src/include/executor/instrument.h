@@ -343,6 +343,9 @@ extern void InstrQueryUsage(const QueryInstrumentation *qinstr,
 							BufferUsage *bufusage, WalUsage *walusage,
 							bool include_workers);
 
+extern Instrumentation *InstrAllocChild(QueryInstrumentation *qinstr,
+										int instrument_options);
+
 extern NodeInstrumentation *InstrAllocNode(QueryInstrumentation *qinstr,
 										   int instrument_options,
 										   bool async_mode);
