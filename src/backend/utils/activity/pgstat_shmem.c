@@ -12,6 +12,7 @@
 
 #include "postgres.h"
 
+#include "access/xact.h"
 #include "pgstat.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
@@ -51,6 +52,7 @@ static void pgstat_free_entry(PgStatShared_HashEntry *shent, dshash_seq_status *
 
 static void pgstat_release_entry_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref, bool discard_pending);
 static void pgstat_release_shared_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref, bool discard_pending);
+static void pgstat_remember_created_entry(PgStat_EntryRef *entry_ref);
 static bool pgstat_need_entry_refs_gc(void);
 static void pgstat_gc_entry_refs(void);
 static void pgstat_release_all_entry_refs(bool discard_pending);
@@ -86,7 +88,9 @@ static const dshash_parameters dsh_params = {
  * When a stats entry is dropped each backend needs to release its reference
  * to it before the memory can be released. To trigger that
  * pgStatLocal.shmem->gc_request_count is incremented - which each backend
- * compares to their copy of pgStatSharedRefAge on a regular basis.
+ * compares to their copy of pgStatSharedRefAge on a regular basis.  Kinds
+ * with release_refs_after_flush do not need this, as backends release their
+ * references to the entries of such kinds at their next flush.
  */
 static pgstat_entry_ref_hash_hash *pgStatEntryRefHash = NULL;
 static int	pgStatSharedRefAge = 0; /* cache age of pgStatLocal.shmem */
@@ -98,6 +102,15 @@ static int	pgStatSharedRefAge = 0; /* cache age of pgStatLocal.shmem */
  */
 static MemoryContext pgStatSharedRefContext = NULL;
 static MemoryContext pgStatEntryRefHashContext = NULL;
+
+/*
+ * References to the entries of kinds with release_refs_after_flush that this
+ * backend created in the current transaction, released at its end by
+ * pgstat_release_created_entry_refs().  pgStatPending does not cover them,
+ * as an entry may be created without pending statistics, and then no flush
+ * releases its reference.
+ */
+static dlist_head pgStatCreatedRefs = DLIST_STATIC_INIT(pgStatCreatedRefs);
 
 
 /* ------------------------------------------------------------
@@ -573,6 +586,7 @@ pgstat_get_entry_ref_cached(PgStat_HashKey key, PgStat_EntryRef **entry_ref_p)
 		entry_ref->shared_stats = NULL;
 		entry_ref->shared_entry = NULL;
 		entry_ref->pending = NULL;
+		dlist_node_init(&entry_ref->created_node);
 
 		found = false;
 	}
@@ -650,7 +664,20 @@ pgstat_get_entry_ref(PgStat_Kind kind, Oid dboid, uint64 objid, bool create,
 	 * match here we can avoid taking locks / causing contention.
 	 */
 	if (pgstat_get_entry_ref_cached(key, &entry_ref))
-		return entry_ref;
+	{
+		/*
+		 * For kinds with release_refs_after_flush, replace a reference whose
+		 * entry was dropped or reinitialized since it was obtained with a new
+		 * one.  Its pending statistics are discarded, so callers must not
+		 * keep a pointer to them across a lookup of the same entry.
+		 */
+		if (!pgstat_kind_releases_refs(kind) ||
+			!pgstat_entry_ref_is_stale(entry_ref))
+			return entry_ref;
+
+		/* Make it a placeholder, which the lookup below fills */
+		pgstat_release_shared_ref(key, entry_ref, true);
+	}
 
 	Assert(entry_ref != NULL);
 
@@ -709,6 +736,7 @@ pgstat_get_entry_ref(PgStat_Kind kind, Oid dboid, uint64 objid, bool create,
 		{
 			shheader = pgstat_init_entry(kind, shhashent, chunk);
 			pgstat_acquire_entry_ref(entry_ref, hash, shhashent, shheader);
+			pgstat_remember_created_entry(entry_ref);
 
 			if (created_entry != NULL)
 				*created_entry = true;
@@ -751,6 +779,7 @@ pgstat_get_entry_ref(PgStat_Kind kind, Oid dboid, uint64 objid, bool create,
 			 */
 			shheader = pgstat_reinit_entry(kind, shhashent);
 			pgstat_acquire_entry_ref(entry_ref, hash, shhashent, shheader);
+			pgstat_remember_created_entry(entry_ref);
 
 			if (created_entry != NULL)
 				*created_entry = true;
@@ -782,6 +811,9 @@ static void
 pgstat_release_shared_ref(PgStat_HashKey key, PgStat_EntryRef *entry_ref,
 						  bool discard_pending)
 {
+	if (entry_ref && !dlist_node_is_detached(&entry_ref->created_node))
+		dlist_delete_thoroughly(&entry_ref->created_node);
+
 	if (entry_ref && entry_ref->pending)
 	{
 		if (discard_pending)
@@ -1004,6 +1036,66 @@ pgstat_release_matching_entry_refs(bool discard_pending, ReleaseMatchCB match,
 	}
 }
 
+static bool
+match_flushed_entry_ref(PgStat_EntryRefHashEntry *ent, Datum match_data)
+{
+	return ent->entry_ref->shared_stats != NULL &&
+		ent->entry_ref->pending == NULL &&
+		pgstat_kind_releases_refs(ent->key.kind);
+}
+
+/*
+ * Release the references of kinds with release_refs_after_flush that have
+ * no pending statistics, at a transaction boundary.  Called after stats are
+ * reported.
+ */
+void
+pgstat_release_reported_entry_refs(void)
+{
+	Assert(pgstat_have_release_refs_kinds);
+
+	if (!IsTransactionOrTransactionBlock())
+		pgstat_release_matching_entry_refs(false, match_flushed_entry_ref, 0);
+}
+
+/*
+ * Remember that this backend created the entry of "entry_ref", if its kind
+ * has release_refs_after_flush, see pgstat_release_created_entry_refs().
+ */
+static void
+pgstat_remember_created_entry(PgStat_EntryRef *entry_ref)
+{
+	if (pgstat_kind_releases_refs(entry_ref->shared_entry->key.kind))
+		dlist_push_tail(&pgStatCreatedRefs, &entry_ref->created_node);
+}
+
+/*
+ * Flush and release the references to the entries of kinds with
+ * release_refs_after_flush that this backend created in its last
+ * transaction, as they may be dropped before the next flush.  A reference
+ * whose statistics cannot be flushed without waiting is left to that flush.
+ */
+void
+pgstat_release_created_entry_refs(void)
+{
+	Assert(pgstat_have_release_refs_kinds);
+
+	while (!dlist_is_empty(&pgStatCreatedRefs))
+	{
+		PgStat_EntryRef *entry_ref =
+			dlist_head_element(PgStat_EntryRef, created_node, &pgStatCreatedRefs);
+
+		Assert(pgstat_kind_releases_refs(entry_ref->shared_entry->key.kind));
+
+		/* Unlink first, so an entry not flushed is left to the next flush */
+		dlist_delete_thoroughly(&entry_ref->created_node);
+
+		if (entry_ref->pending == NULL || pgstat_flush_entry_now(entry_ref))
+			pgstat_release_entry_ref(entry_ref->shared_entry->key, entry_ref,
+									 false);
+	}
+}
+
 /*
  * Release all local references to shared stats entries.
  *
@@ -1173,7 +1265,8 @@ pgstat_drop_database_and_contents(Oid dboid)
  * The callers of this function should call pgstat_request_entry_refs_gc()
  * if the stats entry could not be freed, to ensure that this entry's memory
  * can be reclaimed later by a different backend calling
- * pgstat_gc_entry_refs().
+ * pgstat_gc_entry_refs().  Kinds with release_refs_after_flush can skip
+ * this, as other backends release their references at their next flush.
  */
 bool
 pgstat_drop_entry(PgStat_Kind kind, Oid dboid, uint64 objid,

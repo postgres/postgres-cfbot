@@ -223,6 +223,13 @@ PgStat_LocalState pgStatLocal;
  */
 bool		pgstat_report_fixed = false;
 
+/*
+ * Does a kind use release_refs_after_flush?  If not, releasing references
+ * is skipped entirely.  Set by pgstat_register_kind(), so only custom kinds
+ * can use the option for now.
+ */
+bool		pgstat_have_release_refs_kinds = false;
+
 /* ----------
  * Local data
  *
@@ -816,10 +823,26 @@ pgstat_report_stat_internal(bool force, bool nowait)
 		pgStatForceNextFlush = false;
 	}
 
-	/* Don't expend a clock check if nothing to do */
+	/*
+	 * For kinds with release_refs_after_flush, release the references to the
+	 * entries created since stats were last reported outside a transaction,
+	 * as they may be dropped before the next flush.  Not once stats are shut
+	 * down, as this flushes their statistics.
+	 */
+	if (pgstat_have_release_refs_kinds &&
+		!IsTransactionOrTransactionBlock() && !pgStatLocal.shmem->is_shutdown)
+		pgstat_release_created_entry_refs();
+
+	/*
+	 * Don't expend a clock check if there is nothing to flush, but release
+	 * the references of kinds with release_refs_after_flush, as no flush
+	 * will.
+	 */
 	if (dlist_is_empty(&pgStatPending) &&
 		!pgstat_report_fixed)
 	{
+		if (pgstat_have_release_refs_kinds)
+			pgstat_release_reported_entry_refs();
 		return 0;
 	}
 
@@ -877,6 +900,9 @@ pgstat_report_stat_internal(bool force, bool nowait)
 	{
 		/* flush of variable-numbered stats tracked in pending entries list */
 		partial_flush |= pgstat_flush_pending_entries(nowait);
+
+		if (pgstat_have_release_refs_kinds)
+			pgstat_release_reported_entry_refs();
 
 		/* flush of other stats kinds */
 		if (pgstat_report_fixed)
@@ -1554,6 +1580,38 @@ pgstat_flush_entry_ref(PgStat_EntryRef *entry_ref, bool nowait,
 }
 
 /*
+ * Flush the pending statistics of an entry at a transaction boundary,
+ * without waiting for its lock, and delete them if flushed.  Returns whether
+ * they were.  For pgstat_release_created_entry_refs().
+ */
+bool
+pgstat_flush_entry_now(PgStat_EntryRef *entry_ref)
+{
+	PgStat_FlushResult result;
+
+	Assert(!IsTransactionOrTransactionBlock());
+	Assert(!pgStatFlushInProgress);
+
+	/* As in pgstat_report_stat(), clear the flush state if this errors out */
+	pgStatFlushInProgress = true;
+	PG_TRY();
+	{
+		result = pgstat_flush_entry_ref(entry_ref, true, true);
+	}
+	PG_FINALLY();
+	{
+		pgStatCurrentFlushEntry = NULL;
+		pgStatFlushInProgress = false;
+	}
+	PG_END_TRY();
+
+	if (result != PGSTAT_FLUSH_DONE)
+		return false;
+	pgstat_delete_pending_entry(entry_ref);
+	return true;
+}
+
+/*
  * Prepare the given entry to receive pending stats, if not already done.
  */
 void
@@ -1659,7 +1717,9 @@ pgstat_flush_pending_entries(bool nowait)
 		 * Only delete a fully flushed entry at a transaction boundary.
 		 * Earlier in the transaction it may still be reused as more stats
 		 * accumulate, and code holding a pointer into it relies on the entry
-		 * staying put.
+		 * staying put.  The exception is the pending entries of references to
+		 * dropped entries of kinds with release_refs_after_flush, which may
+		 * be discarded earlier, see PgStat_KindInfo.
 		 */
 		if (result == PGSTAT_FLUSH_DONE && xact_boundary)
 			pgstat_delete_pending_entry(entry_ref);
@@ -1799,6 +1859,10 @@ pgstat_register_kind(PgStat_Kind kind, const PgStat_KindInfo *kind_info)
 			ereport(ERROR,
 					(errmsg("failed to register custom cumulative statistics \"%s\" with ID %u", kind_info->name, kind),
 					 errhint("Custom cumulative statistics cannot use serialized names for fixed-numbered objects.")));
+		if (kind_info->release_refs_after_flush)
+			ereport(ERROR,
+					(errmsg("failed to register custom cumulative statistics \"%s\" with ID %u", kind_info->name, kind),
+					 errhint("Custom cumulative statistics cannot release references after their flush for fixed-numbered objects.")));
 	}
 	else
 	{
@@ -1841,6 +1905,8 @@ pgstat_register_kind(PgStat_Kind kind, const PgStat_KindInfo *kind_info)
 
 	/* Register it */
 	pgstat_kind_custom_infos[idx] = kind_info;
+	if (kind_info->release_refs_after_flush)
+		pgstat_have_release_refs_kinds = true;
 	ereport(LOG,
 			(errmsg("registered custom cumulative statistics \"%s\" with ID %u",
 					kind_info->name, kind)));
