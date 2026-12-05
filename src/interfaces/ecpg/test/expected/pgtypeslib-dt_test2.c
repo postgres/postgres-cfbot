@@ -73,6 +73,12 @@ char *intervals[] = { "1 minute",
 					  "1 year 59 mins foobar",
 					  NULL };
 
+/* fractional Julian days are rounded to the nearest microsecond */
+static char *julians[] = { "J2451187.7",
+				  "J2451187.35",
+				  "J2451187.999999999999",
+				  NULL };
+
 int
 main(void)
 {
@@ -83,22 +89,22 @@ main(void)
 		 
 		 
 	
-#line 62 "dt_test2.pgc"
+#line 68 "dt_test2.pgc"
  date date1 ;
  
-#line 63 "dt_test2.pgc"
+#line 69 "dt_test2.pgc"
  timestamp ts1 , ts2 ;
  
-#line 64 "dt_test2.pgc"
+#line 70 "dt_test2.pgc"
  char * text ;
  
-#line 65 "dt_test2.pgc"
+#line 71 "dt_test2.pgc"
  interval * i1 ;
  
-#line 66 "dt_test2.pgc"
+#line 72 "dt_test2.pgc"
  date * dc ;
 /* exec sql end declare section */
-#line 67 "dt_test2.pgc"
+#line 73 "dt_test2.pgc"
 
 
 	int i, j;
@@ -180,6 +186,15 @@ main(void)
 		PGTYPESchar_free(text);
 		PGTYPESinterval_free(ic);
 		PGTYPESinterval_free(i1);
+	}
+
+	for (i = 0; julians[i]; i++)
+	{
+		errno = 0;
+		ts1 = PGTYPEStimestamp_from_asc(julians[i], NULL);
+		text = PGTYPEStimestamp_to_asc(ts1);
+		printf("julian[%d]: %s\n", i, errno ? "-" : text);
+		PGTYPESchar_free(text);
 	}
 
 	return 0;
