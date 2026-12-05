@@ -5111,7 +5111,8 @@ HINT:  If it is safe for all REPLICATION users to use this library as an output 
         (through its <literal>xmin</literal>). Vacuum does not wait for an
         active slot. Such a slot is invalidated during the next checkpoint,
         after terminating the process using it. Slots are not invalidated due
-        to XID age during a shutdown checkpoint.
+        to XID age during a shutdown checkpoint, or during the first
+        checkpoint after a standby is promoted.
        </para>
 
        <para>
