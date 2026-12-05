@@ -413,8 +413,12 @@ BufFileClose(BufFile *file)
 {
 	int			i;
 
-	/* flush any unwritten data */
-	BufFileFlush(file);
+	/*
+	 * Flush any unwritten data, but only for a fileset's file.  A temporary
+	 * file is deleted below, and a failed write here would leak it.
+	 */
+	if (file->fileset != NULL)
+		BufFileFlush(file);
 	/* close and delete the underlying file(s) */
 	for (i = 0; i < file->numFiles; i++)
 		FileClose(file->files[i]);
@@ -492,12 +496,16 @@ BufFileLoadBuffer(BufFile *file)
  * Dump buffer contents starting at curOffset.
  * At call, should have dirty = true, nbytes > 0.
  * On exit, dirty is cleared if successful write, and curOffset is advanced.
+ * A write that fails leaves the buffer and its position as they were, so any
+ * part that did reach the disk is harmless, as the buffer still covers it.
  */
 static void
 BufFileDumpBuffer(BufFile *file)
 {
 	int64		wpos = 0;
 	File		thisfile;
+	int			curFile = file->curFile;
+	pgoff_t		curOffset = file->curOffset;
 
 	/*
 	 * Unlike BufFileLoadBuffer, we must dump the whole buffer even if it
@@ -514,24 +522,24 @@ BufFileDumpBuffer(BufFile *file)
 		/*
 		 * Advance to next component file if necessary and possible.
 		 */
-		if (file->curOffset >= MAX_PHYSICAL_FILESIZE)
+		if (curOffset >= MAX_PHYSICAL_FILESIZE)
 		{
-			while (file->curFile + 1 >= file->numFiles)
+			while (curFile + 1 >= file->numFiles)
 				extendBufFile(file);
-			file->curFile++;
-			file->curOffset = 0;
+			curFile++;
+			curOffset = 0;
 		}
 
 		/*
 		 * Determine how much we need to write into this file.
 		 */
 		bytestowrite = file->nbytes - wpos;
-		availbytes = MAX_PHYSICAL_FILESIZE - file->curOffset;
+		availbytes = MAX_PHYSICAL_FILESIZE - curOffset;
 
 		if (bytestowrite > availbytes)
 			bytestowrite = availbytes;
 
-		thisfile = file->files[file->curFile];
+		thisfile = file->files[curFile];
 
 		if (track_io_timing)
 			INSTR_TIME_SET_CURRENT(io_start);
@@ -541,7 +549,7 @@ BufFileDumpBuffer(BufFile *file)
 		rc = FileWrite(thisfile,
 					   file->buffer.data + wpos,
 					   bytestowrite,
-					   file->curOffset,
+					   curOffset,
 					   WAIT_EVENT_BUFFILE_WRITE);
 		if (rc <= 0)
 			ereport(ERROR,
@@ -555,7 +563,7 @@ BufFileDumpBuffer(BufFile *file)
 			INSTR_TIME_ACCUM_DIFF(pgBufferUsage.temp_blk_write_time, io_time, io_start);
 		}
 
-		file->curOffset += rc;
+		curOffset += rc;
 		wpos += rc;
 
 		pgBufferUsage.temp_blks_written++;
@@ -568,13 +576,15 @@ BufFileDumpBuffer(BufFile *file)
 	 * logical file position, ie, original value + pos, in case that is less
 	 * (as could happen due to a small backwards seek in a dirty buffer!)
 	 */
-	file->curOffset -= (file->nbytes - file->pos);
-	if (file->curOffset < 0)	/* handle possible segment crossing */
+	curOffset -= (file->nbytes - file->pos);
+	if (curOffset < 0)			/* handle possible segment crossing */
 	{
-		file->curFile--;
-		Assert(file->curFile >= 0);
-		file->curOffset += MAX_PHYSICAL_FILESIZE;
+		curFile--;
+		Assert(curFile >= 0);
+		curOffset += MAX_PHYSICAL_FILESIZE;
 	}
+	file->curFile = curFile;
+	file->curOffset = curOffset;
 
 	/*
 	 * Now we can set the buffer empty without changing the logical position
@@ -923,96 +933,88 @@ BufFileAppend(BufFile *target, BufFile *source)
 }
 
 /*
+ * BufFileTruncate
+ *
+ * Truncate a BufFile to the given fileno and offset.
+ */
+void
+BufFileTruncate(BufFile *file, int fileno, pgoff_t offset)
+{
+	int64		size = (int64) fileno * MAX_PHYSICAL_FILESIZE + offset;
+	int64		bufstart;
+
+	Assert(!file->readOnly);
+	Assert(fileno >= 0 && offset >= 0);
+
+	/*
+	 * Flush any unwritten data, but only for a fileset's file, which others
+	 * may open later.  A temporary file may be cut to undo a write that
+	 * failed, and a write here could fail the same way.
+	 */
+	if (file->fileset != NULL)
+		BufFileFlush(file);
+
+	/*
+	 * Name the point by the segment holding the byte before it, as
+	 * BufFileSeek() does; BufFileTell() can give an offset past a segment.
+	 */
+	fileno = size > 0 ? (int) ((size - 1) / MAX_PHYSICAL_FILESIZE) : 0;
+	offset = (pgoff_t) (size - (int64) fileno * MAX_PHYSICAL_FILESIZE);
+
+	/* Drop what the buffer holds past that point */
+	bufstart = (int64) file->curFile * MAX_PHYSICAL_FILESIZE + file->curOffset;
+	if (size > bufstart)
+	{
+		file->nbytes = Min(file->nbytes, size - bufstart);
+		file->pos = Min(file->pos, file->nbytes);
+	}
+	else
+	{
+		file->curFile = fileno;
+		file->curOffset = offset;
+		file->pos = file->nbytes = 0;
+		file->dirty = false;
+	}
+
+	/* Delete the component files past that point */
+	while (file->numFiles - 1 > fileno)
+	{
+		FileClose(file->files[--file->numFiles]);
+		if (file->fileset != NULL)
+		{
+			char		segment_name[MAXPGPATH];
+
+			FileSetSegmentName(segment_name, file->name, file->numFiles);
+			if (!FileSetDelete(file->fileset, segment_name, true))
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not delete fileset \"%s\": %m",
+								segment_name)));
+		}
+	}
+
+	/* Cut the last one, unless the buffer holds the end of the file */
+	if (fileno < file->numFiles)
+	{
+		pgoff_t		ondisk = FileSize(file->files[fileno]);
+
+		if ((!file->dirty || ondisk < 0 || ondisk > offset) &&
+			FileTruncate(file->files[fileno], offset,
+						 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not truncate file \"%s\": %m",
+							FilePathName(file->files[fileno]))));
+	}
+}
+
+/*
  * Truncate a BufFile created by BufFileCreateFileSet up to the given fileno
  * and the offset.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
-	int			numFiles = file->numFiles;
-	int			newFile = fileno;
-	pgoff_t		newOffset = file->curOffset;
-	char		segment_name[MAXPGPATH];
-	int			i;
-
-	/*
-	 * Loop over all the files up to the given fileno and remove the files
-	 * that are greater than the fileno and truncate the given file up to the
-	 * offset. Note that we also remove the given fileno if the offset is 0
-	 * provided it is not the first file in which we truncate it.
-	 */
-	for (i = file->numFiles - 1; i >= fileno; i--)
-	{
-		if ((i != fileno || offset == 0) && i != 0)
-		{
-			FileSetSegmentName(segment_name, file->name, i);
-			FileClose(file->files[i]);
-			if (!FileSetDelete(file->fileset, segment_name, true))
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not delete fileset \"%s\": %m",
-								segment_name)));
-			numFiles--;
-			newOffset = MAX_PHYSICAL_FILESIZE;
-
-			/*
-			 * This is required to indicate that we have deleted the given
-			 * fileno.
-			 */
-			if (i == fileno)
-				newFile--;
-		}
-		else
-		{
-			if (FileTruncate(file->files[i], offset,
-							 WAIT_EVENT_BUFFILE_TRUNCATE) < 0)
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not truncate file \"%s\": %m",
-								FilePathName(file->files[i]))));
-			newOffset = offset;
-		}
-	}
-
-	file->numFiles = numFiles;
-
-	/*
-	 * If the truncate point is within existing buffer then we can just adjust
-	 * pos within buffer.
-	 */
-	if (newFile == file->curFile &&
-		newOffset >= file->curOffset &&
-		newOffset <= file->curOffset + file->nbytes)
-	{
-		/* No need to reset the current pos if the new pos is greater. */
-		if (newOffset <= file->curOffset + file->pos)
-			file->pos = (int64) newOffset - file->curOffset;
-
-		/* Adjust the nbytes for the current buffer. */
-		file->nbytes = (int64) newOffset - file->curOffset;
-	}
-	else if (newFile == file->curFile &&
-			 newOffset < file->curOffset)
-	{
-		/*
-		 * The truncate point is within the existing file but prior to the
-		 * current position, so we can forget the current buffer and reset the
-		 * current position.
-		 */
-		file->curOffset = newOffset;
-		file->pos = 0;
-		file->nbytes = 0;
-	}
-	else if (newFile < file->curFile)
-	{
-		/*
-		 * The truncate point is prior to the current file, so need to reset
-		 * the current position accordingly.
-		 */
-		file->curFile = newFile;
-		file->curOffset = newOffset;
-		file->pos = 0;
-		file->nbytes = 0;
-	}
-	/* Nothing to do, if the truncate point is beyond current file. */
+	Assert(file->fileset != NULL);
+	BufFileTruncate(file, fileno, offset);
 }

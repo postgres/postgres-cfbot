@@ -632,3 +632,14 @@ drop table toasted_data;
 fetch all in held_portal;
 
 reset default_toast_compression;
+
+-- A holdable cursor that cannot spill at commit fails once and goes away
+set work_mem = '64kB';
+set temp_file_limit = '100kB';
+begin;
+declare held_limit cursor with hold for
+  select repeat('x', 1000) from generate_series(1, 1000);
+commit;
+fetch held_limit;
+reset temp_file_limit;
+reset work_mem;

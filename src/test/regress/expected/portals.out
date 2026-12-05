@@ -1633,3 +1633,15 @@ fetch all in held_portal;
 (1 row)
 
 reset default_toast_compression;
+-- A holdable cursor that cannot spill at commit fails once and goes away
+set work_mem = '64kB';
+set temp_file_limit = '100kB';
+begin;
+declare held_limit cursor with hold for
+  select repeat('x', 1000) from generate_series(1, 1000);
+commit;
+ERROR:  temporary file size exceeds "temp_file_limit" (100kB)
+fetch held_limit;
+ERROR:  cursor "held_limit" does not exist
+reset temp_file_limit;
+reset work_mem;
