@@ -190,8 +190,8 @@ static void pgstat_init_snapshot_fixed(void);
 
 static void pgstat_reset_after_failure(void);
 
-static long pgstat_report_stat_internal(bool force, bool nowait);
-static bool pgstat_flush_pending_entries(bool nowait);
+static long pgstat_report_stat_internal(bool force, bool nowait, bool idle);
+static bool pgstat_flush_pending_entries(bool nowait, bool idle);
 
 static void pgstat_prep_snapshot(void);
 static void pgstat_build_snapshot(void);
@@ -230,6 +230,12 @@ bool		pgstat_report_fixed = false;
  */
 bool		pgstat_have_release_refs_kinds = false;
 
+/*
+ * Set while pending entries are flushed, by pgstat_report_stat() or
+ * pgstat_flush_entry_now().
+ */
+bool		pgStatFlushInProgress = false;
+
 /* ----------
  * Local data
  *
@@ -266,9 +272,6 @@ static bool pgStatForceNextFlush = false;
  * pgstat_report_stat_in_xact().
  */
 static instr_time pgStatLastInXactFlush;
-
-/* Set while pgstat_report_stat() flushes pending entries. */
-static bool pgStatFlushInProgress = false;
 
 /* Current pending entry callback executing, or NULL when none is active. */
 static PgStat_EntryRef *pgStatCurrentFlushEntry = NULL;
@@ -785,15 +788,18 @@ pgstat_initialize(void)
 long
 pgstat_report_stat(bool force)
 {
-	return pgstat_report_stat_internal(force, false);
+	return pgstat_report_stat_internal(force, false, false);
 }
 
 /*
  * Workhorse for pgstat_report_stat().  With nowait, don't wait for lock
  * acquisition even when forced; entries that can't be locked stay pending.
+ * With idle, the backend is idle within a transaction, waiting for a command
+ * or about to, so kinds with release_refs_after_flush hold no pointer to
+ * their pending statistics.
  */
 static long
-pgstat_report_stat_internal(bool force, bool nowait)
+pgstat_report_stat_internal(bool force, bool nowait, bool idle)
 {
 	static TimestampTz pending_since = 0;
 	static TimestampTz last_flush = 0;
@@ -842,7 +848,7 @@ pgstat_report_stat_internal(bool force, bool nowait)
 		!pgstat_report_fixed)
 	{
 		if (pgstat_have_release_refs_kinds)
-			pgstat_release_reported_entry_refs();
+			pgstat_release_reported_entry_refs(idle);
 		return 0;
 	}
 
@@ -899,10 +905,10 @@ pgstat_report_stat_internal(bool force, bool nowait)
 	PG_TRY();
 	{
 		/* flush of variable-numbered stats tracked in pending entries list */
-		partial_flush |= pgstat_flush_pending_entries(nowait);
+		partial_flush |= pgstat_flush_pending_entries(nowait, idle);
 
 		if (pgstat_have_release_refs_kinds)
-			pgstat_release_reported_entry_refs();
+			pgstat_release_reported_entry_refs(idle);
 
 		/* flush of other stats kinds */
 		if (pgstat_report_fixed)
@@ -961,6 +967,9 @@ pgstat_report_stat_internal(bool force, bool nowait)
  * update timeout fires while idle in one.  Like pgstat_report_stat(), returns
  * PGSTAT_IDLE_INTERVAL if it's too soon, so the caller can arm that timeout.
  *
+ * Only called when idle in a transaction, waiting for a command or about to,
+ * see "idle" in pgstat_report_stat_internal().
+ *
  * Only elapsed time is needed, so use instr_time rather than
  * GetCurrentTimestamp().  The flush doesn't wait for locks, so it can't delay
  * the response to the statement, and holds off cancel interrupts, so a cancel
@@ -992,7 +1001,7 @@ pgstat_report_stat_in_xact(bool force)
 	pgStatLastInXactFlush = now;
 
 	HOLD_CANCEL_INTERRUPTS();
-	(void) pgstat_report_stat_internal(true, true);
+	(void) pgstat_report_stat_internal(true, true, true);
 	RESUME_CANCEL_INTERRUPTS();
 
 	return 0;
@@ -1662,7 +1671,7 @@ pgstat_prep_pending_from_entry_ref(PgStat_EntryRef *entry_ref)
  * Flush out pending variable-numbered stats.
  */
 static bool
-pgstat_flush_pending_entries(bool nowait)
+pgstat_flush_pending_entries(bool nowait, bool idle)
 {
 	bool		have_pending = false;
 	dlist_node *cur = NULL;
@@ -1689,6 +1698,7 @@ pgstat_flush_pending_entries(bool nowait)
 	{
 		PgStat_EntryRef *entry_ref =
 			dlist_container(PgStat_EntryRef, pending_node, cur);
+		PgStat_Kind kind = entry_ref->shared_entry->key.kind;
 		PgStat_FlushResult result;
 		bool		xact_boundary;
 		dlist_node *next;
@@ -1717,11 +1727,12 @@ pgstat_flush_pending_entries(bool nowait)
 		 * Only delete a fully flushed entry at a transaction boundary.
 		 * Earlier in the transaction it may still be reused as more stats
 		 * accumulate, and code holding a pointer into it relies on the entry
-		 * staying put.  The exception is the pending entries of references to
-		 * dropped entries of kinds with release_refs_after_flush, which may
-		 * be discarded earlier, see PgStat_KindInfo.
+		 * staying put.  Kinds with release_refs_after_flush are the
+		 * exception, see PgStat_KindInfo, and when going idle within a
+		 * transaction, their fully flushed entries are deleted.
 		 */
-		if (result == PGSTAT_FLUSH_DONE && xact_boundary)
+		if (result == PGSTAT_FLUSH_DONE &&
+			(xact_boundary || (idle && pgstat_kind_releases_refs(kind))))
 			pgstat_delete_pending_entry(entry_ref);
 		else
 			have_pending = true;
