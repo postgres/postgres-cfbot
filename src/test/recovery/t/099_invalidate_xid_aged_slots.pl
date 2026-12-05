@@ -186,6 +186,44 @@ $recvlogical->finish;
 $primary->safe_psql('postgres',
 	"SELECT pg_drop_replication_slot('active_slot')");
 
+# Testcase 4: a restartpoint invalidates an XID-aged synced slot on a standby
+
+# Disable the limit on the primary, so that the failover slot stays valid
+$primary->adjust_conf('postgresql.conf', 'max_slot_xid_age', '0');
+$primary->reload;
+
+$primary->safe_psql(
+	'postgres', qq{
+	SELECT pg_create_physical_replication_slot('phys_slot', true);
+	SELECT pg_create_logical_replication_slot('failover_slot', 'pgoutput', false, false, true);
+});
+
+my $connstr = $primary->connstr;
+$standby->adjust_conf('postgresql.conf', 'primary_conninfo',
+	"'$connstr dbname=postgres'");
+$standby->start;
+$standby->safe_psql('postgres',
+	"SELECT pg_drop_replication_slot('standby_slot')");
+
+# Sync the slot only once, so that its catalog_xmin doesn't advance later
+$primary->wait_for_replay_catchup($standby);
+$standby->safe_psql('postgres', "SELECT pg_sync_replication_slots()");
+$primary->safe_psql('postgres', qq{CALL consume_xid(2 * $slot_xid_age)});
+
+# A restartpoint needs a checkpoint record from the primary
+$primary->safe_psql('postgres', "CHECKPOINT");
+$primary->wait_for_replay_catchup($standby);
+$standby->safe_psql('postgres', "CHECKPOINT");
+is(invalidation_reason($standby, 'failover_slot'),
+	'xid_aged', 'synced slot invalidated by restartpoint on the standby');
+
+$standby->stop;
+$primary->safe_psql(
+	'postgres', qq{
+	SELECT pg_drop_replication_slot('phys_slot');
+	SELECT pg_drop_replication_slot('failover_slot');
+});
+
 $primary->stop;
 
 done_testing();
