@@ -52,6 +52,23 @@ static void get_partition_ancestors_worker(Relation inhRel, Oid relid,
 Oid
 get_partition_parent(Oid relid, bool even_if_detached)
 {
+	return get_partition_parent_extended(relid, even_if_detached, false);
+}
+
+/*
+ * get_partition_parent_extended
+ *		Same as get_partition_parent(), but if missing_ok is true, return
+ *		InvalidOid instead of raising an error when the relation has no
+ *		pg_inherits entry.
+ *
+ * That happens when a caller saw relispartition = true without holding a
+ * lock on the relation, and a concurrent DETACH PARTITION or DROP has
+ * committed since.
+ */
+Oid
+get_partition_parent_extended(Oid relid, bool even_if_detached,
+							  bool missing_ok)
+{
 	Relation	catalogRelation;
 	Oid			result;
 	bool		detach_pending;
@@ -62,7 +79,14 @@ get_partition_parent(Oid relid, bool even_if_detached)
 										 &detach_pending);
 
 	if (!OidIsValid(result))
+	{
+		if (missing_ok)
+		{
+			table_close(catalogRelation, AccessShareLock);
+			return InvalidOid;
+		}
 		elog(ERROR, "could not find tuple for parent of relation %u", relid);
+	}
 
 	if (detach_pending && !even_if_detached)
 		elog(ERROR, "relation %u has no parent because it's being detached",
