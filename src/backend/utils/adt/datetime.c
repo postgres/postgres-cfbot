@@ -1231,8 +1231,9 @@ DecodeDateTime(char **field, int *ftype, int nf,
 								dterr = ParseFraction(cp, &time);
 								if (dterr)
 									return dterr;
-								time *= USECS_PER_DAY;
-								dt2time(time,
+								/* round to the nearest microsecond */
+								time = rint(time * USECS_PER_DAY);
+								dt2time((Timestamp) time,
 										&tm->tm_hour, &tm->tm_min,
 										&tm->tm_sec, fsec);
 								tmask |= DTK_TIME_M;
@@ -2102,8 +2103,9 @@ DecodeTimeOnly(char **field, int *ftype, int nf,
 								dterr = ParseFraction(cp, &time);
 								if (dterr)
 									return dterr;
-								time *= USECS_PER_DAY;
-								dt2time(time,
+								/* round to the nearest microsecond */
+								time = rint(time * USECS_PER_DAY);
+								dt2time((Timestamp) time,
 										&tm->tm_hour, &tm->tm_min,
 										&tm->tm_sec, fsec);
 								tmask |= DTK_TIME_M;
