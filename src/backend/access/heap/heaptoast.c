@@ -28,9 +28,17 @@
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "access/heaptoast.h"
+#include "access/table.h"
 #include "access/toast_helper.h"
 #include "access/toast_internals.h"
+#include "catalog/pg_am.h"
 #include "utils/fmgroids.h"
+
+
+static bool heap_fetch_toast_chunks(Relation toastrel, Oid8 valueid,
+									int32 attrsize, int32 sliceoffset,
+									int32 slicelength, varlena *result,
+									bool missing_ok);
 
 
 /* ----------
@@ -642,6 +650,22 @@ heap_fetch_toast_slice(Relation toastrel, Oid8 valueid, int32 attrsize,
 					   int32 sliceoffset, int32 slicelength,
 					   varlena *result)
 {
+	(void) heap_fetch_toast_chunks(toastrel, valueid, attrsize,
+								   sliceoffset, slicelength, result, false);
+}
+
+/*
+ * Workhorse of heap_fetch_toast_slice() and heap_toast_value_is_complete().
+ *
+ * If result is NULL, the chunks are only checked, not copied.  If missing_ok
+ * is true, returns false instead of raising an error when chunks are missing
+ * or do not have the expected numbers or sizes.
+ */
+static bool
+heap_fetch_toast_chunks(Relation toastrel, Oid8 valueid, int32 attrsize,
+						int32 sliceoffset, int32 slicelength,
+						varlena *result, bool missing_ok)
+{
 	Relation   *toastidxs;
 	ScanKeyData toastkey[3];
 	TupleDesc	toasttupDesc = toastrel->rd_att;
@@ -656,6 +680,7 @@ heap_fetch_toast_slice(Relation toastrel, Oid8 valueid, int32 attrsize,
 	int			validIndex;
 	int32		max_chunk_size;
 	Oid			toast_typid;
+	bool		complete = true;
 
 	/* Look for the valid index of toast relation */
 	validIndex = toast_open_indexes(toastrel,
@@ -752,6 +777,11 @@ heap_fetch_toast_slice(Relation toastrel, Oid8 valueid, int32 attrsize,
 		/*
 		 * Some checks on the data we've found
 		 */
+		if (missing_ok && (curchunk != expectedchunk || curchunk > endchunk))
+		{
+			complete = false;
+			break;
+		}
 		if (curchunk != expectedchunk)
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
@@ -767,6 +797,11 @@ heap_fetch_toast_slice(Relation toastrel, Oid8 valueid, int32 attrsize,
 									 RelationGetRelationName(toastrel))));
 		expected_size = curchunk < totalchunks - 1 ? max_chunk_size
 			: attrsize - ((totalchunks - 1) * max_chunk_size);
+		if (missing_ok && chunksize != expected_size)
+		{
+			complete = false;
+			break;
+		}
 		if (chunksize != expected_size)
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
@@ -774,6 +809,11 @@ heap_fetch_toast_slice(Relation toastrel, Oid8 valueid, int32 attrsize,
 									 chunksize, expected_size,
 									 curchunk, totalchunks, valueid,
 									 RelationGetRelationName(toastrel))));
+
+		expectedchunk++;
+
+		if (result == NULL)
+			continue;
 
 		/*
 		 * Copy the data into proper place in our result
@@ -789,14 +829,14 @@ heap_fetch_toast_slice(Relation toastrel, Oid8 valueid, int32 attrsize,
 			   (curchunk * max_chunk_size - sliceoffset) + chcpystrt,
 			   chunkdata + chcpystrt,
 			   (chcpyend - chcpystrt) + 1);
-
-		expectedchunk++;
 	}
 
 	/*
 	 * Final checks that we successfully fetched the datum
 	 */
-	if (expectedchunk != (endchunk + 1))
+	if (missing_ok && expectedchunk != (endchunk + 1))
+		complete = false;
+	else if (expectedchunk != (endchunk + 1))
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg_internal("missing chunk number %d for toast value %" PRIu64 " in %s",
@@ -806,4 +846,90 @@ heap_fetch_toast_slice(Relation toastrel, Oid8 valueid, int32 attrsize,
 	/* End scan and close indexes. */
 	systable_endscan_ordered(toastscan);
 	toast_close_indexes(toastidxs, num_indexes, AccessShareLock);
+
+	return complete;
+}
+
+/*
+ * Fetch, or with fetch = false only check, all chunks of an on-disk external
+ * value.  Returns false if chunks are missing or inconsistent.
+ */
+static bool
+heap_toast_fetch_if_complete(varlena *attr, bool fetch, varlena **result)
+{
+	toast_external_data toast_ext_data;
+	int32		attrsize;
+	Relation	toastrel;
+	varlena    *value = NULL;
+	bool		complete;
+
+	Assert(VARATT_IS_EXTERNAL_ONDISK(attr));
+
+	toast_external_info_get(attr, &toast_ext_data);
+	attrsize = VARATT_EXTINFO_GET_EXTSIZE(toast_ext_data.extinfo);
+
+	if (fetch)
+	{
+		value = (varlena *) palloc(attrsize + VARHDRSZ);
+		if (VARATT_EXTINFO_IS_COMPRESSED(toast_ext_data.extinfo,
+										 toast_ext_data.rawsize))
+			SET_VARSIZE_COMPRESSED(value, attrsize + VARHDRSZ);
+		else
+			SET_VARSIZE(value, attrsize + VARHDRSZ);
+		*result = value;
+	}
+
+	if (attrsize == 0)
+		return true;
+
+	toastrel = table_open(toast_ext_data.toastrelid, AccessShareLock);
+	Assert(toastrel->rd_rel->relam == HEAP_TABLE_AM_OID);
+	complete = heap_fetch_toast_chunks(toastrel, toast_ext_data.valueid,
+									   attrsize, 0, attrsize, value, true);
+	table_close(toastrel, AccessShareLock);
+
+	if (!complete && fetch)
+	{
+		pfree(value);
+		*result = NULL;
+	}
+
+	return complete;
+}
+
+/* ----------
+ * heap_toast_value_is_complete
+ *
+ *	Check that all chunks of an on-disk external value stored in a heap
+ *	TOAST relation are there.
+ *
+ *	Only meant for the TOAST data of a RECENTLY_DEAD tuple, which VACUUM or
+ *	pruning of the TOAST relation may have removed already, as other
+ *	backends may consider the tuple dead.  Returns false if chunks are
+ *	missing, out of sequence or of an unexpected size, which is what a value
+ *	that is gone or being removed looks like.
+ * ----------
+ */
+bool
+heap_toast_value_is_complete(varlena *attr)
+{
+	return heap_toast_fetch_if_complete(attr, false, NULL);
+}
+
+/* ----------
+ * heap_toast_fetch_value_if_complete
+ *
+ *	Like detoast_external_attr() for an on-disk external value stored in a
+ *	heap TOAST relation, but returns NULL instead of raising an error if
+ *	chunks are missing.  Like heap_toast_value_is_complete(), only meant for
+ *	the TOAST data of a RECENTLY_DEAD tuple.
+ * ----------
+ */
+varlena *
+heap_toast_fetch_value_if_complete(varlena *attr)
+{
+	varlena    *result;
+
+	(void) heap_toast_fetch_if_complete(attr, true, &result);
+	return result;
 }
