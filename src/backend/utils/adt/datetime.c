@@ -738,6 +738,27 @@ ParseFractionalSecond(char *cp, fsec_t *fsec)
 	return 0;
 }
 
+/*
+ * Convert the fractional part of a Julian day to hour/min/sec fields in *tm
+ * and microseconds in *fsec.
+ *
+ * The result is rounded to the nearest microsecond.  As with a fractional
+ * second (see ParseFractionalSecond), a fraction that rounds up to the next
+ * whole second is not carried into the fields of *tm; *fsec is set to
+ * USECS_PER_SEC instead.  Therefore, when the input names a time zone, its
+ * UTC offset is looked up for the same local time as it would be for the
+ * equivalent calendar input, which matters next to a DST transition.
+ */
+static void
+DayFractionToTime(double frac, struct pg_tm *tm, fsec_t *fsec)
+{
+	double		usecs = frac * USECS_PER_DAY;
+	Timestamp	whole = (Timestamp) usecs;
+
+	dt2time(whole, &tm->tm_hour, &tm->tm_min, &tm->tm_sec, fsec);
+	*fsec += (Timestamp) rint(usecs) - whole;
+}
+
 
 /*
  * ParseDateTime()
@@ -1231,10 +1252,7 @@ DecodeDateTime(char **field, int *ftype, int nf,
 								dterr = ParseFraction(cp, &time);
 								if (dterr)
 									return dterr;
-								time *= USECS_PER_DAY;
-								dt2time(time,
-										&tm->tm_hour, &tm->tm_min,
-										&tm->tm_sec, fsec);
+								DayFractionToTime(time, tm, fsec);
 								tmask |= DTK_TIME_M;
 							}
 							break;
@@ -2102,10 +2120,7 @@ DecodeTimeOnly(char **field, int *ftype, int nf,
 								dterr = ParseFraction(cp, &time);
 								if (dterr)
 									return dterr;
-								time *= USECS_PER_DAY;
-								dt2time(time,
-										&tm->tm_hour, &tm->tm_min,
-										&tm->tm_sec, fsec);
+								DayFractionToTime(time, tm, fsec);
 								tmask |= DTK_TIME_M;
 							}
 							break;
