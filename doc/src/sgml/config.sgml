@@ -5101,17 +5101,42 @@ HINT:  If it is safe for all REPLICATION users to use this library as an output 
        <para>
         Invalidation occurs during vacuum (both the
         <command>VACUUM</command> command and autovacuum, but not
-        <command>VACUUM FULL</command> or <command>REPACK</command>), for the
-        slots that hold back vacuum of the relation being processed. A logical
-        replication slot holds back only system catalogs (through its
+        <command>VACUUM FULL</command> or <command>REPACK</command>) and
+        during checkpoint. Vacuum invalidates the slots that hold back vacuum
+        of the relation being processed, while a checkpoint considers what
+        holds back vacuum in any database. A logical replication slot holds
+        back only system catalogs (through its
         <literal>catalog_xmin</literal>), so vacuuming a user table does not
         invalidate it, while a physical replication slot holds back all tables
         (through its <literal>xmin</literal>). Vacuum does not wait for an
-        active slot, so such a slot is not invalidated. A physical slot is
-        never invalidated due to its <literal>catalog_xmin</literal>, as that
-        comes from the replication slots on the standby through
-        <xref linkend="guc-hot-standby-feedback"/>; for an inactive slot,
-        catalog rows are instead retained for the standby only up to
+        active slot. Such a slot is invalidated during the next checkpoint,
+        after terminating the process using it. Slots are not invalidated due
+        to XID age during a shutdown checkpoint.
+       </para>
+
+       <para>
+        Because vacuum and checkpoints happen at their own intervals, there
+        can be some lag between when a slot's age exceeds
+        <varname>max_slot_xid_age</varname> and when the slot is invalidated.
+        To avoid such lags, users can force a checkpoint to promptly
+        invalidate the slot.
+       </para>
+
+       <para>
+        On a standby, slots are invalidated during restartpoints, and only if
+        <xref linkend="guc-hot-standby-feedback"/> is enabled, as a slot on a
+        standby holds back vacuum on the primary only through it. Slots that
+        are being synced from the primary server (i.e., standby slots having
+        <link linkend="view-pg-replication-slots">pg_replication_slots</link>.<structfield>synced</structfield>
+        value <literal>true</literal>) are not invalidated on the standby.
+       </para>
+
+       <para>
+        A physical replication slot is never invalidated due to its
+        <literal>catalog_xmin</literal>, as that comes from the replication
+        slots on the standby through
+        <xref linkend="guc-hot-standby-feedback"/>. Instead, catalog rows are
+        retained for the standby only up to
         <varname>max_slot_xid_age</varname> transactions, and a slot on the
         standby that still needs older rows gets invalidated there once they
         are removed. The <literal>pg_conflict_detection</literal> slot, used

@@ -8222,6 +8222,16 @@ CreateCheckPoint(int flags)
 	INJECTION_POINT("checkpoint-before-old-wal-removal", NULL);
 
 	/*
+	 * Invalidate XID-aged replication slots, before the old-segment horizon
+	 * below, so that the WAL they retain is removed too. Not for a shutdown
+	 * or end-of-recovery checkpoint, where the transactions the slots
+	 * followed have ended and a slot that has not advanced would get
+	 * invalidated.
+	 */
+	if (!shutdown)
+		InvalidateXidAgedReplicationSlotsAtCheckpoint();
+
+	/*
 	 * Delete old log files, those no longer needed for last checkpoint to
 	 * prevent the disk holding the xlog from growing full.
 	 */
@@ -8755,6 +8765,10 @@ CreateRestartPoint(int flags)
 	 */
 	if (XLogRecPtrIsValid(PriorRedoPtr))
 		UpdateCheckPointDistanceEstimate(RedoRecPtr - PriorRedoPtr);
+
+	/* Invalidate XID-aged slots, except in a shutdown restartpoint */
+	if (!(flags & CHECKPOINT_IS_SHUTDOWN))
+		InvalidateXidAgedReplicationSlotsAtCheckpoint();
 
 	/*
 	 * Delete old log files, those no longer needed for last restartpoint to

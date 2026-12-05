@@ -2667,7 +2667,31 @@ static void
 PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbackCatalogXmin)
 {
 	bool		changed = false;
+	TransactionId xid_limit;
 	ReplicationSlot *slot = MyReplicationSlot;
+
+	/*
+	 * A physical slot is never invalidated for its catalog_xmin. If the one
+	 * from the standby is what holds the xid horizon back, store the oldest
+	 * xid max_slot_xid_age allows instead.
+	 *
+	 * XXX: Only hot standby feedback does this. Without it, an active slot
+	 * keeps its old catalog_xmin until the slot is invalidated for its xmin.
+	 */
+	if (SlotIsXidHorizonBlocker(feedbackCatalogXmin, InvalidTransactionId,
+								&xid_limit))
+	{
+		/*
+		 * Report only when the slot's catalog_xmin actually advances.
+		 *
+		 * XXX: Could be tracked and reported in pg_replication_slots
+		 */
+		if (!TransactionIdIsNormal(slot->data.catalog_xmin) ||
+			TransactionIdPrecedes(slot->data.catalog_xmin, xid_limit))
+			elog(DEBUG1, "advancing catalog xmin of replication slot \"%s\" from %u to %u",
+				 NameStr(slot->data.name), slot->data.catalog_xmin, xid_limit);
+		feedbackCatalogXmin = xid_limit;
+	}
 
 	SpinLockAcquire(&slot->mutex);
 	MyProc->xmin = InvalidTransactionId;

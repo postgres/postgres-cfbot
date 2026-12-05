@@ -376,6 +376,10 @@ extern bool InvalidateXidAgedReplicationSlots(TransactionId oldest_xmin,
 											  TransactionId oldest_xmin_without_slots,
 											  bool slot_catalog_xmin_relevant,
 											  bool nowait);
+extern void InvalidateXidAgedReplicationSlotsAtCheckpoint(void);
+extern bool SlotIsXidHorizonBlocker(TransactionId oldest_xmin,
+									TransactionId oldest_xmin_without_slots,
+									TransactionId *xid_limit);
 extern ReplicationSlot *SearchNamedReplicationSlot(const char *name, bool need_lock);
 extern int	ReplicationSlotIndex(ReplicationSlot *slot);
 extern bool ReplicationSlotName(int index, Name name);
