@@ -8482,6 +8482,22 @@ get_name_for_var_field(Var *var, int fieldno,
 			 * expressions.
 			 */
 			break;
+		case RTE_SETOP:
+
+			/*
+			 * Vars that reference an RTE_SETOP RTE appear only in plan trees,
+			 * and there we can get here only for a dummy Result node that
+			 * replaced a set operation that was proven empty.  The Result has
+			 * no child plan to get the name from, so as in the similar
+			 * SUBQUERY case above, make up a field name.
+			 */
+			{
+				char	   *dummy_name = palloc(32);
+
+				Assert(dpns->plan && IsA(dpns->plan, Result));
+				snprintf(dummy_name, 32, "f%d", fieldno);
+				return dummy_name;
+			}
 	}
 
 	/*
