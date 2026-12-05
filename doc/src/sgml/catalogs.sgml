@@ -8234,9 +8234,9 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        The retention status of information (e.g., dead tuples, commit
        timestamps, and origins) useful for conflict detection. True if
        <link linkend="sql-createsubscription-params-with-retain-dead-tuples"><literal>retain_dead_tuples</literal></link>
-       is enabled, and the retention duration has not exceeded
-       <link linkend="sql-createsubscription-params-with-max-retention-duration"><literal>max_retention_duration</literal></link>,
-       when defined.
+       is enabled, and retention has not been stopped due to
+       <link linkend="sql-createsubscription-params-with-max-retention-duration"><literal>max_retention_duration</literal></link>
+       or <xref linkend="guc-max-slot-xid-age"/>.
       </para></entry>
      </row>
 
