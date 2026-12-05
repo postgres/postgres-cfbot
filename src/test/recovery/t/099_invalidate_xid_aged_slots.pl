@@ -49,13 +49,15 @@ my $primary = PostgreSQL::Test::Cluster->new('primary');
 $primary->init(allows_streaming => 'logical');
 
 # Keep autovacuum, checkpoints and walsender keepalives from interfering with
-# the testcases
+# the testcases. log_checkpoints is needed to wait for a checkpoint to
+# complete.
 $primary->append_conf(
 	'postgresql.conf', qq{
 max_slot_xid_age = $slot_xid_age
 autovacuum = off
 checkpoint_timeout = 1h
 wal_sender_timeout = 0
+log_checkpoints = on
 });
 $primary->start;
 $primary->safe_psql('postgres', $consume_xid_proc);
@@ -216,6 +218,23 @@ $primary->wait_for_replay_catchup($standby);
 $standby->safe_psql('postgres', "CHECKPOINT");
 is(invalidation_reason($standby, 'failover_slot'),
 	'xid_aged', 'synced slot invalidated by restartpoint on the standby');
+
+# Testcase 5: the checkpoint requested by promotion doesn't invalidate an
+# XID-aged slot, the next checkpoint does
+$standby->create_logical_slot_on_standby($primary, 'promoted_slot',
+	'postgres');
+$primary->safe_psql('postgres', qq{CALL consume_xid(2 * $slot_xid_age)});
+wait_for_slot($standby, 'promoted_slot', "age(catalog_xmin) > $slot_xid_age");
+
+my $log_offset = -s $standby->logfile;
+$standby->promote;
+$standby->wait_for_log(qr/checkpoint complete: force/, $log_offset);
+is(invalidation_reason($standby, 'promoted_slot'),
+	'', 'slot not invalidated by the checkpoint requested by promotion');
+
+$standby->safe_psql('postgres', "CHECKPOINT");
+is(invalidation_reason($standby, 'promoted_slot'),
+	'xid_aged', 'slot invalidated by the next checkpoint after promotion');
 
 $standby->stop;
 $primary->safe_psql(
