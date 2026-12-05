@@ -285,6 +285,28 @@ ok( $primary->poll_query_until(
 	),
 	'apply worker resumes retaining once it has caught up');
 
+# Testcase 7: the launcher advances the conflict detection slot's xmin for a
+# disabled subscription
+$primary->safe_psql('postgres', "ALTER SUBSCRIPTION retain_sub DISABLE");
+
+# Wait for the apply worker to exit, so that it doesn't stop retention by
+# itself.
+$primary->poll_query_until('postgres',
+	"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
+);
+$primary->safe_psql('postgres', qq{CALL consume_xid(2 * $slot_xid_age)});
+
+# A reload wakes up the launcher
+ok( $primary->poll_query_until(
+		'postgres', qq{
+		SELECT pg_reload_conf();
+		SELECT age(xmin) <= $slot_xid_age FROM pg_replication_slots WHERE slot_name = 'pg_conflict_detection';
+	}, "t\nt"),
+	'conflict detection slot xmin advanced for a disabled subscription');
+
+# XXX: Add a test for an apply worker that starts from the moved xmin, once
+# its subscription is enabled, and advances from there.
+
 $primary->stop;
 
 done_testing();
