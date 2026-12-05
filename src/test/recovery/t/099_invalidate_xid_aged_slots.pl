@@ -48,12 +48,14 @@ my $consume_xid_proc = qq{
 my $primary = PostgreSQL::Test::Cluster->new('primary');
 $primary->init(allows_streaming => 'logical');
 
-# Keep autovacuum and checkpoints from interfering with the testcases
+# Keep autovacuum, checkpoints and walsender keepalives from interfering with
+# the testcases
 $primary->append_conf(
 	'postgresql.conf', qq{
 max_slot_xid_age = $slot_xid_age
 autovacuum = off
 checkpoint_timeout = 1h
+wal_sender_timeout = 0
 });
 $primary->start;
 $primary->safe_psql('postgres', $consume_xid_proc);
@@ -99,8 +101,8 @@ $primary->safe_psql(
 	SELECT pg_drop_replication_slot('logical_slot2');
 });
 
-# Testcase 2: for an inactive physical slot, vacuum advances the catalog_xmin
-# that comes from a slot on the standby, and invalidates the slot for its xmin
+# Testcase 2: for a physical slot, vacuum advances the catalog_xmin that
+# comes from a slot on the standby, and invalidates the slot for its xmin
 my $backup_name = 'backup';
 $primary->backup($backup_name);
 
@@ -121,8 +123,13 @@ $standby->start;
 $standby->create_logical_slot_on_standby($primary, 'standby_slot',
 	'postgres');
 
-# The xmin from the standby advances, while the catalog_xmin stays behind
+# For an active slot, the walsender advances the catalog_xmin
 $primary->safe_psql('postgres', qq{CALL consume_xid(2 * $slot_xid_age)});
+ok( $primary->poll_query_until(
+		'postgres',
+		"SELECT age(catalog_xmin) <= $slot_xid_age FROM pg_replication_slots WHERE slot_name = 'phys_slot'"
+	),
+	'catalog_xmin of active physical slot advanced');
 
 # Wait for a recent xmin from the standby, and stop the standby to make the
 # physical slot inactive
@@ -143,6 +150,41 @@ is(invalidation_reason($primary, 'phys_slot'),
 	'xid_aged', 'inactive physical slot invalidated for its xmin');
 $primary->safe_psql('postgres',
 	"SELECT pg_drop_replication_slot('phys_slot')");
+
+# Testcase 3: vacuum skips an active slot, a checkpoint invalidates it
+$primary->safe_psql('postgres',
+	"SELECT pg_create_logical_replication_slot('active_slot', 'test_decoding')"
+);
+
+# No status messages, so the slot's catalog_xmin stays put. wal_sender_timeout
+# is off for the same reason, as a keepalive draws a status message.
+my ($stdout, $stderr);
+my $recvlogical = IPC::Run::start(
+	[
+		'pg_recvlogical',
+		'--dbname' => $primary->connstr('postgres'),
+		'--slot' => 'active_slot',
+		'--status-interval' => 0,
+		'--file' => '-',
+		'--no-loop',
+		'--start',
+	],
+	'>' => \$stdout,
+	'2>' => \$stderr,
+	IPC::Run::timeout($PostgreSQL::Test::Utils::timeout_default));
+wait_for_slot($primary, 'active_slot', 'active');
+$primary->safe_psql('postgres', qq{CALL consume_xid(2 * $slot_xid_age)});
+
+$primary->safe_psql('postgres', "VACUUM pg_class");
+is(invalidation_reason($primary, 'active_slot'),
+	'', 'active slot skipped by vacuum');
+
+$primary->safe_psql('postgres', "CHECKPOINT");
+is(invalidation_reason($primary, 'active_slot'),
+	'xid_aged', 'active slot invalidated by checkpoint');
+$recvlogical->finish;
+$primary->safe_psql('postgres',
+	"SELECT pg_drop_replication_slot('active_slot')");
 
 $primary->stop;
 

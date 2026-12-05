@@ -50,6 +50,7 @@
 #include "replication/logicallauncher.h"
 #include "replication/slotsync.h"
 #include "replication/slot.h"
+#include "replication/walreceiver.h"
 #include "replication/walsender_private.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -1925,9 +1926,11 @@ CanInvalidateIdleSlot(ReplicationSlot *s)
  * Can we invalidate an XID-aged replication slot?
  *
  * Only if the age limit is set, the slot has a valid effective xmin or
- * effective catalog_xmin, and it is not the conflict detection slot, which
- * the launcher cannot recover once invalidated. The effective values are
- * checked, as those are the ones that hold the xid horizon back.
+ * effective catalog_xmin, it is not the conflict detection slot, and, in
+ * recovery, it is not a synced slot. The launcher cannot recover the
+ * conflict detection slot once invalidated, and a synced slot's catalog_xmin
+ * is copied from the slot on the primary. The effective values are checked,
+ * as those are the ones that hold the xid horizon back.
  */
 static inline bool
 CanInvalidateXidAgedSlot(ReplicationSlot *s)
@@ -1935,7 +1938,8 @@ CanInvalidateXidAgedSlot(ReplicationSlot *s)
 	return (max_slot_xid_age != 0 &&
 			(TransactionIdIsValid(s->effective_xmin) ||
 			 TransactionIdIsValid(s->effective_catalog_xmin)) &&
-			!IsSlotForConflictCheck(NameStr(s->data.name)));
+			!IsSlotForConflictCheck(NameStr(s->data.name)) &&
+			!(RecoveryInProgress() && s->data.synced));
 }
 
 /*
@@ -2458,35 +2462,47 @@ InvalidateObsoleteReplicationSlots(uint32 possible_causes,
  * if anything else is older than the limit in any database, the slots may
  * not be the reason. The oldest xid the limit allows is returned too.
  *
+ * A caller holding only a slot's own xid can leave the horizon without slots
+ * invalid. It is then computed here, and only if needed.
+ *
  * XXX: A slot following a transaction lags a little behind it, so it can be
  * taken as the only reason right after an old transaction ends and before
  * the slot advances, or when the limit falls between the two.
  */
-static bool
+bool
 SlotIsXidHorizonBlocker(TransactionId oldest_xmin,
 						TransactionId oldest_xmin_without_slots,
 						TransactionId *xid_limit)
 {
 	TransactionId limit;
 
-	if (max_slot_xid_age == 0)
+	if (max_slot_xid_age == 0 || !TransactionIdIsNormal(oldest_xmin))
 		return false;
 
 	limit = TransactionIdRetreatedBy(ReadNextTransactionId(), max_slot_xid_age);
 
-	if (!TransactionIdPrecedes(oldest_xmin, limit) ||
-		TransactionIdPrecedes(oldest_xmin_without_slots, limit))
+	if (!TransactionIdPrecedes(oldest_xmin, limit))
+		return false;
+
+	if (!TransactionIdIsValid(oldest_xmin_without_slots))
+		(void) GetOldestNonRemovableTransactionIdWithSlotInfo(NULL,
+															  &oldest_xmin_without_slots,
+															  NULL);
+
+	if (TransactionIdPrecedes(oldest_xmin_without_slots, limit))
 		return false;
 
 	/*
 	 * The horizon without slots leaves out the backends that are vacuuming,
 	 * and one of them can have an xid, which a slot cannot advance past
-	 * either. So look at the oldest running xid too.
+	 * either. So look at the oldest running xid too. In recovery the horizon
+	 * already includes the transactions running on the primary.
 	 *
 	 * XXX: A slot lagging far behind an old transaction is also not
 	 * invalidated until the transaction ends.
 	 */
-	if (TransactionIdPrecedes(GetOldestActiveTransactionId(false, true), limit))
+	if (!RecoveryInProgress() &&
+		TransactionIdPrecedes(GetOldestActiveTransactionId(false, true), limit))
 		return false;
 
 	*xid_limit = limit;
@@ -2503,10 +2519,10 @@ SlotIsXidHorizonBlocker(TransactionId oldest_xmin,
  * is advanced instead, and a slot on the standby that still needs the
  * older rows gets invalidated there once their removal is replayed.
  *
- * Active slots are skipped. An inactive one is updated under its spinlock
- * rather than by becoming its owner, which is safe as acquiring a slot
- * takes the same spinlock. Owning it could get this process terminated,
- * should another cause invalidate the slot meanwhile.
+ * An active slot is left to the walsender owning it. An inactive one is
+ * updated under its spinlock rather than by becoming its owner, which is
+ * safe as acquiring a slot takes the same spinlock. Owning it could get this
+ * process terminated, should another cause invalidate the slot meanwhile.
  *
  * XXX: A physical slot's xmin can come from a cascading standby too. It is
  * still invalidated for its xmin, though that could be advanced the same
@@ -2569,6 +2585,9 @@ AdvancePhysicalSlotCatalogXmin(TransactionId xid_limit)
  * the limit is invalidated then, as each of them holds the horizon back
  * beyond it.
  *
+ * An active slot skipped by a vacuum is invalidated by the next checkpoint,
+ * after terminating the process using it.
+ *
  * Returns true if a slot was invalidated or its catalog_xmin was advanced, in
  * which case vacuum recomputes its cutoffs.
  */
@@ -2601,6 +2620,41 @@ InvalidateXidAgedReplicationSlots(TransactionId oldest_xmin,
 		result |= AdvancePhysicalSlotCatalogXmin(xid_limit);
 
 	return result;
+}
+
+/*
+ * Invalidate XID-aged replication slots during a checkpoint or a
+ * restartpoint, going by the cluster-wide xid horizon, as there is no
+ * relation here.
+ */
+void
+InvalidateXidAgedReplicationSlotsAtCheckpoint(void)
+{
+	TransactionId oldest_xmin;
+	TransactionId oldest_xmin_without_slots;
+	bool		slot_catalog_xmin_relevant;
+
+	if (max_slot_xid_age == 0)
+		return;
+
+	/*
+	 * On a standby, the transactions running on the primary are known only
+	 * once hot standby is active, and a slot there holds the primary back
+	 * only through hot standby feedback.
+	 */
+	if (RecoveryInProgress() &&
+		(!HotStandbyActive() || !hot_standby_feedback))
+		return;
+
+	oldest_xmin =
+		GetOldestNonRemovableTransactionIdWithSlotInfo(NULL,
+													   &oldest_xmin_without_slots,
+													   &slot_catalog_xmin_relevant);
+
+	(void) InvalidateXidAgedReplicationSlots(oldest_xmin,
+											 oldest_xmin_without_slots,
+											 slot_catalog_xmin_relevant,
+											 false);	/* nowait */
 }
 
 /*
