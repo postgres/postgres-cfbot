@@ -255,6 +255,7 @@ static List *make_pathkeys_for_window(PlannerInfo *root, WindowClause *wc,
 static PathTarget *make_sort_input_target(PlannerInfo *root,
 										  PathTarget *final_target,
 										  bool *have_postponed_srfs);
+static bool is_sort_input_value(Expr *expr);
 static void adjust_paths_for_srfs(PlannerInfo *root, RelOptInfo *rel,
 								  List *targets, List *targets_contain_srfs);
 static void add_paths_to_grouping_rel(PlannerInfo *root, RelOptInfo *input_rel,
@@ -6699,6 +6700,8 @@ typedef struct SortInputCol
  * to have to evaluate the expressions for every row anyway), or if there are
  * any volatile or set-returning expressions (since once we've put in a
  * projection at all, it won't cost any more to postpone more stuff).
+ * If there is a LIMIT and we're adding a projection anyway, we also postpone
+ * plain columns whose inputs already pass through the Sort.
  *
  * Another issue that could potentially be considered here is that
  * evaluating tlist expressions could result in data that's either wider
@@ -6874,6 +6877,52 @@ make_sort_input_target(PlannerInfo *root,
 									   PVC_INCLUDE_WINDOWFUNCS |
 									   PVC_INCLUDE_PLACEHOLDERS);
 
+	if (!postpone_srfs &&
+		(parse->limitCount || root->tuple_fraction > 0))
+	{
+		List	   *sort_inputs = list_copy(postponable_vars);
+
+		/* Values the Sort carries anyway */
+		for (i = 0; i < ncols; i++)
+		{
+			SortInputCol *col = &cols[i];
+
+			if (!col->postpone && is_sort_input_value(col->expr))
+				sort_inputs = lappend(sort_inputs, col->expr);
+		}
+
+		/* Postpone plain columns computable from those */
+		for (i = 0; i < ncols; i++)
+		{
+			SortInputCol *col = &cols[i];
+			List	   *col_vars;
+			bool		available = true;
+
+			if (col->postpone || col->sortgroupref != 0 || col->is_srf ||
+				is_sort_input_value(col->expr))
+				continue;
+
+			col_vars = pull_var_clause((Node *) col->expr,
+									   PVC_INCLUDE_AGGREGATES |
+									   PVC_INCLUDE_WINDOWFUNCS |
+									   PVC_INCLUDE_PLACEHOLDERS);
+			foreach(lc, col_vars)
+			{
+				if (!list_member(sort_inputs, lfirst(lc)))
+				{
+					available = false;
+					break;
+				}
+			}
+			list_free(col_vars);
+
+			if (available)
+				col->postpone = true;
+		}
+
+		list_free(sort_inputs);
+	}
+
 	/* Construct sort-input target, accumulating cost and width as we go */
 	input_target = create_empty_pathtarget();
 
@@ -6903,6 +6952,20 @@ make_sort_input_target(PlannerInfo *root,
 	list_free(postponable_cols);
 
 	return input_target;
+}
+
+/*
+ * is_sort_input_value
+ *	  Is expr a leaf node type that pull_var_clause() returns here?
+ */
+static bool
+is_sort_input_value(Expr *expr)
+{
+	return IsA(expr, Var) ||
+		IsA(expr, PlaceHolderVar) ||
+		IsA(expr, Aggref) ||
+		IsA(expr, GroupingFunc) ||
+		IsA(expr, WindowFunc);
 }
 
 /*
