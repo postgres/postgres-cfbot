@@ -354,6 +354,14 @@ heap_toast_insert_or_update(Relation rel, HeapTuple newtup, HeapTuple oldtup,
 HeapTuple
 toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
 {
+	return toast_flatten_tuple_extended(tup, tupleDesc, false);
+}
+
+/* A full replica identity can omit external values of dropped columns. */
+HeapTuple
+toast_flatten_tuple_extended(HeapTuple tup, TupleDesc tupleDesc,
+							 bool omit_dropped_external)
+{
 	HeapTuple	new_tuple;
 	int			numAttrs = tupleDesc->natts;
 	int			i;
@@ -371,16 +379,26 @@ toast_flatten_tuple(HeapTuple tup, TupleDesc tupleDesc)
 
 	for (i = 0; i < numAttrs; i++)
 	{
-		/*
-		 * Look at non-null varlena attributes
-		 */
-		if (!toast_isnull[i] && TupleDescCompactAttr(tupleDesc, i)->attlen == -1)
+		CompactAttribute *att;
+
+		/* Look at non-null varlena attributes. */
+		if (toast_isnull[i])
+			continue;
+
+		att = TupleDescCompactAttr(tupleDesc, i);
+		if (att->attlen == -1)
 		{
 			varlena    *new_value;
 
 			new_value = (varlena *) DatumGetPointer(toast_values[i]);
 			if (VARATT_IS_EXTERNAL(new_value))
 			{
+				if (omit_dropped_external && att->attisdropped)
+				{
+					toast_isnull[i] = true;
+					continue;
+				}
+
 				new_value = detoast_external_attr(new_value);
 				toast_values[i] = PointerGetDatum(new_value);
 				toast_free[i] = true;
