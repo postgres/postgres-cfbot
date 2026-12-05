@@ -37,6 +37,12 @@ SELECT timestamp with time zone 'J2452271T040506+08';
 SELECT timestamp with time zone 'J2452271T040506-08';
 SELECT timestamp with time zone 'J2452271T040506.789+08';
 SELECT timestamp with time zone 'J2452271T040506.789-08';
+-- fractional Julian days round to the nearest microsecond
+SELECT timestamp without time zone 'J2452271.7';
+SELECT timestamp with time zone 'J2452271.35-08';
+-- a fraction that rounds up to a whole day yields midnight of the next day
+SELECT timestamp without time zone 'J2452271.999999999999';
+SELECT timestamp with time zone 'J2452271.999999999999+08';
 -- German/European-style dates with periods as delimiters
 SELECT timestamp with time zone '12.27.2001 04:05:06.789+08';
 SELECT timestamp with time zone '12.27.2001 04:05:06.789-08';
@@ -59,6 +65,11 @@ SELECT time with time zone 'T040506.789 -08';
 SELECT time with time zone 'T040506.789 America/Los_Angeles';
 SELECT time with time zone '2001-12-27 T040506.789 America/Los_Angeles';
 SELECT time with time zone 'J2452271 T040506.789 America/Los_Angeles';
+-- fractional Julian days round to the nearest microsecond
+SELECT time with time zone 'J2452271.7 America/Los_Angeles';
+SELECT time with time zone 'J2452271.35-08';
+-- a fraction that rounds up to a whole day yields 24:00:00
+SELECT time with time zone 'J2452271.999999999999-08';
 -- Check time formats required by ISO 8601
 SELECT time without time zone '040506.07';
 SELECT time without time zone '04:05:06.07';
