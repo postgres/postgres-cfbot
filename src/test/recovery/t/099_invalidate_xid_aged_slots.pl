@@ -243,6 +243,48 @@ $primary->safe_psql(
 	SELECT pg_drop_replication_slot('failover_slot');
 });
 
+# Testcase 6: an apply worker that has not caught up within the limit stops
+# retaining the conflict information, and resumes once it has caught up
+
+# Enable the limit on the primary again
+$primary->adjust_conf('postgresql.conf', 'max_slot_xid_age', "$slot_xid_age");
+$primary->reload;
+
+$primary->safe_psql(
+	'postgres', qq{
+	CREATE TABLE retain_tab (a int);
+	CREATE PUBLICATION retain_pub FOR TABLE retain_tab;
+	SELECT pg_create_logical_replication_slot('retain_sub', 'pgoutput');
+});
+
+# Table synchronization waits on this lock, so the apply worker cannot catch
+# up.
+my $lock_xact = $primary->background_psql('postgres');
+$lock_xact->query_safe('BEGIN; LOCK TABLE retain_tab IN EXCLUSIVE MODE;');
+
+# The subscription connects to the same server, so use the slot created
+# above.
+$primary->safe_psql('postgres',
+	"CREATE SUBSCRIPTION retain_sub CONNECTION '$connstr dbname=postgres' PUBLICATION retain_pub WITH (create_slot = false, retain_dead_tuples = true)"
+);
+
+# Keep consuming XIDs until the apply worker stops retaining
+ok( $primary->poll_query_until(
+		'postgres', qq{
+		CALL consume_xid(10);
+		SELECT NOT subretentionactive FROM pg_subscription WHERE subname = 'retain_sub';
+	}, "CALL\nt"),
+	'apply worker stops retaining when it has not caught up within the limit'
+);
+
+$lock_xact->query_safe('COMMIT;');
+$lock_xact->quit;
+ok( $primary->poll_query_until(
+		'postgres',
+		"SELECT subretentionactive FROM pg_subscription WHERE subname = 'retain_sub'"
+	),
+	'apply worker resumes retaining once it has caught up');
+
 $primary->stop;
 
 done_testing();

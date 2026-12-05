@@ -5144,7 +5144,12 @@ HINT:  If it is safe for all REPLICATION users to use this library as an output 
         are removed. The <literal>pg_conflict_detection</literal> slot, used
         by subscriptions with
         <link linkend="sql-createsubscription-params-with-retain-dead-tuples"><literal>retain_dead_tuples</literal></link>
-        enabled, is never invalidated by this setting.
+        enabled, is never invalidated by this setting. Instead, the apply
+        worker of such a subscription stops retaining that information if it
+        has not caught up with the publisher within
+        <varname>max_slot_xid_age</varname> transactions, and resumes once it
+        has. This does not cover a subscription that is disabled or whose
+        apply worker is not running.
        </para>
       </listitem>
      </varlistentry>
