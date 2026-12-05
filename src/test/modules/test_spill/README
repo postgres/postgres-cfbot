@@ -52,7 +52,8 @@ case.  Cases are named by area:
     F   FETCH NEXT (odd) and PRIOR (even) loops over a held cursor
     T   CTEs of large tuples, 5kB to 64kB
     A   hash aggregation that spills
-    H   hash join; H3 to H5 set temp_file_extra_buffers, where it exists
+    H   hash join; H3 to H5 set temp_file_extra_buffers, which batch files
+        ignore once they are kept at one buffer
     R   a CTE read by both sides of a merge join, one side ahead of the
         other by a group of equal keys
     M   a merge join whose inner side goes back over groups of equal keys

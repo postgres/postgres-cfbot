@@ -1608,6 +1608,13 @@ ExecHashJoinSaveTuple(MinimalTuple tuple, uint32 hashvalue,
 		MemoryContext oldctx = MemoryContextSwitchTo(hashtable->spillCxt);
 
 		file = BufFileCreateTemp(false);
+
+		/*
+		 * Each batch has its own file, so any extra buffer is multiplied by
+		 * the number of batches.  The files are written and then read in
+		 * order, for which one is enough.
+		 */
+		BufFileLimitBuffers(file, 1);
 		*fileptr = file;
 
 		MemoryContextSwitchTo(oldctx);

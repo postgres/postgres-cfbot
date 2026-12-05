@@ -1998,7 +1998,8 @@ include_dir 'conf.d'
         own buffer and the extra ones.  So it uses at most a buffer for each
         such block, one more, and this many: with one read position and the
         write position, one held block's buffer, the file's own and the
-        default extra one, three in all.
+        default extra one, three in all.  Hash join and parallel hash join batch
+        files, of which there can be many, use at most one buffer each.
        </para>
       </listitem>
      </varlistentry>

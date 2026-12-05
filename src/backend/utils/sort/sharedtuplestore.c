@@ -314,6 +314,8 @@ sts_puttuple(SharedTuplestoreAccessor *accessor, void *meta_data,
 		oldcxt = MemoryContextSwitchTo(accessor->context);
 		accessor->write_file =
 			BufFileCreateFileSet(&accessor->fileset->fs, name);
+		/* Written in whole chunks, which bypass the buffers */
+		BufFileLimitBuffers(accessor->write_file, 1);
 		MemoryContextSwitchTo(oldcxt);
 
 		/* Set up the shared state for this backend's file. */
@@ -538,6 +540,8 @@ sts_parallel_scan_next(SharedTuplestoreAccessor *accessor, void *meta_data)
 				accessor->read_file =
 					BufFileOpenFileSet(&accessor->fileset->fs, name, O_RDONLY,
 									   false);
+				/* Read a chunk at a time, in order */
+				BufFileLimitBuffers(accessor->read_file, 1);
 				MemoryContextSwitchTo(oldcxt);
 			}
 
