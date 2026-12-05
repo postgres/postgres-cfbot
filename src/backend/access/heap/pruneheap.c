@@ -28,6 +28,7 @@
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/freespace.h"
+#include "access/xact.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
 
@@ -241,6 +242,59 @@ static bool heap_page_will_set_vm(PruneState *prstate, PruneReason reason,
 
 
 /*
+ * Relation for which this backend skips on-access pruning and index kill-bit
+ * marking; see heap_page_prune_opt_disable().
+ */
+static Oid	prune_opt_disabled_relid = InvalidOid;
+static bool prune_opt_xact_callback_registered = false;
+
+static void
+heap_page_prune_opt_xact_callback(XactEvent event, void *arg)
+{
+	/* Re-enable pruning at end of transaction, including on error. */
+	if (event == XACT_EVENT_ABORT ||
+		event == XACT_EVENT_COMMIT ||
+		event == XACT_EVENT_PARALLEL_ABORT ||
+		event == XACT_EVENT_PARALLEL_COMMIT ||
+		event == XACT_EVENT_PREPARE)
+		prune_opt_disabled_relid = InvalidOid;
+}
+
+/*
+ * Keep heap_page_prune_opt() from pruning relation relid in this backend,
+ * and keep index scans of it from marking entries LP_DEAD, until this is
+ * called with InvalidOid or the current transaction ends.
+ *
+ * This is for a caller that holds a lock that keeps everybody else from
+ * pruning or vacuuming the relation, and needs its tuples to stay put even
+ * if they become removable meanwhile.  Only one relation can be excluded at
+ * a time.  An AtEOXact callback clears the setting if the caller fails
+ * before re-enabling pruning; until then, our backend just doesn't prune
+ * that relation, which is harmless.
+ */
+void
+heap_page_prune_opt_disable(Oid relid)
+{
+	if (!prune_opt_xact_callback_registered)
+	{
+		RegisterXactCallback(heap_page_prune_opt_xact_callback, NULL);
+		prune_opt_xact_callback_registered = true;
+	}
+	prune_opt_disabled_relid = relid;
+}
+
+/*
+ * Is on-access pruning (and index kill-bit marking) disabled for relid in
+ * this backend?
+ */
+bool
+heap_page_prune_opt_is_disabled(Oid relid)
+{
+	return OidIsValid(prune_opt_disabled_relid) &&
+		relid == prune_opt_disabled_relid;
+}
+
+/*
  * Optionally prune and repair fragmentation in the specified page.
  *
  * This is an opportunistic function.  It will perform housekeeping
@@ -283,6 +337,10 @@ heap_page_prune_opt(Relation relation, Buffer buffer, Buffer *vmbuffer,
 	 * soon anyway, so this is no particular loss.
 	 */
 	if (RecoveryInProgress())
+		return;
+
+	/* See heap_page_prune_opt_disable() */
+	if (unlikely(heap_page_prune_opt_is_disabled(RelationGetRelid(relation))))
 		return;
 
 	/*

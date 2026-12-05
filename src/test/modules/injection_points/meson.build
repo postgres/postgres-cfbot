@@ -28,6 +28,7 @@ test_install_data += files(
 
 injection_points_isolation = [
   'basic',
+  'heap_rewrite_toast_prune',
   'inplace',
   'reindex_concurrently_deferred',
   'reindex_concurrently_toast',
