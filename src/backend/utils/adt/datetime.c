@@ -21,6 +21,7 @@
 #include "access/htup_details.h"
 #include "access/xact.h"
 #include "common/int.h"
+#include "common/int128.h"
 #include "common/string.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -33,6 +34,18 @@
 #include "utils/tuplestore.h"
 #include "utils/tzparser.h"
 
+/*
+ * Temporary sums of decoded interval fields, before final sign handling
+ * and conversion to pg_itm_in.
+ */
+struct IntervalAccumulator
+{
+	INT128		tm_usec;
+	INT128		tm_mday;
+	INT128		tm_mon;
+	INT128		tm_year;
+};
+
 static int	DecodeNumber(int flen, char *str, bool haveTextMonth,
 						 int fmask, int *tmask,
 						 struct pg_tm *tm, fsec_t *fsec, bool *is2digits);
@@ -43,8 +56,8 @@ static int	DecodeTimeCommon(char *str, int fmask, int range,
 							 int *tmask, struct pg_itm *itm);
 static int	DecodeTime(char *str, int fmask, int range,
 					   int *tmask, struct pg_tm *tm, fsec_t *fsec);
-static int	DecodeTimeForInterval(char *str, int fmask, int range,
-								  int *tmask, struct pg_itm_in *itm_in);
+static int	DecodeTimeForInterval(char *str, int fmask, int range, bool negative,
+								  int *tmask, struct IntervalAccumulator *itm_in);
 static const datetkn *datebsearch(const char *key, const datetkn *base, int nel);
 static int	DecodeDate(char *str, int fmask, int *tmask, bool *is2digits,
 					   struct pg_tm *tm);
@@ -2762,12 +2775,12 @@ DecodeTime(char *str, int fmask, int range,
  * Decode time string which includes delimiters.
  * Return 0 if okay, a DTERR code if not.
  *
- * This version is used for intervals.  The results are returned into
+ * This version is used for intervals.  The decoded time is added to
  * itm_in->tm_usec.
  */
 static int
-DecodeTimeForInterval(char *str, int fmask, int range,
-					  int *tmask, struct pg_itm_in *itm_in)
+DecodeTimeForInterval(char *str, int fmask, int range, bool negative,
+					  int *tmask, struct IntervalAccumulator *itm_in)
 {
 	struct pg_itm itm;
 	int			dterr;
@@ -2777,11 +2790,22 @@ DecodeTimeForInterval(char *str, int fmask, int range,
 	if (dterr)
 		return dterr;
 
-	itm_in->tm_usec = itm.tm_usec;
-	if (!int64_multiply_add(itm.tm_hour, USECS_PER_HOUR, &itm_in->tm_usec) ||
-		!int64_multiply_add(itm.tm_min, USECS_PER_MINUTE, &itm_in->tm_usec) ||
-		!int64_multiply_add(itm.tm_sec, USECS_PER_SEC, &itm_in->tm_usec))
-		return DTERR_FIELD_OVERFLOW;
+	/*
+	 * DecodeTimeCommon() checked that all components are nonnegative. Apply
+	 * the explicit or SQL-standard leading sign before accumulating.
+	 */
+	if (negative)
+	{
+		itm.tm_hour = -itm.tm_hour;
+		itm.tm_min = -itm.tm_min;
+		itm.tm_sec = -itm.tm_sec;
+		itm.tm_usec = -itm.tm_usec;
+	}
+
+	int128_add_int64(&itm_in->tm_usec, itm.tm_usec);
+	int128_add_int64_mul_int64(&itm_in->tm_usec, itm.tm_hour, USECS_PER_HOUR);
+	int128_add_int64_mul_int64(&itm_in->tm_usec, itm.tm_min, USECS_PER_MINUTE);
+	int128_add_int64_mul_int64(&itm_in->tm_usec, itm.tm_sec, USECS_PER_SEC);
 
 	return 0;
 }
@@ -3496,7 +3520,7 @@ ClearPgItmIn(struct pg_itm_in *itm_in)
  * DecodeInterval()
  * Interpret previously parsed fields for general time interval.
  * Returns 0 if successful, DTERR code if bogus input detected.
- * dtype and itm_in are output parameters.
+ * dtype and result are output parameters.
  *
  * Allow "date" field DTK_DATE since this could be just
  *	an unsigned floating point number. - thomas 1997-11-16
@@ -3504,16 +3528,20 @@ ClearPgItmIn(struct pg_itm_in *itm_in)
  * Allow ISO-style time span, with implicit units on number of days
  *	preceding an hh:mm:ss field. - thomas 1998-04-30
  *
- * itm_in remains undefined for infinite interval values for which dtype alone
+ * result is not meaningful for infinite interval values for which dtype alone
  * suffices.
  */
 int
 DecodeInterval(char **field, int *ftype, int nf, int range,
-			   int *dtype, struct pg_itm_in *itm_in)
+			   int *dtype, struct pg_itm_in *result)
 {
+	struct IntervalAccumulator accumulator = {0};
+	struct IntervalAccumulator *itm_in = &accumulator;
+	struct pg_itm_in fraction;
 	bool		force_negative = false;
 	bool		is_before = false;
 	bool		parsing_unit_val = false;
+	bool		negative;
 	char	   *cp;
 	int			fmask = 0,
 				tmask,
@@ -3526,7 +3554,6 @@ DecodeInterval(char **field, int *ftype, int nf, int range,
 
 	*dtype = DTK_DELTA;
 	type = IGNORE_DTF;
-	ClearPgItmIn(itm_in);
 
 	/*----------
 	 * The SQL standard defines the interval literal
@@ -3558,19 +3585,25 @@ DecodeInterval(char **field, int *ftype, int nf, int range,
 		}
 	}
 
-	/* read through list backwards to pick up units before values */
+	/*
+	 * Input has at most MAXDATEFIELDS fields with int64 integer parts.  Unit
+	 * multipliers and fractional spill-down are bounded by USECS_PER_DAY.
+	 * These bounds leave ample headroom in INT128 for all contributions and
+	 * the final negation, so the wide arithmetic below cannot overflow.
+	 *
+	 * Read through the list backwards to pick up units before values.
+	 */
 	for (i = nf - 1; i >= 0; i--)
 	{
 		switch (ftype[i])
 		{
 			case DTK_TIME:
+				negative = force_negative;
 				dterr = DecodeTimeForInterval(field[i], fmask, range,
+											  negative,
 											  &tmask, itm_in);
 				if (dterr)
 					return dterr;
-				if (force_negative &&
-					itm_in->tm_usec > 0)
-					itm_in->tm_usec = -itm_in->tm_usec;
 				type = DTK_DAY;
 				parsing_unit_val = false;
 				break;
@@ -3583,26 +3616,18 @@ DecodeInterval(char **field, int *ftype, int nf, int range,
 				 * it as well.
 				 */
 				Assert(*field[i] == '-' || *field[i] == '+');
+				negative = *field[i] == '-' || force_negative;
 
 				/*
 				 * Check for signed hh:mm or hh:mm:ss.  If so, process exactly
 				 * like DTK_TIME case above, plus handling the sign.
 				 */
-				if (strchr(field[i] + 1, ':') != NULL &&
-					DecodeTimeForInterval(field[i] + 1, fmask, range,
-										  &tmask, itm_in) == 0)
+				if (strchr(field[i] + 1, ':') != NULL)
 				{
-					if (*field[i] == '-')
-					{
-						/* flip the sign on time field */
-						if (itm_in->tm_usec == PG_INT64_MIN)
-							return DTERR_FIELD_OVERFLOW;
-						itm_in->tm_usec = -itm_in->tm_usec;
-					}
-
-					if (force_negative &&
-						itm_in->tm_usec > 0)
-						itm_in->tm_usec = -itm_in->tm_usec;
+					dterr = DecodeTimeForInterval(field[i] + 1, fmask, range,
+												  negative, &tmask, itm_in);
+					if (dterr)
+						return dterr;
 
 					/*
 					 * Set the next type to be a day, if units are not
@@ -3707,23 +3732,32 @@ DecodeInterval(char **field, int *ftype, int nf, int range,
 						fval = -fval;
 				}
 
+				/*
+				 * Reuse the existing fractional rounding on a zero
+				 * accumulator.  ParseFraction() bounds abs(fval) by 1,
+				 * including rounding.  The scales below produce at most
+				 * USECS_PER_DAY microseconds, DAYS_PER_MONTH days, or 1000 *
+				 * MONTHS_PER_YEAR months.  These fit the temporary fields, so
+				 * the helpers' overflow results can be ignored.
+				 */
+				ClearPgItmIn(&fraction);
 				switch (type)
 				{
 					case DTK_MICROSEC:
-						if (!AdjustMicroseconds(val, fval, 1, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_usec, val, 1);
+						(void) AdjustFractMicroseconds(fval, 1, &fraction);
 						tmask = DTK_M(MICROSECOND);
 						break;
 
 					case DTK_MILLISEC:
-						if (!AdjustMicroseconds(val, fval, 1000, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_usec, val, 1000);
+						(void) AdjustFractMicroseconds(fval, 1000, &fraction);
 						tmask = DTK_M(MILLISECOND);
 						break;
 
 					case DTK_SECOND:
-						if (!AdjustMicroseconds(val, fval, USECS_PER_SEC, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_usec, val, USECS_PER_SEC);
+						(void) AdjustFractMicroseconds(fval, USECS_PER_SEC, &fraction);
 
 						/*
 						 * If any subseconds were specified, consider this
@@ -3736,70 +3770,66 @@ DecodeInterval(char **field, int *ftype, int nf, int range,
 						break;
 
 					case DTK_MINUTE:
-						if (!AdjustMicroseconds(val, fval, USECS_PER_MINUTE, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_usec, val, USECS_PER_MINUTE);
+						(void) AdjustFractMicroseconds(fval, USECS_PER_MINUTE, &fraction);
 						tmask = DTK_M(MINUTE);
 						break;
 
 					case DTK_HOUR:
-						if (!AdjustMicroseconds(val, fval, USECS_PER_HOUR, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_usec, val, USECS_PER_HOUR);
+						(void) AdjustFractMicroseconds(fval, USECS_PER_HOUR, &fraction);
 						tmask = DTK_M(HOUR);
 						type = DTK_DAY; /* set for next field */
 						break;
 
 					case DTK_DAY:
-						if (!AdjustDays(val, 1, itm_in) ||
-							!AdjustFractMicroseconds(fval, USECS_PER_DAY, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_mday, val, 1);
+						(void) AdjustFractMicroseconds(fval, USECS_PER_DAY, &fraction);
 						tmask = DTK_M(DAY);
 						break;
 
 					case DTK_WEEK:
-						if (!AdjustDays(val, 7, itm_in) ||
-							!AdjustFractDays(fval, 7, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_mday, val, 7);
+						(void) AdjustFractDays(fval, 7, &fraction);
 						tmask = DTK_M(WEEK);
 						break;
 
 					case DTK_MONTH:
-						if (!AdjustMonths(val, itm_in) ||
-							!AdjustFractDays(fval, DAYS_PER_MONTH, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64(&itm_in->tm_mon, val);
+						(void) AdjustFractDays(fval, DAYS_PER_MONTH, &fraction);
 						tmask = DTK_M(MONTH);
 						break;
 
 					case DTK_YEAR:
-						if (!AdjustYears(val, 1, itm_in) ||
-							!AdjustFractYears(fval, 1, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_year, val, 1);
+						(void) AdjustFractYears(fval, 1, &fraction);
 						tmask = DTK_M(YEAR);
 						break;
 
 					case DTK_DECADE:
-						if (!AdjustYears(val, 10, itm_in) ||
-							!AdjustFractYears(fval, 10, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_year, val, 10);
+						(void) AdjustFractYears(fval, 10, &fraction);
 						tmask = DTK_M(DECADE);
 						break;
 
 					case DTK_CENTURY:
-						if (!AdjustYears(val, 100, itm_in) ||
-							!AdjustFractYears(fval, 100, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_year, val, 100);
+						(void) AdjustFractYears(fval, 100, &fraction);
 						tmask = DTK_M(CENTURY);
 						break;
 
 					case DTK_MILLENNIUM:
-						if (!AdjustYears(val, 1000, itm_in) ||
-							!AdjustFractYears(fval, 1000, itm_in))
-							return DTERR_FIELD_OVERFLOW;
+						int128_add_int64_mul_int64(&itm_in->tm_year, val, 1000);
+						(void) AdjustFractYears(fval, 1000, &fraction);
 						tmask = DTK_M(MILLENNIUM);
 						break;
 
 					default:
 						return DTERR_BAD_FORMAT;
 				}
+				int128_add_int64(&itm_in->tm_usec, fraction.tm_usec);
+				int128_add_int64(&itm_in->tm_mday, fraction.tm_mday);
+				int128_add_int64(&itm_in->tm_mon, fraction.tm_mon);
 				parsing_unit_val = false;
 				break;
 
@@ -3877,21 +3907,33 @@ DecodeInterval(char **field, int *ftype, int nf, int range,
 	if (parsing_unit_val)
 		return DTERR_BAD_FORMAT;
 
-	/* finally, AGO negates everything */
+	/*
+	 * Apply AGO once, after all fields have had a chance to cancel.  The
+	 * parser's input bounds exclude the minimum signed 128-bit value.
+	 */
 	if (is_before)
 	{
-		if (itm_in->tm_usec == PG_INT64_MIN ||
-			itm_in->tm_mday == INT_MIN ||
-			itm_in->tm_mon == INT_MIN ||
-			itm_in->tm_year == INT_MIN)
-			return DTERR_FIELD_OVERFLOW;
-
-		itm_in->tm_usec = -itm_in->tm_usec;
-		itm_in->tm_mday = -itm_in->tm_mday;
-		itm_in->tm_mon = -itm_in->tm_mon;
-		itm_in->tm_year = -itm_in->tm_year;
+		int128_negate(&itm_in->tm_usec);
+		int128_negate(&itm_in->tm_mday);
+		int128_negate(&itm_in->tm_mon);
+		int128_negate(&itm_in->tm_year);
 	}
 
+	/* Narrow only after the final sign is known. */
+	if (int128_compare(itm_in->tm_usec, int64_to_int128(PG_INT64_MIN)) < 0 ||
+		int128_compare(itm_in->tm_usec, int64_to_int128(PG_INT64_MAX)) > 0 ||
+		int128_compare(itm_in->tm_mday, int64_to_int128(INT_MIN)) < 0 ||
+		int128_compare(itm_in->tm_mday, int64_to_int128(INT_MAX)) > 0 ||
+		int128_compare(itm_in->tm_mon, int64_to_int128(INT_MIN)) < 0 ||
+		int128_compare(itm_in->tm_mon, int64_to_int128(INT_MAX)) > 0 ||
+		int128_compare(itm_in->tm_year, int64_to_int128(INT_MIN)) < 0 ||
+		int128_compare(itm_in->tm_year, int64_to_int128(INT_MAX)) > 0)
+		return DTERR_FIELD_OVERFLOW;
+
+	result->tm_usec = int128_to_int64(itm_in->tm_usec);
+	result->tm_mday = (int) int128_to_int64(itm_in->tm_mday);
+	result->tm_mon = (int) int128_to_int64(itm_in->tm_mon);
+	result->tm_year = (int) int128_to_int64(itm_in->tm_year);
 	return 0;
 }
 
