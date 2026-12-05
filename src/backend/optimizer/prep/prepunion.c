@@ -55,6 +55,8 @@ static void build_setop_child_paths(PlannerInfo *root, RelOptInfo *rel,
 									bool trivial_tlist, List *child_tlist,
 									List *interesting_pathkeys,
 									double *pNumGroups);
+static double estimate_setop_child_groups(RelOptInfo *rel);
+static double estimate_setop_groups(PlannerInfo *root, Node *setOp);
 static RelOptInfo *generate_union_paths(SetOperationStmt *op, PlannerInfo *root,
 										List *refnames_tlist,
 										List **pTargetList);
@@ -652,37 +654,89 @@ build_setop_child_paths(PlannerInfo *root, RelOptInfo *rel,
 
 	postprocess_setop_rel(root, rel);
 
-	/*
-	 * Estimate number of groups if caller wants it.  If the subquery used
-	 * grouping or aggregation, its output is probably mostly unique anyway;
-	 * otherwise do statistical estimation.
-	 *
-	 * XXX you don't really want to know about this: we do the estimation
-	 * using the subroot->parse's original targetlist expressions, not the
-	 * subroot->processed_tlist which might seem more appropriate.  The reason
-	 * is that if the subquery is itself a setop, it may return a
-	 * processed_tlist containing Vars that reference an RTE_SETOP entry, and
-	 * estimate_num_groups has no statistics for those.  Note, we use this not
-	 * subquery's targetlist but subroot->parse's targetlist, because it was
-	 * revised by self-join removal.  subquery's targetlist might contain the
-	 * references to the removed relids.
-	 */
+	/* Estimate number of groups if caller wants it */
 	if (pNumGroups)
-	{
-		PlannerInfo *subroot = rel->subroot;
-		Query	   *subquery = subroot->parse;
+		*pNumGroups = estimate_setop_child_groups(rel);
+}
 
-		if (subquery->groupClause || subquery->groupingSets ||
-			subquery->distinctClause || subroot->hasHavingQual ||
-			subquery->hasAggs)
-			*pNumGroups = rel->cheapest_total_path->rows;
-		else
-			*pNumGroups = estimate_num_groups(subroot,
-											  get_tlist_exprs(subroot->parse->targetList, false),
-											  rel->cheapest_total_path->rows,
-											  NULL,
-											  NULL);
+/*
+ * estimate_setop_child_groups
+ *		Estimate the number of distinct rows in the output of the set op child
+ *		relation 'rel', which must be an RTE_SUBQUERY relation.
+ */
+static double
+estimate_setop_child_groups(RelOptInfo *rel)
+{
+	PlannerInfo *subroot = rel->subroot;
+	Query	   *subquery = subroot->parse;
+	double		rows = rel->cheapest_total_path->rows;
+
+	/*
+	 * If the subquery used grouping or aggregation, its output is probably
+	 * mostly unique anyway.
+	 */
+	if (subquery->groupClause || subquery->groupingSets ||
+		subquery->distinctClause || subroot->hasHavingQual ||
+		subquery->hasAggs)
+		return rows;
+
+	/*
+	 * If the subquery is itself a setop, its targetlist Vars reference an
+	 * RTE_SETOP entry, for which estimate_num_groups has no statistics.
+	 */
+	if (subquery->setOperations)
+		return Min(estimate_setop_groups(subroot, subquery->setOperations),
+				   rows);
+
+	/*
+	 * Otherwise do statistical estimation.  Note, we use not subquery's
+	 * targetlist but subroot->parse's targetlist, because it was revised by
+	 * self-join removal.  subquery's targetlist might contain the references
+	 * to the removed relids.
+	 */
+	return estimate_num_groups(subroot,
+							   get_tlist_exprs(subroot->parse->targetList, false),
+							   rows,
+							   NULL,
+							   NULL);
+}
+
+/*
+ * estimate_setop_groups
+ *		Estimate the number of distinct rows in the output of 'setOp', a node
+ *		of the already-planned set operation tree of 'root'.
+ *
+ * The output of a set operation without ALL is unique.  One with ALL can't
+ * have more distinct rows than its inputs allow, so work from the estimates
+ * for those.
+ */
+static double
+estimate_setop_groups(PlannerInfo *root, Node *setOp)
+{
+	SetOperationStmt *op;
+	double		lgroups,
+				rgroups;
+
+	/* Guard against stack overflow due to overly complex setop nests */
+	check_stack_depth();
+
+	if (IsA(setOp, RangeTblRef))
+	{
+		RangeTblRef *rtr = (RangeTblRef *) setOp;
+
+		return estimate_setop_child_groups(find_base_rel(root, rtr->rtindex));
 	}
+
+	op = castNode(SetOperationStmt, setOp);
+	if (!op->all)
+		return find_base_rel(root, op->rtindex)->cheapest_total_path->rows;
+
+	lgroups = estimate_setop_groups(root, op->larg);
+	if (op->op == SETOP_EXCEPT)
+		return lgroups;
+	rgroups = estimate_setop_groups(root, op->rarg);
+
+	return op->op == SETOP_UNION ? lgroups + rgroups : Min(lgroups, rgroups);
 }
 
 /*

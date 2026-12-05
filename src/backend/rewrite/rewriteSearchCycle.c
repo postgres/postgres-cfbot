@@ -700,7 +700,7 @@ rewriteSearchAndCycle(CommonTableExpr *cte)
 	if (cte->search_clause)
 	{
 		ctequery->targetList = lappend(ctequery->targetList,
-									   makeTargetEntry((Expr *) makeVar(1, sqc_attno,
+									   makeTargetEntry((Expr *) makeVar(sos->rtindex, sqc_attno,
 																		search_seq_type, -1, InvalidOid, 0),
 													   list_length(ctequery->targetList) + 1,
 													   cte->search_clause->search_seq_column,
@@ -709,7 +709,7 @@ rewriteSearchAndCycle(CommonTableExpr *cte)
 	if (cte->cycle_clause)
 	{
 		ctequery->targetList = lappend(ctequery->targetList,
-									   makeTargetEntry((Expr *) makeVar(1, cmc_attno,
+									   makeTargetEntry((Expr *) makeVar(sos->rtindex, cmc_attno,
 																		cte->cycle_clause->cycle_mark_type,
 																		cte->cycle_clause->cycle_mark_typmod,
 																		cte->cycle_clause->cycle_mark_collation, 0),
@@ -717,7 +717,7 @@ rewriteSearchAndCycle(CommonTableExpr *cte)
 													   cte->cycle_clause->cycle_mark_column,
 													   false));
 		ctequery->targetList = lappend(ctequery->targetList,
-									   makeTargetEntry((Expr *) makeVar(1, cpa_attno,
+									   makeTargetEntry((Expr *) makeVar(sos->rtindex, cpa_attno,
 																		RECORDARRAYOID, -1, InvalidOid, 0),
 													   list_length(ctequery->targetList) + 1,
 													   cte->cycle_clause->cycle_path_column,
