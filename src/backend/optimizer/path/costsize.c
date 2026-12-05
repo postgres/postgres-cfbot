@@ -6625,33 +6625,46 @@ set_rel_width(PlannerInfo *root, RelOptInfo *rel)
 PathTarget *
 set_pathtarget_cost_width(PlannerInfo *root, PathTarget *target)
 {
-	int64		tuple_width = 0;
 	ListCell   *lc;
 
-	/* Vars are assumed to have cost zero, but other exprs do not */
 	target->cost.startup = 0;
 	target->cost.per_tuple = 0;
+	target->width = 0;
 
 	foreach(lc, target->exprs)
-	{
-		Node	   *node = (Node *) lfirst(lc);
-
-		tuple_width += get_expr_width(root, node);
-
-		/* For non-Vars, account for evaluation cost */
-		if (!IsA(node, Var))
-		{
-			QualCost	cost;
-
-			cost_qual_eval_node(&cost, node, root);
-			target->cost.startup += cost.startup;
-			target->cost.per_tuple += cost.per_tuple;
-		}
-	}
-
-	target->width = clamp_width_est(tuple_width);
+		add_pathtarget_expr_cost_width(root, target, (Node *) lfirst(lc),
+									   NULL);
 
 	return target;
+}
+
+/*
+ * add_pathtarget_expr_cost_width
+ *		Add one column's estimated eval cost and output width to a PathTarget.
+ *
+ * If 'cost' isn't NULL, it is the expression's eval cost as already computed
+ * by cost_qual_eval_node().
+ */
+void
+add_pathtarget_expr_cost_width(PlannerInfo *root, PathTarget *target,
+							   Node *expr, const QualCost *cost)
+{
+	/* Vars are assumed to have cost zero, but other exprs do not */
+	if (!IsA(expr, Var))
+	{
+		QualCost	exprcost;
+
+		if (cost == NULL)
+		{
+			cost_qual_eval_node(&exprcost, expr, root);
+			cost = &exprcost;
+		}
+		target->cost.startup += cost->startup;
+		target->cost.per_tuple += cost->per_tuple;
+	}
+
+	target->width = clamp_width_est((int64) target->width +
+									get_expr_width(root, expr));
 }
 
 /*
