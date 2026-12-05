@@ -1288,14 +1288,14 @@ SELECT four FROM tenk1 WHERE 1=2
 UNION
 SELECT ten FROM tenk1 WHERE 1=2
 ORDER BY 1;
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
+            QUERY PLAN             
+-----------------------------------
  Sort
-   Output: unnamed_subquery.two
-   Sort Key: unnamed_subquery.two
+   Output: "*SETOP*".two
+   Sort Key: "*SETOP*".two
    ->  Result
-         Output: unnamed_subquery.two
-         Replaces: Aggregate on unnamed_subquery, unnamed_subquery_1, unnamed_subquery_2
+         Output: "*SETOP*".two
+         Replaces: Scan on *SETOP*
          One-Time Filter: false
 (7 rows)
 
@@ -1305,14 +1305,14 @@ SELECT two FROM tenk1 WHERE 1=2
 INTERSECT
 SELECT four FROM tenk1
 ORDER BY 1;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+            QUERY PLAN             
+-----------------------------------
  Sort
-   Output: unnamed_subquery.two
-   Sort Key: unnamed_subquery.two
+   Output: "*SETOP*".two
+   Sort Key: "*SETOP*".two
    ->  Result
-         Output: unnamed_subquery.two
-         Replaces: Aggregate on unnamed_subquery, unnamed_subquery_1
+         Output: "*SETOP*".two
+         Replaces: Scan on *SETOP*
          One-Time Filter: false
 (7 rows)
 
@@ -1322,14 +1322,14 @@ SELECT four FROM tenk1
 INTERSECT
 SELECT two FROM tenk1 WHERE 1=2
 ORDER BY 1;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+            QUERY PLAN             
+-----------------------------------
  Sort
-   Output: unnamed_subquery.four
-   Sort Key: unnamed_subquery.four
+   Output: "*SETOP*".four
+   Sort Key: "*SETOP*".four
    ->  Result
-         Output: unnamed_subquery.four
-         Replaces: Aggregate on unnamed_subquery, unnamed_subquery_1
+         Output: "*SETOP*".four
+         Replaces: Scan on *SETOP*
          One-Time Filter: false
 (7 rows)
 
@@ -1339,14 +1339,14 @@ SELECT four FROM tenk1 WHERE 1=2
 INTERSECT
 SELECT two FROM tenk1 WHERE 1=2
 ORDER BY 1;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+            QUERY PLAN             
+-----------------------------------
  Sort
-   Output: unnamed_subquery.four
-   Sort Key: unnamed_subquery.four
+   Output: "*SETOP*".four
+   Sort Key: "*SETOP*".four
    ->  Result
-         Output: unnamed_subquery.four
-         Replaces: Aggregate on unnamed_subquery, unnamed_subquery_1
+         Output: "*SETOP*".four
+         Replaces: Scan on *SETOP*
          One-Time Filter: false
 (7 rows)
 
@@ -1357,14 +1357,14 @@ SELECT two FROM tenk1 WHERE 1=2
 EXCEPT
 SELECT four FROM tenk1
 ORDER BY 1;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+            QUERY PLAN             
+-----------------------------------
  Sort
-   Output: unnamed_subquery.two
-   Sort Key: unnamed_subquery.two
+   Output: "*SETOP*".two
+   Sort Key: "*SETOP*".two
    ->  Result
-         Output: unnamed_subquery.two
-         Replaces: Aggregate on unnamed_subquery, unnamed_subquery_1
+         Output: "*SETOP*".two
+         Replaces: Scan on *SETOP*
          One-Time Filter: false
 (7 rows)
 
@@ -1491,18 +1491,252 @@ EXCEPT
 (SELECT four FROM tenk1 dummy WHERE 1=2
  EXCEPT ALL
  SELECT ten FROM tenk1 t2);
-                             QUERY PLAN                              
----------------------------------------------------------------------
+            QUERY PLAN             
+-----------------------------------
  HashSetOp Except
    Output: ((t1.two)::numeric)
    ->  Seq Scan on public.tenk1 t1
          Output: (t1.two)::numeric
    ->  Result
-         Output: unnamed_subquery.four
-         Replaces: Aggregate on unnamed_subquery, unnamed_subquery_1
+         Output: "*SETOP*".four
+         Replaces: Scan on *SETOP*
          One-Time Filter: false
 (8 rows)
 
+-- Also check a dummy set operation that has no child plan at all.  Here the
+-- Result's targetlist holds the set operation's output Vars directly; the
+-- coercion is done in the leaf.
+EXPLAIN (COSTS OFF, VERBOSE)
+SELECT two FROM tenk1 WHERE 1=2
+UNION ALL
+SELECT ten::int8 FROM tenk1 WHERE 1=2;
+         QUERY PLAN          
+-----------------------------
+ Result
+   Output: "*SETOP*".two
+   Replaces: Scan on *SETOP*
+   One-Time Filter: false
+(4 rows)
+
+-- A field of a record-type output column of a dummy set operation must be
+-- deparsable, too
+EXPLAIN (COSTS OFF, VERBOSE)
+SELECT (r).f1 FROM
+  ((SELECT ROW(two, four) AS r FROM tenk1 WHERE 1=2
+    INTERSECT
+    SELECT ROW(two, four) FROM tenk1)
+   ORDER BY 1 LIMIT 3) ss;
+                  QUERY PLAN                   
+-----------------------------------------------
+ Subquery Scan on ss
+   Output: (ss.r).f1
+   ->  Limit
+         Output: "*SETOP*".r
+         ->  Sort
+               Output: "*SETOP*".r
+               Sort Key: "*SETOP*".r
+               ->  Result
+                     Output: "*SETOP*".r
+                     Replaces: Scan on *SETOP*
+                     One-Time Filter: false
+(11 rows)
+
+-- Ensure a nested set operation whose output is coerced by its parent
+-- refers to the right child output
+EXPLAIN (COSTS OFF, VERBOSE)
+(SELECT two FROM tenk1 t1
+ UNION
+ SELECT four FROM tenk1 t2)
+INTERSECT
+SELECT ten::int8 FROM tenk1 t3
+ORDER BY 1;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Output: ((t1.two)::bigint)
+   Sort Key: ((t1.two)::bigint)
+   ->  HashSetOp Intersect
+         Output: ((t1.two)::bigint)
+         ->  HashAggregate
+               Output: t1.two
+               Group Key: t1.two
+               ->  Append
+                     ->  Seq Scan on public.tenk1 t1
+                           Output: t1.two
+                     ->  Seq Scan on public.tenk1 t2
+                           Output: t2.four
+         ->  Seq Scan on public.tenk1 t3
+               Output: (t3.ten)::bigint
+(15 rows)
+
+(SELECT two FROM tenk1 t1
+ UNION
+ SELECT four FROM tenk1 t2)
+INTERSECT
+SELECT ten::int8 FROM tenk1 t3
+ORDER BY 1;
+ two 
+-----
+   0
+   1
+   2
+   3
+(4 rows)
+
+-- Ensure the sort order of a nested set operation is recognized by its
+-- parent
+SET enable_hashagg TO off;
+EXPLAIN (COSTS OFF)
+SELECT unique1 FROM tenk1 INTERSECT SELECT unique2 FROM tenk1
+UNION
+SELECT unique1 FROM tenk1 WHERE unique1 < 5;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Unique
+   ->  Merge Append
+         Sort Key: tenk1.unique1
+         ->  SetOp Intersect
+               ->  Index Only Scan using tenk1_unique1 on tenk1
+               ->  Index Only Scan using tenk1_unique2 on tenk1 tenk1_1
+         ->  Index Only Scan using tenk1_unique1 on tenk1 tenk1_2
+               Index Cond: (unique1 < 5)
+(8 rows)
+
+EXPLAIN (COSTS OFF)
+(SELECT unique1 FROM tenk1 UNION SELECT unique2 FROM tenk1)
+EXCEPT
+(SELECT unique1 FROM tenk1 INTERSECT SELECT unique2 FROM tenk1 WHERE unique2 > 9990)
+ORDER BY 1;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ SetOp Except
+   ->  Unique
+         ->  Merge Append
+               Sort Key: tenk1.unique1
+               ->  Index Only Scan using tenk1_unique1 on tenk1
+               ->  Index Only Scan using tenk1_unique2 on tenk1 tenk1_1
+   ->  SetOp Intersect
+         ->  Index Only Scan using tenk1_unique2 on tenk1 tenk1_2
+               Index Cond: (unique2 > 9990)
+         ->  Index Only Scan using tenk1_unique1 on tenk1 tenk1_3
+(10 rows)
+
+EXPLAIN (COSTS OFF)
+(SELECT unique1 FROM tenk1 UNION ALL SELECT unique2 FROM tenk1)
+EXCEPT
+SELECT unique1 FROM tenk1 WHERE unique1 < 5
+ORDER BY 1;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ SetOp Except
+   ->  Sort
+         Sort Key: tenk1.unique1
+         ->  Append
+               ->  Index Only Scan using tenk1_unique1 on tenk1
+               ->  Index Only Scan using tenk1_unique2 on tenk1 tenk1_1
+   ->  Index Only Scan using tenk1_unique1 on tenk1 tenk1_2
+         Index Cond: (unique1 < 5)
+(8 rows)
+
+-- Same, with a type that is only binary-compatible with the input type of
+-- its sort opclass.  The Merge Append must still find a sort operator.
+EXPLAIN (COSTS OFF)
+(SELECT stringu1::varchar FROM tenk1 WHERE unique1 < 3
+ UNION SELECT stringu2::varchar FROM tenk1 WHERE unique1 < 3
+ EXCEPT SELECT stringu1::varchar FROM tenk1 WHERE unique1 = 0)
+UNION
+(SELECT stringu1::varchar FROM tenk1 WHERE unique1 BETWEEN 5 AND 6
+ UNION SELECT stringu2::varchar FROM tenk1 WHERE unique1 BETWEEN 5 AND 6
+ EXCEPT SELECT stringu2::varchar FROM tenk1 WHERE unique1 = 5);
+                                         QUERY PLAN                                          
+---------------------------------------------------------------------------------------------
+ Unique
+   ->  Merge Append
+         Sort Key: ((tenk1.stringu1)::character varying) COLLATE "C"
+         ->  SetOp Except
+               ->  Unique
+                     ->  Sort
+                           Sort Key: ((tenk1.stringu1)::character varying) COLLATE "C"
+                           ->  Append
+                                 ->  Bitmap Heap Scan on tenk1
+                                       Recheck Cond: (unique1 < 3)
+                                       ->  Bitmap Index Scan on tenk1_unique1
+                                             Index Cond: (unique1 < 3)
+                                 ->  Bitmap Heap Scan on tenk1 tenk1_1
+                                       Recheck Cond: (unique1 < 3)
+                                       ->  Bitmap Index Scan on tenk1_unique1
+                                             Index Cond: (unique1 < 3)
+               ->  Sort
+                     Sort Key: ((tenk1_2.stringu1)::character varying) COLLATE "C"
+                     ->  Index Scan using tenk1_unique1 on tenk1 tenk1_2
+                           Index Cond: (unique1 = 0)
+         ->  SetOp Except
+               ->  Unique
+                     ->  Sort
+                           Sort Key: ((tenk1_3.stringu1)::character varying) COLLATE "C"
+                           ->  Append
+                                 ->  Bitmap Heap Scan on tenk1 tenk1_3
+                                       Recheck Cond: ((unique1 >= 5) AND (unique1 <= 6))
+                                       ->  Bitmap Index Scan on tenk1_unique1
+                                             Index Cond: ((unique1 >= 5) AND (unique1 <= 6))
+                                 ->  Bitmap Heap Scan on tenk1 tenk1_4
+                                       Recheck Cond: ((unique1 >= 5) AND (unique1 <= 6))
+                                       ->  Bitmap Index Scan on tenk1_unique1
+                                             Index Cond: ((unique1 >= 5) AND (unique1 <= 6))
+               ->  Sort
+                     Sort Key: ((tenk1_5.stringu2)::character varying) COLLATE "C"
+                     ->  Index Scan using tenk1_unique1 on tenk1 tenk1_5
+                           Index Cond: (unique1 = 5)
+(37 rows)
+
+-- Only the pathkeys before the first one that the parent cannot use count.
+-- Here the collation of b differs, so the order by c must not be used.
+CREATE TEMP TABLE union_coll (a int, b text, c int);
+INSERT INTO union_coll VALUES (1, 'x', 2), (1, 'y', 1), (2, 'x', 2), (2, 'y', 1);
+EXPLAIN (COSTS OFF)
+(SELECT a, b COLLATE "C", c FROM union_coll
+ INTERSECT SELECT a, b COLLATE "C", c FROM union_coll)
+INTERSECT SELECT a, b COLLATE "POSIX", c FROM union_coll ORDER BY a, c;
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
+ Incremental Sort
+   Sort Key: union_coll.a, union_coll.c
+   Presorted Key: union_coll.a
+   ->  SetOp Intersect
+         ->  Sort
+               Sort Key: union_coll.a, ((((union_coll.b)::text))::text) COLLATE "POSIX", union_coll.c
+               ->  Result
+                     ->  SetOp Intersect
+                           ->  Sort
+                                 Sort Key: union_coll.a, ((union_coll.b)::text) COLLATE "C", union_coll.c
+                                 ->  Seq Scan on union_coll
+                           ->  Sort
+                                 Sort Key: union_coll_1.a, ((union_coll_1.b)::text) COLLATE "C", union_coll_1.c
+                                 ->  Seq Scan on union_coll union_coll_1
+         ->  Sort
+               Sort Key: union_coll_2.a, ((union_coll_2.b)::text) COLLATE "POSIX", union_coll_2.c
+               ->  Seq Scan on union_coll union_coll_2
+(17 rows)
+
+(SELECT a, b COLLATE "C", c FROM union_coll
+ INTERSECT SELECT a, b COLLATE "C", c FROM union_coll)
+INTERSECT SELECT a, b COLLATE "POSIX", c FROM union_coll ORDER BY a, c;
+ a | b | c 
+---+---+---
+ 1 | y | 1
+ 1 | x | 2
+ 2 | y | 1
+ 2 | x | 2
+(4 rows)
+
+DROP TABLE union_coll;
+RESET enable_hashagg;
+-- The hint must not suggest a column of the set operation's own RTE
+SELECT 1 AS x UNION SELECT 2 ORDER BY xx;
+ERROR:  column "xx" does not exist
+LINE 1: SELECT 1 AS x UNION SELECT 2 ORDER BY xx;
+                                              ^
+HINT:  Perhaps you meant to reference the column "unnamed_subquery.x".
 -- Test constraint exclusion of UNION ALL subqueries
 explain (costs off)
  SELECT * FROM
@@ -1833,7 +2067,7 @@ on true limit 1;
                ->  Result
 (6 rows)
 
--- Test handling of Vars with varno 0 in estimate_array_length
+-- Test handling of RTE_SETOP Vars in estimate_array_length
 explain (verbose, costs off)
 select null::int[] union all select null::int[] union all select null::bigint[];
                  QUERY PLAN                  

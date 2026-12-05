@@ -274,9 +274,9 @@ pgpa_is_setop_parent(Plan *plan, ElidedNode *elided_node, List *rtable)
 
 	/*
 	 * If we're considering a SetOp or RecursiveUnion, then this is definitely
-	 * a setop parent. If we're considering an Append, a MergeAppend, or an
-	 * upper Result node, this might be a setop parent. If it's anything else,
-	 * this is not a setop parent.
+	 * a setop parent. If we're considering an Append, a MergeAppend, or a
+	 * Result node, this might be a setop parent. If it's anything else, this
+	 * is not a setop parent.
 	 */
 	if (elided_node != NULL)
 	{
@@ -291,8 +291,7 @@ pgpa_is_setop_parent(Plan *plan, ElidedNode *elided_node, List *rtable)
 		if (IsA(plan, SetOp) || IsA(plan, RecursiveUnion))
 			return true;
 		else if (IsA(plan, Append) || IsA(plan, MergeAppend) ||
-				 (IsA(plan, Result) &&
-				  (((Result *) plan)->result_type == RESULT_TYPE_UPPER)))
+				 IsA(plan, Result))
 			relids = pgpa_relids(plan);
 		else
 			return false;
@@ -312,16 +311,15 @@ pgpa_is_setop_parent(Plan *plan, ElidedNode *elided_node, List *rtable)
 	 * true only in that last case; for our purposes, if a UNION ALL is
 	 * flattened, it no longer counts as a set operation.
 	 *
-	 * An unflattened set operation has no RTI of its own, so a plan node
-	 * implementing one carries the RTIs of its children, which must always be
-	 * subqueries with rte->inh == false. A flattened set operation does have
-	 * an RTI, and that one has rte->inh == true.
+	 * A plan node implementing an unflattened set operation carries the RTI
+	 * of the set operation's RTE_SETOP entry. A flattened set operation
+	 * instead carries the RTI of a subquery that has rte->inh == true.
 	 */
 	while ((rti = bms_next_member(relids, rti)) >= 0)
 	{
 		RangeTblEntry *rte = rt_fetch(rti, rtable);
 
-		if (rte->rtekind != RTE_SUBQUERY || rte->inh)
+		if (rte->rtekind != RTE_SETOP)
 			return false;
 	}
 
