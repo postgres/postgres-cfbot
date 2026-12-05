@@ -5148,8 +5148,12 @@ HINT:  If it is safe for all REPLICATION users to use this library as an output 
         worker of such a subscription stops retaining that information if it
         has not caught up with the publisher within
         <varname>max_slot_xid_age</varname> transactions, and resumes once it
-        has. This does not cover a subscription that is disabled or whose
-        apply worker is not running.
+        has. While the subscription is disabled or its apply worker is not
+        running, the information is retained only up to
+        <varname>max_slot_xid_age</varname> transactions, and a conflict with
+        a row deleted before that may be reported as
+        <xref linkend="conflict-update-missing"/> instead of
+        <xref linkend="conflict-update-deleted"/>.
        </para>
       </listitem>
      </varlistentry>

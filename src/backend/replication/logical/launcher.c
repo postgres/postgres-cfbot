@@ -116,6 +116,7 @@ static bool collect_min_nonremovable_xid(Subscription *sub,
 										 TransactionId *xmin);
 static bool acquire_conflict_slot_if_exists(void);
 static void update_conflict_slot_xmin(TransactionId new_xmin);
+static void limit_conflict_slot_xmin_age(void);
 static void reset_conflict_slot_xmin_to_safe_horizon(void);
 
 
@@ -1207,6 +1208,7 @@ void
 ApplyLauncherMain(Datum main_arg)
 {
 	List	   *retained_dbids;
+	bool		prev_can_update_xmin = true;
 
 	ereport(DEBUG1,
 			(errmsg_internal("logical replication launcher started")));
@@ -1263,6 +1265,15 @@ ApplyLauncherMain(Datum main_arg)
 		oldctx = MemoryContextSwitchTo(subctx);
 
 		/*
+		 * Limit the XID age of the conflict detection slot, if its xmin could
+		 * not be advanced in the previous cycle. Done before the missing
+		 * workers are started, as an apply worker begins with the slot's xmin
+		 * and holds it until it catches up.
+		 */
+		if (MyReplicationSlot && !prev_can_update_xmin)
+			limit_conflict_slot_xmin_age();
+
+		/*
 		 * Start any missing workers for enabled subscriptions.
 		 *
 		 * Also, during the iteration through all subscriptions, we compute
@@ -1313,7 +1324,8 @@ ApplyLauncherMain(Datum main_arg)
 					 * the subscriptions is not enabled. Otherwise, we won't
 					 * be able to detect conflicts reliably for such a
 					 * subscription even though it has set the
-					 * retain_dead_tuples option.
+					 * retain_dead_tuples option. The xmin is still not held
+					 * back beyond max_slot_xid_age.
 					 */
 					can_update_xmin &= sub->enabled;
 
@@ -1432,6 +1444,9 @@ ApplyLauncherMain(Datum main_arg)
 		 */
 		list_free(retained_dbids);
 		retained_dbids = list_copy(current_dbids);
+
+		/* Remember whether the slot's xmin could be advanced in this cycle */
+		prev_can_update_xmin = can_update_xmin;
 
 		/* Clean the temporary memory. */
 		MemoryContextDelete(subctx);
@@ -1567,6 +1582,63 @@ update_conflict_slot_xmin(TransactionId new_xmin)
 	 * for conflict detection will be prematurely removed.
 	 */
 	return;
+}
+
+/*
+ * Advance the xmin of the conflict detection slot to the oldest xid
+ * max_slot_xid_age allows, if slots are the only reason the xid horizon is
+ * held back.
+ *
+ * A running apply worker stops retention by itself. This is for a
+ * subscription that is disabled or whose apply worker is not running. The
+ * launcher cannot update pg_subscription, so such a subscription keeps
+ * retaining, but not beyond max_slot_xid_age.
+ *
+ * XXX: pg_subscription.subretentionactive stays true for such a
+ * subscription, though a conflict with a row deleted before the limit can no
+ * longer be detected as update_deleted.
+ */
+static void
+limit_conflict_slot_xmin_age(void)
+{
+	TransactionId slot_xmin = MyReplicationSlot->data.xmin;
+	TransactionId xid_limit;
+	TransactionId new_xmin;
+
+	/*
+	 * Being the only reason also keeps the new xmin from going past a running
+	 * transaction, as the xmin an apply worker begins with must not.
+	 */
+	if (!SlotIsXidHorizonBlocker(slot_xmin, InvalidTransactionId, &xid_limit))
+		return;
+
+	new_xmin = xid_limit;
+
+	/* Never advance past a running apply worker's xid */
+	LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
+	for (int i = 0; i < max_logical_replication_workers; i++)
+	{
+		LogicalRepWorker *w = &LogicalRepCtx->workers[i];
+		TransactionId worker_xid;
+
+		if (!w->in_use)
+			continue;
+
+		SpinLockAcquire(&w->relmutex);
+		worker_xid = w->oldest_nonremovable_xid;
+		SpinLockRelease(&w->relmutex);
+
+		if (TransactionIdIsValid(worker_xid) &&
+			TransactionIdPrecedes(worker_xid, new_xmin))
+			new_xmin = worker_xid;
+	}
+	LWLockRelease(LogicalRepWorkerLock);
+
+	if (!TransactionIdFollows(new_xmin, slot_xmin))
+		return;
+
+	/* XXX: Could be tracked and reported in pg_replication_slots */
+	update_conflict_slot_xmin(new_xmin);
 }
 
 /*
