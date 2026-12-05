@@ -1,0 +1,149 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+#
+# Test for replication slots invalidation due to XID age
+
+use strict;
+use warnings FATAL => 'all';
+
+use PostgreSQL::Test::Utils;
+use PostgreSQL::Test::Cluster;
+use Test::More;
+
+# Wait for the given slot to satisfy the given condition
+sub wait_for_slot
+{
+	my ($node, $slot_name, $cond) = @_;
+	$node->poll_query_until('postgres',
+		"SELECT $cond FROM pg_replication_slots WHERE slot_name = '$slot_name'"
+	) or die "Timed out waiting for slot $slot_name: $cond";
+}
+
+# Returns the invalidation reason of the given slot, empty if it is valid
+sub invalidation_reason
+{
+	my ($node, $slot_name) = @_;
+	return $node->safe_psql('postgres',
+		"SELECT invalidation_reason FROM pg_replication_slots WHERE slot_name = '$slot_name'"
+	);
+}
+
+# Use a small age, so that slots exceed it after consuming a few XIDs
+my $slot_xid_age = 100;
+
+# Procedure to consume XIDs, one per transaction
+my $consume_xid_proc = qq{
+	CREATE PROCEDURE consume_xid(cnt int)
+	AS \$\$
+	DECLARE
+	    i int;
+	BEGIN
+	    FOR i IN 1..cnt LOOP
+	        EXECUTE 'SELECT pg_current_xact_id()';
+	        COMMIT;
+	    END LOOP;
+	END;
+	\$\$ LANGUAGE plpgsql;
+};
+
+my $primary = PostgreSQL::Test::Cluster->new('primary');
+$primary->init(allows_streaming => 'logical');
+
+# Keep autovacuum and checkpoints from interfering with the testcases
+$primary->append_conf(
+	'postgresql.conf', qq{
+max_slot_xid_age = $slot_xid_age
+autovacuum = off
+checkpoint_timeout = 1h
+});
+$primary->start;
+$primary->safe_psql('postgres', $consume_xid_proc);
+
+# Testcase 1: vacuum invalidates the inactive XID-aged slots, but not while
+# an old transaction in any database holds the xid horizon back too
+$primary->safe_psql(
+	'postgres', qq{
+	SELECT pg_create_logical_replication_slot('logical_slot', 'pgoutput');
+	SELECT pg_create_logical_replication_slot('logical_slot2', 'pgoutput');
+});
+
+# Advance one slot, so that the two slots have different catalog_xmins
+$primary->safe_psql(
+	'postgres', qq{
+	CALL consume_xid(10);
+	CHECKPOINT;
+	SELECT pg_replication_slot_advance('logical_slot2', pg_current_wal_lsn());
+});
+
+# A read-only transaction, which has only a snapshot
+my $old_xact = $primary->background_psql('postgres');
+$old_xact->query_safe(
+	'BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ; SELECT 1;');
+$primary->safe_psql('postgres', qq{CALL consume_xid(2 * $slot_xid_age)});
+
+# A logical slot has only a catalog_xmin, so vacuum a catalog. Do it in
+# another database, as the old transaction counts in whichever database it is.
+$primary->safe_psql('template1', "VACUUM pg_class");
+is(invalidation_reason($primary, 'logical_slot'),
+	'', 'slot not invalidated while an old transaction is running');
+
+$old_xact->query_safe('COMMIT;');
+$old_xact->quit;
+$primary->safe_psql('postgres', "VACUUM pg_class");
+is(invalidation_reason($primary, 'logical_slot'),
+	'xid_aged', 'inactive slot invalidated by vacuum');
+is(invalidation_reason($primary, 'logical_slot2'),
+	'xid_aged', 'newer slot invalidated by the same vacuum');
+$primary->safe_psql(
+	'postgres', qq{
+	SELECT pg_drop_replication_slot('logical_slot');
+	SELECT pg_drop_replication_slot('logical_slot2');
+});
+
+# Testcase 2: for an inactive physical slot, vacuum advances the catalog_xmin
+# that comes from a slot on the standby, and invalidates the slot for its xmin
+my $backup_name = 'backup';
+$primary->backup($backup_name);
+
+my $standby = PostgreSQL::Test::Cluster->new('standby');
+$standby->init_from_backup($primary, $backup_name, has_streaming => 1);
+
+$primary->safe_psql('postgres',
+	"SELECT pg_create_physical_replication_slot('phys_slot', true)");
+$standby->append_conf(
+	'postgresql.conf', q{
+primary_slot_name = 'phys_slot'
+hot_standby_feedback = on
+wal_receiver_status_interval = 1
+});
+$standby->start;
+
+# The catalog_xmin of this slot reaches the primary via hot standby feedback
+$standby->create_logical_slot_on_standby($primary, 'standby_slot',
+	'postgres');
+
+# The xmin from the standby advances, while the catalog_xmin stays behind
+$primary->safe_psql('postgres', qq{CALL consume_xid(2 * $slot_xid_age)});
+
+# Wait for a recent xmin from the standby, and stop the standby to make the
+# physical slot inactive
+wait_for_slot($primary, 'phys_slot', "age(xmin) < $slot_xid_age / 2");
+$standby->stop;
+wait_for_slot($primary, 'phys_slot', 'NOT active');
+
+# Only the catalog_xmin exceeds the limit
+$primary->safe_psql('postgres', qq{CALL consume_xid($slot_xid_age / 2)});
+$primary->safe_psql('postgres', "VACUUM pg_class");
+is(invalidation_reason($primary, 'phys_slot'),
+	'', 'inactive physical slot not invalidated for its catalog_xmin');
+
+# Now the xmin exceeds the limit too
+$primary->safe_psql('postgres', qq{CALL consume_xid($slot_xid_age)});
+$primary->safe_psql('postgres', "VACUUM pg_class");
+is(invalidation_reason($primary, 'phys_slot'),
+	'xid_aged', 'inactive physical slot invalidated for its xmin');
+$primary->safe_psql('postgres',
+	"SELECT pg_drop_replication_slot('phys_slot')");
+
+$primary->stop;
+
+done_testing();

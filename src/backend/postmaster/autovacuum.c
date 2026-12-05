@@ -89,6 +89,7 @@
 #include "postmaster/autovacuum.h"
 #include "postmaster/interrupt.h"
 #include "postmaster/postmaster.h"
+#include "replication/slot.h"
 #include "storage/aio_subsys.h"
 #include "storage/bufmgr.h"
 #include "storage/ipc.h"
@@ -2582,6 +2583,14 @@ do_autovacuum(void)
 
 			/* this resets ProcGlobal->statusFlags[i] too */
 			AbortOutOfAnyTransaction();
+
+			/*
+			 * Release the replication slot, if the error occurred while
+			 * invalidating an XID-aged slot. Transaction abort doesn't do it.
+			 */
+			if (MyReplicationSlot != NULL)
+				ReplicationSlotRelease();
+
 			FlushErrorState();
 			MemoryContextReset(PortalContext);
 

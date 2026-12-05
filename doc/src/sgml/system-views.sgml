@@ -3103,6 +3103,13 @@ SELECT * FROM pg_locks pl LEFT JOIN pg_prepared_xacts ppx
           <xref linkend="guc-idle-replication-slot-timeout"/> duration.
          </para>
         </listitem>
+        <listitem>
+         <para>
+          <literal>xid_aged</literal> means that the age of the slot's
+          <literal>xmin</literal> or <literal>catalog_xmin</literal> has
+          exceeded the configured <xref linkend="guc-max-slot-xid-age"/>.
+         </para>
+        </listitem>
        </itemizedlist>
       </para></entry>
      </row>
