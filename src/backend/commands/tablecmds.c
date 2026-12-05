@@ -1877,11 +1877,14 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
 	 * Similarly, if the relation is a partition, we must acquire lock on its
 	 * parent before locking the partition.  That's because queries lock the
 	 * parent before its partitions, so we risk deadlock if we do it the other
-	 * way around.
+	 * way around.  We haven't locked the relation yet, so a concurrent DETACH
+	 * PARTITION or DROP may have removed its pg_inherits entry since we read
+	 * relispartition; no error if so, as for the index case above.
 	 */
 	if (is_partition && relOid != oldRelOid)
 	{
-		state->partParentOid = get_partition_parent(relOid, true);
+		state->partParentOid = get_partition_parent_extended(relOid, true,
+															 true);
 		if (OidIsValid(state->partParentOid))
 			LockRelationOid(state->partParentOid, AccessExclusiveLock);
 	}
@@ -23068,10 +23071,12 @@ RangeVarCallbackForAttachIndex(const RangeVar *rv, Oid relOid, Oid oldRelOid,
 
 	/*
 	 * Since we need only examine the heap's tupledesc, an access share lock
-	 * on it (preventing any DDL) is sufficient.
+	 * on it (preventing any DDL) is sufficient.  The index isn't locked yet,
+	 * so it may have been dropped concurrently: nothing to do then.
 	 */
-	state->partitionOid = IndexGetRelation(relOid, false);
-	LockRelationOid(state->partitionOid, AccessShareLock);
+	state->partitionOid = IndexGetRelation(relOid, true);
+	if (OidIsValid(state->partitionOid))
+		LockRelationOid(state->partitionOid, AccessShareLock);
 }
 
 /*

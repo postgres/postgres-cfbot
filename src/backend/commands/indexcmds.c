@@ -3193,9 +3193,9 @@ RangeVarCallbackForReindexIndex(const RangeVar *relation,
 	/*
 	 * If we previously locked some other index's heap, and the name we're
 	 * looking up no longer refers to that relation, release the now-useless
-	 * lock.
+	 * lock.  There is none if the previous index was concurrently dropped.
 	 */
-	if (relId != oldRelId && OidIsValid(oldRelId))
+	if (relId != oldRelId && OidIsValid(state->locked_table_oid))
 	{
 		UnlockRelationOid(state->locked_table_oid, table_lockmode);
 		state->locked_table_oid = InvalidOid;
@@ -3205,8 +3205,16 @@ RangeVarCallbackForReindexIndex(const RangeVar *relation,
 	if (!OidIsValid(relId))
 		return;
 
-	/* If the relation does exist, check whether it's an index. */
+	/*
+	 * If the relation does exist, check whether it's an index.  Nothing is
+	 * locked yet, so it may have been dropped since the name lookup; if so,
+	 * return, and RangeVarGetRelidExtended() will retry the lookup and report
+	 * that the relation does not exist.  The same applies to the parent
+	 * table lookup below.
+	 */
 	relkind = get_rel_relkind(relId);
+	if (!relkind)
+		return;
 	if (relkind != RELKIND_INDEX &&
 		relkind != RELKIND_PARTITIONED_INDEX)
 		ereport(ERROR,
@@ -3214,7 +3222,9 @@ RangeVarCallbackForReindexIndex(const RangeVar *relation,
 				 errmsg("\"%s\" is not an index", relation->relname)));
 
 	/* Look up the index's table. */
-	table_oid = IndexGetRelation(relId, false);
+	table_oid = IndexGetRelation(relId, true);
+	if (!OidIsValid(table_oid) && relId != oldRelId)
+		return;
 
 	/*
 	 * In the unlikely event that, upon retry, we get the same index OID with
