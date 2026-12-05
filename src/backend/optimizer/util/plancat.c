@@ -49,6 +49,7 @@
 #include "storage/bufmgr.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
 #include "utils/partcache.h"
 #include "utils/rel.h"
@@ -2286,6 +2287,68 @@ join_selectivity(PlannerInfo *root,
 												 PointerGetDatum(args),
 												 Int16GetDatum(jointype),
 												 PointerGetDatum(sjinfo)));
+
+	if (result < 0.0 || result > 1.0)
+		elog(ERROR, "invalid join selectivity: %f", result);
+
+	return (Selectivity) result;
+}
+
+/*
+ * nullsafe_join_selectivity
+ *
+ * Estimate IS [NOT] DISTINCT FROM.  operatorid is the equality operator for
+ * IS NOT DISTINCT FROM and its negator for IS DISTINCT FROM.  Only the built-in
+ * equality and inequality estimators accept the additional NULL-safe flag;
+ * other estimators retain the ordinary join_selectivity calling convention
+ * and their existing estimates, without promising NULL-safe semantics.
+ */
+Selectivity
+nullsafe_join_selectivity(Node *context,
+						  Node *resultinfo,
+						  PlannerInfo *root,
+						  Oid operatorid,
+						  List *args,
+						  Oid inputcollid,
+						  JoinType jointype,
+						  SpecialJoinInfo *sjinfo)
+{
+	RegProcedure oprjoin = get_oprjoin(operatorid);
+	float8		result;
+	FmgrInfo	flinfo;
+	LOCAL_FCINFO(fcinfo, 5);
+
+	/*
+	 * if the oprjoin procedure is missing for whatever reason, use a
+	 * selectivity of 0.5
+	 */
+	if (!oprjoin)
+		return (Selectivity) 0.5;
+
+	if (oprjoin != F_EQJOINSEL && oprjoin != F_NEQJOINSEL)
+		return join_selectivity(root, operatorid, args, inputcollid,
+								jointype, sjinfo);
+
+	fmgr_info(oprjoin, &flinfo);
+	InitFunctionCallInfoData(*fcinfo, &flinfo, 5, inputcollid,
+							 context, resultinfo);
+	
+	fcinfo->args[0].value = PointerGetDatum(root);
+	fcinfo->args[0].isnull = false;
+	fcinfo->args[1].value = ObjectIdGetDatum(operatorid);
+	fcinfo->args[1].isnull = false;
+	fcinfo->args[2].value = PointerGetDatum(args);
+	fcinfo->args[2].isnull = false;
+	fcinfo->args[3].value = Int16GetDatum(jointype);
+	fcinfo->args[3].isnull = false;
+	fcinfo->args[4].value = PointerGetDatum(sjinfo);
+	fcinfo->args[4].isnull = false;
+
+	result = DatumGetFloat8(FunctionCallInvoke(fcinfo));
+
+	/* Check for null result, since caller is clearly not expecting one */
+	if (fcinfo->isnull)
+		elog(ERROR, "function %u returned NULL", flinfo.fn_oid);
 
 	if (result < 0.0 || result > 1.0)
 		elog(ERROR, "invalid join selectivity: %f", result);
