@@ -826,3 +826,70 @@ select null::int[] union all select null::int[] union all select null::bigint[];
 explain (costs off)
 select * from tenk1 t
 join (select ten from tenk1 union select ten from onek) s on s.ten = t.unique1;
+
+--
+-- Test Vars that reference a set operation's RTE_SETOP entry in query trees
+--
+
+-- RECORD field names come from the leftmost leaf query
+select (r).f1, (r).f2 from
+  (select row(1, 'a'::text) as r union select row(2, 'b'::text)) ss
+order by 1;
+with c as materialized
+  (select row(1, 'a'::text) as r union all select row(2, 'b'::text))
+select (r).* from c order by 1;
+
+-- likewise when deparsing a query tree or a plan tree
+create temp view setop_rec_view as
+  select (r).f2 as c2 from
+    (select row(q1, 'a'::text) as r from int8_tbl
+     union select row(q2, 'b'::text) from int8_tbl) ss;
+select pg_get_viewdef('setop_rec_view', true);
+explain (verbose, costs off) select c2 from setop_rec_view;
+
+-- This must complain about the ORDER BY, not about the record type
+select row(1, 2) as r union select row(3, 4) order by (r).f1;
+
+-- The rewriter renumbers a rule action that is a set operation
+begin;
+create rule t2_setop_rule as on insert to t2 do also
+  select q1 from int8_tbl union all select q2 from int8_tbl order by 1;
+insert into t2 values ('x');
+rollback;
+
+-- The target list's Vars are found in ORDER BY expressions, too
+select 1 as a union select 2 order by a::int4;
+select 1 as a union select 2 order by (select a);
+
+-- An outer query sees the column widths of a set operation
+create temp table union_w1 as
+  select repeat('a', 99) as t from generate_series(1, 100);
+create temp table union_w2 as
+  select repeat('b', 296) as t from generate_series(1, 100);
+analyze union_w1;
+analyze union_w2;
+create function explain_plan_estimate(query text, out rows int, out width int)
+language plpgsql as
+$$
+declare
+    plan json;
+begin
+    execute 'explain (format json) ' || query into plan;
+    rows := plan->0->'Plan'->>'Plan Rows';
+    width := plan->0->'Plan'->>'Plan Width';
+end;
+$$;
+select width from explain_plan_estimate('select * from
+  (select t from union_w1 union select t from union_w2 offset 0) ss
+  order by 1');
+select width from explain_plan_estimate('select * from
+  (select t from union_w1 intersect select t from union_w2 offset 0) ss
+  order by 1');
+drop table union_w1, union_w2;
+
+-- The output of a sub-select that is a UNION is known to be unique
+select rows from explain_plan_estimate('
+  (select unique1 from tenk1 union select unique2 from tenk1
+   order by 1 limit 500)
+  intersect select unique1 from tenk1');
+drop function explain_plan_estimate(text);

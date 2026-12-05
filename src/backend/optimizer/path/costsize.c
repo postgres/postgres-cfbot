@@ -6186,20 +6186,13 @@ set_subquery_size_estimates(PlannerInfo *root, RelOptInfo *rel)
 			continue;
 
 		/*
-		 * XXX This currently doesn't work for subqueries containing set
-		 * operations, because the Vars in their tlists are bogus references
-		 * to the first leaf subquery, which wouldn't give the right answer
-		 * even if we could still get to its PlannerInfo.
-		 *
-		 * Also, the subquery could be an appendrel for which all branches are
-		 * known empty due to constraint exclusion, in which case
+		 * The subquery could be an appendrel for which all branches are known
+		 * empty due to constraint exclusion, in which case
 		 * set_append_rel_pathlist will have left the attr_widths set to zero.
-		 *
-		 * In either case, we just leave the width estimate zero until
+		 * In that case, we just leave the width estimate zero until
 		 * set_rel_width fixes it.
 		 */
-		if (IsA(texpr, Var) &&
-			subroot->parse->setOperations == NULL)
+		if (IsA(texpr, Var))
 		{
 			Var		   *var = (Var *) texpr;
 			RelOptInfo *subrel = find_base_rel(subroot, var->varno);

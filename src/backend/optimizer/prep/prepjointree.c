@@ -3265,8 +3265,8 @@ flatten_simple_union_all(PlannerInfo *root)
 		return;
 
 	/*
-	 * Locate the leftmost leaf query in the setops tree.  The upper query's
-	 * Vars all refer to this RTE (see transformSetOperationStmt).
+	 * Locate the leftmost leaf query in the setops tree.  Its RTE is going to
+	 * represent the appendrel as a whole.
 	 */
 	leftmostjtnode = topop->larg;
 	while (leftmostjtnode && IsA(leftmostjtnode, SetOperationStmt))
@@ -3280,8 +3280,6 @@ flatten_simple_union_all(PlannerInfo *root)
 	 * Make a copy of the leftmost RTE and add it to the rtable.  This copy
 	 * will represent the leftmost leaf query in its capacity as a member of
 	 * the appendrel.  The original will represent the appendrel as a whole.
-	 * (We must do things this way because the upper query's Vars have to be
-	 * seen as referring to the whole appendrel.)
 	 */
 	childRTE = copyObject(leftmostRTE);
 	parse->rtable = lappend(parse->rtable, childRTE);
@@ -3292,6 +3290,15 @@ flatten_simple_union_all(PlannerInfo *root)
 
 	/* Modify the formerly-leftmost RTE to mark it as an appendrel parent */
 	leftmostRTE->inh = true;
+
+	/*
+	 * The upper query's Vars refer to the RTE_SETOP entry of the topmost set
+	 * operation (see transformSetOperationStmt), but they have to be seen as
+	 * referring to the whole appendrel, so make them refer to its parent RTE
+	 * instead.  Such Vars can appear only in the targetlist.  The RTE_SETOP
+	 * entries stay in the range table, but nothing references them anymore.
+	 */
+	ChangeVarNodes((Node *) parse->targetList, topop->rtindex, leftmostRTI, 0);
 
 	/*
 	 * Form a RangeTblRef for the appendrel, and insert it into FROM.  The top

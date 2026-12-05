@@ -2101,3 +2101,149 @@ join (select ten from tenk1 union select ten from onek) s on s.ten = t.unique1;
          Index Cond: (unique1 = tenk1.ten)
 (8 rows)
 
+--
+-- Test Vars that reference a set operation's RTE_SETOP entry in query trees
+--
+-- RECORD field names come from the leftmost leaf query
+select (r).f1, (r).f2 from
+  (select row(1, 'a'::text) as r union select row(2, 'b'::text)) ss
+order by 1;
+ f1 | f2 
+----+----
+  1 | a
+  2 | b
+(2 rows)
+
+with c as materialized
+  (select row(1, 'a'::text) as r union all select row(2, 'b'::text))
+select (r).* from c order by 1;
+ f1 | f2 
+----+----
+  1 | a
+  2 | b
+(2 rows)
+
+-- likewise when deparsing a query tree or a plan tree
+create temp view setop_rec_view as
+  select (r).f2 as c2 from
+    (select row(q1, 'a'::text) as r from int8_tbl
+     union select row(q2, 'b'::text) from int8_tbl) ss;
+select pg_get_viewdef('setop_rec_view', true);
+                    pg_get_viewdef                    
+------------------------------------------------------
+  SELECT (r).f2 AS c2                                +
+    FROM ( SELECT ROW(int8_tbl.q1, 'a'::text) AS r   +
+            FROM int8_tbl                            +
+         UNION                                       +
+          SELECT ROW(int8_tbl.q2, 'b'::text) AS "row"+
+            FROM int8_tbl) ss;
+(1 row)
+
+explain (verbose, costs off) select c2 from setop_rec_view;
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ Subquery Scan on ss
+   Output: (ss.r).f2
+   ->  Unique
+         Output: (ROW(int8_tbl.q1, 'a'::text))
+         ->  Merge Append
+               Sort Key: (ROW(int8_tbl.q1, 'a'::text))
+               ->  Sort
+                     Output: (ROW(int8_tbl.q1, 'a'::text))
+                     Sort Key: (ROW(int8_tbl.q1, 'a'::text))
+                     ->  Seq Scan on public.int8_tbl
+                           Output: ROW(int8_tbl.q1, 'a'::text)
+               ->  Sort
+                     Output: (ROW(int8_tbl_1.q2, 'b'::text))
+                     Sort Key: (ROW(int8_tbl_1.q2, 'b'::text))
+                     ->  Seq Scan on public.int8_tbl int8_tbl_1
+                           Output: ROW(int8_tbl_1.q2, 'b'::text)
+(16 rows)
+
+-- This must complain about the ORDER BY, not about the record type
+select row(1, 2) as r union select row(3, 4) order by (r).f1;
+ERROR:  invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+LINE 1: ...elect row(1, 2) as r union select row(3, 4) order by (r).f1;
+                                                                 ^
+DETAIL:  Only result column names can be used, not expressions or functions.
+HINT:  Add the expression/function to every SELECT, or move the UNION into a FROM clause.
+-- The rewriter renumbers a rule action that is a set operation
+begin;
+create rule t2_setop_rule as on insert to t2 do also
+  select q1 from int8_tbl union all select q2 from int8_tbl order by 1;
+insert into t2 values ('x');
+        q1         
+-------------------
+ -4567890123456789
+               123
+               123
+               123
+               456
+  4567890123456789
+  4567890123456789
+  4567890123456789
+  4567890123456789
+  4567890123456789
+(10 rows)
+
+rollback;
+-- The target list's Vars are found in ORDER BY expressions, too
+select 1 as a union select 2 order by a::int4;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+select 1 as a union select 2 order by (select a);
+ERROR:  invalid UNION/INTERSECT/EXCEPT ORDER BY clause
+LINE 1: select 1 as a union select 2 order by (select a);
+                                              ^
+DETAIL:  Only result column names can be used, not expressions or functions.
+HINT:  Add the expression/function to every SELECT, or move the UNION into a FROM clause.
+-- An outer query sees the column widths of a set operation
+create temp table union_w1 as
+  select repeat('a', 99) as t from generate_series(1, 100);
+create temp table union_w2 as
+  select repeat('b', 296) as t from generate_series(1, 100);
+analyze union_w1;
+analyze union_w2;
+create function explain_plan_estimate(query text, out rows int, out width int)
+language plpgsql as
+$$
+declare
+    plan json;
+begin
+    execute 'explain (format json) ' || query into plan;
+    rows := plan->0->'Plan'->>'Plan Rows';
+    width := plan->0->'Plan'->>'Plan Width';
+end;
+$$;
+select width from explain_plan_estimate('select * from
+  (select t from union_w1 union select t from union_w2 offset 0) ss
+  order by 1');
+ width 
+-------
+   200
+(1 row)
+
+select width from explain_plan_estimate('select * from
+  (select t from union_w1 intersect select t from union_w2 offset 0) ss
+  order by 1');
+ width 
+-------
+   200
+(1 row)
+
+drop table union_w1, union_w2;
+-- The output of a sub-select that is a UNION is known to be unique
+select rows from explain_plan_estimate('
+  (select unique1 from tenk1 union select unique2 from tenk1
+   order by 1 limit 500)
+  intersect select unique1 from tenk1');
+ rows 
+------
+  500
+(1 row)
+
+drop function explain_plan_estimate(text);
