@@ -5125,10 +5125,11 @@ HINT:  If it is safe for all REPLICATION users to use this library as an output 
        <para>
         On a standby, slots are invalidated during restartpoints, and only if
         <xref linkend="guc-hot-standby-feedback"/> is enabled, as a slot on a
-        standby holds back vacuum on the primary only through it. Slots that
-        are being synced from the primary server (i.e., standby slots having
+        standby holds back vacuum on the primary only through it. Slots synced
+        from the primary server (i.e., standby slots having
         <link linkend="view-pg-replication-slots">pg_replication_slots</link>.<structfield>synced</structfield>
-        value <literal>true</literal>) are not invalidated on the standby.
+        value <literal>true</literal>) are invalidated too, and slot
+        synchronization drops and recreates them.
        </para>
 
        <para>

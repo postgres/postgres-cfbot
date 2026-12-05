@@ -1926,11 +1926,13 @@ CanInvalidateIdleSlot(ReplicationSlot *s)
  * Can we invalidate an XID-aged replication slot?
  *
  * Only if the age limit is set, the slot has a valid effective xmin or
- * effective catalog_xmin, it is not the conflict detection slot, and, in
- * recovery, it is not a synced slot. The launcher cannot recover the
- * conflict detection slot once invalidated, and a synced slot's catalog_xmin
- * is copied from the slot on the primary. The effective values are checked,
- * as those are the ones that hold the xid horizon back.
+ * effective catalog_xmin, and it is not the conflict detection slot, which
+ * the launcher cannot recover once invalidated. The effective values are
+ * checked, as those are the ones that hold the xid horizon back.
+ *
+ * Synced slots on a standby are included, as their catalog_xmin reaches the
+ * primary through hot standby feedback. Slot synchronization drops and
+ * recreates a synced slot invalidated here.
  */
 static inline bool
 CanInvalidateXidAgedSlot(ReplicationSlot *s)
@@ -1938,8 +1940,7 @@ CanInvalidateXidAgedSlot(ReplicationSlot *s)
 	return (max_slot_xid_age != 0 &&
 			(TransactionIdIsValid(s->effective_xmin) ||
 			 TransactionIdIsValid(s->effective_catalog_xmin)) &&
-			!IsSlotForConflictCheck(NameStr(s->data.name)) &&
-			!(RecoveryInProgress() && s->data.synced));
+			!IsSlotForConflictCheck(NameStr(s->data.name)));
 }
 
 /*
