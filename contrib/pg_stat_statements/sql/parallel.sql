@@ -50,7 +50,108 @@ SELECT query, toplevel,
   WHERE query ~ 'pgss_parallel_nested_count'
   ORDER BY query COLLATE "C";
 
+-- The same must hold when the nested statements have entries of their own,
+-- through more than one level of nesting.  The nested statement that
+-- launched the workers must show them, which also verifies that the checks
+-- below are in fact about worker activity.
+SET pg_stat_statements.track = 'all';
+CREATE FUNCTION pgss_parallel_outer() RETURNS bigint
+  LANGUAGE plpgsql AS $$
+DECLARE
+  n bigint;
+BEGIN
+  -- the FROM clause keeps this from being evaluated as a simple expression
+  SELECT pgss_parallel_nested_count() INTO n FROM (VALUES (1)) v;
+  RETURN n;
+END $$;
+
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+
+SELECT pgss_parallel_outer();
+
+SELECT query, toplevel,
+  parallel_workers_launched > 0 AS has_workers_launched,
+  shared_blks_hit + shared_blks_read >=
+    pg_relation_size('pgss_parallel_tab') / current_setting('block_size')::int
+    AS has_worker_block_accesses
+  FROM pg_stat_statements
+  WHERE query ~ 'pgss_parallel'
+  ORDER BY query COLLATE "C";
+
+-- EXPLAIN must show what the workers of a nested statement did on the plan
+-- node that ran the statement.
+CREATE FUNCTION pgss_parallel_explain_blks(query text, OUT node_blks bigint)
+  LANGUAGE plpgsql AS $$
+DECLARE
+  plan json;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' || query INTO plan;
+  node_blks := (plan->0->'Plan'->>'Shared Hit Blocks')::bigint +
+               (plan->0->'Plan'->>'Shared Read Blocks')::bigint;
+END $$;
+
+SELECT node_blks >=
+    pg_relation_size('pgss_parallel_tab') / current_setting('block_size')::int
+    AS node_has_worker_block_accesses
+  FROM pgss_parallel_explain_blks('SELECT pgss_parallel_outer()');
+
+-- A statement that fails after a nested statement's workers have reported
+-- must still pass on their usage, here to the statement that caught the
+-- error.
+CREATE FUNCTION pgss_parallel_fail() RETURNS bigint
+  LANGUAGE plpgsql AS $$
+DECLARE
+  n bigint;
+BEGIN
+  BEGIN
+    -- the FROM clause keeps this from being evaluated as a simple expression
+    SELECT pgss_parallel_nested_count() / 0 INTO n FROM (VALUES (1)) v;
+  EXCEPTION WHEN division_by_zero THEN
+    n := -1;
+  END;
+  RETURN n;
+END $$;
+
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+
+SELECT pgss_parallel_fail();
+
+SELECT query, toplevel,
+  shared_blks_hit + shared_blks_read >=
+    pg_relation_size('pgss_parallel_tab') / current_setting('block_size')::int
+    AS has_worker_block_accesses
+  FROM pg_stat_statements
+  WHERE query ~ 'pgss_parallel_fail'
+  ORDER BY query COLLATE "C";
+
+-- For a cursor, what the workers of the statements its query ran did is
+-- attributed like the cursor's own activity: to the statements that fetch
+-- from it, rather than to the one that closes it.
+SET pg_stat_statements.track_utility = TRUE;
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+
+BEGIN;
+DECLARE pgss_parallel_cur NO SCROLL CURSOR FOR
+  SELECT pgss_parallel_nested_count() FROM generate_series(1, 2);
+FETCH 1 FROM pgss_parallel_cur;
+FETCH 1 FROM pgss_parallel_cur;
+CLOSE pgss_parallel_cur;
+COMMIT;
+
+SELECT query, calls,
+  shared_blks_hit + shared_blks_read >=
+    pg_relation_size('pgss_parallel_tab') / current_setting('block_size')::int
+    AS has_worker_block_accesses
+  FROM pg_stat_statements
+  WHERE query ~ '^(FETCH|CLOSE)'
+  ORDER BY query COLLATE "C";
+SET pg_stat_statements.track_utility = FALSE;
+
+RESET pg_stat_statements.track;
 RESET parallel_leader_participation;
+DROP FUNCTION pgss_parallel_fail();
+DROP FUNCTION pgss_parallel_explain_blks(text);
+DROP FUNCTION pgss_parallel_outer();
 DROP FUNCTION pgss_parallel_nested_count();
 
 DROP TABLE pgss_parallel_tab;

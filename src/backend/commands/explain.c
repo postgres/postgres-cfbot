@@ -343,7 +343,7 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 						 QueryEnvironment *queryEnv)
 {
 	PlannedStmt *plan;
-	Instrumentation instr = {0};
+	QueryInstrumentation instr;
 	BufferUsage bufusage;
 	int			instrument_options = INSTRUMENT_TIMER;
 	MemoryContextCounters mem_counters;
@@ -353,7 +353,7 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 	if (es->buffers)
 		instrument_options |= INSTRUMENT_BUFFERS;
 
-	InstrInitOptions(&instr, instrument_options);
+	InstrQueryInit(&instr, instrument_options);
 
 	if (es->memory)
 	{
@@ -371,13 +371,13 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 		saved_ctx = MemoryContextSwitchTo(planner_ctx);
 	}
 
-	InstrStart(&instr);
+	InstrQueryStart(&instr);
 
 	/* plan the query */
 	plan = pg_plan_query(query, queryString, cursorOptions, params, es);
 
-	InstrStop(&instr);
-	bufusage = instr.bufusage;
+	InstrQueryStop(&instr);
+	InstrQueryUsage(&instr, &bufusage, NULL, true);
 
 	if (es->memory)
 	{
@@ -387,7 +387,7 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 
 	/* run it (if needed) and produce output */
 	ExplainOnePlan(plan, into, es, queryString, params, queryEnv,
-				   &instr.total, (es->buffers ? &bufusage : NULL),
+				   &instr.instr.total, (es->buffers ? &bufusage : NULL),
 				   es->memory ? &mem_counters : NULL);
 }
 

@@ -920,7 +920,7 @@ pgss_planner(Query *parse,
 		&& pgss_track_planning && query_string
 		&& parse->queryId != INT64CONST(0))
 	{
-		Instrumentation instr = {0};
+		QueryInstrumentation instr;
 		BufferUsage bufusage;
 		WalUsage	walusage;
 
@@ -930,8 +930,8 @@ pgss_planner(Query *parse,
 		 * Similarly the planner could write some WAL records in some cases
 		 * (e.g. setting a hint bit with those being WAL-logged)
 		 */
-		InstrInitOptions(&instr, INSTRUMENT_ALL);
-		InstrStart(&instr);
+		InstrQueryInit(&instr, INSTRUMENT_ALL);
+		InstrQueryStart(&instr);
 
 		nesting_level++;
 		PG_TRY();
@@ -949,9 +949,8 @@ pgss_planner(Query *parse,
 		}
 		PG_END_TRY();
 
-		InstrStop(&instr);
-		bufusage = instr.bufusage;
-		walusage = instr.walusage;
+		InstrQueryStop(&instr);
+		InstrQueryUsage(&instr, &bufusage, &walusage, true);
 
 		pgss_store(query_string,
 				   parse->queryId,
@@ -959,7 +958,7 @@ pgss_planner(Query *parse,
 				   parse->stmt_len,
 				   nesting_level == 0,
 				   PGSS_PLAN,
-				   INSTR_TIME_GET_MILLISEC(instr.total),
+				   INSTR_TIME_GET_MILLISEC(instr.instr.total),
 				   0,
 				   &bufusage,
 				   &walusage,
@@ -1087,6 +1086,12 @@ pgss_ExecutorEnd(QueryDesc *queryDesc)
 		qstate != NULL &&
 		pgss_enabled(qstate->nesting_level))
 	{
+		BufferUsage bufusage;
+		WalUsage	walusage;
+
+		/* Include what parallel workers did on behalf of this query */
+		InstrQueryUsage(queryDesc->query_instr, &bufusage, &walusage, true);
+
 		pgss_store(queryDesc->sourceText,
 				   queryId,
 				   queryDesc->plannedstmt->stmt_location,
@@ -1095,8 +1100,8 @@ pgss_ExecutorEnd(QueryDesc *queryDesc)
 				   PGSS_EXEC,
 				   INSTR_TIME_GET_MILLISEC(queryDesc->query_instr->instr.total),
 				   queryDesc->estate->es_total_processed,
-				   &queryDesc->query_instr->instr.bufusage,
-				   &queryDesc->query_instr->instr.walusage,
+				   &bufusage,
+				   &walusage,
 				   queryDesc->estate->es_jit ? &queryDesc->estate->es_jit->instr : NULL,
 				   NULL,
 				   queryDesc->estate->es_parallel_workers_to_launch,
@@ -1162,12 +1167,12 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		!IsA(parsetree, PrepareStmt))
 	{
 		uint64		rows;
-		Instrumentation instr = {0};
+		QueryInstrumentation instr;
 		BufferUsage bufusage;
 		WalUsage	walusage;
 
-		InstrInitOptions(&instr, INSTRUMENT_ALL);
-		InstrStart(&instr);
+		InstrQueryInit(&instr, INSTRUMENT_ALL);
+		InstrQueryStart(&instr);
 
 		nesting_level++;
 		PG_TRY();
@@ -1198,9 +1203,8 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		 */
 		pstmt = NULL;
 
-		InstrStop(&instr);
-		bufusage = instr.bufusage;
-		walusage = instr.walusage;
+		InstrQueryStop(&instr);
+		InstrQueryUsage(&instr, &bufusage, &walusage, true);
 
 		/*
 		 * Track the total number of rows retrieved or affected by the utility
@@ -1219,7 +1223,7 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 				   saved_stmt_len,
 				   nesting_level == 0,
 				   PGSS_EXEC,
-				   INSTR_TIME_GET_MILLISEC(instr.total),
+				   INSTR_TIME_GET_MILLISEC(instr.instr.total),
 				   rows,
 				   &bufusage,
 				   &walusage,

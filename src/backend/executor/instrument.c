@@ -29,6 +29,36 @@ BufferUsage pgBufferUsage;
 static BufferUsage save_pgBufferUsage;
 WalUsage	pgWalUsage;
 static WalUsage save_pgWalUsage;
+
+/*
+ * Running totals of the buffer/WAL usage this process imported from parallel
+ * workers as their leader (see InstrAccumParallelQuery).  This is kept apart
+ * from the process' own activity, as each worker reports its activity to the
+ * cumulative statistics system itself.
+ *
+ * A QueryInstrumentation diffs these counters as well, so that the totals of
+ * a statement can cover what was done on its behalf, see InstrQueryUsage.
+ */
+static BufferUsage pgWorkerBufferUsage;
+static WalUsage pgWorkerWalUsage;
+
+/*
+ * Number of times usage was imported from parallel workers.  This lets a
+ * query entry that no workers were involved in skip everything related to
+ * the worker counters.
+ */
+static uint64 worker_imports = 0;
+
+static void InstrQuerySaveWorkerStart(QueryInstrumentation *qinstr);
+static void InstrAddWorkerDiff(BufferUsage *bufusage, WalUsage *walusage,
+							   const QueryInstrumentation *qinstr);
+static void InstrAddNestedWorkerUsage(Instrumentation *entry,
+									  QueryInstrumentation *owner,
+									  const BufferUsage *bufusage,
+									  const WalUsage *walusage);
+static void InstrAddNestedWorkerDiff(Instrumentation *entry,
+									 const QueryInstrumentation *qinstr);
+
 Instrumentation instr_sink;
 
 InstrStackState instr_stack = {
@@ -232,6 +262,15 @@ InstrQueryStart(QueryInstrumentation *qinstr)
 
 	InstrStart(&qinstr->instr);
 
+	/*
+	 * Likewise for what was imported from parallel workers.  As long as the
+	 * process never imported anything, those counters are all zero, like
+	 * worker_start.
+	 */
+	qinstr->worker_imports_start = worker_imports;
+	if (unlikely(worker_imports != 0))
+		InstrQuerySaveWorkerStart(qinstr);
+
 	if (qinstr->need_stack)
 	{
 		Assert(!qinstr->running);
@@ -315,12 +354,33 @@ InstrQueryStopInternal(QueryInstrumentation *qinstr)
 						 &pgBufferUsage, &qinstr->usage_start.bufusage);
 	WalUsageAccumDiff(&prev->walusage,
 					  &pgWalUsage, &qinstr->usage_start.walusage);
+
+	/*
+	 * What parallel workers did in the meantime, if any, goes to the entry's
+	 * worker part, which keeps its own counters to what this process did.
+	 */
+	if (unlikely(worker_imports != qinstr->worker_imports_start))
+		InstrAddNestedWorkerDiff(prev, qinstr);
 }
 
 void
 InstrQueryStop(QueryInstrumentation *qinstr)
 {
 	InstrStop(&qinstr->instr);
+
+	/*
+	 * Unless no parallel workers were involved, add what they did, of the
+	 * kinds of usage that the entry tracks for the process itself.
+	 */
+	if (unlikely(worker_imports != qinstr->worker_imports_start))
+	{
+		InstrAddWorkerDiff(qinstr->instr.need_bufusage ?
+						   &qinstr->worker_usage.bufusage : NULL,
+						   qinstr->instr.need_walusage ?
+						   &qinstr->worker_usage.walusage : NULL,
+						   qinstr);
+		qinstr->has_worker_usage = true;
+	}
 
 	if (qinstr->need_stack)
 	{
@@ -330,6 +390,38 @@ InstrQueryStop(QueryInstrumentation *qinstr)
 		Assert(instr_stack.current == &instr_sink);
 
 		InstrQueryStopInternal(qinstr);
+	}
+}
+
+/*
+ * Buffer/WAL usage of a statement so far, as of the last InstrQueryStop.
+ *
+ * 'include_workers' says whose activity is wanted: only what this process
+ * did itself, or also what parallel workers did on the statement's behalf,
+ * which is what a statement's totals are usually understood to be.  A kind of
+ * usage that the entry was not asked to track is returned as zero.
+ *
+ * Either of 'bufusage' and 'walusage' may be NULL, if the caller is not
+ * interested in that kind of usage.
+ */
+void
+InstrQueryUsage(const QueryInstrumentation *qinstr,
+				BufferUsage *bufusage, WalUsage *walusage,
+				bool include_workers)
+{
+	include_workers = include_workers && qinstr->has_worker_usage;
+
+	if (bufusage)
+	{
+		*bufusage = qinstr->instr.bufusage;
+		if (include_workers)
+			BufferUsageAdd(bufusage, &qinstr->worker_usage.bufusage);
+	}
+	if (walusage)
+	{
+		*walusage = qinstr->instr.walusage;
+		if (include_workers)
+			WalUsageAdd(walusage, &qinstr->worker_usage.walusage);
 	}
 }
 
@@ -386,7 +478,7 @@ ResOwnerReleaseInstrumentation(Datum res)
  *
  * 'instrument_options' is what its child entries are going to track, which
  * determines whether they go on the instrumentation stack, and 'total_options'
- * is what is wanted for the statement as a whole.
+ * is what is wanted for the statement as a whole (see InstrQueryUsage).
  *
  * The entry is handed to the current ResourceOwner right away, which releases
  * it on abort.
@@ -461,6 +553,74 @@ InstrQueryGetContext(QueryInstrumentation *qinstr)
 	return qinstr->instr_cxt;
 }
 
+/*
+ * Handling of what was imported from parallel workers, kept out of line so
+ * that it doesn't affect the code generated for the common case, where the
+ * process imported nothing while the entry was running.
+ */
+static pg_noinline void
+InstrQuerySaveWorkerStart(QueryInstrumentation *qinstr)
+{
+	qinstr->worker_start.bufusage = pgWorkerBufferUsage;
+	qinstr->worker_start.walusage = pgWorkerWalUsage;
+}
+
+static pg_noinline void
+InstrAddWorkerDiff(BufferUsage *bufusage, WalUsage *walusage,
+				   const QueryInstrumentation *qinstr)
+{
+	if (bufusage)
+		BufferUsageAccumDiff(bufusage,
+							 &pgWorkerBufferUsage, &qinstr->worker_start.bufusage);
+	if (walusage)
+		WalUsageAccumDiff(walusage,
+						  &pgWorkerWalUsage, &qinstr->worker_start.walusage);
+}
+
+/*
+ * Add what the workers of a nested statement did to the worker part of the
+ * entry that ran the statement, if it keeps one (see
+ * Instrumentation.nested_worker_usage), allocating it on first use.  'owner'
+ * is the query entry the entry is a child of.
+ */
+static void
+InstrAddNestedWorkerUsage(Instrumentation *entry, QueryInstrumentation *owner,
+						  const BufferUsage *bufusage,
+						  const WalUsage *walusage)
+{
+	if (!entry->nested_workers)
+		return;
+
+	if (entry->nested_worker_usage == NULL)
+	{
+		Assert(owner != NULL);
+		entry->nested_worker_usage =
+			MemoryContextAllocZero(InstrQueryGetContext(owner),
+								   sizeof(InstrUsage));
+	}
+
+	BufferUsageAdd(&entry->nested_worker_usage->bufusage, bufusage);
+	WalUsageAdd(&entry->nested_worker_usage->walusage, walusage);
+}
+
+/*
+ * Add what was imported from parallel workers while 'qinstr' was running to
+ * the worker part of 'entry', the entry that was current when 'qinstr' was
+ * started (see InstrAddNestedWorkerUsage).  This is done when stopping
+ * 'qinstr', once the query entry that 'entry' is a child of is the innermost
+ * running one again, as that is what provides the memory.
+ */
+static pg_noinline void
+InstrAddNestedWorkerDiff(Instrumentation *entry,
+						 const QueryInstrumentation *qinstr)
+{
+	InstrUsage	diff = {0};
+
+	InstrAddWorkerDiff(&diff.bufusage, &diff.walusage, qinstr);
+	InstrAddNestedWorkerUsage(entry, instr_stack.current_query,
+							  &diff.bufusage, &diff.walusage);
+}
+
 /* Node instrumentation handling */
 
 /* Allocate new node instrumentation structure, as a child entry of 'qinstr' */
@@ -472,6 +632,9 @@ InstrAllocNode(QueryInstrumentation *qinstr, int instrument_options,
 													sizeof(NodeInstrumentation));
 
 	InstrInitNode(instr, instrument_options, async_mode);
+
+	/* see Instrumentation.nested_worker_usage */
+	instr->instr.nested_workers = instr->instr.need_stack;
 
 	return instr;
 }
@@ -755,44 +918,44 @@ InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
 }
 
 /*
- * Accumulate work done by a parallel worker in the leader's stats.  This is
- * for parallel index builds and parallel vacuum, and for a parallel query
- * whose statement has no query entry running (see InstrQueryAddWorkerUsage
- * otherwise).
+ * Import what a parallel worker did, in its leader.  This is for parallel
+ * index builds and parallel vacuum, and for a parallel query whose statement
+ * has no query entry running (see InstrQueryAddWorkerUsage otherwise).
  *
- * The usage goes to the global counters, so that the totals of the statements
- * being run include it, and to whatever entry is current on the stack, e.g.
- * the plan node of an enclosing statement that ran this one through a
- * function, like the statement's own activity.
+ * Each worker reports its own activity to the cumulative statistics system,
+ * so this must never reach the counters of the leader's own activity.  The
+ * usage goes to the separate counters of what was imported from workers,
+ * which the totals of the statements being run include (see
+ * InstrQueryUsage).
+ *
+ * For display, it is also added to the worker part of whatever entry is
+ * current on the stack, e.g. the plan node of an enclosing statement that ran
+ * this one through a function.
  */
 void
 InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
 {
-	BufferUsageAdd(&pgBufferUsage, bufusage);
-	WalUsageAdd(&pgWalUsage, walusage);
+	BufferUsageAdd(&pgWorkerBufferUsage, bufusage);
+	WalUsageAdd(&pgWorkerWalUsage, walusage);
+	worker_imports++;
 
-	/*
-	 * Ideally an entry's counters would only hold what this process did
-	 * itself.  There is no separate place for worker activity on an entry
-	 * yet, though, and without this the workers would not be shown with the
-	 * plan node that ran them.
-	 */
-	BufferUsageAdd(&instr_stack.current->bufusage, bufusage);
-	WalUsageAdd(&instr_stack.current->walusage, walusage);
+	/* The current entry, if it keeps a worker part, belongs to that entry */
+	InstrAddNestedWorkerUsage(instr_stack.current, instr_stack.current_query,
+							  bufusage, walusage);
 }
 
 /*
- * Accumulate work done by a parallel worker of a statement, given the query
- * entry of the statement, if it has one.
+ * Import what a parallel worker of a statement did, given the query entry of
+ * the statement, if it has one.
  *
  * If that entry is running, i.e. the statement is instrumented per node with
  * buffer/WAL usage and is being run right now, the usage only goes to the
- * global counters.  The leader shows what the workers did with the plan nodes
- * they ran, from the per-node statistics it retrieves (see
- * ExecParallelRetrieveInstrumentation), while the current stack entry is
- * typically the Gather node, which EXPLAIN would then show that activity in
- * twice.  The entry that ran the statement gets the usage when the entry is
- * stopped, like everything else the statement did.
+ * counters of what was imported from workers.  The leader shows what the
+ * workers did with the plan nodes they ran, from the per-node statistics it
+ * retrieves (see ExecParallelRetrieveInstrumentation), while the current
+ * stack entry is typically the Gather node, which EXPLAIN would then show
+ * that activity in twice.  The entry that ran the statement gets the usage
+ * when the entry is stopped, like everything else the statement did.
  *
  * Otherwise, e.g. if the plan is only shut down in ExecutorEnd, this is the
  * same as InstrAccumParallelQuery.
@@ -807,8 +970,9 @@ InstrQueryAddWorkerUsage(QueryInstrumentation *qinstr,
 		return;
 	}
 
-	BufferUsageAdd(&pgBufferUsage, bufusage);
-	WalUsageAdd(&pgWalUsage, walusage);
+	BufferUsageAdd(&pgWorkerBufferUsage, bufusage);
+	WalUsageAdd(&pgWorkerWalUsage, walusage);
+	worker_imports++;
 }
 
 /* dst += add */

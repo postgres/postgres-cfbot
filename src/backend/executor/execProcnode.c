@@ -980,7 +980,8 @@ ExecSetTupleBound(int64 tuples_needed, PlanState *child_node)
  * above this node has been shut down: normally at the end of ExecutorRun,
  * otherwise in ExecutorEnd.
  *
- * The buffer/WAL usage covers the node alone, not its child nodes.
+ * The buffer/WAL usage covers the node alone, not its child nodes.  With
+ * include_workers it includes the workers of statements the node ran.
  *
  * This ends the node's current loop (see InstrEndLoop), so it must not be
  * called while the plan is still being run.
@@ -1012,6 +1013,19 @@ ExecGetNodeInstr(PlanState *planstate, NodeInstrumentation *result,
 
 		for (int n = 0; n < w->num_workers; n++)
 			InstrAggNode(result, &w->instrument[n]);
+	}
+
+	/*
+	 * Likewise for what the workers launched by statements the node ran, e.g.
+	 * through a function, did.  The node's entry keeps that apart from its
+	 * own counters, see Instrumentation.nested_worker_usage.
+	 */
+	if (include_workers && planstate->instrument->instr.nested_worker_usage)
+	{
+		InstrUsage *nested = planstate->instrument->instr.nested_worker_usage;
+
+		BufferUsageAdd(&result->instr.bufusage, &nested->bufusage);
+		WalUsageAdd(&result->instr.walusage, &nested->walusage);
 	}
 
 	return true;

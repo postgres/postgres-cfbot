@@ -354,7 +354,7 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 	Oid			save_userid;
 	int			save_sec_context;
 	int			save_nestlevel;
-	Instrumentation instr = {0};
+	QueryInstrumentation instr = {0};
 
 	verbose = (params->options & VACOPT_VERBOSE) != 0;
 	instrument = (verbose || (AmAutoVacuumWorkerProcess() &&
@@ -399,8 +399,8 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 	{
 		pg_rusage_init(&ru0);
 
-		InstrInitOptions(&instr, INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
-		InstrStart(&instr);
+		InstrQueryInit(&instr, INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
+		InstrQueryStart(&instr);
 	}
 
 	/* Used for instrumentation and stats report */
@@ -763,7 +763,7 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 	{
 		TimestampTz endtime = GetCurrentTimestamp();
 
-		InstrStop(&instr);
+		InstrQueryStop(&instr);
 
 		if (verbose || params->log_analyze_min_duration == 0 ||
 			TimestampDifferenceExceeds(starttime, endtime,
@@ -780,8 +780,7 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 			int64		total_blks_read;
 			int64		total_blks_dirtied;
 
-			walusage = instr.walusage;
-			bufferusage = instr.bufusage;
+			InstrQueryUsage(&instr, &bufferusage, &walusage, true);
 
 			total_blks_hit = bufferusage.shared_blks_hit +
 				bufferusage.local_blks_hit;
