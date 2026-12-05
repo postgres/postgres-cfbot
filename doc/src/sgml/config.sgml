@@ -5065,6 +5065,63 @@ HINT:  If it is safe for all REPLICATION users to use this library as an output 
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-max-slot-xid-age" xreflabel="max_slot_xid_age">
+      <term><varname>max_slot_xid_age</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>max_slot_xid_age</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Invalidate the replication slots that hold back vacuum, once the
+        transaction age of their <structfield>xmin</structfield> or
+        <structfield>catalog_xmin</structfield> in the
+        <link linkend="view-pg-replication-slots">pg_replication_slots</link>
+        view has exceeded the age specified by this setting.
+        A value of zero (the default) disables XID age invalidation. Users can
+        set this value anywhere from zero to 2.1 billion transactions. This
+        parameter can only be set in the <filename>postgresql.conf</filename>
+        file or on the server command line.
+       </para>
+
+       <para>
+        An inactive or forgotten replication slot holds back vacuum from
+        freezing XIDs and removing dead rows, which can lead to bloat and
+        eventually to transaction ID wraparound. See
+        <xref linkend="routine-vacuuming"/> for more details.
+       </para>
+
+       <para>
+        Slots are invalidated only when nothing else in any database, such as
+        a long-running or prepared transaction, is older than this setting, as
+        invalidating them otherwise may not let vacuum proceed, and a slot
+        cannot advance past the oldest running transaction.
+       </para>
+
+       <para>
+        Invalidation occurs during vacuum (both the
+        <command>VACUUM</command> command and autovacuum, but not
+        <command>VACUUM FULL</command> or <command>REPACK</command>), for the
+        slots that hold back vacuum of the relation being processed. A logical
+        replication slot holds back only system catalogs (through its
+        <literal>catalog_xmin</literal>), so vacuuming a user table does not
+        invalidate it, while a physical replication slot holds back all tables
+        (through its <literal>xmin</literal>). Vacuum does not wait for an
+        active slot, so such a slot is not invalidated. A physical slot is
+        never invalidated due to its <literal>catalog_xmin</literal>, as that
+        comes from the replication slots on the standby through
+        <xref linkend="guc-hot-standby-feedback"/>; for an inactive slot,
+        catalog rows are instead retained for the standby only up to
+        <varname>max_slot_xid_age</varname> transactions, and a slot on the
+        standby that still needs older rows gets invalidated there once they
+        are removed. The <literal>pg_conflict_detection</literal> slot, used
+        by subscriptions with
+        <link linkend="sql-createsubscription-params-with-retain-dead-tuples"><literal>retain_dead_tuples</literal></link>
+        enabled, is never invalidated by this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-wal-sender-timeout" xreflabel="wal_sender_timeout">
       <term><varname>wal_sender_timeout</varname> (<type>integer</type>)
       <indexterm>

@@ -295,6 +295,15 @@ struct VacuumCutoffs
 	 */
 	TransactionId FreezeLimit;
 	MultiXactId MultiXactCutoff;
+
+	/*
+	 * The cluster-wide horizon without the replication slots, that is, the
+	 * oldest xid that anything other than a slot holds back in any database,
+	 * and whether the slots' catalog_xmin is part of OldestXmin, which is the
+	 * case for catalog and shared relations.
+	 */
+	TransactionId OldestXminWithoutSlots;
+	bool		SlotCatalogXminRelevant;
 };
 
 /*
