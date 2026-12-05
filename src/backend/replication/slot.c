@@ -118,6 +118,7 @@ static const SlotInvalidationCauseMap SlotInvalidationCauses[] = {
 	{RS_INVAL_HORIZON, "rows_removed"},
 	{RS_INVAL_WAL_LEVEL, "wal_level_insufficient"},
 	{RS_INVAL_IDLE_TIMEOUT, "idle_timeout"},
+	{RS_INVAL_XID_AGE, "xid_aged"},
 };
 
 /*
@@ -168,6 +169,12 @@ int			max_repack_replication_slots = 5;	/* the maximum number of slots
  * duration; '0' disables it.
  */
 int			idle_replication_slot_timeout_secs = 0;
+
+/*
+ * Invalidate replication slots that hold the xid horizon back, once the age
+ * of their xmin or catalog_xmin has exceeded this setting; '0' disables it.
+ */
+int			max_slot_xid_age = 0;
 
 /*
  * This GUC lists streaming replication standby server slot names that
@@ -1811,7 +1818,9 @@ ReportSlotInvalidation(ReplicationSlotInvalidationCause cause,
 					   XLogRecPtr restart_lsn,
 					   XLogRecPtr oldestLSN,
 					   TransactionId snapshotConflictHorizon,
-					   long slot_idle_seconds)
+					   long slot_idle_seconds,
+					   TransactionId slot_xmin,
+					   TransactionId slot_catalog_xmin)
 {
 	StringInfoData err_detail;
 	StringInfoData err_hint;
@@ -1856,6 +1865,24 @@ ReportSlotInvalidation(ReplicationSlotInvalidationCause cause,
 								 "idle_replication_slot_timeout");
 				break;
 			}
+
+		case RS_INVAL_XID_AGE:
+			Assert(TransactionIdIsValid(slot_xmin) ||
+				   TransactionIdIsValid(slot_catalog_xmin));
+
+			/* translator: first %s is a column name, second a GUC name */
+			appendStringInfo(&err_detail, _("The slot's %s age of %d transactions exceeds the configured \"%s\" of %d."),
+							 TransactionIdIsValid(slot_xmin) ? "xmin" : "catalog_xmin",
+							 (int32) (ReadNextTransactionId() -
+									  (TransactionIdIsValid(slot_xmin) ?
+									   slot_xmin : slot_catalog_xmin)),
+							 "max_slot_xid_age", max_slot_xid_age);
+
+			/* translator: %s is a GUC variable name */
+			appendStringInfo(&err_hint, _("You might need to increase \"%s\"."),
+							 "max_slot_xid_age");
+			break;
+
 		case RS_INVAL_NONE:
 			pg_unreachable();
 	}
@@ -1895,6 +1922,23 @@ CanInvalidateIdleSlot(ReplicationSlot *s)
 }
 
 /*
+ * Can we invalidate an XID-aged replication slot?
+ *
+ * Only if the age limit is set, the slot has a valid effective xmin or
+ * effective catalog_xmin, and it is not the conflict detection slot, which
+ * the launcher cannot recover once invalidated. The effective values are
+ * checked, as those are the ones that hold the xid horizon back.
+ */
+static inline bool
+CanInvalidateXidAgedSlot(ReplicationSlot *s)
+{
+	return (max_slot_xid_age != 0 &&
+			(TransactionIdIsValid(s->effective_xmin) ||
+			 TransactionIdIsValid(s->effective_catalog_xmin)) &&
+			!IsSlotForConflictCheck(NameStr(s->data.name)));
+}
+
+/*
  * DetermineSlotInvalidationCause - Determine the cause for which a slot
  * becomes invalid among the given possible causes.
  *
@@ -1905,7 +1949,11 @@ static ReplicationSlotInvalidationCause
 DetermineSlotInvalidationCause(uint32 possible_causes, ReplicationSlot *s,
 							   XLogRecPtr oldestLSN, Oid dboid,
 							   TransactionId snapshotConflictHorizon,
-							   TimestampTz *inactive_since, TimestampTz now)
+							   TimestampTz *inactive_since, TimestampTz now,
+							   TransactionId xidLimit,
+							   bool slot_catalog_xmin_relevant,
+							   TransactionId *slot_xmin,
+							   TransactionId *slot_catalog_xmin)
 {
 	Assert(possible_causes != RS_INVAL_NONE);
 
@@ -1976,6 +2024,31 @@ DetermineSlotInvalidationCause(uint32 possible_causes, ReplicationSlot *s,
 		}
 	}
 
+	/*
+	 * The caller has found that slots are the only reason the xid horizon is
+	 * older than the limit, so invalidate every slot whose xmin or
+	 * catalog_xmin is older than it.
+	 */
+	if ((possible_causes & RS_INVAL_XID_AGE) && CanInvalidateXidAgedSlot(s))
+	{
+		if (TransactionIdIsValid(s->effective_xmin) &&
+			TransactionIdPrecedes(s->effective_xmin, xidLimit))
+			*slot_xmin = s->effective_xmin;
+
+		/*
+		 * The catalog_xmin is checked only if it is part of the horizon. A
+		 * physical slot is never invalidated due to its catalog_xmin.
+		 */
+		if (slot_catalog_xmin_relevant && SlotIsLogical(s) &&
+			TransactionIdIsValid(s->effective_catalog_xmin) &&
+			TransactionIdPrecedes(s->effective_catalog_xmin, xidLimit))
+			*slot_catalog_xmin = s->effective_catalog_xmin;
+
+		if (TransactionIdIsValid(*slot_xmin) ||
+			TransactionIdIsValid(*slot_catalog_xmin))
+			return RS_INVAL_XID_AGE;
+	}
+
 	return RS_INVAL_NONE;
 }
 
@@ -1998,6 +2071,9 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 							   ReplicationSlot *s,
 							   XLogRecPtr oldestLSN,
 							   Oid dboid, TransactionId snapshotConflictHorizon,
+							   TransactionId xidLimit,
+							   bool nowait,
+							   bool slot_catalog_xmin_relevant,
 							   bool *released_lock_out)
 {
 	int			last_signaled_pid = 0;
@@ -2014,6 +2090,8 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 		ReplicationSlotInvalidationCause invalidation_cause = RS_INVAL_NONE;
 		TimestampTz now = 0;
 		long		slot_idle_secs = 0;
+		TransactionId slot_xmin = InvalidTransactionId;
+		TransactionId slot_catalog_xmin = InvalidTransactionId;
 
 		Assert(LWLockHeldByMeInMode(ReplicationSlotControlLock, LW_SHARED));
 
@@ -2051,7 +2129,11 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 																dboid,
 																snapshotConflictHorizon,
 																&inactive_since,
-																now);
+																now,
+																xidLimit,
+																slot_catalog_xmin_relevant,
+																&slot_xmin,
+																&slot_catalog_xmin);
 
 		/* if there's no invalidation, we're done */
 		if (invalidation_cause == RS_INVAL_NONE)
@@ -2116,6 +2198,10 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 
 		if (active_proc != INVALID_PROC_NUMBER)
 		{
+			/* Skip an active slot if the caller doesn't want to wait */
+			if (nowait)
+				break;
+
 			/*
 			 * Prepare the sleep on the slot's condition variable before
 			 * releasing the lock, to close a possible race condition if the
@@ -2143,7 +2229,8 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 				ReportSlotInvalidation(invalidation_cause, true, active_pid,
 									   slotname, restart_lsn,
 									   oldestLSN, snapshotConflictHorizon,
-									   slot_idle_secs);
+									   slot_idle_secs,
+									   slot_xmin, slot_catalog_xmin);
 
 				if (MyBackendType == B_STARTUP)
 					(void) SignalRecoveryConflict(GetPGProcByNumber(active_proc),
@@ -2196,7 +2283,8 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 			ReportSlotInvalidation(invalidation_cause, false, active_pid,
 								   slotname, restart_lsn,
 								   oldestLSN, snapshotConflictHorizon,
-								   slot_idle_secs);
+								   slot_idle_secs,
+								   slot_xmin, slot_catalog_xmin);
 
 			/* done with this slot for now */
 			break;
@@ -2210,7 +2298,9 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 }
 
 /*
- * Invalidate slots that require resources about to be removed.
+ * Workhorse for InvalidateObsoleteReplicationSlots() and
+ * InvalidateXidAgedReplicationSlots(), invalidating slots that require
+ * resources about to be removed.
  *
  * Returns true when any slot have got invalidated.
  *
@@ -2223,6 +2313,8 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
  *   logical.
  * - RS_INVAL_IDLE_TIMEOUT: has been idle longer than the configured
  *   "idle_replication_slot_timeout" duration.
+ * - RS_INVAL_XID_AGE: has an xmin or catalog_xmin older than the given xid,
+ *   the oldest one the configured "max_slot_xid_age" allows.
  *
  * Note: This function attempts to invalidate the slot for multiple possible
  * causes in a single pass, minimizing redundant iterations. The "cause"
@@ -2231,12 +2323,16 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
  * If it invalidates the last logical slot in the cluster, it requests to
  * disable logical decoding.
  *
- * NB - this runs as part of checkpoint, so avoid raising errors if possible.
+ * NB - this runs as part of a checkpoint or a vacuum, so avoid raising
+ * errors if possible.
  */
-bool
-InvalidateObsoleteReplicationSlots(uint32 possible_causes,
-								   XLogSegNo oldestSegno, Oid dboid,
-								   TransactionId snapshotConflictHorizon)
+static bool
+InvalidateObsoleteReplicationSlotsInternal(uint32 possible_causes,
+										   XLogSegNo oldestSegno, Oid dboid,
+										   TransactionId snapshotConflictHorizon,
+										   TransactionId xidLimit,
+										   bool nowait,
+										   bool slot_catalog_xmin_relevant)
 {
 	XLogRecPtr	oldestLSN;
 	bool		invalidated = false;
@@ -2245,6 +2341,9 @@ InvalidateObsoleteReplicationSlots(uint32 possible_causes,
 
 	Assert(!(possible_causes & RS_INVAL_HORIZON) || TransactionIdIsValid(snapshotConflictHorizon));
 	Assert(!(possible_causes & RS_INVAL_WAL_REMOVED) || oldestSegno > 0);
+	Assert(!(possible_causes & RS_INVAL_XID_AGE) || TransactionIdIsValid(xidLimit));
+	Assert((possible_causes & RS_INVAL_XID_AGE) ||
+		   (!nowait && !slot_catalog_xmin_relevant));
 	Assert(possible_causes != RS_INVAL_NONE);
 
 	if (max_replication_slots == 0 && max_repack_replication_slots == 0)
@@ -2275,6 +2374,8 @@ restart:
 
 		if (InvalidatePossiblyObsoleteSlot(possible_causes, s, oldestLSN,
 										   dboid, snapshotConflictHorizon,
+										   xidLimit, nowait,
+										   slot_catalog_xmin_relevant,
 										   &released_lock))
 		{
 			Assert(released_lock);
@@ -2327,6 +2428,179 @@ restart:
 		RequestDisableLogicalDecoding();
 
 	return invalidated;
+}
+
+/*
+ * Invalidate slots for the given causes, except RS_INVAL_XID_AGE.
+ */
+bool
+InvalidateObsoleteReplicationSlots(uint32 possible_causes,
+								   XLogSegNo oldestSegno, Oid dboid,
+								   TransactionId snapshotConflictHorizon)
+{
+	Assert(!(possible_causes & RS_INVAL_XID_AGE));
+
+	return InvalidateObsoleteReplicationSlotsInternal(possible_causes,
+													  oldestSegno, dboid,
+													  snapshotConflictHorizon,
+													  InvalidTransactionId,
+													  false,	/* nowait */
+													  false);	/* slot_catalog_xmin_relevant */
+}
+
+/*
+ * Is a replication slot the only reason the given xid horizon is older than
+ * max_slot_xid_age?
+ *
+ * The horizon without slots is cluster-wide. A slot cannot advance past the
+ * oldest running transaction in the cluster, and a slot created for an
+ * initial copy is not consumed until the transaction doing the copy ends. So
+ * if anything else is older than the limit in any database, the slots may
+ * not be the reason. The oldest xid the limit allows is returned too.
+ *
+ * XXX: A slot following a transaction lags a little behind it, so it can be
+ * taken as the only reason right after an old transaction ends and before
+ * the slot advances, or when the limit falls between the two.
+ */
+static bool
+SlotIsXidHorizonBlocker(TransactionId oldest_xmin,
+						TransactionId oldest_xmin_without_slots,
+						TransactionId *xid_limit)
+{
+	TransactionId limit;
+
+	if (max_slot_xid_age == 0)
+		return false;
+
+	limit = TransactionIdRetreatedBy(ReadNextTransactionId(), max_slot_xid_age);
+
+	if (!TransactionIdPrecedes(oldest_xmin, limit) ||
+		TransactionIdPrecedes(oldest_xmin_without_slots, limit))
+		return false;
+
+	/*
+	 * The horizon without slots leaves out the backends that are vacuuming,
+	 * and one of them can have an xid, which a slot cannot advance past
+	 * either. So look at the oldest running xid too.
+	 *
+	 * XXX: A slot lagging far behind an old transaction is also not
+	 * invalidated until the transaction ends.
+	 */
+	if (TransactionIdPrecedes(GetOldestActiveTransactionId(false, true), limit))
+		return false;
+
+	*xid_limit = limit;
+	return true;
+}
+
+/*
+ * Advance the catalog_xmin of the inactive physical replication slots to the
+ * given limit, the oldest xid max_slot_xid_age allows, if it is older.
+ *
+ * A physical slot's catalog_xmin is not its own, it stands for the
+ * replication slots on the standby, reported through hot standby feedback.
+ * Invalidating the slot for it would break streaming, so the catalog_xmin
+ * is advanced instead, and a slot on the standby that still needs the
+ * older rows gets invalidated there once their removal is replayed.
+ *
+ * Active slots are skipped. An inactive one is updated under its spinlock
+ * rather than by becoming its owner, which is safe as acquiring a slot
+ * takes the same spinlock. Owning it could get this process terminated,
+ * should another cause invalidate the slot meanwhile.
+ *
+ * XXX: A physical slot's xmin can come from a cascading standby too. It is
+ * still invalidated for its xmin, though that could be advanced the same
+ * way.
+ *
+ * Returns true if any slot was advanced.
+ */
+static bool
+AdvancePhysicalSlotCatalogXmin(TransactionId xid_limit)
+{
+	bool		advanced = false;
+
+	LWLockAcquire(ReplicationSlotControlLock, LW_SHARED);
+	for (int i = 0; i < max_replication_slots + max_repack_replication_slots; i++)
+	{
+		ReplicationSlot *s = &ReplicationSlotCtl->replication_slots[i];
+		TransactionId catalog_xmin;
+
+		if (!s->in_use)
+			continue;
+
+		SpinLockAcquire(&s->mutex);
+
+		catalog_xmin = s->effective_catalog_xmin;
+
+		if (!SlotIsPhysical(s) ||
+			s->data.invalidated != RS_INVAL_NONE ||
+			s->active_proc != INVALID_PROC_NUMBER ||
+			!TransactionIdIsValid(catalog_xmin) ||
+			!TransactionIdPrecedes(catalog_xmin, xid_limit))
+		{
+			SpinLockRelease(&s->mutex);
+			continue;
+		}
+
+		s->data.catalog_xmin = xid_limit;
+		s->effective_catalog_xmin = xid_limit;
+		s->just_dirtied = true;
+		s->dirty = true;
+		SpinLockRelease(&s->mutex);
+
+		/* XXX: Could be tracked and reported in pg_replication_slots */
+		elog(DEBUG1, "advancing catalog xmin of replication slot \"%s\" from %u to %u",
+			 NameStr(s->data.name), catalog_xmin, xid_limit);
+
+		advanced = true;
+	}
+	LWLockRelease(ReplicationSlotControlLock);
+
+	if (advanced)
+		ReplicationSlotsComputeRequiredXmin(false);
+
+	return advanced;
+}
+
+/*
+ * Invalidate the replication slots that hold the given xid horizon back
+ * beyond max_slot_xid_age, only if slots are the only reason the horizon is
+ * older than the limit. Every slot whose xmin or catalog_xmin is older than
+ * the limit is invalidated then, as each of them holds the horizon back
+ * beyond it.
+ *
+ * Returns true if a slot was invalidated or its catalog_xmin was advanced, in
+ * which case vacuum recomputes its cutoffs.
+ */
+bool
+InvalidateXidAgedReplicationSlots(TransactionId oldest_xmin,
+								  TransactionId oldest_xmin_without_slots,
+								  bool slot_catalog_xmin_relevant,
+								  bool nowait)
+{
+	TransactionId xid_limit;
+	bool		result;
+
+	Assert(TransactionIdIsNormal(oldest_xmin));
+
+	if (!SlotIsXidHorizonBlocker(oldest_xmin, oldest_xmin_without_slots,
+								 &xid_limit))
+		return false;
+
+	/* The slot to be invalidated gets acquired by this process */
+	Assert(MyReplicationSlot == NULL);
+
+	result = InvalidateObsoleteReplicationSlotsInternal(RS_INVAL_XID_AGE,
+														0, InvalidOid,
+														InvalidTransactionId,
+														xid_limit,
+														nowait,
+														slot_catalog_xmin_relevant);
+
+	if (slot_catalog_xmin_relevant)
+		result |= AdvancePhysicalSlotCatalogXmin(xid_limit);
+
+	return result;
 }
 
 /*
