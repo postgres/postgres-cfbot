@@ -241,6 +241,33 @@ SELECT * FROM pred_tab WHERE a < 3 AND b IS NOT NULL AND c IS NOT NULL;
 
 DROP TABLE pred_tab;
 
+-- Validate that indexes with the same expressions are all reduced correctly
+CREATE TABLE pred_tab (p int, a int NOT NULL);
+INSERT INTO pred_tab SELECT i % 3, i FROM generate_series(1, 300) i;
+-- concat_ws() is only stable, so this can't be inlined
+CREATE FUNCTION pred_key(int) RETURNS text LANGUAGE sql IMMUTABLE
+    RETURN concat_ws('-', $1, 'x');
+CREATE INDEX pred_tab_key0_idx ON pred_tab (pred_key(COALESCE(a, 0))) WHERE p = 0;
+CREATE INDEX pred_tab_a_idx ON pred_tab (a);
+CREATE INDEX pred_tab_key1_idx ON pred_tab (pred_key(COALESCE(a, 0))) WHERE p = 1;
+CREATE INDEX pred_tab_plus_idx ON pred_tab ((a + 1)) WHERE p = 1;
+ANALYZE pred_tab;
+SET enable_seqscan = off;
+
+-- Ensure that index pred_tab_key1_idx is used
+EXPLAIN (COSTS OFF)
+SELECT * FROM pred_tab WHERE pred_key(a) = '10-x' AND p = 1;
+SELECT * FROM pred_tab WHERE pred_key(a) = '10-x' AND p = 1;
+
+-- Ensure that index pred_tab_plus_idx is used
+EXPLAIN (COSTS OFF)
+SELECT * FROM pred_tab WHERE a + 1 = 11 AND p = 1;
+SELECT * FROM pred_tab WHERE a + 1 = 11 AND p = 1;
+
+RESET enable_seqscan;
+DROP TABLE pred_tab;
+DROP FUNCTION pred_key(int);
+
 --
 -- Test that COALESCE expressions in predicates are simplified using
 -- non-nullable arguments.
