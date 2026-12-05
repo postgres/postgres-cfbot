@@ -575,6 +575,88 @@ EXCEPT
  EXCEPT ALL
  SELECT ten FROM tenk1 t2);
 
+-- Also check a dummy set operation that has no child plan at all.  Here the
+-- Result's targetlist holds the set operation's output Vars directly; the
+-- coercion is done in the leaf.
+EXPLAIN (COSTS OFF, VERBOSE)
+SELECT two FROM tenk1 WHERE 1=2
+UNION ALL
+SELECT ten::int8 FROM tenk1 WHERE 1=2;
+
+-- A field of a record-type output column of a dummy set operation must be
+-- deparsable, too
+EXPLAIN (COSTS OFF, VERBOSE)
+SELECT (r).f1 FROM
+  ((SELECT ROW(two, four) AS r FROM tenk1 WHERE 1=2
+    INTERSECT
+    SELECT ROW(two, four) FROM tenk1)
+   ORDER BY 1 LIMIT 3) ss;
+
+-- Ensure a nested set operation whose output is coerced by its parent
+-- refers to the right child output
+EXPLAIN (COSTS OFF, VERBOSE)
+(SELECT two FROM tenk1 t1
+ UNION
+ SELECT four FROM tenk1 t2)
+INTERSECT
+SELECT ten::int8 FROM tenk1 t3
+ORDER BY 1;
+
+(SELECT two FROM tenk1 t1
+ UNION
+ SELECT four FROM tenk1 t2)
+INTERSECT
+SELECT ten::int8 FROM tenk1 t3
+ORDER BY 1;
+
+-- Ensure the sort order of a nested set operation is recognized by its
+-- parent
+SET enable_hashagg TO off;
+EXPLAIN (COSTS OFF)
+SELECT unique1 FROM tenk1 INTERSECT SELECT unique2 FROM tenk1
+UNION
+SELECT unique1 FROM tenk1 WHERE unique1 < 5;
+
+EXPLAIN (COSTS OFF)
+(SELECT unique1 FROM tenk1 UNION SELECT unique2 FROM tenk1)
+EXCEPT
+(SELECT unique1 FROM tenk1 INTERSECT SELECT unique2 FROM tenk1 WHERE unique2 > 9990)
+ORDER BY 1;
+
+EXPLAIN (COSTS OFF)
+(SELECT unique1 FROM tenk1 UNION ALL SELECT unique2 FROM tenk1)
+EXCEPT
+SELECT unique1 FROM tenk1 WHERE unique1 < 5
+ORDER BY 1;
+
+-- Same, with a type that is only binary-compatible with the input type of
+-- its sort opclass.  The Merge Append must still find a sort operator.
+EXPLAIN (COSTS OFF)
+(SELECT stringu1::varchar FROM tenk1 WHERE unique1 < 3
+ UNION SELECT stringu2::varchar FROM tenk1 WHERE unique1 < 3
+ EXCEPT SELECT stringu1::varchar FROM tenk1 WHERE unique1 = 0)
+UNION
+(SELECT stringu1::varchar FROM tenk1 WHERE unique1 BETWEEN 5 AND 6
+ UNION SELECT stringu2::varchar FROM tenk1 WHERE unique1 BETWEEN 5 AND 6
+ EXCEPT SELECT stringu2::varchar FROM tenk1 WHERE unique1 = 5);
+
+-- Only the pathkeys before the first one that the parent cannot use count.
+-- Here the collation of b differs, so the order by c must not be used.
+CREATE TEMP TABLE union_coll (a int, b text, c int);
+INSERT INTO union_coll VALUES (1, 'x', 2), (1, 'y', 1), (2, 'x', 2), (2, 'y', 1);
+EXPLAIN (COSTS OFF)
+(SELECT a, b COLLATE "C", c FROM union_coll
+ INTERSECT SELECT a, b COLLATE "C", c FROM union_coll)
+INTERSECT SELECT a, b COLLATE "POSIX", c FROM union_coll ORDER BY a, c;
+(SELECT a, b COLLATE "C", c FROM union_coll
+ INTERSECT SELECT a, b COLLATE "C", c FROM union_coll)
+INTERSECT SELECT a, b COLLATE "POSIX", c FROM union_coll ORDER BY a, c;
+DROP TABLE union_coll;
+RESET enable_hashagg;
+
+-- The hint must not suggest a column of the set operation's own RTE
+SELECT 1 AS x UNION SELECT 2 ORDER BY xx;
+
 -- Test constraint exclusion of UNION ALL subqueries
 explain (costs off)
  SELECT * FROM
@@ -735,7 +817,7 @@ left join lateral
   (select t1.tenthous from tenk2 t2 union all (values(1)))
 on true limit 1;
 
--- Test handling of Vars with varno 0 in estimate_array_length
+-- Test handling of RTE_SETOP Vars in estimate_array_length
 explain (verbose, costs off)
 select null::int[] union all select null::int[] union all select null::bigint[];
 

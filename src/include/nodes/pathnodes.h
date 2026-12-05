@@ -141,7 +141,8 @@ typedef struct AggClauseCosts
  */
 typedef enum UpperRelationKind
 {
-	UPPERREL_SETOP,				/* result of UNION/INTERSECT/EXCEPT, if any */
+	UPPERREL_SETOP,				/* UNION/INTERSECT/EXCEPT; no upperrel is made
+								 * for these, see optimizer/README */
 	UPPERREL_PARTIAL_GROUP_AGG, /* result of partial grouping/aggregation, if
 								 * any */
 	UPPERREL_GROUP_AGG,			/* result of grouping/aggregation, if any */
