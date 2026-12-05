@@ -79,8 +79,9 @@ SELECT query, toplevel,
   ORDER BY query COLLATE "C";
 
 -- EXPLAIN must show what the workers of a nested statement did on the plan
--- node that ran the statement.
-CREATE FUNCTION pgss_parallel_explain_blks(query text, OUT node_blks bigint)
+-- node that ran the statement, and on the trigger that ran it.
+CREATE FUNCTION pgss_parallel_explain_blks(query text, OUT node_blks bigint,
+                                           OUT trigger_blks bigint)
   LANGUAGE plpgsql AS $$
 DECLARE
   plan json;
@@ -88,12 +89,41 @@ BEGIN
   EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' || query INTO plan;
   node_blks := (plan->0->'Plan'->>'Shared Hit Blocks')::bigint +
                (plan->0->'Plan'->>'Shared Read Blocks')::bigint;
+  trigger_blks := (plan->0->'Triggers'->0->>'Shared Hit Blocks')::bigint +
+                  (plan->0->'Triggers'->0->>'Shared Read Blocks')::bigint;
 END $$;
 
 SELECT node_blks >=
     pg_relation_size('pgss_parallel_tab') / current_setting('block_size')::int
     AS node_has_worker_block_accesses
   FROM pgss_parallel_explain_blks('SELECT pgss_parallel_outer()');
+
+CREATE TABLE pgss_parallel_trig_tab (n bigint);
+CREATE FUNCTION pgss_parallel_trig_func() RETURNS trigger
+  LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.n := pgss_parallel_nested_count();
+  RETURN NEW;
+END $$;
+CREATE TRIGGER pgss_parallel_trig BEFORE INSERT ON pgss_parallel_trig_tab
+  FOR EACH ROW EXECUTE FUNCTION pgss_parallel_trig_func();
+
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+
+INSERT INTO pgss_parallel_trig_tab VALUES (0);
+
+SELECT query, toplevel,
+  shared_blks_hit + shared_blks_read >=
+    pg_relation_size('pgss_parallel_tab') / current_setting('block_size')::int
+    AS has_worker_block_accesses
+  FROM pg_stat_statements
+  WHERE query ~ 'INSERT INTO pgss_parallel_trig_tab'
+  ORDER BY query COLLATE "C";
+
+SELECT trigger_blks >=
+    pg_relation_size('pgss_parallel_tab') / current_setting('block_size')::int
+    AS trigger_has_worker_block_accesses
+  FROM pgss_parallel_explain_blks('INSERT INTO pgss_parallel_trig_tab VALUES (0)');
 
 -- A statement that fails after a nested statement's workers have reported
 -- must still pass on their usage, here to the statement that caught the
@@ -149,6 +179,8 @@ SET pg_stat_statements.track_utility = FALSE;
 
 RESET pg_stat_statements.track;
 RESET parallel_leader_participation;
+DROP TABLE pgss_parallel_trig_tab;
+DROP FUNCTION pgss_parallel_trig_func();
 DROP FUNCTION pgss_parallel_fail();
 DROP FUNCTION pgss_parallel_explain_blks(text);
 DROP FUNCTION pgss_parallel_outer();

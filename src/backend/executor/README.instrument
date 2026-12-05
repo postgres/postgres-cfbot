@@ -46,10 +46,14 @@ NodeInstrumentation    A child entry of a query entry, an Instrumentation with
                        per-plan-node statistics (tuple counts, loops, startup
                        time, etc.).
 
-Note that TriggerInstrumentation builds on Instrumentation, and only
-measures the time and firings of a trigger.  It is not a child entry and
-does not go on the stack.  Instead, a trigger's buffer and WAL usage is
-counted in whichever entry is current while it runs.
+TriggerInstrumentation An entry per trigger, an Instrumentation that also
+                       counts its firings.  For the result relations EXPLAIN
+                       shows triggers of, it is a child entry: its buffer/WAL
+                       usage, including that of parallel workers launched by
+                       statements it ran, is shown with the trigger, and is
+                       not included in the plan node that fired it.  For
+                       other relations it only measures time, and never goes
+                       on the stack.
 
 
 The Stack
@@ -261,5 +265,5 @@ Rules
   Never compute anything from the counters of a child entry, e.g. those of
   a plan node, other than what is shown for it.
 
-* Allocate child entries with InstrAllocNode, which places them in their
-  query entry's memory context.
+* Allocate child entries with InstrAllocNode or InstrAllocTrigger, which
+  place them in their query entry's memory context.

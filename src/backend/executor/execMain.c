@@ -1346,6 +1346,13 @@ InitResultRelInfo(ResultRelInfo *resultRelInfo,
 			palloc0_array(FmgrInfo, n);
 		resultRelInfo->ri_TrigWhenExprs = (ExprState **)
 			palloc0_array(ExprState *, n);
+
+		/*
+		 * This only measures the time spent in the triggers, and counts their
+		 * firings.  Their buffer/WAL usage stays with whatever entry is
+		 * current while they run, e.g. the plan node that fires them; see
+		 * ExecInitTriggerInstrumentation for tracking it per trigger.
+		 */
 		if (instrument_options)
 			resultRelInfo->ri_TrigInstrument = InstrAllocTrigger(n, instrument_options);
 	}
@@ -1400,6 +1407,36 @@ InitResultRelInfo(ResultRelInfo *resultRelInfo,
 	resultRelInfo->ri_ChildToRootMap = NULL;
 	resultRelInfo->ri_ChildToRootMapValid = false;
 	resultRelInfo->ri_CopyMultiInsertBuffer = NULL;
+}
+
+/*
+ * ExecInitTriggerInstrumentation
+ *
+ * Set up a result relation's triggers to have their buffer/WAL usage tracked
+ * per trigger, for EXPLAIN to show, instead of having it counted in whatever
+ * entry is current while they run.  The trigger entries then are child
+ * entries of the query's instrumentation entry.
+ *
+ * This is to be called after InitResultRelInfo, and only for result relations
+ * that EXPLAIN prints the triggers of, i.e. those in
+ * es_opened_result_relations, es_tuple_routing_result_relations or
+ * es_trig_target_relations.  For any other, the usage would be taken away
+ * from the plan node that fires the triggers, and be shown nowhere.
+ */
+void
+ExecInitTriggerInstrumentation(ResultRelInfo *resultRelInfo, EState *estate)
+{
+	if (resultRelInfo->ri_TrigDesc == NULL || estate->es_instrument == 0)
+		return;
+
+	/* replaces what InitResultRelInfo set up */
+	if (resultRelInfo->ri_TrigInstrument != NULL)
+		pfree(resultRelInfo->ri_TrigInstrument);
+
+	resultRelInfo->ri_TrigInstrument =
+		InstrAllocTriggerChildren(estate->es_query_instr,
+								  resultRelInfo->ri_TrigDesc->numtriggers,
+								  estate->es_instrument);
 }
 
 /*
@@ -1486,6 +1523,7 @@ ExecGetTriggerResultRel(EState *estate, Oid relid,
 					  0,		/* dummy rangetable index */
 					  rootRelInfo,
 					  estate->es_instrument);
+	ExecInitTriggerInstrumentation(rInfo, estate);
 	estate->es_trig_target_relations =
 		lappend(estate->es_trig_target_relations, rInfo);
 	MemoryContextSwitchTo(oldcontext);

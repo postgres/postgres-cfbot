@@ -915,6 +915,7 @@ ExecInitResultRelation(EState *estate, ResultRelInfo *resultRelInfo,
 					  rti,
 					  NULL,
 					  estate->es_instrument);
+	ExecInitTriggerInstrumentation(resultRelInfo, estate);
 
 	if (estate->es_result_relations == NULL)
 		estate->es_result_relations = palloc0_array(ResultRelInfo *,

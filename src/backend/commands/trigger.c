@@ -2373,7 +2373,8 @@ ExecCallTriggerFunc(TriggerData *trigdata,
 	Assert(finfo->fn_oid == trigdata->tg_trigger->tgfoid);
 
 	/*
-	 * If doing EXPLAIN ANALYZE, start charging time to this trigger.
+	 * If doing EXPLAIN ANALYZE, start charging time to this trigger, and
+	 * buffer/WAL usage if requested.
 	 */
 	if (instr)
 		InstrStartTrigger(instr + tgindx);
@@ -2420,8 +2421,8 @@ ExecCallTriggerFunc(TriggerData *trigdata,
 						fcinfo->flinfo->fn_oid)));
 
 	/*
-	 * If doing EXPLAIN ANALYZE, stop charging time to this trigger, and count
-	 * the firing of the trigger.
+	 * If doing EXPLAIN ANALYZE, stop charging time and buffer/WAL usage to
+	 * this trigger, and count the firing of the trigger.
 	 */
 	if (instr)
 		InstrStopTrigger(instr + tgindx, 1);
@@ -4406,8 +4407,9 @@ AfterTriggerExecute(EState *estate,
 		return;
 
 	/*
-	 * If doing EXPLAIN ANALYZE, start charging time to this trigger. We want
-	 * to include time spent re-fetching tuples in the trigger cost.
+	 * If doing EXPLAIN ANALYZE, start charging time to this trigger, and
+	 * buffer/WAL usage if requested. We want to include what is spent
+	 * re-fetching tuples in the trigger cost.
 	 */
 	if (instr)
 		InstrStartTrigger(instr + tgindx);
@@ -4626,8 +4628,8 @@ AfterTriggerExecute(EState *estate,
 	}
 
 	/*
-	 * If doing EXPLAIN ANALYZE, stop charging time to this trigger, and count
-	 * the firing of the trigger.
+	 * If doing EXPLAIN ANALYZE, stop charging time and buffer/WAL usage to
+	 * this trigger, and count the firing of the trigger.
 	 */
 	if (instr)
 		InstrStopTrigger(instr + tgindx, 1);

@@ -345,10 +345,10 @@ InstrQueryStopInternal(QueryInstrumentation *qinstr)
 	/*
 	 * Pass everything this process did while the statement ran, including in
 	 * statements nested within it, to the entry that is current again:
-	 * typically the plan node that ran the statement.  We don't need to worry
-	 * about going further: the enclosing statement diffs the global counters
-	 * itself, and EXPLAIN adds a plan node's counters into those of its
-	 * parents when displaying them.
+	 * typically the plan node or trigger that ran the statement.  We don't
+	 * need to worry about going further: the enclosing statement diffs the
+	 * global counters itself, and EXPLAIN adds a plan node's counters into
+	 * those of its parents when displaying them.
 	 */
 	BufferUsageAccumDiff(&prev->bufusage,
 						 &pgBufferUsage, &qinstr->usage_start.bufusage);
@@ -864,20 +864,55 @@ InstrAggNode(NodeInstrumentation *dst, NodeInstrumentation *add)
 	}
 }
 
-/* Trigger instrumentation handling */
+/*
+ * Trigger instrumentation handling
+ *
+ * There are two kinds of trigger entries.  Those from InstrAllocTrigger only
+ * measure the time spent in a trigger and count its firings.  Such a trigger
+ * has no stack entry, so its buffer/WAL usage is recorded in whichever entry
+ * is current while it runs, e.g. the plan node that fired it.
+ *
+ * Those from InstrAllocTriggerChildren also track the trigger's buffer/WAL
+ * usage, when requested.  For that, the trigger's entry goes on the
+ * instrumentation stack while the trigger runs, like that of a plan node, and
+ * is a child entry of the query's entry like it.  Its counters are thus not
+ * included in the plan node that fired the trigger.  See
+ * ExecInitTriggerInstrumentation for which triggers get these.
+ *
+ * Triggers of an instrumented query fire while the executor runs it, i.e.
+ * while its query entry is running (see InstrQueryStart).
+ */
 TriggerInstrumentation *
 InstrAllocTrigger(int n, int instrument_options)
 {
 	TriggerInstrumentation *tginstr = palloc0_array(TriggerInstrumentation, n);
 	int			i;
 
-	/*
-	 * Only request timing: the buffer/WAL usage of a trigger is recorded in
-	 * whichever entry is current while it runs.
-	 */
+	/* only time and firings, see above */
 	for (i = 0; i < n; i++)
-		InstrInitOptions(&tginstr[i].instr,
-						 instrument_options & INSTRUMENT_TIMER);
+		InstrInitChild(&tginstr[i].instr,
+					   instrument_options & INSTRUMENT_TIMER);
+
+	return tginstr;
+}
+
+TriggerInstrumentation *
+InstrAllocTriggerChildren(QueryInstrumentation *qinstr, int n,
+						  int instrument_options)
+{
+	TriggerInstrumentation *tginstr;
+	int			i;
+
+	tginstr = MemoryContextAllocZero(InstrQueryGetContext(qinstr),
+									 n * sizeof(TriggerInstrumentation));
+
+	for (i = 0; i < n; i++)
+	{
+		InstrInitChild(&tginstr[i].instr, instrument_options);
+
+		/* see Instrumentation.nested_worker_usage */
+		tginstr[i].instr.nested_workers = tginstr[i].instr.need_stack;
+	}
 
 	return tginstr;
 }
@@ -885,13 +920,13 @@ InstrAllocTrigger(int n, int instrument_options)
 void
 InstrStartTrigger(TriggerInstrumentation *tginstr)
 {
-	InstrStart(&tginstr->instr);
+	InstrStartChild(&tginstr->instr);
 }
 
 void
 InstrStopTrigger(TriggerInstrumentation *tginstr, int64 firings)
 {
-	InstrStop(&tginstr->instr);
+	InstrStopChild(&tginstr->instr, &tginstr->instr.total);
 	tginstr->firings += firings;
 }
 
