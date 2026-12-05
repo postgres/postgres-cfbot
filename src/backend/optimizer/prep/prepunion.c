@@ -657,24 +657,23 @@ build_setop_child_paths(PlannerInfo *root, RelOptInfo *rel,
 	 * grouping or aggregation, its output is probably mostly unique anyway;
 	 * otherwise do statistical estimation.
 	 *
-	 * XXX you don't really want to know about this: we do the estimation
-	 * using the subroot->parse's original targetlist expressions, not the
-	 * subroot->processed_tlist which might seem more appropriate.  The reason
-	 * is that if the subquery is itself a setop, it may return a
-	 * processed_tlist containing Vars that reference an RTE_SETOP entry, and
-	 * estimate_num_groups has no statistics for those.  Note, we use this not
-	 * subquery's targetlist but subroot->parse's targetlist, because it was
-	 * revised by self-join removal.  subquery's targetlist might contain the
-	 * references to the removed relids.
+	 * If the subquery is itself a setop, its targetlist Vars reference an
+	 * RTE_SETOP entry, for which estimate_num_groups has no statistics.  The
+	 * output of a setop without ALL is unique; with ALL we get a default
+	 * estimate.  Note, we use not subquery's targetlist but subroot->parse's
+	 * targetlist, because it was revised by self-join removal.  subquery's
+	 * targetlist might contain the references to the removed relids.
 	 */
 	if (pNumGroups)
 	{
 		PlannerInfo *subroot = rel->subroot;
 		Query	   *subquery = subroot->parse;
+		SetOperationStmt *topop = castNode(SetOperationStmt,
+										   subquery->setOperations);
 
 		if (subquery->groupClause || subquery->groupingSets ||
 			subquery->distinctClause || subroot->hasHavingQual ||
-			subquery->hasAggs)
+			subquery->hasAggs || (topop != NULL && !topop->all))
 			*pNumGroups = rel->cheapest_total_path->rows;
 		else
 			*pNumGroups = estimate_num_groups(subroot,

@@ -6187,10 +6187,10 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 
 		/*
 		 * Punt if subquery uses set operations or grouping sets, as these
-		 * will mash underlying columns' stats beyond recognition.  (Set ops
-		 * are particularly nasty; if we forged ahead, we would return stats
-		 * relevant to only the leftmost subselect...)	DISTINCT and GROUP BY
-		 * are also problematic, but we check those later because there is a
+		 * will mash underlying columns' stats beyond recognition.  (With set
+		 * ops, the subquery's output Vars reference an RTE_SETOP entry, which
+		 * has no stats of its own.)  DISTINCT and GROUP BY are also
+		 * problematic, but we check those later because there is a
 		 * possibility of learning something even with them: we can detect
 		 * uniqueness for single-column cases, and for key columns that are
 		 * simple Vars, we can obtain a useful stadistinct from the underlying
