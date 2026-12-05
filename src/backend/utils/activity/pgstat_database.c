@@ -17,20 +17,33 @@
 
 #include "postgres.h"
 
+#include "executor/instrument.h"
 #include "storage/standby.h"
 #include "utils/pgstat_internal.h"
 #include "utils/timestamp.h"
 
 
 static bool pgstat_should_report_connstat(void);
+static instr_time pgstat_block_io_time(const instr_time *shared_time,
+									   const instr_time *local_time);
 
 
-PgStat_Counter pgStatBlockReadTime = 0;
-PgStat_Counter pgStatBlockWriteTime = 0;
 PgStat_Counter pgStatActiveTime = 0;
 PgStat_Counter pgStatTransactionIdleTime = 0;
 SessionEndType pgStatSessionEndCause = DISCONNECT_NORMAL;
 
+
+/*
+ * Block I/O timings of this process' own activity already reported to
+ * pg_stat_database, so that pgstat_update_dbstats() can compute how much they
+ * have increased since the previous report.  These are kept as instr_time,
+ * like the totals they are compared with, and only the increase is converted
+ * to microseconds: the conversion depends on timing_clock_source, so
+ * converting the totals themselves would give inconsistent results when that
+ * setting changes between two reports.
+ */
+static instr_time prevBlockReadTime;
+static instr_time prevBlockWriteTime;
 
 static int	pgStatXactCommit = 0;
 static int	pgStatXactRollback = 0;
@@ -344,13 +357,38 @@ pgstat_update_dbstats(TimestampTz ts)
 	dbentry = pgstat_prep_database_pending(MyDatabaseId);
 
 	/*
-	 * Accumulate xact commit/rollback and I/O timings to stats entry of the
-	 * current database.
+	 * Accumulate xact commit/rollback to stats entry of the current database.
 	 */
 	dbentry->xact_commit += pgStatXactCommit;
 	dbentry->xact_rollback += pgStatXactRollback;
-	dbentry->blk_read_time += pgStatBlockReadTime;
-	dbentry->blk_write_time += pgStatBlockWriteTime;
+
+	/*
+	 * Accumulate block I/O timings from the buffer usage counters, which only
+	 * count shared and local blocks here (not temporary files). pgBufferUsage
+	 * describes this process' own activity: what a parallel query leader
+	 * imports from its workers, which report themselves, never reaches it.
+	 */
+	{
+		instr_time	read_time,
+					write_time,
+					diff;
+
+		read_time = pgstat_block_io_time(&pgBufferUsage.shared_blk_read_time,
+										 &pgBufferUsage.local_blk_read_time);
+		write_time = pgstat_block_io_time(&pgBufferUsage.shared_blk_write_time,
+										  &pgBufferUsage.local_blk_write_time);
+
+		diff = read_time;
+		INSTR_TIME_SUBTRACT(diff, prevBlockReadTime);
+		dbentry->blk_read_time += INSTR_TIME_GET_MICROSEC(diff);
+
+		diff = write_time;
+		INSTR_TIME_SUBTRACT(diff, prevBlockWriteTime);
+		dbentry->blk_write_time += INSTR_TIME_GET_MICROSEC(diff);
+
+		prevBlockReadTime = read_time;
+		prevBlockWriteTime = write_time;
+	}
 
 	if (pgstat_should_report_connstat())
 	{
@@ -370,8 +408,6 @@ pgstat_update_dbstats(TimestampTz ts)
 
 	pgStatXactCommit = 0;
 	pgStatXactRollback = 0;
-	pgStatBlockReadTime = 0;
-	pgStatBlockWriteTime = 0;
 	pgStatActiveTime = 0;
 	pgStatTransactionIdleTime = 0;
 }
@@ -387,6 +423,19 @@ static bool
 pgstat_should_report_connstat(void)
 {
 	return MyBackendType == B_BACKEND;
+}
+
+/*
+ * Total of the given shared and local block I/O times, which is what
+ * pg_stat_database counts as block read/write time.
+ */
+static instr_time
+pgstat_block_io_time(const instr_time *shared_time, const instr_time *local_time)
+{
+	instr_time	total = *shared_time;
+
+	INSTR_TIME_ADD(total, *local_time);
+	return total;
 }
 
 /*
