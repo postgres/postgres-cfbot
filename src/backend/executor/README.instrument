@@ -1,0 +1,226 @@
+src/backend/executor/README.instrument
+
+Instrumentation
+===============
+
+The instrumentation subsystem measures time, buffer usage and WAL activity
+of query execution and similar work, for use by EXPLAIN ANALYZE, modules
+like pg_stat_statements, and other consumers.
+
+It is designed so that:
+
+* measuring a section of code is cheap, even when the section runs very
+  often and only the aggregate matters, as with per-node instrumentation in
+  the executor;
+
+* nested measurements add up correctly, also when execution is aborted by
+  an error.
+
+Buffer and WAL usage is counted in two places at once, which serve different
+purposes and are deliberately kept independent of each other: global
+counters, from which the totals of statements are computed, and the current
+entry of the instrumentation stack, which says what each plan node of a
+query did.  Every counter update (see the INSTR_BUFUSAGE_* and
+INSTR_WALUSAGE_* macros) writes both.
+
+
+Entries
+-------
+
+An Instrumentation collects time, and buffer and WAL usage.  Used on its
+own (InstrAlloc, InstrStart, InstrStop), it measures a section of code as
+described in "Statement Totals".
+
+It is also the base of the entries for the instrumentation stack, see "The
+Stack", which instead collect the buffer and WAL usage recorded in them
+while they are on top of the stack.
+
+Specialized variants build on it:
+
+QueryInstrumentation   A query entry, the executor's Instrumentation for one
+                       statement as a whole.  It owns the child entries of
+                       the statement, and takes care of abort cleanup for
+                       them.
+
+NodeInstrumentation    A child entry of a query entry, an Instrumentation with
+                       per-plan-node statistics (tuple counts, loops, startup
+                       time, etc.).
+
+Note that TriggerInstrumentation builds on Instrumentation, and only
+measures the time and firings of a trigger.  It is not a child entry and
+does not go on the stack.  Instead, a trigger's buffer and WAL usage is
+counted in whichever entry is current while it runs.
+
+
+The Stack
+---------
+
+The buffer and WAL usage of plan nodes is tracked with a per-backend stack
+of entries.  The buffer manager, WAL insertion etc. add their counts to the
+entry on top of the stack, the current entry.  Entries are pushed when they
+start and popped when they stop, and they start out zeroed, so each one
+holds exactly what happened while it was on top.
+
+When the stack is empty, the current entry is instr_sink.  Nobody reads it;
+it only saves checking whether there is a current entry whenever a counter
+is updated.  The sink is not only a fallback for an empty stack, though:
+it is also pushed when a statement starts, so that it sits below the
+statement's plan node entries and is current whenever none of them is.
+That matters when the statement is run by another one (see below).
+
+For example, while a query runs a Seq Scan below a NestLoop, the stack is:
+
+    0: instr_sink          (pushed by InstrQueryStart, see below)
+    1: NestLoop
+    2: Seq Scan            <-- current
+
+Starting and stopping an entry is just a push and a pop, which keeps
+measuring cheap even around every call of every plan node.  Popping an entry
+does not add its counters to the entry below it: a plan node is pushed and
+popped for every tuple it returns, so that would be too expensive, and it
+would complicate cleanup after an error.  A plan node's counters are
+therefore exclusive, i.e. they do not include what the nodes below it did.
+That also avoids the hazard of parallel workers summing up their children,
+and that activity then being counted twice when the leader combines their
+per-node entries with its own.  EXPLAIN computes the inclusive numbers it
+shows by summing up each subtree when it prints the plan.
+
+The entries on the stack are for display only: nothing is ever computed from
+them other than what EXPLAIN shows.  In particular, statement totals do not
+depend on them.
+
+A statement that is instrumented per plan node can be run by a plan node of
+another one, e.g. through a function.  Its node entries then take its
+activity away from the calling node, which is supposed to show it.
+InstrQueryStop makes up for that by giving the calling node what the global
+counters advanced by since InstrQueryStart.  In between, instr_sink is
+current whenever none of the statement's own nodes is, e.g. while a
+DestReceiver inserts the rows it is given, so that nothing reaches the
+calling node twice.  That activity is thus not shown with any of the
+statement's own nodes, but it is still part of what the calling node is
+given, and of the statement's totals.
+
+Not every such entry goes on the stack: one that only measures time is
+never pushed, as time is measured independently of the stack.  An
+Instrumentation used on its own never goes on the stack either: nothing
+would take it off again after an error.
+
+
+Statement Totals
+----------------
+
+pgBufferUsage and pgWalUsage are running totals for the backend that are
+never reset.  An Instrumentation measures a section of code, e.g. planning
+or VACUUM of one relation, by taking a copy of them in InstrStart and
+subtracting that from the counters in InstrStop.  A query entry does the
+same for a statement between InstrQueryStart and InstrQueryStop.
+
+Such a measurement includes everything that happened in between, whoever
+caused it, so nested statements are included in the statement that ran them
+without anything having to be passed on.  It is also unaffected by errors:
+there is nothing to clean up, and whoever is still interested after an error
+subtracts the same way.
+
+The executor sets up one query entry for a statement whenever somebody asks
+for instrumentation, be it per plan node, as EXPLAIN ANALYZE does, or just
+for the statement as a whole, as pg_stat_statements does
+(EState.es_query_instr).  QueryDesc->query_instr, which extensions read the
+statement's totals from, points to it if they asked for totals through
+query_instr_options.  The executor starts and stops the entry around every
+call that may run plan nodes (ExecutorRun, ExecutorFinish).
+
+Utility statements, planning and the like are measured by their consumer,
+e.g. pg_stat_statements, with an Instrumentation of its own.
+
+
+Abort Safety
+------------
+
+An error can abandon a query at any point, leaving its entries on the stack
+and its query entry running.
+
+A query entry that has child entries is registered with the resource owner
+that is current when it is allocated.  On abort, the resource owner releases
+it, which stops it in the same way InstrQueryStop would have: the stack is
+reset to where it was when the entry was started, and the entry that is
+current again is given what happened since.  A plan node that ran a
+statement which failed, with the error caught further up, thus shows exactly
+what it would have shown had the statement not been instrumented per node.
+
+The running query entries form a list, innermost first, and stopping an
+entry this way also marks those started within it as stopped.  When an error
+unwinds through nested statements, the resource owner may thus release their
+entries in any order: whichever comes first, the entry that survives, if
+any, is only given what happened since the outermost abandoned entry was
+started, once.
+
+This relies on the query entry of an abandoned statement being released by
+the abort of the (sub)transaction that the error is handled in.  That holds
+for a statement that was started within it, and for a cursor of an outer
+level that failed while being fetched from within it, whose resource owner
+is handed to the aborting subtransaction.
+
+A query entry without child entries needs no cleanup at all: nothing refers
+to it, and the global counters its totals are computed from are unaffected
+by the error.
+
+
+Memory
+------
+
+An entry of a failed query stays current from the time the error is thrown
+until the resource owner releases its query entry, and error cleanup code
+that runs in between, e.g. in a PG_CATCH block or early in the abort, may
+release the memory of the query.  A query entry that has child entries, and
+those child entries, therefore cannot live in the per-query memory.
+
+Such a query entry (InstrQueryAlloc) is allocated on its own in
+TopMemoryContext and registered with the resource owner right away.  Its
+child entries go into a memory context of their own, below TopMemoryContext,
+which is created when the first one is allocated.  The entry is released
+along with that context, by the executor in ExecutorEnd, or by the resource
+owner on abort.  Either way, it is stopped before anything is freed, so that
+the stack can never point into memory that has been freed.
+
+
+Parallel Query
+--------------
+
+A parallel worker reports its total buffer and WAL usage to the leader when
+it is done, measured by diffing its own global counters.  The leader adds
+that to pgBufferUsage/pgWalUsage, so that the totals of the statements it is
+running include it.
+
+With per-node instrumentation, a worker also reports its per-node
+statistics.  The leader keeps those apart from its own node entries, and
+EXPLAIN combines the two when it prints the plan.
+
+Besides the global counters, where the totals a worker reports go depends
+on what ran the workers:
+
+* A query with per-node instrumentation (InstrQueryAddWorkerUsage): nowhere,
+  as the per-node statistics already show what the workers did.  A plan
+  node that ran the query is given them when the query's entry is stopped,
+  through the global counters.
+
+* Anything else, e.g. a parallel index build or a query without per-node
+  instrumentation (InstrAccumParallelQuery): the current stack entry, so
+  that they show up with the plan node that ran it.
+
+Either way, a plan node that ran a statement using workers has their
+activity mixed into its own counters, as an entry has no separate place
+for it yet.
+
+
+Rules
+-----
+
+* Entries may only be pushed onto the stack while the query entry they are
+  child entries of is running.
+
+* To measure a section of code on its own, use an Instrumentation.  Never
+  compute anything from the counters of a child entry, e.g. those of a plan
+  node, other than what is shown for it.
+
+* Allocate child entries with InstrAllocNode, which places them in their
+  query entry's memory context.

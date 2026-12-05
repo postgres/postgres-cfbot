@@ -53,8 +53,20 @@ typedef struct QueryDesc
 	/* This field is set by ExecutePlan */
 	bool		already_executed;	/* true if previously executed */
 
-	/* This field is allocated by ExecutorStart if needed */
-	struct Instrumentation *query_instr;	/* query level instrumentation */
+	/*
+	 * Set by ExecutorStart to the query's instrumentation entry (see
+	 * EState.es_query_instr) if query_instr_options is set; NULL otherwise.
+	 *
+	 * This is for extensions to read the query's totals from.  The executor
+	 * starts and stops the entry itself, through the EState, around every
+	 * ExecutorRun and ExecutorFinish call, whether or not this field is set.
+	 * Taking the entry off the QueryDesc, to start and stop it oneself, thus
+	 * does not keep the executor from doing so as well.  To have work of its
+	 * own included, an extension can run the entry an additional time around
+	 * that work (InstrQueryStart, InstrQueryStop), outside of the executor's
+	 * own runs.
+	 */
+	struct QueryInstrumentation *query_instr;	/* query level instrumentation */
 
 	/* Private state of extensions; see GetQueryDescExtensionId() */
 	void	  **extension_state;

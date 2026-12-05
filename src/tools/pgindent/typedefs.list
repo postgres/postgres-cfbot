@@ -804,6 +804,7 @@ ExplainExtensionOption
 ExplainForeignModify_function
 ExplainForeignScan_function
 ExplainFormat
+ExplainNodeInstrContext
 ExplainNodeInstrumentation
 ExplainOneQuery_hook_type
 ExplainOptionGUCCheckHandler
@@ -1356,6 +1357,8 @@ InjectionPointSharedState
 InjectionPointsCtl
 InlineCodeBlock
 InsertStmt
+InstrStackState
+InstrUsage
 Instrumentation
 Int128AggState
 Int8TransTypeData
@@ -2488,6 +2491,7 @@ QueryCompletion
 QueryDesc
 QueryEnvironment
 QueryInfo
+QueryInstrumentation
 QueryItem
 QueryItemType
 QueryMode

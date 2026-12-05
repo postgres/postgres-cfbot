@@ -47,13 +47,19 @@ typedef struct ExplainWorkersState
  * Instrumentation of a plan node as shown by EXPLAIN.
  *
  * The executor keeps the leader's and each parallel worker's per-node stats
- * apart.  ExplainPrintPlan computes one of these per node before printing the
- * plan, combining leader and workers.
+ * apart, and its buffer/WAL counters only cover a node's own activity.
+ * ExplainPrintPlan computes one of these per node before printing the plan,
+ * combining leader and workers and summing buffer/WAL usage over the subtree.
  */
 typedef struct ExplainNodeInstrumentation
 {
 	bool		valid;			/* entry has been computed */
-	NodeInstrumentation combined;	/* combined leader + workers statistics */
+	NodeInstrumentation combined;	/* combined leader + workers statistics;
+									 * buffer/WAL usage includes children */
+	/* per-worker details, present for nodes run by parallel workers */
+	int			num_workers;	/* length of the arrays below, 0 if none */
+	BufferUsage *worker_bufusage;	/* including children */
+	WalUsage   *worker_walusage;	/* ditto */
 } ExplainNodeInstrumentation;
 
 typedef struct ExplainState

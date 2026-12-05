@@ -413,7 +413,8 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 
 	/* Set up instrumentation for this node if requested */
 	if (estate->es_instrument)
-		result->instrument = InstrAllocNode(estate->es_instrument,
+		result->instrument = InstrAllocNode(estate->es_query_instr,
+											estate->es_instrument,
 											result->async_capable);
 
 	return result;
@@ -767,11 +768,11 @@ ExecShutdownNode_walker(PlanState *node, void *context)
 	 * Treat the node as running while we shut it down, but only if it's run
 	 * at least once already.  We don't expect much CPU consumption during
 	 * node shutdown, but in the case of Gather or Gather Merge, we may shut
-	 * down workers at this stage.  If so, their buffer usage will get
-	 * propagated into pgBufferUsage at this point, and we want to make sure
-	 * that it gets associated with the Gather node.  We skip this if the node
-	 * has never been executed, so as to avoid incorrectly making it appear
-	 * that it has.
+	 * down workers at this stage, and we want the leader's own activity while
+	 * doing so to be associated with the Gather node.  (The workers' own
+	 * usage is not added to the node, see ExecParallelFinish.)  We skip this
+	 * if the node has never been executed, so as to avoid incorrectly making
+	 * it appear that it has.
 	 */
 	if (node->instrument && node->instrument->running)
 		InstrStartNode(node->instrument);
@@ -978,6 +979,8 @@ ExecSetTupleBound(int64 tuples_needed, PlanState *child_node)
  * The workers' share is only available once the Gather or Gather Merge node
  * above this node has been shut down: normally at the end of ExecutorRun,
  * otherwise in ExecutorEnd.
+ *
+ * The buffer/WAL usage covers the node alone, not its child nodes.
  *
  * This ends the node's current loop (see InstrEndLoop), so it must not be
  * called while the plan is still being run.

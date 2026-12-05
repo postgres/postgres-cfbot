@@ -423,6 +423,105 @@ DROP FUNCTION cursor_noscroll_scan;
 DROP FUNCTION cursor_scroll_scan;
 DROP TABLE cursor_buf_test;
 
+-- Test buffer usage of CTEs.
+-- The subplan of a CTE is printed as an InitPlan under the node it is attached
+-- to.  Like that of any child, its buffer usage should be included there and
+-- in the nodes above, once, and not in the CTE Scan(s) reading from it, nor in
+-- the nodes between them and the node the CTE is attached to.
+CREATE TEMP TABLE cte_buf_test AS SELECT a FROM generate_series(1, 1000) a;
+
+CREATE FUNCTION check_cte_explain_buffers(query text,
+    OUT cte_scans int, OUT on_cte_scan boolean, OUT on_parent boolean,
+    OUT on_top boolean) AS $$
+DECLARE
+    plan jsonb;
+    seq_buf int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON) ' || query
+        INTO plan;
+    plan := plan->0->'Plan';
+
+    SELECT (n->>'Local Hit Blocks')::int + (n->>'Local Read Blocks')::int
+        INTO seq_buf
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Node Type" == "Seq Scan")') n;
+
+    SELECT count(*),
+           bool_or((n->>'Local Hit Blocks')::int + (n->>'Local Read Blocks')::int > 0)
+        INTO cte_scans, on_cte_scan
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Node Type" == "CTE Scan")') n;
+
+    -- The node between the top node, which the CTE is attached to, and the
+    -- CTE Scan(s)
+    SELECT (n->>'Local Hit Blocks')::int + (n->>'Local Read Blocks')::int > 0
+        INTO on_parent
+        FROM jsonb_path_query(plan, '$.Plans[*]?(@."Parent Relationship" != "InitPlan")') n;
+
+    on_top := seq_buf > 0 AND
+        (plan->>'Local Hit Blocks')::int + (plan->>'Local Read Blocks')::int = seq_buf;
+END;
+$$ LANGUAGE plpgsql;
+
+SELECT * FROM check_cte_explain_buffers($$
+    WITH c AS MATERIALIZED (SELECT * FROM cte_buf_test)
+    SELECT * FROM c ORDER BY a LIMIT 1$$);
+SELECT * FROM check_cte_explain_buffers($$
+    WITH c AS MATERIALIZED (SELECT * FROM cte_buf_test)
+    SELECT * FROM (SELECT count(*) FROM c c1, c c2 WHERE c1.a = c2.a) s LIMIT 1$$);
+
+DROP FUNCTION check_cte_explain_buffers;
+DROP TABLE cte_buf_test;
+
+-- Test buffer usage of a subplan that several plan nodes reference.
+-- The qual is copied to each partition's scan, so both scans run the same
+-- subplan.  It is printed under the first of them only, and like that of any
+-- child, its buffer usage should be included in the node it is printed under,
+-- and not in the other node that ran it.
+CREATE TEMP TABLE subplan_buf_test (a int) PARTITION BY RANGE (a);
+CREATE TEMP TABLE subplan_buf_test_1 PARTITION OF subplan_buf_test
+    FOR VALUES FROM (0) TO (20);
+CREATE TEMP TABLE subplan_buf_test_2 PARTITION OF subplan_buf_test
+    FOR VALUES FROM (20) TO (40);
+INSERT INTO subplan_buf_test SELECT generate_series(0, 39);
+CREATE TEMP TABLE subplan_buf_inner AS SELECT a FROM generate_series(1, 1000) a;
+
+CREATE FUNCTION check_shared_subplan_explain_buffers(
+    OUT subplans_first int, OUT subplans_second int,
+    OUT on_first boolean, OUT on_second boolean) AS $$
+DECLARE
+    plan jsonb;
+    first jsonb;
+    second jsonb;
+    subplan_buf int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT count(*) FROM subplan_buf_test t
+        WHERE t.a < (SELECT max(i.a) FROM subplan_buf_inner i WHERE i.a > t.a)'
+        INTO plan;
+    plan := plan->0->'Plan';
+
+    SELECT n INTO first
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Relation Name" == "subplan_buf_test_1")') n;
+    SELECT n INTO second
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Relation Name" == "subplan_buf_test_2")') n;
+
+    subplans_first := jsonb_array_length(COALESCE(first->'Plans', '[]'));
+    subplans_second := jsonb_array_length(COALESCE(second->'Plans', '[]'));
+
+    subplan_buf := (first->'Plans'->0->>'Local Hit Blocks')::int +
+        (first->'Plans'->0->>'Local Read Blocks')::int;
+
+    on_first := subplan_buf > 0 AND
+        (first->>'Local Hit Blocks')::int + (first->>'Local Read Blocks')::int > subplan_buf;
+    on_second :=
+        (second->>'Local Hit Blocks')::int + (second->>'Local Read Blocks')::int >= subplan_buf;
+END;
+$$ LANGUAGE plpgsql;
+
+SELECT * FROM check_shared_subplan_explain_buffers();
+
+DROP FUNCTION check_shared_subplan_explain_buffers;
+DROP TABLE subplan_buf_test, subplan_buf_inner;
+
 -- Test trigger instrumentation.
 -- Buffer usage of a BEFORE ROW trigger should be reported on the plan node
 -- that fired it.  The trigger scans a multi-page temporary table, so the

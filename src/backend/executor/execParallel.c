@@ -1134,9 +1134,10 @@ ExecParallelRetrieveInstrumentation(PlanState *planstate,
 	 * own per-node entry at display time.  The leader's entry is left alone:
 	 * it only describes the leader's activity.
 	 *
-	 * Worker instrumentation should be allocated in the same context as the
-	 * regular instrumentation information, which is the per-query context.
-	 * Switch into per-query memory context.
+	 * Worker instrumentation is allocated in the per-query context.  Unlike
+	 * the regular instrumentation information it never goes on the
+	 * instrumentation stack, so it needs no context of its own.  Switch into
+	 * per-query memory context.
 	 */
 	oldcontext = MemoryContextSwitchTo(planstate->state->es_query_cxt);
 	ibytes = mul_size(instrumentation->num_workers, sizeof(NodeInstrumentation));
@@ -1282,7 +1283,8 @@ ExecParallelFinish(ParallelExecutorInfo *pei)
 	 * finish, or we might get incomplete data.)
 	 */
 	for (i = 0; i < nworkers; i++)
-		InstrAccumParallelQuery(&pei->buffer_usage[i], &pei->wal_usage[i]);
+		InstrQueryAddWorkerUsage(pei->planstate->state->es_query_instr,
+								 &pei->buffer_usage[i], &pei->wal_usage[i]);
 
 	pei->finished = true;
 }

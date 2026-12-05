@@ -1023,7 +1023,8 @@ EXPLAIN ANALYZE SELECT * FROM polygon_tbl WHERE f1 @&gt; polygon '(0.5,2.0)';
     provides additional detail about I/O operations performed during the
     planning and execution of the given query.  The buffer numbers displayed
     show the count of the non-distinct buffers hit, read, dirtied, and written
-    for the given node and all of its child nodes.  The
+    for the given node and all of its child nodes, including the initplans
+    and subplans shown under it.  The
     <literal>ANALYZE</literal> option implicitly enables the
     <literal>BUFFERS</literal> option.  If this
     is undesired, <literal>BUFFERS</literal> may be explicitly disabled:
@@ -1242,6 +1243,19 @@ EXPLAIN ANALYZE SELECT * FROM tenk1 WHERE unique1 &lt; 100 AND unique2 &gt; 9000
    <para>
     BitmapAnd and BitmapOr nodes always report their actual row counts as zero,
     due to implementation limitations.
+   </para>
+
+   <para>
+    The buffer usage and the time of a subplan can show up in different
+    nodes.  Its buffer usage is included in the node it is shown under,
+    and that node's parents, while its time is included in whichever node
+    ran it.  For example, the subplan of a materialized <literal>WITH</literal>
+    query is shown under the top node of the query that defines it, so its
+    buffer usage appears there, while its time appears in the CTE Scan nodes
+    that read its result.  Likewise, a subplan that several plan nodes
+    reference, for example because the same condition is applied to each
+    partition of a table, is shown, and has its buffer usage included, only
+    under the first of these nodes.
    </para>
 
    <para>
