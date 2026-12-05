@@ -2071,7 +2071,9 @@ DecodeDateTime(char **field, int *ftype, int nf,
 									return -1;
 
 								tmask |= DTK_TIME_M;
-								dt2time((time * USECS_PER_DAY), &tm->tm_hour, &tm->tm_min, &tm->tm_sec, fsec);
+								/* round to the nearest microsecond */
+								time = rint(time * USECS_PER_DAY);
+								dt2time((timestamp) time, &tm->tm_hour, &tm->tm_min, &tm->tm_sec, fsec);
 							}
 							break;
 
