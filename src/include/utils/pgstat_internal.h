@@ -185,13 +185,20 @@ typedef struct PgStat_EntryRef
 
 	/*
 	 * Pending statistics data that will need to be flushed to shared memory
-	 * stats eventually. Each stats kind utilizing pending data defines what
-	 * format its pending data has and needs to provide a
+	 * stats eventually, or that is discarded once its entry is dropped, for
+	 * kinds with release_refs_after_flush. Each stats kind utilizing pending
+	 * data defines what format its pending data has and needs to provide a
 	 * PgStat_KindInfo->flush_pending_cb callback to merge pending entries
 	 * into shared stats hashtable entries.
 	 */
 	void	   *pending;
 	dlist_node	pending_node;	/* membership in pgStatPending list */
+
+	/*
+	 * Membership in the list of the entries created in the current
+	 * transaction, for kinds with release_refs_after_flush.
+	 */
+	dlist_node	created_node;
 
 	/*
 	 * Flush-pass generation in which this entry was last flushed.  Used by
@@ -293,6 +300,14 @@ typedef struct PgStat_KindInfo
 	 * of entries.
 	 */
 	bool		own_hash:1;
+
+	/*
+	 * Release references to entries of this kind after their flush, and to
+	 * the entries a backend creates at the end of the creating transaction?
+	 * For kinds whose entries are dropped often, so that they are freed
+	 * without asking all backends to release their references.
+	 */
+	bool		release_refs_after_flush:1;
 
 	/*
 	 * The size of an entry pointed to by PgStatShared_HashEntry->body.  For
@@ -738,6 +753,7 @@ static inline void *pgstat_get_entry_data(PgStat_Kind kind, PgStatShared_Common 
 static inline void *pgstat_get_custom_shmem_data(PgStat_Kind kind);
 static inline void *pgstat_get_custom_snapshot_data(PgStat_Kind kind);
 static inline bool pgstat_entry_ref_is_stale(PgStat_EntryRef *entry_ref);
+static inline bool pgstat_kind_releases_refs(PgStat_Kind kind);
 
 
 /*
@@ -755,6 +771,7 @@ extern void pgstat_assert_is_up(void);
 #endif
 
 extern void pgstat_delete_pending_entry(PgStat_EntryRef *entry_ref);
+extern bool pgstat_flush_entry_now(PgStat_EntryRef *entry_ref);
 extern void pgstat_prep_pending_from_entry_ref(PgStat_EntryRef *entry_ref);
 extern PgStat_EntryRef *pgstat_prep_pending_entry(PgStat_Kind kind, Oid dboid,
 												  uint64 objid,
@@ -913,6 +930,8 @@ extern void pgstat_reset_matching_entries(bool (*do_reset) (PgStatShared_HashEnt
 										  TimestampTz ts);
 
 extern void pgstat_request_entry_refs_gc(void);
+extern void pgstat_release_reported_entry_refs(void);
+extern void pgstat_release_created_entry_refs(void);
 extern dsa_pointer pgstat_alloc_entry_body(PgStat_Kind kind);
 extern PgStatShared_Common *pgstat_init_entry(PgStat_Kind kind,
 											  PgStatShared_HashEntry *shhashent,
@@ -976,6 +995,9 @@ extern void pgstat_create_transactional(PgStat_Kind kind, Oid dboid, uint64 obji
  * is in charge of doing that.
  */
 extern PGDLLIMPORT bool pgstat_report_fixed;
+
+/* Is there a kind with release_refs_after_flush? */
+extern PGDLLIMPORT bool pgstat_have_release_refs_kinds;
 
 /* Backend-local stats state */
 extern PGDLLIMPORT PgStat_LocalState pgStatLocal;
@@ -1103,6 +1125,17 @@ pgstat_entry_ref_is_stale(PgStat_EntryRef *entry_ref)
 	return entry_ref->shared_entry->dropped ||
 		pg_atomic_read_u32(&entry_ref->shared_entry->generation) !=
 		entry_ref->generation;
+}
+
+/*
+ * Does this kind release its references after their flush?  See
+ * release_refs_after_flush in PgStat_KindInfo.
+ */
+static inline bool
+pgstat_kind_releases_refs(PgStat_Kind kind)
+{
+	return pgstat_have_release_refs_kinds &&
+		pgstat_get_kind_info(kind)->release_refs_after_flush;
 }
 
 /*
