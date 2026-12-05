@@ -2947,6 +2947,7 @@ SortByNulls
 SortCoordinate
 SortCoordinateData
 SortGroupClause
+SortInputCol
 SortItem
 SortPath
 SortShimExtra
