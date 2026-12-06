@@ -141,7 +141,8 @@ FileSetDelete(FileSet *fileset, const char *name,
 
 	FilePath(path, fileset, name);
 
-	return PathNameDeleteTemporaryFile(path, error_on_failure);
+	return PathNameDeleteTemporaryFile(path, error_on_failure,
+									   ChooseTablespace(fileset, name));
 }
 
 /*
@@ -161,7 +162,7 @@ FileSetDeleteAll(FileSet *fileset)
 	for (i = 0; i < fileset->ntablespaces; ++i)
 	{
 		FileSetPath(dirpath, fileset, fileset->tablespaces[i]);
-		PathNameDeleteTemporaryDir(dirpath);
+		PathNameDeleteTemporaryDir(dirpath, fileset->tablespaces[i]);
 	}
 }
 

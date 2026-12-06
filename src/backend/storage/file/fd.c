@@ -205,6 +205,8 @@ typedef struct vfd
 	File		nextFree;		/* link to next free VFD, if in freelist */
 	File		lruMoreRecently;	/* doubly linked recency-of-use list */
 	File		lruLessRecently;
+	Oid			tempTablespace; /* tablespace of file created by
+								 * OpenTemporaryFile(), for stats */
 	pgoff_t		fileSize;		/* current size of file (0 if not temporary) */
 	char	   *fileName;		/* name of file, or NULL for unused VFD */
 	/* NB: fileName is malloc'd, and must be free'd when closing the VFD */
@@ -282,6 +284,11 @@ static int	numExternalFDs = 0;
  * this is used in generation of tempfile names.
  */
 static long tempFileCounter = 0;
+
+/*
+ * Tablespace of the directory PathNameDeleteTemporaryDir() is deleting.
+ */
+static Oid	walkdirTablespace = InvalidOid;
 
 /*
  * Array of OIDs of temp tablespaces.  (Some entries may be InvalidOid,
@@ -1516,9 +1523,10 @@ FileAccess(File file)
  * Called whenever a temporary file is deleted to report its size.
  */
 static void
-ReportTemporaryFileUsage(const char *path, pgoff_t size)
+ReportTemporaryFileUsage(const char *path, pgoff_t size, Oid tblspcOid)
 {
 	pgstat_report_tempfile(size);
+	pgstat_report_tablespace_tempfile(tblspcOid, size);
 
 	if (log_temp_files >= 0)
 	{
@@ -1676,10 +1684,11 @@ PathNameCreateTemporaryDir(const char *basedir, const char *directory)
 }
 
 /*
- * Delete a directory and everything in it, if it exists.
+ * Delete a directory and everything in it, if it exists.  tblspcOid is the
+ * tablespace the directory is in, to report the files deleted.
  */
 void
-PathNameDeleteTemporaryDir(const char *dirname)
+PathNameDeleteTemporaryDir(const char *dirname, Oid tblspcOid)
 {
 	struct stat statbuf;
 
@@ -1692,8 +1701,10 @@ PathNameDeleteTemporaryDir(const char *dirname)
 	 * maintain state.  Perhaps it should, so that we could tell the caller
 	 * whether this operation succeeded or failed.  Since this operation is
 	 * used in a cleanup path, we wouldn't actually behave differently: we'll
-	 * just log failures.
+	 * just log failures.  For the same reason, the tablespace is passed to
+	 * unlink_if_exists_fname() in a static variable.
 	 */
+	walkdirTablespace = tblspcOid;
 	walkdir(dirname, unlink_if_exists_fname, false, LOG);
 }
 
@@ -1832,6 +1843,9 @@ OpenTemporaryFileInTablespace(Oid tblspcOid, bool rejectError)
 				 tempfilepath);
 	}
 
+	if (file > 0)
+		VfdCache[file].tempTablespace = tblspcOid;
+
 	return file;
 }
 
@@ -1917,10 +1931,11 @@ PathNameOpenTemporaryFile(const char *path, int mode)
 
 /*
  * Delete a file by pathname.  Return true if the file existed, false if
- * didn't.
+ * didn't.  tblspcOid is the tablespace the file is in, to report its size.
  */
 bool
-PathNameDeleteTemporaryFile(const char *path, bool error_on_failure)
+PathNameDeleteTemporaryFile(const char *path, bool error_on_failure,
+							Oid tblspcOid)
 {
 	struct stat filestats;
 	int			stat_errno;
@@ -1950,7 +1965,7 @@ PathNameDeleteTemporaryFile(const char *path, bool error_on_failure)
 	}
 
 	if (stat_errno == 0)
-		ReportTemporaryFileUsage(path, filestats.st_size);
+		ReportTemporaryFileUsage(path, filestats.st_size, tblspcOid);
 	else
 	{
 		errno = stat_errno;
@@ -2038,7 +2053,8 @@ FileClose(File file)
 
 		/* and last report the stat results */
 		if (stat_errno == 0)
-			ReportTemporaryFileUsage(vfdP->fileName, filestats.st_size);
+			ReportTemporaryFileUsage(vfdP->fileName, filestats.st_size,
+									 vfdP->tempTablespace);
 		else
 		{
 			errno = stat_errno;
@@ -3832,7 +3848,7 @@ unlink_if_exists_fname(const char *fname, bool isdir, int elevel)
 	else
 	{
 		/* Use PathNameDeleteTemporaryFile to report filesize */
-		PathNameDeleteTemporaryFile(fname, false);
+		PathNameDeleteTemporaryFile(fname, false, walkdirTablespace);
 	}
 }
 

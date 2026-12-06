@@ -153,9 +153,10 @@ extern mode_t FileGetRawMode(File file);
 /* Operations used for sharing named temporary files */
 extern File PathNameCreateTemporaryFile(const char *path, bool error_on_failure);
 extern File PathNameOpenTemporaryFile(const char *path, int mode);
-extern bool PathNameDeleteTemporaryFile(const char *path, bool error_on_failure);
+extern bool PathNameDeleteTemporaryFile(const char *path, bool error_on_failure,
+										Oid tblspcOid);
 extern void PathNameCreateTemporaryDir(const char *basedir, const char *directory);
-extern void PathNameDeleteTemporaryDir(const char *dirname);
+extern void PathNameDeleteTemporaryDir(const char *dirname, Oid tblspcOid);
 extern void TempTablespacePath(char *path, Oid tablespace);
 
 /* Operations that allow use of regular stdio --- USE WITH CAUTION */

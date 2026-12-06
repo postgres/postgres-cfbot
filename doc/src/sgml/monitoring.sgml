@@ -564,6 +564,14 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
      </row>
 
      <row>
+      <entry><structname>pg_stat_tablespace</structname><indexterm><primary>pg_stat_tablespace</primary></indexterm></entry>
+      <entry>One row per tablespace, showing tablespace-wide statistics. See
+       <link linkend="monitoring-pg-stat-tablespace-view">
+       <structname>pg_stat_tablespace</structname></link> for details.
+      </entry>
+     </row>
+
+     <row>
       <entry><structname>pg_stat_wal</structname><indexterm><primary>pg_stat_wal</primary></indexterm></entry>
       <entry>One row only, showing statistics about WAL activity. See
        <link linkend="monitoring-pg-stat-wal-view">
@@ -4483,6 +4491,181 @@ description | Waiting for a newly initialized WAL file to reach durable storage
 
  </sect2>
 
+ <sect2 id="monitoring-pg-stat-tablespace-view">
+  <title><structname>pg_stat_tablespace</structname></title>
+
+  <indexterm>
+   <primary>pg_stat_tablespace</primary>
+  </indexterm>
+
+  <para>
+   The <structname>pg_stat_tablespace</structname> view will contain
+   one row for each tablespace in the cluster, showing tablespace-wide
+   statistics.
+  </para>
+
+  <para>
+   The read, write and extend columns count the block I/O of all processes
+   on the relations in a tablespace, in the same way as the columns of the
+   same names in
+   <link linkend="monitoring-pg-stat-io-view"><structname>pg_stat_io</structname></link>
+   do for the objects <literal>relation</literal> and
+   <literal>temp relation</literal>.
+  </para>
+
+  <table id="pg-stat-tablespace-view" xreflabel="pg_stat_tablespace">
+   <title><structname>pg_stat_tablespace</structname> View</title>
+   <tgroup cols="1">
+    <thead>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       Column Type
+      </para>
+      <para>
+       Description
+      </para></entry>
+     </row>
+    </thead>
+
+    <tbody>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>spcid</structfield> <type>oid</type>
+      </para>
+      <para>
+       OID of this tablespace
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>spcname</structfield> <type>name</type>
+      </para>
+      <para>
+       Name of this tablespace
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>reads</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of read operations
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>read_bytes</structfield> <type>numeric</type>
+      </para>
+      <para>
+       The total size of read operations in bytes
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>read_time</structfield> <type>double precision</type>
+      </para>
+      <para>
+       Time spent waiting for read operations in milliseconds (if
+       <xref linkend="guc-track-io-timing"/> is enabled, otherwise zero)
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>writes</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of write operations
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>write_bytes</structfield> <type>numeric</type>
+      </para>
+      <para>
+       The total size of write operations in bytes
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>write_time</structfield> <type>double precision</type>
+      </para>
+      <para>
+       Time spent waiting for write operations in milliseconds (if
+       <xref linkend="guc-track-io-timing"/> is enabled, otherwise zero)
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>extends</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of relation extend operations
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>extend_bytes</structfield> <type>numeric</type>
+      </para>
+      <para>
+       The total size of relation extend operations in bytes
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>extend_time</structfield> <type>double precision</type>
+      </para>
+      <para>
+       Time spent waiting for relation extend operations in milliseconds (if
+       <xref linkend="guc-track-io-timing"/> is enabled, otherwise zero)
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>temp_files</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of temporary files created in this tablespace by queries in
+       any database, see <xref linkend="guc-temp-tablespaces"/>.
+       All temporary files are counted, regardless of why the temporary file
+       was created (e.g., sorting or hashing), and regardless of the
+       <xref linkend="guc-log-temp-files"/> setting.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>temp_bytes</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Total amount of data written to temporary files in this tablespace.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>stats_reset</structfield> <type>timestamp with time zone</type>
+      </para>
+      <para>
+       Time at which these statistics were last reset
+      </para></entry>
+     </row>
+    </tbody>
+   </tgroup>
+  </table>
+
+ </sect2>
+
  <sect2 id="monitoring-pg-stat-all-tables-view">
   <title><structname>pg_stat_all_tables</structname></title>
 
@@ -6186,6 +6369,26 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         <structname>pg_stat_subscription_stats</structname> view to zero. If
         the argument is <literal>NULL</literal>, reset statistics for all
         subscriptions.
+       </para>
+       <para>
+        This function is restricted to superusers by default, but other users
+        can be granted EXECUTE to run the function.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
+          <primary>pg_stat_reset_tablespace_stats</primary>
+        </indexterm>
+        <function>pg_stat_reset_tablespace_stats</function> ( <type>oid</type> )
+        <returnvalue>void</returnvalue>
+       </para>
+       <para>
+        Resets statistics for a single tablespace shown in the
+        <structname>pg_stat_tablespace</structname> view to zero. If
+        the argument is <literal>NULL</literal>, reset statistics for all
+        tablespaces.
        </para>
        <para>
         This function is restricted to superusers by default, but other users
