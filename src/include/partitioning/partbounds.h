@@ -95,6 +95,17 @@ typedef struct PartitionBoundInfoData
 								 * isn't one */
 } PartitionBoundInfoData;
 
+/*
+ * Bounds of partitions known from an earlier PartitionBoundInfo of the same
+ * table; see partition_bounds_create_hinted().
+ */
+typedef struct PartitionBoundsHint
+{
+	PartitionBoundInfo prev;	/* the earlier bound info */
+	int			nprev;			/* leading boundspecs taken from it */
+	int		   *prev_index;		/* their canonical indexes in prev */
+} PartitionBoundsHint;
+
 #define partition_bound_accepts_nulls(bi) ((bi)->null_index != -1)
 #define partition_bound_has_default(bi) ((bi)->default_index != -1)
 
@@ -106,6 +117,10 @@ extern List *get_qual_from_partbound(Relation parent,
 									 PartitionBoundSpec *spec);
 extern PartitionBoundInfo partition_bounds_create(PartitionBoundSpec **boundspecs,
 												  int nparts, PartitionKey key, int **mapping);
+extern PartitionBoundInfo partition_bounds_create_hinted(PartitionBoundSpec **boundspecs,
+														 int nparts, PartitionKey key,
+														 int **mapping,
+														 PartitionBoundsHint *hint);
 extern bool partition_bounds_equal(int partnatts, int16 *parttyplen,
 								   bool *parttypbyval, PartitionBoundInfo b1,
 								   PartitionBoundInfo b2);
