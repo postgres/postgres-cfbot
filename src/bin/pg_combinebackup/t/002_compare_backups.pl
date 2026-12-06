@@ -3,6 +3,7 @@
 use strict;
 use warnings FATAL => 'all';
 use File::Compare qw(compare_text);
+use File::Copy;
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
@@ -115,6 +116,64 @@ my $archive_wait_query =
   "SELECT pg_walfile_name('$lsn') <= last_archived_wal FROM pg_stat_archiver;";
 $primary->poll_query_until('postgres', $archive_wait_query)
   or die "Timed out while waiting for WAL segment to be archived";
+
+# Verify that combining an unpacked tar-format incremental backup omits
+# tablespace_map from the output directory and manifest. Run this before
+# starting pitr2, since --link mode lets pitr2 modify files in backup1.
+SKIP:
+{
+	my $tar = $ENV{TAR};
+	skip "no tar program available", 4
+	  if (!defined $tar || $tar eq '');
+
+	my $backup2tar = $primary->backup_dir . '/backup2_tar';
+	$primary->command_ok(
+		[
+			'pg_basebackup',
+			'--no-sync',
+			'--pgdata' => $backup2tar,
+			'--format' => 'tar',
+			'--wal-method' => 'none',
+			'--checkpoint' => 'fast',
+			'--incremental' => "$backup1path/backup_manifest",
+		],
+		"tar-format incremental backup");
+
+	my $backup2untar = $primary->backup_dir . '/backup2_untar';
+	my $tsbackup2tar = "$tempdir/tsbackup2tar";
+	mkdir($backup2untar) || die "mkdir $backup2untar: $!";
+	mkdir($tsbackup2tar) || die "mkdir $tsbackup2tar: $!";
+	system_or_bail(
+		$tar,
+		'xf' => "$backup2tar/base.tar",
+		'-C' => $backup2untar);
+	system_or_bail(
+		$tar,
+		'xf' => "$backup2tar/$tsoid.tar",
+		'-C' => $tsbackup2tar);
+	copy("$backup2tar/backup_manifest", "$backup2untar/backup_manifest")
+	  or die "could not copy $backup2tar/backup_manifest";
+	dir_symlink($tsbackup2tar, "$backup2untar/pg_tblspc/$tsoid");
+
+	my $combined = $primary->backup_dir . '/combined_tar';
+	my $tscombined = "$tempdir/tscombined";
+	$primary->command_ok(
+		[
+			'pg_combinebackup',
+			'--no-sync',
+			$mode,
+			'--tablespace-mapping' => "${tsbackup2tar}=${tscombined}",
+			'--output' => $combined,
+			$backup1path,
+			$backup2untar,
+		],
+		"combine unpacked tar incremental backup");
+	ok(!-e "$combined/tablespace_map",
+		"tablespace_map is not copied to combined backup");
+	$primary->command_ok(
+		[ 'pg_verifybackup', '--no-parse-wal', $combined ],
+		"verify combined backup from tar incremental");
+}
 
 # Perform PITR from the full backup. Disable archive_mode so that the archive
 # doesn't find out about the new timeline; that way, the later PITR below will
