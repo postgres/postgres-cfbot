@@ -2725,6 +2725,7 @@ RuleInfo
 RuleLock
 RuleStmt
 RunMode
+RunState
 RunningTransactions
 RunningTransactionsData
 SASLStatus
