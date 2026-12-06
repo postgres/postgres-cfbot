@@ -24,6 +24,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/hsearch.h"
+#include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -212,6 +213,7 @@ PreCommit_PartitionDescRecords(void)
 
 		/* an invalidation that arrives during the lookup flags it again */
 		rec->recheck = false;
+		INJECTION_POINT("partition-desc-records-lookup", NULL);
 		if (rec->valid &&
 			SearchSysCacheExists1(RELOID, ObjectIdGetDatum(parents[i])))
 			continue;
