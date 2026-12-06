@@ -1,8 +1,9 @@
 # Copyright (c) 2025-2026, PostgreSQL Global Development Group
 #
-# This test aims to validate two things: (1) that the calculated truncation
-# block never exceeds the segment size and (2) that the correct limit block
-# length is calculated for the VM fork.
+# This test aims to validate three things: (1) that the calculated truncation
+# block never exceeds the segment size, (2) that the correct limit block
+# length is calculated for the VM fork, and (3) that truncating and regrowing
+# a relation with unwritten zero-filled blocks does not restore stale blocks.
 
 use strict;
 use warnings FATAL => 'all';
@@ -13,7 +14,12 @@ use Test::More;
 # Initialize primary node
 my $primary = PostgreSQL::Test::Cluster->new('primary');
 $primary->init(has_archiving => 1, allows_streaming => 1);
-$primary->append_conf('postgresql.conf', 'summarize_wal = on');
+# Raise shared_buffers above the 1MB test default so COPY can extend
+# relations by multiple blocks at once.
+$primary->append_conf('postgresql.conf', <<EOF);
+summarize_wal = on
+shared_buffers = 2048
+EOF
 $primary->start;
 
 # Backup locations
@@ -115,7 +121,54 @@ my $restored_count =
 is($restored_count, $rows_after_truncation,
 	'Restored backup has correct row count');
 
-$primary->stop;
 $restored->stop;
+
+# Truncate t to four blocks and regrow it via two COPY commands with a low
+# fillfactor so each COPY extends t by two blocks and writes only the first.
+# With six-block segments, the first unwritten block is at the end of the
+# first segment and a new row is in the second, verifying that reconstruction
+# zero-fills unwritten blocks and preserves the first segment's length.
+my $pad =
+  '0123456789ABCDEF0123456789ABCDEF' x int($block_size / (2 * 32));
+my $t_relpath =
+  $primary->safe_psql('postgres', "SELECT pg_relation_filepath('t');");
+(my $t_inc_relpath = $t_relpath) =~ s{([^/]+)$}{INCREMENTAL.$1};
+
+$primary->safe_psql('postgres', <<EOF);
+ALTER TABLE t SET (fillfactor = 10);
+DELETE FROM t WHERE id > 4;
+VACUUM (TRUNCATE) t;
+COPY t FROM STDIN;
+100	$pad
+\\.
+COPY t FROM STDIN;
+101	$pad
+\\.
+EOF
+
+$t_blocks = $primary->safe_psql('postgres',
+	"SELECT pg_relation_size('t') / $block_size;");
+is($t_blocks, '8', 'COPY re-extended the relation to eight blocks');
+
+$primary->backup('incr2',
+	backup_options => [ '--incremental', "$full_backup/backup_manifest" ]);
+$primary->stop;
+
+ok(-f "$backup_path/incr2/$t_inc_relpath",
+	'truncated and regrown relation was backed up incrementally');
+
+my $node3 = PostgreSQL::Test::Cluster->new('node3');
+$node3->init_from_backup($primary, 'incr2', combine_with_prior => ['full']);
+$node3->start();
+
+my $node3_rows =
+  $node3->safe_psql('postgres', "SELECT array_agg(id ORDER BY id) FROM t;");
+is($node3_rows, '{1,2,3,4,100,101}',
+	'restored backup does not retain rows from truncated blocks');
+my $node3_blocks = $node3->safe_psql('postgres',
+	"SELECT pg_relation_size('t') / $block_size;");
+is($node3_blocks, '8', 'restored backup preserves relation block length');
+
+$node3->stop;
 
 done_testing();
