@@ -4418,7 +4418,7 @@ eval_const_expressions_mutator(Node *node,
 
 						case IS_FALSE:
 						case IS_NOT_TRUE:
-							return (Node *) make_notclause((Expr *) arg);
+							return negate_clause(arg);
 
 						case IS_UNKNOWN:
 							return makeBoolConst(false, false);
