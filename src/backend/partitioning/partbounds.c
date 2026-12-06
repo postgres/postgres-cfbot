@@ -67,6 +67,7 @@ typedef struct PartitionRangeBound
 	Datum	   *datums;			/* range bound datums */
 	PartitionRangeDatumKind *kind;	/* the kind of each datum */
 	bool		lower;			/* this is the lower (vs upper) bound */
+	bool		from_prev;		/* taken from a previous bound info */
 } PartitionRangeBound;
 
 /*
@@ -97,11 +98,15 @@ static int32 qsort_partition_list_value_cmp(const void *a, const void *b,
 static int32 qsort_partition_rbound_cmp(const void *a, const void *b,
 										void *arg);
 static PartitionBoundInfo create_hash_bounds(PartitionBoundSpec **boundspecs,
-											 int nparts, PartitionKey key, int **mapping);
+											 int nparts, PartitionBoundsHint *hint,
+											 PartitionKey key, int **mapping);
 static PartitionBoundInfo create_list_bounds(PartitionBoundSpec **boundspecs,
-											 int nparts, PartitionKey key, int **mapping);
+											 int nparts, PartitionBoundsHint *hint,
+											 PartitionKey key, int **mapping);
 static PartitionBoundInfo create_range_bounds(PartitionBoundSpec **boundspecs,
-											  int nparts, PartitionKey key, int **mapping);
+											  int nparts, PartitionBoundsHint *hint,
+											  PartitionKey key, int **mapping);
+static int *hint_new_index(PartitionBoundsHint *hint, int *size);
 static PartitionBoundInfo merge_list_bounds(FmgrInfo *partsupfunc,
 											Oid *partcollation,
 											RelOptInfo *outer_rel,
@@ -299,6 +304,27 @@ PartitionBoundInfo
 partition_bounds_create(PartitionBoundSpec **boundspecs, int nparts,
 						PartitionKey key, int **mapping)
 {
+	return partition_bounds_create_hinted(boundspecs, nparts, key, mapping,
+										  NULL);
+}
+
+/*
+ * partition_bounds_create_hinted
+ *		Like partition_bounds_create, but the bounds of some partitions can be
+ *		taken from an earlier PartitionBoundInfo of the same table.
+ *
+ * If hint is not NULL, the first hint->nprev entries of boundspecs are NULL:
+ * those partitions have the same bounds as the partitions with canonical
+ * indexes hint->prev_index[0..nprev-1] (in ascending order) had in
+ * hint->prev.  Their bounds are taken from there, already sorted relative to
+ * each other, so that only the bounds of the remaining partitions need to be
+ * converted from their parser node representation and sorted in.
+ */
+PartitionBoundInfo
+partition_bounds_create_hinted(PartitionBoundSpec **boundspecs, int nparts,
+							   PartitionKey key, int **mapping,
+							   PartitionBoundsHint *hint)
+{
 	int			i;
 
 	Assert(nparts > 0);
@@ -326,13 +352,13 @@ partition_bounds_create(PartitionBoundSpec **boundspecs, int nparts,
 	switch (key->strategy)
 	{
 		case PARTITION_STRATEGY_HASH:
-			return create_hash_bounds(boundspecs, nparts, key, mapping);
+			return create_hash_bounds(boundspecs, nparts, hint, key, mapping);
 
 		case PARTITION_STRATEGY_LIST:
-			return create_list_bounds(boundspecs, nparts, key, mapping);
+			return create_list_bounds(boundspecs, nparts, hint, key, mapping);
 
 		case PARTITION_STRATEGY_RANGE:
-			return create_range_bounds(boundspecs, nparts, key, mapping);
+			return create_range_bounds(boundspecs, nparts, hint, key, mapping);
 	}
 
 	Assert(false);
@@ -345,7 +371,8 @@ partition_bounds_create(PartitionBoundSpec **boundspecs, int nparts,
  */
 static PartitionBoundInfo
 create_hash_bounds(PartitionBoundSpec **boundspecs, int nparts,
-				   PartitionKey key, int **mapping)
+				   PartitionBoundsHint *hint, PartitionKey key,
+				   int **mapping)
 {
 	PartitionBoundInfo boundinfo;
 	PartitionHashBound *hbounds;
@@ -365,6 +392,16 @@ create_hash_bounds(PartitionBoundSpec **boundspecs, int nparts,
 	for (i = 0; i < nparts; i++)
 	{
 		PartitionBoundSpec *spec = boundspecs[i];
+
+		if (hint != NULL && i < hint->nprev)
+		{
+			Datum	   *datum = hint->prev->datums[hint->prev_index[i]];
+
+			hbounds[i].modulus = DatumGetInt32(datum[0]);
+			hbounds[i].remainder = DatumGetInt32(datum[1]);
+			hbounds[i].index = i;
+			continue;
+		}
 
 		if (spec->strategy != PARTITION_STRATEGY_HASH)
 			elog(ERROR, "invalid strategy in partition bound spec");
@@ -458,7 +495,8 @@ get_non_null_list_datum_count(PartitionBoundSpec **boundspecs, int nparts)
  */
 static PartitionBoundInfo
 create_list_bounds(PartitionBoundSpec **boundspecs, int nparts,
-				   PartitionKey key, int **mapping)
+				   PartitionBoundsHint *hint, PartitionKey key,
+				   int **mapping)
 {
 	PartitionBoundInfo boundinfo;
 	PartitionListValue *all_values;
@@ -469,6 +507,10 @@ create_list_bounds(PartitionBoundSpec **boundspecs, int nparts,
 	int			default_index = -1;
 	int			null_index = -1;
 	Datum	   *boundDatums;
+	int			nprev = hint ? hint->nprev : 0;
+	int		   *newidx = NULL;
+	int			nnewidx = 0;
+	int			nfromprev = 0;
 
 	boundinfo = palloc0_object(PartitionBoundInfoData);
 	boundinfo->strategy = key->strategy;
@@ -476,11 +518,55 @@ create_list_bounds(PartitionBoundSpec **boundspecs, int nparts,
 	boundinfo->null_index = -1;
 	boundinfo->default_index = -1;
 
-	ndatums = get_non_null_list_datum_count(boundspecs, nparts);
+	/*
+	 * The values of the partitions taken from the previous bound info are
+	 * there in sorted order already; find which of them are still wanted.
+	 */
+	if (nprev > 0)
+	{
+		PartitionBoundInfo prev = hint->prev;
+
+		newidx = hint_new_index(hint, &nnewidx);
+		for (i = 0; i < prev->ndatums; i++)
+		{
+			int			c = prev->indexes[i];
+
+			if (c >= 0 && c < nnewidx && newidx[c] >= 0)
+				nfromprev++;
+		}
+		if (prev->null_index >= 0 && prev->null_index < nnewidx &&
+			newidx[prev->null_index] >= 0)
+			null_index = newidx[prev->null_index];
+		if (prev->default_index >= 0 && prev->default_index < nnewidx &&
+			newidx[prev->default_index] >= 0)
+			default_index = newidx[prev->default_index];
+	}
+
+	ndatums = nfromprev +
+		get_non_null_list_datum_count(boundspecs + nprev, nparts - nprev);
 	all_values = palloc_array(PartitionListValue, ndatums);
 
+	j = 0;
+	if (nprev > 0)
+	{
+		PartitionBoundInfo prev = hint->prev;
+
+		for (i = 0; i < prev->ndatums; i++)
+		{
+			int			c = prev->indexes[i];
+
+			if (c >= 0 && c < nnewidx && newidx[c] >= 0)
+			{
+				all_values[j].index = newidx[c];
+				all_values[j].value = prev->datums[i][0];
+				j++;
+			}
+		}
+		pfree(newidx);
+	}
+
 	/* Create a unified list of non-null values across all partitions. */
-	for (j = 0, i = 0; i < nparts; i++)
+	for (i = nprev; i < nparts; i++)
 	{
 		PartitionBoundSpec *spec = boundspecs[i];
 		ListCell   *c;
@@ -671,7 +757,8 @@ create_list_bounds(PartitionBoundSpec **boundspecs, int nparts,
  */
 static PartitionBoundInfo
 create_range_bounds(PartitionBoundSpec **boundspecs, int nparts,
-					PartitionKey key, int **mapping)
+					PartitionBoundsHint *hint, PartitionKey key,
+					int **mapping)
 {
 	PartitionBoundInfo boundinfo;
 	PartitionRangeBound **rbounds = NULL;
@@ -685,6 +772,7 @@ create_range_bounds(PartitionBoundSpec **boundspecs, int nparts,
 	int			next_index = 0;
 	Datum	   *boundDatums;
 	PartitionRangeDatumKind *boundKinds;
+	int			nprev = hint ? hint->nprev : 0;
 
 	boundinfo = palloc0_object(PartitionBoundInfoData);
 	boundinfo->strategy = key->strategy;
@@ -694,10 +782,72 @@ create_range_bounds(PartitionBoundSpec **boundspecs, int nparts,
 	boundinfo->default_index = -1;
 
 	all_bounds = palloc0_array(PartitionRangeBound *, 2 * nparts);
+	ndatums = 0;
+
+	/*
+	 * Take the bounds of the partitions known from the previous bound info
+	 * from there.  A partition's upper bound is the datum whose index entry
+	 * is the partition, and its lower bound is the datum just before that one
+	 * (which may be the upper bound of the partition before it).
+	 */
+	if (nprev > 0)
+	{
+		PartitionBoundInfo previnfo = hint->prev;
+		int		   *newidx;
+		int			nnewidx;
+		int		   *upper_at;
+		PartitionRangeBound *space;
+
+		newidx = hint_new_index(hint, &nnewidx);
+		upper_at = palloc_array(int, nnewidx);
+		for (i = 0; i < nnewidx; i++)
+			upper_at[i] = -1;
+		for (i = 0; i < previnfo->ndatums; i++)
+		{
+			int			c = previnfo->indexes[i];
+
+			if (c >= 0 && c < nnewidx)
+				upper_at[c] = i;
+		}
+		if (previnfo->default_index >= 0 && previnfo->default_index < nnewidx &&
+			newidx[previnfo->default_index] >= 0)
+			default_index = newidx[previnfo->default_index];
+
+		space = palloc_array(PartitionRangeBound, 2 * nprev);
+		for (i = 0; i < nprev; i++)
+		{
+			int			u = upper_at[hint->prev_index[i]];
+			PartitionRangeBound *lower,
+					   *upper;
+
+			if (u < 0)
+			{
+				/* the default partition */
+				Assert(default_index == i);
+				continue;
+			}
+			Assert(u > 0);
+			lower = &space[2 * i];
+			lower->index = i;
+			lower->datums = previnfo->datums[u - 1];
+			lower->kind = previnfo->kind[u - 1];
+			lower->lower = true;
+			lower->from_prev = true;
+			upper = &space[2 * i + 1];
+			upper->index = i;
+			upper->datums = previnfo->datums[u];
+			upper->kind = previnfo->kind[u];
+			upper->lower = false;
+			upper->from_prev = true;
+			all_bounds[ndatums++] = lower;
+			all_bounds[ndatums++] = upper;
+		}
+		pfree(newidx);
+		pfree(upper_at);
+	}
 
 	/* Create a unified list of range bounds across all the partitions. */
-	ndatums = 0;
-	for (i = 0; i < nparts; i++)
+	for (i = nprev; i < nparts; i++)
 	{
 		PartitionBoundSpec *spec = boundspecs[i];
 		PartitionRangeBound *lower,
@@ -740,10 +890,18 @@ create_range_bounds(PartitionBoundSpec **boundspecs, int nparts,
 	{
 		PartitionRangeBound *cur = all_bounds[i];
 		bool		is_distinct = false;
+		bool		both_prev;
 		int			j;
 
-		/* Is the current bound distinct from the previous one? */
-		for (j = 0; j < key->partnatts; j++)
+		/*
+		 * Is the current bound distinct from the previous one?  Two bounds
+		 * taken from the previous bound info are the same datum there if
+		 * equal, and distinct otherwise, since it holds distinct bounds.
+		 */
+		both_prev = (prev != NULL && prev->from_prev && cur->from_prev);
+		if (both_prev)
+			is_distinct = (cur->datums != prev->datums);
+		for (j = 0; !both_prev && j < key->partnatts; j++)
 		{
 			Datum		cmpval;
 
@@ -3770,6 +3928,30 @@ qsort_partition_hbound_cmp(const void *a, const void *b)
 
 	return partition_hbound_cmp(h1->modulus, h1->remainder,
 								h2->modulus, h2->remainder);
+}
+
+/*
+ * hint_new_index
+ *		Map canonical indexes in hint->prev to indexes in the new boundspecs.
+ *
+ * Returns an array of *size elements, -1 for partitions not taken over.
+ */
+static int *
+hint_new_index(PartitionBoundsHint *hint, int *size)
+{
+	int		   *newidx;
+
+	Assert(hint->nprev > 0);
+	*size = hint->prev_index[hint->nprev - 1] + 1;
+	newidx = palloc_array(int, *size);
+	for (int i = 0; i < *size; i++)
+		newidx[i] = -1;
+	for (int i = 0; i < hint->nprev; i++)
+	{
+		Assert(i == 0 || hint->prev_index[i] > hint->prev_index[i - 1]);
+		newidx[hint->prev_index[i]] = i;
+	}
+	return newidx;
 }
 
 /*

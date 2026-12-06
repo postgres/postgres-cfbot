@@ -135,3 +135,20 @@ CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (1) to (2) PARTITION BY RANGE (a
 CREATE TABLE p1_1 PARTITION OF p1 FOR VALUES FROM (1) TO (2);
 CREATE UNIQUE INDEX ON ONLY p1 (a);
 INSERT INTO p1 VALUES (1) ON CONFLICT (a) DO NOTHING;
+
+--
+-- A partition re-attached with another bound in the same session must be
+-- routed by its new bound (partition bounds are cached across rebuilds of the
+-- partition descriptor)
+--
+create table ptif_rebound (a int) partition by range (a);
+create table ptif_rebound1 partition of ptif_rebound for values from (0) to (10);
+create table ptif_rebound2 partition of ptif_rebound for values from (10) to (20);
+insert into ptif_rebound values (5), (15);
+alter table ptif_rebound detach partition ptif_rebound2;
+delete from ptif_rebound2;
+alter table ptif_rebound attach partition ptif_rebound2 for values from (100) to (200);
+insert into ptif_rebound values (150);
+insert into ptif_rebound values (15);  -- error
+select tableoid::regclass, a from ptif_rebound order by a;
+drop table ptif_rebound;
