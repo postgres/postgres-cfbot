@@ -5257,8 +5257,16 @@ CommitSubTransaction(void)
 	/* Do the actual "commit", such as it is */
 	s->state = TRANS_COMMIT;
 
-	/* Must CCI to ensure commands of subtransaction are seen as done */
-	CommandCounterIncrement();
+	/*
+	 * Must CCI to ensure commands of subtransaction are seen as done.  But an
+	 * internal subtransaction in parallel mode may not assign an XID or
+	 * advance the command counter, so it has no commands of its own to
+	 * finish.  Skip the CCI there: it would fail if our parent has already
+	 * used the current command ID, as the leader of a parallel CREATE TABLE
+	 * AS does.
+	 */
+	if (!IsInParallelMode())
+		CommandCounterIncrement();
 
 	/*
 	 * Prior to 8.4 we marked subcommit in clog at this point.  We now only
