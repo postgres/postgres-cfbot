@@ -1770,6 +1770,7 @@ MergeStmt
 MergeSupportFunc
 MergeWhenClause
 MetaCommand
+MetaCommandResult
 MinMaxAggInfo
 MinMaxAggPath
 MinMaxExpr
