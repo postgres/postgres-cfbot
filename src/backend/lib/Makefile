@@ -20,7 +20,6 @@ OBJS = \
 	ilist.o \
 	integerset.o \
 	knapsack.o \
-	pairingheap.o \
 	rbtree.o \
 
 include $(top_srcdir)/src/backend/common.mk

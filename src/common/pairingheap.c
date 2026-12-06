@@ -17,12 +17,16 @@
  * Portions Copyright (c) 2012-2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
- *	  src/backend/lib/pairingheap.c
+ *	  src/common/pairingheap.c
  *
  *-------------------------------------------------------------------------
  */
 
+#ifdef FRONTEND
+#include "postgres_fe.h"
+#else
 #include "postgres.h"
+#endif
 
 #include "lib/pairingheap.h"
 

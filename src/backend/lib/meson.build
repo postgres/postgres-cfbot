@@ -8,6 +8,5 @@ backend_sources += files(
   'ilist.c',
   'integerset.c',
   'knapsack.c',
-  'pairingheap.c',
   'rbtree.c',
 )
