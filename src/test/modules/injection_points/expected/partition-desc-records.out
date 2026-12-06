@@ -1,0 +1,34 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1build s2drop s1commit s2flood s1next
+step s1build: SELECT count(*) FROM pdr_parent;
+count
+-----
+    0
+(1 row)
+
+step s2drop: DROP TABLE pdr_parent;
+step s1commit: SELECT 1 AS released; <waiting ...>
+step s2flood: 
+	DO $$
+	BEGIN
+		FOR i IN 1..1000 LOOP
+			EXECUTE format('CREATE TABLE pdr_flood.t%s (a int, b text)', i);
+		END LOOP;
+	END
+	$$;
+	SELECT FROM injection_points_detach('partition-desc-records-lookup');
+	SELECT FROM injection_points_wakeup('partition-desc-records-lookup');
+
+step s1commit: <... completed>
+released
+--------
+       1
+(1 row)
+
+step s1next: SELECT 2 AS next;
+next
+----
+   2
+(1 row)
+
