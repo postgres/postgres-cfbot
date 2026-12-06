@@ -1043,12 +1043,15 @@ process_directory_recursively(Oid tsoid,
 		}
 
 		/*
-		 * Skip the backup_label and backup_manifest files; they require
-		 * special handling and are handled elsewhere.
+		 * Skip backup_label and backup_manifest, as they require special
+		 * handling and are generated elsewhere. Also skip tablespace_map,
+		 * since tablespace links are created directly in pg_tblspc and
+		 * keeping it would cause recovery to overwrite them.
 		 */
 		if (relative_path == NULL &&
 			(strcmp(de->d_name, "backup_label") == 0 ||
-			 strcmp(de->d_name, "backup_manifest") == 0))
+			 strcmp(de->d_name, "backup_manifest") == 0 ||
+			 strcmp(de->d_name, "tablespace_map") == 0))
 			continue;
 
 		/*
