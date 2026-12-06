@@ -106,6 +106,15 @@ extern PGDLLIMPORT ExecutorCheckPerms_hook_type ExecutorCheckPerms_hook;
 typedef struct Path Path;		/* avoid including pathnodes.h here */
 
 extern void ExecReScan(PlanState *node);
+extern void ExecReScanChildren(PlanState **children, int nchildren,
+							   Bitmapset *chgParam);
+extern void ExecInitDeferredChildRescan(DeferredChildRescan *dcr,
+										int nchildren);
+extern void ExecDeferChildRescan(DeferredChildRescan *dcr,
+								 PlanState **children, int nchildren,
+								 Bitmapset *chgParam);
+extern void ExecCatchUpChildRescan(DeferredChildRescan *dcr,
+								   PlanState *child, int childno);
 extern void ExecMarkPos(PlanState *node);
 extern void ExecRestrPos(PlanState *node);
 extern bool ExecSupportsMarkRestore(Path *pathnode);
@@ -327,6 +336,21 @@ ExecProcNode(PlanState *node)
 		ExecReScan(node);		/* let ReScan handle this */
 
 	return node->ExecProcNode(node);
+}
+
+/*
+ * ExecPrepareDeferredChild
+ *
+ * Must be called before executing the childno'th child of a node that uses
+ * ExecDeferChildRescan(), to deliver any rescan signaling that was deferred.
+ */
+static inline void
+ExecPrepareDeferredChild(DeferredChildRescan *dcr, PlanState *child,
+						 int childno)
+{
+	/* Is the child lagging, i.e. has it missed any rescans of its parent? */
+	if (dcr->child_generation[childno] != dcr->generation)
+		ExecCatchUpChildRescan(dcr, child, childno);
 }
 #endif
 

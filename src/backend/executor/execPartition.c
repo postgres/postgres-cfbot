@@ -24,16 +24,19 @@
 #include "foreign/fdwapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "nodes/nodeFuncs.h"
 #include "partitioning/partbounds.h"
 #include "partitioning/partdesc.h"
 #include "partitioning/partprune.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/acl.h"
+#include "utils/datum.h"
 #include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/partcache.h"
 #include "utils/rls.h"
 #include "utils/ruleutils.h"
+#include "varatt.h"
 
 
 /*-----------------------
@@ -197,6 +200,10 @@ static void InitExecPartitionPruneContexts(PartitionPruneState *prunestate,
 										   PlanState *parent_plan,
 										   Bitmapset *initially_valid_subplans,
 										   int n_total_subplans);
+static void InitExecParamTracking(PartitionPruneState *prunestate);
+static bool find_exec_param_types_walker(Node *node,
+										 PartitionPruneState *prunestate);
+static void save_exec_param_values(PartitionPruneState *prunestate);
 static void find_matching_subplans_recurse(PartitionPruningData *prunedata,
 										   PartitionedRelPruningData *pprune,
 										   bool initial_prune,
@@ -2146,6 +2153,10 @@ CreatePartitionPruneState(EState *estate, PartitionPruneInfo *pruneinfo,
 	prunestate->other_subplans = bms_copy(pruneinfo->other_subplans);
 	prunestate->do_initial_prune = false;	/* may be set below */
 	prunestate->do_exec_prune = false;	/* may be set below */
+	prunestate->nexecparams = 0;
+	prunestate->execparams = NULL;
+	prunestate->execparams_valid = false;
+	prunestate->execparam_context = NULL;
 	prunestate->num_partprunedata = n_part_hierarchies;
 
 	/*
@@ -2368,7 +2379,124 @@ CreatePartitionPruneState(EState *estate, PartitionPruneInfo *pruneinfo,
 		i++;
 	}
 
+	if (prunestate->do_exec_prune)
+		InitExecParamTracking(prunestate);
+
 	return prunestate;
+}
+
+/*
+ * InitExecParamTracking
+ *		Set up prunestate->execparams, which ExecPartitionPruneParamsChanged
+ *		uses to detect whether exec pruning needs to be performed again.
+ *
+ * We need the type of each Param to be able to compare and copy its value,
+ * so dig the Params out of the exec pruning steps.  If for some reason we
+ * don't find all of them, leave execparams NULL, which means that pruning
+ * will be done again every time any of the Params is reported as changed.
+ */
+static void
+InitExecParamTracking(PartitionPruneState *prunestate)
+{
+	int			nparams = bms_num_members(prunestate->execparamids);
+	int			paramid;
+	int			i;
+	bool		need_context = false;
+
+	/* No Params used by exec pruning, so nothing to track */
+	if (nparams == 0)
+		return;
+
+	/* One entry per Param, in execparamids order; types are filled in below */
+	prunestate->nexecparams = nparams;
+	prunestate->execparams = palloc0_array(PartitionPruneParam, nparams);
+	i = 0;
+	paramid = -1;
+	while ((paramid = bms_next_member(prunestate->execparamids, paramid)) >= 0)
+		prunestate->execparams[i++].paramid = paramid;
+
+	/* Look for the Params in the exec pruning steps of every partitioned rel */
+	for (i = 0; i < prunestate->num_partprunedata; i++)
+	{
+		PartitionPruningData *prunedata = prunestate->partprunedata[i];
+
+		for (int j = 0; j < prunedata->num_partrelprunedata; j++)
+		{
+			PartitionedRelPruningData *pprune = &prunedata->partrelprunedata[j];
+			ListCell   *lc;
+
+			foreach(lc, pprune->exec_pruning_steps)
+			{
+				PartitionPruneStepOp *step = lfirst(lc);
+
+				/* Only "op" steps have expressions; combine steps don't */
+				if (!IsA(step, PartitionPruneStepOp))
+					continue;
+
+				(void) find_exec_param_types_walker((Node *) step->exprs,
+													prunestate);
+			}
+		}
+	}
+
+	/* Check that every Param was found, and whether any is pass-by-ref */
+	for (i = 0; i < nparams; i++)
+	{
+		PartitionPruneParam *pp = &prunestate->execparams[i];
+
+		/* typlen is never 0 for a valid type, so this one wasn't found */
+		if (pp->typlen == 0)
+		{
+			/* Give up on tracking; always re-prune when Params change */
+			pfree(prunestate->execparams);
+			prunestate->execparams = NULL;
+			prunestate->nexecparams = 0;
+			return;
+		}
+
+		/* Pass-by-ref values must be copied, see save_exec_param_values */
+		if (!pp->typbyval)
+			need_context = true;
+	}
+
+	/* Create memory context for the saved copies of pass-by-ref values */
+	if (need_context)
+		prunestate->execparam_context =
+			AllocSetContextCreate(CurrentMemoryContext,
+								  "Partition Prune Params",
+								  ALLOCSET_SMALL_SIZES);
+}
+
+/*
+ * find_exec_param_types_walker
+ *		Fill in the type details of each entry in prunestate->execparams.
+ */
+static bool
+find_exec_param_types_walker(Node *node, PartitionPruneState *prunestate)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Param))
+	{
+		Param	   *param = (Param *) node;
+
+		if (param->paramkind != PARAM_EXEC)
+			return false;
+
+		for (int i = 0; i < prunestate->nexecparams; i++)
+		{
+			PartitionPruneParam *pp = &prunestate->execparams[i];
+
+			if (pp->paramid == param->paramid && pp->typlen == 0)
+				get_typlenbyval(param->paramtype, &pp->typlen,
+								&pp->typbyval);
+		}
+		return false;
+	}
+
+	return expression_tree_walker(node, find_exec_param_types_walker,
+								  prunestate);
 }
 
 /*
@@ -2693,7 +2821,139 @@ ExecFindMatchingSubPlans(PartitionPruneState *prunestate,
 
 	MemoryContextReset(prunestate->prune_context);
 
+	/*
+	 * Remember the values of the Params that this result is based on, so that
+	 * ExecPartitionPruneParamsChanged can tell if it can be reused.
+	 */
+	if (!initial_prune && prunestate->execparams != NULL)
+		save_exec_param_values(prunestate);
+
 	return result;
+}
+
+/*
+ * ExecPartitionPruneParamsChanged
+ *		Determine whether exec pruning must be performed again, given that
+ *		the parent plan node is being rescanned with the given chgParam.
+ *
+ * Exec pruning has to be redone whenever the value of any of the Params in
+ * prunestate->execparamids changes.  However, plan nodes that set Params,
+ * such as a parameterized Nested Loop, report a Param as changed each time
+ * they set it, even if its new value is the same as before.  To avoid
+ * pointless work in that case, compare the current values with the values
+ * that were used by the last exec pruning.  The values are compared using
+ * datumIsEqual(), so values that are equal but have a different binary
+ * representation will be considered as changed, which is harmless.
+ */
+bool
+ExecPartitionPruneParamsChanged(PartitionPruneState *prunestate,
+								Bitmapset *chgParam)
+{
+	ParamExecData *paramvals;
+
+	/* None of the Params used by exec pruning was reported as changed */
+	if (!bms_overlap(chgParam, prunestate->execparamids))
+		return false;
+
+	/*
+	 * No saved values to compare with: tracking is disabled, pruning hasn't
+	 * been done yet, or the last save gave up partway.
+	 */
+	if (!prunestate->execparams_valid)
+		return true;
+
+	paramvals = prunestate->econtext->ecxt_param_exec_vals;
+	for (int i = 0; i < prunestate->nexecparams; i++)
+	{
+		PartitionPruneParam *pp = &prunestate->execparams[i];
+		ParamExecData *prm = &paramvals[pp->paramid];
+
+		/* Not reported as changed, so its saved value still holds */
+		if (!bms_is_member(pp->paramid, chgParam))
+			continue;
+
+		/* An InitPlan output that hasn't been recomputed yet */
+		if (prm->execPlan != NULL)
+			return true;
+
+		/* Changed between NULL and non-NULL */
+		if (prm->isnull != pp->isnull)
+			return true;
+
+		/* Both NULL, so equal */
+		if (prm->isnull)
+			continue;
+
+		/* We don't save TOAST pointers, see save_exec_param_values */
+		if (pp->typlen == -1 &&
+			VARATT_IS_EXTERNAL(DatumGetPointer(prm->value)))
+			return true;
+
+		if (!datumIsEqual(prm->value, pp->value, pp->typbyval, pp->typlen))
+			return true;
+	}
+
+	/* Every changed Param has the same value as at the last pruning */
+	return false;
+}
+
+/*
+ * save_exec_param_values
+ *		Save the current values of the Params in prunestate->execparams.
+ */
+static void
+save_exec_param_values(PartitionPruneState *prunestate)
+{
+	ParamExecData *paramvals = prunestate->econtext->ecxt_param_exec_vals;
+	MemoryContext oldcontext;
+
+	/*
+	 * Invalidate first: the reset below frees the memory the saved values
+	 * point to, and we may give up partway through the loop.
+	 */
+	prunestate->execparams_valid = false;
+
+	/*
+	 * Free the copies saved by the previous call, which are no longer needed.
+	 * Otherwise every re-prune would leak a copy of each pass-by-ref value.
+	 * The context is only created if some Param is pass-by-ref.
+	 */
+	if (prunestate->execparam_context != NULL)
+		MemoryContextReset(prunestate->execparam_context);
+
+	for (int i = 0; i < prunestate->nexecparams; i++)
+	{
+		PartitionPruneParam *pp = &prunestate->execparams[i];
+		ParamExecData *prm = &paramvals[pp->paramid];
+
+		/*
+		 * If an InitPlan output wasn't computed because the pruning steps
+		 * didn't need it, we don't know what value the result is based on.
+		 */
+		if (prm->execPlan != NULL)
+			return;
+
+		pp->isnull = prm->isnull;
+		if (prm->isnull || pp->typbyval)
+		{
+			pp->value = prm->value;
+			continue;
+		}
+
+		/*
+		 * Don't try to remember TOAST pointers or expanded objects, since
+		 * comparing those wouldn't tell us whether the value is the same.
+		 */
+		if (pp->typlen == -1 &&
+			VARATT_IS_EXTERNAL(DatumGetPointer(prm->value)))
+			return;
+
+		oldcontext = MemoryContextSwitchTo(prunestate->execparam_context);
+		pp->value = datumCopy(prm->value, false, pp->typlen);
+		MemoryContextSwitchTo(oldcontext);
+	}
+
+	prunestate->execparams_valid = true;
 }
 
 /*
