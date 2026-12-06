@@ -1049,7 +1049,14 @@ restore_toc_entry(ArchiveHandle *AH, TocEntry *te, bool is_parallel)
 					 */
 					if (AH->outputKind == OUTPUT_COPYDATA &&
 						RestoringToDB(AH))
-						EndDBCopyMode(&AH->public, te->tag);
+					{
+						int64		ntuples;
+
+						ntuples = EndDBCopyMode(&AH->public, te->tag);
+						if (ntuples >= 0)
+							pg_log_info("restored %" PRId64 " rows of table \"%s.%s\"",
+										ntuples, te->namespace, te->tag);
+					}
 					AH->outputKind = OUTPUT_SQLCMDS;
 
 					/* close out the transaction started above */

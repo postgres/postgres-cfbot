@@ -132,14 +132,36 @@ foreach my $case (@fmt_cases)
 	$want_dump_sql = $sql_from_pg_restore unless $want_dump_sql;
 
 	# direct pg_restore to database
-	$node->command_ok(
-		[
-			'pg_restore', @$extra_restore,
-			'--verbose', '--clean',
-			'--dbname' => $node->connstr('regression_utf8'),
-			$dump_file,
-		],
-		"restore$space_rextra from $fmt$space_dextra");
+	$result = run_log [
+		'pg_restore', @$extra_restore,
+		'--verbose', '--clean',
+		'--dbname' => $node->connstr('regression_utf8'),
+		$dump_file,
+	  ],
+	  '2>' => \$stderr;
+	ok($result, "restore$space_rextra from $fmt$space_dextra");
+
+	# COPY reports the rows restored; INSERT commands do not
+	if (grep { /inserts/ } @$extra_dump)
+	{
+		unlike(
+			$stderr,
+			qr/restored \d+ rows/,
+			"restore$space_rextra from $fmt$space_dextra: no row counts");
+	}
+	else
+	{
+		like(
+			$stderr,
+			qr/restored 3 rows of table "public\.t"/,
+			"restore$space_rextra from $fmt$space_dextra: reports rows restored"
+		);
+		like(
+			$stderr,
+			qr/restored 0 rows of table "public\.view_base_table"/,
+			"restore$space_rextra from $fmt$space_dextra: reports empty table"
+		);
+	}
 
 	# compare round trip
 	$result = run_log [
