@@ -39,6 +39,7 @@ ISOLATION = basic \
 	    $(WAIT_CLEANUP_TST) \
 	    heap_lock_update \
 	    on_conflict_probe_window \
+	    partition-desc-records \
 	    multixact-aborted-updater
 
 # some isolation tests require wal_level=replica
