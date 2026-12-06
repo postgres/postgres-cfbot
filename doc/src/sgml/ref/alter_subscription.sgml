@@ -341,6 +341,12 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
      </para>
 
      <para>
+      The <literal>slot_name</literal> parameter cannot be specified together
+      with <literal>failover</literal> or <literal>two_phase = false</literal>
+      in the same command.
+     </para>
+
+     <para>
       When altering <link linkend="sql-createsubscription-params-with-two-phase"><literal>two_phase</literal></link>
       from <literal>true</literal> to <literal>false</literal>, the backend
       process reports an error if any prepared transactions done by the
