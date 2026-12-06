@@ -559,6 +559,9 @@ CopyStmt
 CopyToRoutine
 CopyToState
 CopyToStateData
+CoroFunc
+CoroResult
+Coroutine
 Cost
 CostSelector
 Counters
