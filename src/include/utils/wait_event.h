@@ -20,7 +20,143 @@ static inline void pgstat_report_wait_end(void);
 extern void pgstat_set_wait_event_storage(uint32 *wait_event_info);
 extern void pgstat_reset_wait_event_storage(void);
 
-extern PGDLLIMPORT uint32 *my_wait_event_info;
+/*
+ * Local wait event timing buffer.
+ *
+ * A process that wants to know how long its waits took can enable a small,
+ * backend-local buffer.  Once it is enabled, pgstat_report_wait_start() and
+ * pgstat_report_wait_end() (below) append one fixed-size record per completed
+ * wait to that buffer.  Only fixed core code runs inside a wait site: no hook,
+ * no allocation, no lock, no error report.  The buffered records are handed to
+ * registered consumer callbacks later, at safe points (see
+ * pgstat_drain_wait_events()), where a consumer may do anything ordinary
+ * backend code may do.
+ *
+ * The buffer carries one opaque 32-bit context tag, set by the consumer with
+ * pgstat_set_wait_event_context() and copied into each record when its wait
+ * starts.  Core attaches no meaning to it; it lets a consumer recover state
+ * that has changed by the time a batch is drained (for example, whether the
+ * wait started inside a transaction).
+ */
+typedef struct WaitEventRecord
+{
+	uint32		wait_event_info;	/* full 32-bit wait event code */
+	uint32		context;			/* opaque consumer tag, copied at wait start */
+	int64		end_ns;				/* monotonic nanoseconds at wait end */
+	int64		duration_ns;		/* wait duration, clamped to >= 0 */
+} WaitEventRecord;
+
+StaticAssertDecl(sizeof(WaitEventRecord) == 24,
+				 "WaitEventRecord must stay 24 bytes");
+
+/*
+ * Default buffer capacity, in records.  2048 records are 48 KiB per process
+ * that enables timing.  The buffer must absorb every wait that completes
+ * between two safe points, and some stretches (a long write loop that holds
+ * off interrupts, say) complete well over a thousand waits; 1024 would make
+ * overflow, which loses per-event detail, too easy to reach, while the extra
+ * 24 KiB is negligible next to other per-backend memory.  Records are written
+ * sequentially, so only the part currently in use occupies cache.
+ */
+#define WAIT_EVENT_BUF_DEFAULT_CAP	2048
+#define WAIT_EVENT_BUF_MIN_CAP		16
+#define WAIT_EVENT_BUF_MAX_CAP		16384
+
+/* Request a drain once this many records are buffered */
+#define WAIT_EVENT_BUF_HIGH_WATER(cap)	(((cap) * 3) / 4)
+
+/*
+ * Default time-based drain trigger: request a drain when a wait ends and this
+ * long has passed since the last drain.  This bounds how stale the consumer's
+ * view of a slow process can get without an extra clock read: the wait-end
+ * timestamp is already in hand.  10 ms makes the drain cost (one batch call
+ * per consumer) negligible even for a process that waits continuously.
+ */
+#define WAIT_EVENT_DRAIN_INTERVAL_NS	INT64CONST(10000000)
+
+/*
+ * The buffer itself is private to wait_event.c; see utils/wait_event_timing.h
+ * for the few places (tests) that need to look inside it.  Everything else
+ * only needs to know whether a buffer exists.
+ */
+typedef struct WaitEventLocalBuffer WaitEventLocalBuffer;
+/*
+ * The wait event reporting pointer and the buffer pointer live in one struct,
+ * so that the compiler can address both of them from one base register.
+ * info must stay the first member.
+ */
+typedef struct WaitEventReportState
+{
+	uint32	   *info;			/* where wait events are reported */
+	WaitEventLocalBuffer *buf;	/* NULL unless timing is enabled here */
+} WaitEventReportState;
+
+extern PGDLLIMPORT WaitEventReportState wait_event_report_state;
+
+/* old name kept so existing code and extensions compile unchanged */
+#define my_wait_event_info (wait_event_report_state.info)
+
+/*
+ * Out-of-line, cold slow paths for the timing-enabled branch of
+ * pgstat_report_wait_start() and pgstat_report_wait_end() below.
+ *
+ * Every backend reaches those two inlines at every wait, but only a process
+ * that has enabled local wait event timing ever takes the timing branch.  That
+ * branch is hinted unlikely() so the disabled case is laid out as the
+ * fall-through; without the hint GCC puts the enabled path there instead, as
+ * it treats a pointer compared with NULL as probably non-NULL.  The work
+ * lives here, out of line and marked cold, rather than inlined at every wait
+ * site, and is reached by a direct call: with timing disabled the inline
+ * costs one compare of the buffer pointer against NULL and one conditional
+ * branch; with it enabled, that branch, the call and the jump back.  The
+ * buffer pointer sits in wait_event_report_state next to the reported-event
+ * pointer, so both live in one cache line and, in position-independent code,
+ * are addressed from one base register.
+ */
+extern pg_noinline pg_attribute_cold void pgstat_wait_timing_begin_slow(uint32 wait_event_info);
+extern pg_noinline pg_attribute_cold void pgstat_wait_timing_end_slow(void);
+
+/*
+ * Drain callback.  Called at a safe point with the records buffered since the
+ * previous drain, plus the number and total duration of waits that did not
+ * fit in the buffer.  The callback may allocate, take locks and report errors;
+ * waits it performs itself are not recorded.  The records array is valid only
+ * for the duration of the call.
+ */
+typedef void (*wait_event_drain_callback) (const WaitEventRecord *records,
+										   int nrecords,
+										   uint64 dropped_count,
+										   uint64 dropped_ns,
+										   void *arg);
+
+/*
+ * Consumer contract:
+ *
+ * - Drain callbacks are meant for a single consumer per process.  If a
+ *   callback throws an error, the batch is NOT delivered to consumers later in
+ *   the registry, and it is discarded: the buffer is emptied exactly once per
+ *   drain, whatever happens.  Several consumers may be registered, but they
+ *   share each batch's fate.
+ *
+ * - Core registers a before_shmem_exit callback, the first time timing is
+ *   enabled, that makes a final drain.  Callbacks run in LIFO order, so a
+ *   consumer's own before_shmem_exit cleanup registered after that point runs
+ *   BEFORE the final drain, which would then deliver into freed consumer
+ *   state.  A consumer must therefore either unregister itself in its cleanup
+ *   (pgstat_unregister_wait_event_consumer drains first), or register that
+ *   cleanup before enabling timing.
+ */
+#define WAIT_EVENT_MAX_CONSUMERS	8
+
+extern void pgstat_register_wait_event_consumer(wait_event_drain_callback cb, void *arg);
+extern void pgstat_unregister_wait_event_consumer(wait_event_drain_callback cb, void *arg);
+extern void pgstat_set_wait_event_timing_enabled(bool enabled, int capacity);
+extern void pgstat_set_wait_event_drain_interval(int64 interval_ns);
+extern void pgstat_drain_wait_events(void);
+extern void pgstat_drain_wait_events_if_pending(void);
+extern void pgstat_set_wait_event_context(uint32 ctx);
+extern void pgstat_report_wait_end_abort(void);
+extern void pgstat_wait_event_timing_child_init(void);
 
 
 /*
@@ -71,6 +207,10 @@ pgstat_report_wait_start(uint32 wait_event_info)
 	 * four-bytes, updates are atomic.
 	 */
 	*(volatile uint32 *) my_wait_event_info = wait_event_info;
+
+	/* if timing is enabled here, record the start; see the slow fns above */
+	if (unlikely(wait_event_report_state.buf != NULL))
+		pgstat_wait_timing_begin_slow(wait_event_info);
 }
 
 /* ----------
@@ -84,6 +224,14 @@ pgstat_report_wait_end(void)
 {
 	/* see pgstat_report_wait_start() */
 	*(volatile uint32 *) my_wait_event_info = 0;
+
+	/*
+	 * Clear the reported event first (above), then record the finished wait.
+	 * Storing first keeps *my_wait_event_info zero while the cold function
+	 * runs and avoids keeping the event pointer live across the call.
+	 */
+	if (unlikely(wait_event_report_state.buf != NULL))
+		pgstat_wait_timing_end_slow();
 }
 
 
