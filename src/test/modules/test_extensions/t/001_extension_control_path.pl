@@ -115,6 +115,119 @@ is($ret, "\$system",
 	"\$system location is shown correctly in pg_available_extensions with empty extension_control_path"
 );
 
+# Empty path elements are rejected, rather than expanded to /extension.
+my $empty_path_ext = 'test_empty_path';
+create_extension($empty_path_ext, $ext_dir);
+for my $path (
+	"$sep$ext_dir_canonicalized",
+	"$ext_dir_canonicalized$sep",
+	$sep)
+{
+	for my $sql (
+		'select count(*) from pg_available_extensions',
+		"create extension $empty_path_ext")
+	{
+		my ($code, $stdout, $stderr) = $node->psql(
+			'postgres',
+			"set extension_control_path = '$path'; $sql");
+		is($code, 3, "empty element in path '$path' is rejected by $sql");
+		like($stderr,
+			qr/ERROR:  zero-length component in parameter "extension_control_path"/,
+			'error identifies the empty path element');
+	}
+}
+
+# Warn about empty elements while preserving the unknown-language error and
+# allowing a hint to be found using the remaining directories.
+for my $sql (
+	"create function test_invalid_language() returns int language $ext_name as 'x'",
+	"do language $ext_name 'x'")
+{
+	my ($code, $stdout, $stderr) = $node->psql(
+		'postgres',
+		"set extension_control_path = '$sep$ext_dir_canonicalized$sep'; $sql");
+	is($code, 3, "unknown language is rejected by $sql");
+	like($stderr,
+		qr/WARNING:  zero-length component in parameter "extension_control_path"/,
+		'warning identifies the empty path element during hint lookup');
+	like($stderr, qr/ERROR:  language "\Q$ext_name\E" does not exist/,
+		"invalid path does not replace the unknown-language error");
+	like($stderr,
+		qr/HINT:  Use CREATE EXTENSION to load the language into the database\./,
+		"remaining directory provides the extension hint");
+
+	# With no remaining directories, preserve the error without adding a hint.
+	($code, $stdout, $stderr) = $node->psql('postgres',
+		"set extension_control_path = '$sep'; $sql");
+	is($code, 3, "unknown language is rejected with no search directories by $sql");
+	like($stderr,
+		qr/WARNING:  zero-length component in parameter "extension_control_path"/,
+		'warning identifies the empty elements with no search directories');
+	like($stderr, qr/ERROR:  language "\Q$ext_name\E" does not exist/,
+		'empty path list does not replace the unknown-language error');
+	unlike($stderr, qr/HINT:/,
+		'no extension hint is provided without search directories');
+}
+
+# Relative elements must not replace an unknown-language error or prevent a hint
+# from being found using the remaining directories.
+for my $sql (
+	"create function test_invalid_language() returns int language $ext_name as 'x'",
+	"do language $ext_name 'x'")
+{
+	my ($code, $stdout, $stderr) = $node->psql(
+		'postgres',
+		"set extension_control_path = 'relative$sep$ext_dir_canonicalized${sep}relative'; $sql");
+	is($code, 3, "unknown language is rejected by $sql");
+	like($stderr,
+		qr/WARNING:  component in parameter "extension_control_path" is not an absolute path/,
+		'warning identifies the relative path element during hint lookup');
+	like($stderr, qr/ERROR:  language "\Q$ext_name\E" does not exist/,
+		"invalid path does not replace the unknown-language error");
+	like($stderr,
+		qr/HINT:  Use CREATE EXTENSION to load the language into the database\./,
+		"remaining directory provides the extension hint");
+}
+
+# An extension found only through a relative path must not be listed or loaded.
+my $relative_dir = $node->data_dir . '/relative';
+mkpath("$relative_dir/extension");
+my $relative_ext = 'test_relative_path';
+create_extension($relative_ext, $relative_dir);
+for my $sql (
+	"select count(*) from pg_available_extensions where name = '$relative_ext'",
+	"create extension $relative_ext")
+{
+	my ($code, $stdout, $stderr) = $node->psql(
+		'postgres',
+		"set extension_control_path = '\$system${sep}relative'; $sql");
+	is($code, 3, "relative directory is rejected by $sql");
+	like($stderr,
+		qr/ERROR:  component in parameter "extension_control_path" is not an absolute path/,
+		'error identifies the relative path element');
+}
+
+# Relative elements are rejected even when an absolute directory contains the
+# extension, whether the relative element appears before or after it.
+create_extension($relative_ext, $ext_dir);
+for my $path (
+	"relative$sep$ext_dir_canonicalized",
+	"$ext_dir_canonicalized${sep}relative")
+{
+	for my $sql (
+		"select count(*) from pg_available_extensions where name = '$relative_ext'",
+		"create extension $relative_ext")
+	{
+		my ($code, $stdout, $stderr) = $node->psql(
+			'postgres',
+			"set extension_control_path = '$path'; $sql");
+		is($code, 3, "relative element in path '$path' is rejected by $sql");
+		like($stderr,
+			qr/ERROR:  component in parameter "extension_control_path" is not an absolute path/,
+			'error identifies the relative path element');
+	}
+}
+
 # Test with an extension that does not exists
 my ($code, $stdout, $stderr) =
   $node->psql('postgres', "CREATE EXTENSION invalid");
