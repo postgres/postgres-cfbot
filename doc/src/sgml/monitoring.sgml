@@ -1837,7 +1837,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         Number of decoded transactions sent to the decoding output plugin for
         this slot. This counts top-level transactions only, and is not incremented
         for subtransactions. Note that this includes the transactions that are
-        streamed and/or spilled.
+        streamed and/or spilled, but excludes aborted transactions that were
+        not streamed or prepared.
        </para></entry>
      </row>
 
@@ -1848,7 +1849,37 @@ description | Waiting for a newly initialized WAL file to reach durable storage
        <para>
         Amount of transaction data decoded for sending transactions to the
         decoding output plugin while decoding changes from WAL for this slot.
-        Note that this includes data that is streamed and/or spilled.
+        Note that this includes data that is streamed and/or spilled, but
+        excludes data from aborted transactions that were not streamed or
+        prepared.
+       </para>
+      </entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>aborted_txns</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Number of aborted transactions with decoded changes encountered while
+        decoding changes from WAL for this slot. The counter gets incremented
+        for both top-level transactions and subtransactions. Note that this
+        includes transactions that were spilled, streamed, prepared, or
+        discarded early upon exceeding
+        <literal>logical_decoding_work_mem</literal>.
+       </para>
+      </entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+        <structfield>aborted_bytes</structfield> <type>bigint</type>
+       </para>
+       <para>
+        Amount of decoded transaction data belonging to aborted transactions
+        encountered while decoding changes from WAL for this slot. Note that
+        this includes data that was spilled, streamed, prepared, discarded from
+        memory, or skipped after detecting a transaction abort.
        </para>
       </entry>
      </row>
