@@ -28,8 +28,8 @@ $$ LANGUAGE plpgsql;
 --   resource owner before it is pushed, so it must be freed even if it never
 --   made it onto the stack.  (That is the case when the first push of the
 --   session fails; later, the failing push is that of a plan node.)
--- * Entries on the stack, which must be empty, with the sink as the current
---   entry.  The EXPLAINs below cannot tell, since the entries they
+-- * Entries on the stack, which must be empty, with the session's entry as
+--   the current one.  The EXPLAINs below cannot tell, since the entries they
 --   push would go on top of anything left behind.
 CREATE TEMP VIEW instr_leftover AS
 SELECT count(*) AS leftover_contexts, instr_stack_depth() AS stack_depth

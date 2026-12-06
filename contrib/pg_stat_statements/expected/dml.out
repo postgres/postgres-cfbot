@@ -262,8 +262,8 @@ SELECT query, calls,
   ORDER BY query COLLATE "C";
              query              | calls | has_half_block_accesses 
 --------------------------------+-------+-------------------------
- SELECT pgss_cursor_move_rest() |     1 | t
- SELECT pgss_cursor_open_half() |     1 | t
+ SELECT pgss_cursor_move_rest() |     1 | f
+ SELECT pgss_cursor_open_half() |     1 | f
 (2 rows)
 
 SELECT sum(local_blks_hit + local_blks_read) >=

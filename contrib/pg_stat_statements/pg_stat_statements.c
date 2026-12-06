@@ -929,6 +929,12 @@ pgss_planner(Query *parse,
 		 *
 		 * Similarly the planner could write some WAL records in some cases
 		 * (e.g. setting a hint bit with those being WAL-logged)
+		 *
+		 * Planning can also run arbitrary code, e.g. functions evaluated at
+		 * plan time, so measure it with a statement-level entry rather than a
+		 * plain one, like EXPLAIN does.  The entry lives in our stack frame
+		 * and no resource owner knows about it, which avoids an allocation,
+		 * so it has to be finalized even on error.
 		 */
 		InstrQueryInit(&instr, INSTRUMENT_ALL);
 		InstrQueryStart(&instr);
@@ -945,11 +951,11 @@ pgss_planner(Query *parse,
 		}
 		PG_FINALLY();
 		{
+			InstrQueryStopFinalize(&instr);
 			nesting_level--;
 		}
 		PG_END_TRY();
 
-		InstrQueryStop(&instr);
 		InstrQueryUsage(&instr, &bufusage, &walusage, true);
 
 		pgss_store(query_string,
@@ -1171,6 +1177,19 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		BufferUsage bufusage;
 		WalUsage	walusage;
 
+		/*
+		 * Measure the command with a statement-level entry of our own,
+		 * bracketing the rest of the ProcessUtility hook chain, so that what
+		 * the command does is accounted to it even if a later hook executes
+		 * the command itself instead of calling standard_ProcessUtility.
+		 * Activity of statements run by the command and of parallel workers
+		 * it launches is accounted to this entry as well, being the innermost
+		 * statement-level entry on the stack.  The entry lives in our stack
+		 * frame rather than being tied to a resource owner, since the command
+		 * may end the transaction while running (transaction control
+		 * statements, CALL with COMMIT), and therefore has to be finalized
+		 * even on error.
+		 */
 		InstrQueryInit(&instr, INSTRUMENT_ALL);
 		InstrQueryStart(&instr);
 
@@ -1188,6 +1207,7 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		}
 		PG_FINALLY();
 		{
+			InstrQueryStopFinalize(&instr);
 			nesting_level--;
 		}
 		PG_END_TRY();
@@ -1203,7 +1223,6 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		 */
 		pstmt = NULL;
 
-		InstrQueryStop(&instr);
 		InstrQueryUsage(&instr, &bufusage, &walusage, true);
 
 		/*

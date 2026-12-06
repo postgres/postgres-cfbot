@@ -25,47 +25,16 @@
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 
-BufferUsage pgBufferUsage;
-static BufferUsage save_pgBufferUsage;
-WalUsage	pgWalUsage;
-static WalUsage save_pgWalUsage;
+static MemoryContext InstrQueryGetContext(QueryInstrumentation *qinstr);
+static void InstrQueryFinish(QueryInstrumentation *qinstr, bool allow_stopped);
+static const ResourceOwnerDesc instrumentation_resowner_desc;
 
-/*
- * Running totals of the buffer/WAL usage this process imported from parallel
- * workers as their leader (see InstrAccumParallelQuery).  This is kept apart
- * from the process' own activity, as each worker reports its activity to the
- * cumulative statistics system itself.
- *
- * A QueryInstrumentation diffs these counters as well, so that the totals of
- * a statement can cover what was done on its behalf, see InstrQueryUsage.
- */
-static BufferUsage pgWorkerBufferUsage;
-static WalUsage pgWorkerWalUsage;
-
-/*
- * Number of times usage was imported from parallel workers.  This lets a
- * query entry that no workers were involved in skip everything related to
- * the worker counters.
- */
-static uint64 worker_imports = 0;
-
-static void InstrQuerySaveWorkerStart(QueryInstrumentation *qinstr);
-static void InstrAddWorkerDiff(BufferUsage *bufusage, WalUsage *walusage,
-							   const QueryInstrumentation *qinstr);
-static void InstrAddNestedWorkerUsage(Instrumentation *entry,
-									  QueryInstrumentation *owner,
-									  const BufferUsage *bufusage,
-									  const WalUsage *walusage);
-static void InstrAddNestedWorkerDiff(Instrumentation *entry,
-									 const QueryInstrumentation *qinstr);
-
-Instrumentation instr_sink;
-
+Instrumentation instr_top;
 InstrStackState instr_stack = {
 	.stack_space = 0,
 	.stack_size = 0,
 	.entries = NULL,
-	.current = &instr_sink,
+	.current = &instr_top,
 	.current_query = NULL,
 };
 
@@ -100,90 +69,12 @@ InstrStackGrow(void)
 	instr_stack.stack_space = space;
 }
 
-/* General purpose instrumentation handling */
-Instrumentation *
-InstrAlloc(int instrument_options)
-{
-	Instrumentation *instr = palloc0_object(Instrumentation);
-
-	InstrInitOptions(instr, instrument_options);
-	return instr;
-}
-
-void
-InstrInitOptions(Instrumentation *instr, int instrument_options)
-{
-	instr->need_bufusage = (instrument_options & INSTRUMENT_BUFFERS) != 0;
-	instr->need_walusage = (instrument_options & INSTRUMENT_WAL) != 0;
-	instr->need_timer = (instrument_options & INSTRUMENT_TIMER) != 0;
-	/* never goes on the stack, see InstrInitChild for that */
-	instr->need_stack = false;
-}
-
-static inline void
-InstrStartTimer(Instrumentation *instr)
-{
-	if (!INSTR_TIME_IS_ZERO(instr->starttime))
-		elog(ERROR, "InstrStart called twice in a row");
-
-	INSTR_TIME_SET_CURRENT_FAST(instr->starttime);
-}
-
-static inline void
-InstrStopTimer(Instrumentation *instr, instr_time *accum_time)
-{
-	instr_time	endtime;
-
-	if (INSTR_TIME_IS_ZERO(instr->starttime))
-		elog(ERROR, "InstrStop called without start");
-
-	INSTR_TIME_SET_CURRENT_FAST(endtime);
-	INSTR_TIME_ACCUM_DIFF(*accum_time, endtime, instr->starttime);
-
-	INSTR_TIME_SET_ZERO(instr->starttime);
-}
-
-inline void
-InstrStart(Instrumentation *instr)
-{
-	/* entries that go on the stack are started by their own functions */
-	Assert(!instr->need_stack);
-
-	if (instr->need_timer)
-		InstrStartTimer(instr);
-
-	/* save buffer usage totals at start, if needed */
-	if (instr->need_bufusage)
-		instr->bufusage_start = pgBufferUsage;
-
-	if (instr->need_walusage)
-		instr->walusage_start = pgWalUsage;
-}
-
-void
-InstrStop(Instrumentation *instr)
-{
-	/* update the time only if the timer was requested */
-	if (instr->need_timer)
-		InstrStopTimer(instr, &instr->total);
-
-	/* Add delta of buffer usage since InstrStart to the totals */
-	if (instr->need_bufusage)
-		BufferUsageAccumDiff(&instr->bufusage,
-							 &pgBufferUsage, &instr->bufusage_start);
-
-	if (instr->need_walusage)
-		WalUsageAccumDiff(&instr->walusage,
-						  &pgWalUsage, &instr->walusage_start);
-}
-
 /*
  * Child instrumentation handling
  *
  * These are for the stack entries that record what a part of a statement did,
  * i.e. the child entries of a query entry, which go on the instrumentation
- * stack for that if buffer/WAL usage is requested, instead of diffing the
- * global counters.
+ * stack for that if buffer/WAL usage is requested.
  */
 static inline bool
 InstrNeedStack(int instrument_options)
@@ -195,9 +86,30 @@ static inline void
 InstrInitChild(Instrumentation *entry, int instrument_options)
 {
 	entry->need_timer = (instrument_options & INSTRUMENT_TIMER) != 0;
-	entry->need_bufusage = false;
-	entry->need_walusage = false;
 	entry->need_stack = InstrNeedStack(instrument_options);
+}
+
+static inline void
+InstrStartTimer(Instrumentation *entry)
+{
+	if (!INSTR_TIME_IS_ZERO(entry->starttime))
+		elog(ERROR, "InstrStart called twice in a row");
+
+	INSTR_TIME_SET_CURRENT_FAST(entry->starttime);
+}
+
+static inline void
+InstrStopTimer(Instrumentation *entry, instr_time *accum_time)
+{
+	instr_time	endtime;
+
+	if (INSTR_TIME_IS_ZERO(entry->starttime))
+		elog(ERROR, "InstrStop called without start");
+
+	INSTR_TIME_SET_CURRENT_FAST(endtime);
+	INSTR_TIME_ACCUM_DIFF(*accum_time, endtime, entry->starttime);
+
+	INSTR_TIME_SET_ZERO(entry->starttime);
 }
 
 /*
@@ -207,6 +119,12 @@ InstrInitChild(Instrumentation *entry, int instrument_options)
 static inline void
 InstrStartChild(Instrumentation *entry)
 {
+	/*
+	 * Nothing would take the entry off the stack again after an error, unless
+	 * a query entry is running.
+	 */
+	Assert(!entry->need_stack || instr_stack.current_query != NULL);
+
 	if (entry->need_timer)
 		InstrStartTimer(entry);
 
@@ -229,177 +147,362 @@ InstrStopChild(Instrumentation *entry, instr_time *accum_time)
 		InstrPopStack(entry);
 }
 
+/* General purpose instrumentation handling */
+void
+InstrInitOptions(Instrumentation *instr, int instrument_options)
+{
+	InstrInitChild(instr, instrument_options);
+}
+
+void
+InstrStart(Instrumentation *instr)
+{
+	InstrStartChild(instr);
+}
+
+void
+InstrStop(Instrumentation *instr)
+{
+	InstrStopChild(instr, &instr->total);
+}
+
+/*
+ * Pop the entries above stack position 'idx', innermost first.  These belong
+ * to code that has been (or is being) abandoned due to an error.  Running
+ * query entries among them pass on their totals right here, while the entry
+ * each of them accumulates to is still right below it; other entries are
+ * simply popped.
+ */
+static void
+InstrUnwindStack(int idx)
+{
+	while (instr_stack.stack_size > idx + 1)
+	{
+		int			top = instr_stack.stack_size - 1;
+		QueryInstrumentation *qinstr = instr_stack.current_query;
+
+		if (qinstr != NULL && qinstr->stack_pos == top)
+			InstrQueryFinish(qinstr, false);
+		else
+		{
+			instr_stack.stack_size--;
+			instr_stack.current = instr_stack.entries[top - 1];
+		}
+	}
+}
+
+/*
+ * Workhorse for finalizing a query entry, normally and in the abort cleanup:
+ * if it is running, pops it off the stack, along with whatever is still above
+ * it, and stops it.  Accumulating it to its parent is left to the caller.
+ *
+ * If 'allow_stopped' is set, the entry may already have been stopped, as a
+ * query entry is between two fetches from a cursor, or popped by unwinding
+ * the stack for an outer entry.
+ */
+static void
+InstrStopFinalizeInternal(QueryInstrumentation *qinstr, bool allow_stopped)
+{
+	Instrumentation *instr = &qinstr->instr;
+
+	if (qinstr->on_stack)
+	{
+		int			idx = -1;
+
+		for (int i = instr_stack.stack_size - 1; i >= 0; i--)
+		{
+			if (instr_stack.entries[i] == instr)
+			{
+				idx = i;
+				break;
+			}
+		}
+
+		if (idx < 0)
+			elog(ERROR, "instrumentation entry not found on stack");
+
+		InstrUnwindStack(idx);
+
+		/* Now on top of the stack, with its timer (if any) running */
+		InstrStop(instr);
+		qinstr->on_stack = false;
+	}
+	else if (!allow_stopped && instr->need_timer)
+	{
+		/* Not running; this reports the misuse */
+		InstrStopTimer(instr, &instr->total);
+	}
+}
+
+/*
+ * Finalize whatever is still on the stack into instr_top, at process exit.
+ * This is for entries a FATAL error left behind.
+ */
+void
+InstrStackFinalizeAll(void)
+{
+	/*
+	 * Finalizing a query entry pops whatever is above it, which can only be
+	 * child entries, whose counters are part of its total.
+	 */
+	while (instr_stack.current_query != NULL)
+		InstrQueryFinish(instr_stack.current_query, true);
+
+	/* Nothing else is expected to be left, but make sure of it */
+	instr_stack.stack_size = 0;
+	instr_stack.current = &instr_top;
+}
+
 /* Query instrumentation handling */
 
 /*
- * Initialize a query entry in caller-provided memory.  Such an entry cannot
- * have child entries, instead use InstrQueryAlloc for that.
+ * Initialize a query entry.
+ *
+ * Besides InstrQueryAlloc and InstrQueryAllocInContext, which go on to hand
+ * the entry to a resource owner, this is for an entry in caller-provided
+ * memory, for measuring a utility statement, which may end the transaction
+ * while running and with it any resource owner, or a short unit of work such
+ * as planning.  Such an entry has no resource owner and cannot have child
+ * entries.  The caller must ensure InstrQueryStopFinalize runs even on error,
+ * e.g. from a PG_FINALLY block.
  */
 void
-InstrQueryInit(QueryInstrumentation *qinstr, int total_options)
+InstrQueryInit(QueryInstrumentation *qinstr, int instrument_options)
 {
 	memset(qinstr, 0, sizeof(QueryInstrumentation));
-	InstrInitOptions(&qinstr->instr, total_options);
+	InstrInitOptions(&qinstr->instr, instrument_options);
+
+	/*
+	 * Query entries always go on the stack, regardless of the options, so
+	 * that the statement that is running can always be found (see
+	 * InstrQueryCurrent).
+	 */
+	qinstr->instr.need_stack = true;
 }
 
 /*
- * Start measuring with a query entry.
- *
- * The statement's totals are measured like with any Instrumentation, by
- * diffing the global counters.
- *
- * If the entry's child entries go on the instrumentation stack, the entry
- * also becomes the innermost running one, and until InstrQueryStop, activity
- * outside of its child entries goes to instr_sink.
+ * Add what parallel workers did to the worker part of a query entry, which is
+ * kept apart from the entry's own counters.
  */
+static void
+InstrQueryAddToWorkerPart(QueryInstrumentation *qinstr,
+						  const BufferUsage *bufusage,
+						  const WalUsage *walusage)
+{
+	BufferUsageAdd(&qinstr->worker_usage.bufusage, bufusage);
+	WalUsageAdd(&qinstr->worker_usage.walusage, walusage);
+	qinstr->has_worker_usage = true;
+}
+
+/*
+ * Add what the workers of a nested statement did to the display-only worker
+ * part of the entry that ran the statement, if it keeps one (see
+ * Instrumentation.nested_worker_usage), allocating it on first use.  'owner'
+ * is the query entry the entry is a child of.
+ */
+static void
+InstrAddNestedWorkerUsage(Instrumentation *entry, QueryInstrumentation *owner,
+						  const BufferUsage *bufusage,
+						  const WalUsage *walusage)
+{
+	if (!entry->nested_workers)
+		return;
+
+	if (entry->nested_worker_usage == NULL)
+	{
+		Assert(owner != NULL);
+		entry->nested_worker_usage =
+			MemoryContextAllocZero(InstrQueryGetContext(owner),
+								   sizeof(InstrUsage));
+	}
+
+	BufferUsageAdd(&entry->nested_worker_usage->bufusage, bufusage);
+	WalUsageAdd(&entry->nested_worker_usage->walusage, walusage);
+}
+
+static void
+InstrAccumStack(Instrumentation *dst, Instrumentation *add)
+{
+	Assert(dst != NULL);
+	Assert(add != NULL);
+
+	if (!add->need_stack)
+		return;
+
+	BufferUsageAdd(&dst->bufusage, &add->bufusage);
+	WalUsageAdd(&dst->walusage, &add->walusage);
+}
+
+/*
+ * Pass on the worker part of a query entry, i.e. what parallel workers did on
+ * the statement's behalf: to the worker part of the statement it is nested in
+ * (the innermost running query entry), and to the display-only worker part of
+ * the entry that ran it.  Without an enclosing statement, nobody is
+ * interested in it.
+ *
+ * The entry must have been popped off the stack, and must no longer be the
+ * innermost running query entry.
+ */
+static void
+InstrQueryPassOnWorkerUsage(QueryInstrumentation *qinstr)
+{
+	QueryInstrumentation *parent = instr_stack.current_query;
+
+	/* Common case: no parallel workers were involved */
+	if (!qinstr->has_worker_usage)
+		return;
+
+	if (parent != NULL)
+	{
+		Assert(parent != qinstr);
+
+		InstrQueryAddToWorkerPart(parent, &qinstr->worker_usage.bufusage,
+								  &qinstr->worker_usage.walusage);
+		InstrAddNestedWorkerUsage(instr_stack.current, parent,
+								  &qinstr->worker_usage.bufusage,
+								  &qinstr->worker_usage.walusage);
+	}
+}
+
+/*
+ * Pass on what a query entry that is being finalized did: its own counters
+ * and those of all its children, to the entry that is now current.
+ * Afterwards, the entry's counters hold the statement's total, including what
+ * its children did; the child entries are left as they are.
+ *
+ * This is only ever done once for an entry, however often it is finalized.
+ * The entry must have been popped off the stack, and must no longer be the
+ * innermost running query entry.
+ */
+static void
+InstrQueryPassOnUsage(QueryInstrumentation *qinstr)
+{
+	Assert(!qinstr->on_stack);
+
+	if (qinstr->finalized)
+		return;
+
+	/* Add up the statement's total in place, and pass that on */
+	for (int i = 0; i < qinstr->nchildren; i++)
+	{
+		const Instrumentation *child = qinstr->children[i];
+
+		BufferUsageAdd(&qinstr->instr.bufusage, &child->bufusage);
+		WalUsageAdd(&qinstr->instr.walusage, &child->walusage);
+	}
+
+	InstrAccumStack(instr_stack.current, &qinstr->instr);
+
+	/* Likewise for what was imported from parallel workers */
+	InstrQueryPassOnWorkerUsage(qinstr);
+
+	qinstr->finalized = true;
+}
+
 void
 InstrQueryStart(QueryInstrumentation *qinstr)
 {
-	/* Make room first, so that we cannot fail half way through */
-	if (qinstr->need_stack &&
-		instr_stack.stack_size == instr_stack.stack_space)
-		InstrStackGrow();
-
-	InstrStart(&qinstr->instr);
-
 	/*
-	 * Likewise for what was imported from parallel workers.  As long as the
-	 * process never imported anything, those counters are all zero, like
-	 * worker_start.
+	 * An entry from InstrQueryAllocInContext is handed to the current
+	 * ResourceOwner on its first start, which stays responsible for it until
+	 * InstrQueryStopFinalize (or abort).
 	 */
-	qinstr->worker_imports_start = worker_imports;
-	if (unlikely(worker_imports != 0))
-		InstrQuerySaveWorkerStart(qinstr);
-
-	if (qinstr->need_stack)
+	if (!qinstr->started)
 	{
-		Assert(!qinstr->running);
+		if (qinstr->in_context)
+		{
+			Assert(CurrentResourceOwner != NULL);
+			Assert(qinstr->owner == NULL);
 
-		/* what the entry that is current now is to be given later */
-		qinstr->usage_start.bufusage = pgBufferUsage;
-		qinstr->usage_start.walusage = pgWalUsage;
+			/*
+			 * Enlarge first, as that is the only step that can fail; once the
+			 * context is under TopMemoryContext we must be sure to register
+			 * it.
+			 */
+			ResourceOwnerEnlarge(CurrentResourceOwner);
+			MemoryContextSetParent(qinstr->instr_cxt, TopMemoryContext);
 
-		qinstr->stack_base = instr_stack.stack_size;
-		qinstr->parent_query = instr_stack.current_query;
-		instr_stack.current_query = qinstr;
-		qinstr->running = true;
-
-		/*
-		 * Make the sink current.  InstrQueryStop gives the entry that was
-		 * current so far everything this statement did, so none of it must
-		 * reach that entry directly as well.  That would otherwise happen
-		 * with what is done while none of the child entries is on the stack,
-		 * e.g. by a DestReceiver that inserts the rows it is given.
-		 */
-		InstrPushStack(&instr_sink);
-	}
-}
-
-/*
- * Stop a running query entry: reset the stack to where it was when the entry
- * was started, and add what the global counters advanced by since, i.e.
- * everything that happened in between, whichever entry recorded it, to the
- * entry that is current again.
- *
- * This is also how an entry that an error abandoned is stopped, when it is
- * released.  Entries that were started within this one and abandoned along
- * with it are still marked as running at that point, and are marked as
- * stopped here as well.  That is all they need: what they did is part of
- * what the global counters advanced by since this entry was started.
- */
-static void
-InstrQueryStopInternal(QueryInstrumentation *qinstr)
-{
-	Instrumentation *prev;
-
-	Assert(qinstr->running);
-
-	/*
-	 * Normally this is the innermost running entry.  Only after an error can
-	 * entries that were started within it still be marked as running: they
-	 * were abandoned along with it, so mark them as stopped as well.
-	 */
-	while (instr_stack.current_query != qinstr)
-	{
-		QueryInstrumentation *inner = instr_stack.current_query;
-
-		Assert(inner != NULL && inner->running);
-		inner->running = false;
-		instr_stack.current_query = inner->parent_query;
+			qinstr->owner = CurrentResourceOwner;
+			ResourceOwnerRemember(qinstr->owner, PointerGetDatum(qinstr),
+								  &instrumentation_resowner_desc);
+		}
+		qinstr->started = true;
 	}
 
-	qinstr->running = false;
-	instr_stack.current_query = qinstr->parent_query;
+	/* The children have been added to the totals, so it cannot run again */
+	Assert(!qinstr->finalized);
 
-	Assert(qinstr->stack_base < instr_stack.stack_size);
-	instr_stack.stack_size = qinstr->stack_base;
-	prev = instr_stack.stack_size > 0
-		? instr_stack.entries[instr_stack.stack_size - 1]
-		: &instr_sink;
-	instr_stack.current = prev;
-
-	/* Nobody is interested in what the sink would get */
-	if (prev == &instr_sink)
-		return;
+	if (qinstr->instr.need_timer)
+		InstrStartTimer(&qinstr->instr);
+	InstrPushStack(&qinstr->instr);
+	qinstr->on_stack = true;
 
 	/*
-	 * Pass everything this process did while the statement ran, including in
-	 * statements nested within it, to the entry that is current again:
-	 * typically the plan node or trigger that ran the statement.  We don't
-	 * need to worry about going further: the enclosing statement diffs the
-	 * global counters itself, and EXPLAIN adds a plan node's counters into
-	 * those of its parents when displaying them.
+	 * Become the innermost running query entry, remembering the previous one
+	 * and where we are on the stack (see InstrUnwindStack).
 	 */
-	BufferUsageAccumDiff(&prev->bufusage,
-						 &pgBufferUsage, &qinstr->usage_start.bufusage);
-	WalUsageAccumDiff(&prev->walusage,
-					  &pgWalUsage, &qinstr->usage_start.walusage);
-
-	/*
-	 * What parallel workers did in the meantime, if any, goes to the entry's
-	 * worker part, which keeps its own counters to what this process did.
-	 */
-	if (unlikely(worker_imports != qinstr->worker_imports_start))
-		InstrAddNestedWorkerDiff(prev, qinstr);
+	qinstr->parent_query = instr_stack.current_query;
+	qinstr->stack_pos = instr_stack.stack_size - 1;
+	instr_stack.current_query = qinstr;
 }
 
 void
 InstrQueryStop(QueryInstrumentation *qinstr)
 {
+	Assert(instr_stack.current_query == qinstr);
+
 	InstrStop(&qinstr->instr);
+	qinstr->on_stack = false;
+	instr_stack.current_query = qinstr->parent_query;
+}
 
-	/*
-	 * Unless no parallel workers were involved, add what they did, of the
-	 * kinds of usage that the entry tracks for the process itself.
-	 */
-	if (unlikely(worker_imports != qinstr->worker_imports_start))
-	{
-		InstrAddWorkerDiff(qinstr->instr.need_bufusage ?
-						   &qinstr->worker_usage.bufusage : NULL,
-						   qinstr->instr.need_walusage ?
-						   &qinstr->worker_usage.walusage : NULL,
-						   qinstr);
-		qinstr->has_worker_usage = true;
-	}
+void
+InstrQueryStopFinalize(QueryInstrumentation *qinstr)
+{
+	InstrQueryFinish(qinstr, false);
 
-	if (qinstr->need_stack)
-	{
-		/* stopped by the code that started it, with nothing left above it */
-		Assert(instr_stack.current_query == qinstr);
-		Assert(instr_stack.stack_size == qinstr->stack_base + 1);
-		Assert(instr_stack.current == &instr_sink);
+	/* Only an entry in a context of its own is released here */
+	if (!qinstr->in_context)
+		return;
 
-		InstrQueryStopInternal(qinstr);
-	}
+	Assert(qinstr->owner != NULL);
+	ResourceOwnerForget(qinstr->owner, PointerGetDatum(qinstr),
+						&instrumentation_resowner_desc);
+	qinstr->owner = NULL;
+
+	/* From now on, the entry goes away with the current memory context */
+	MemoryContextSetParent(qinstr->instr_cxt, CurrentMemoryContext);
 }
 
 /*
- * Buffer/WAL usage of a statement so far, as of the last InstrQueryStop.
+ * Finalize a query entry: pop it off the stack along with whatever is still
+ * above it, if it is running, and pass on its total, unless that was done.
+ * See InstrStopFinalizeInternal for 'allow_stopped'.
+ */
+static void
+InstrQueryFinish(QueryInstrumentation *qinstr, bool allow_stopped)
+{
+	bool		running = qinstr->on_stack;
+
+	InstrStopFinalizeInternal(qinstr, allow_stopped);
+
+	/* Whatever ran within this entry has been popped, see InstrUnwindStack */
+	if (running)
+	{
+		Assert(instr_stack.current_query == qinstr);
+		instr_stack.current_query = qinstr->parent_query;
+	}
+
+	InstrQueryPassOnUsage(qinstr);
+}
+
+/*
+ * Buffer/WAL usage of a statement, which is only complete once the
+ * statement's entry has been finalized.
  *
  * 'include_workers' says whose activity is wanted: only what this process
  * did itself, or also what parallel workers did on the statement's behalf,
- * which is what a statement's totals are usually understood to be.  A kind of
- * usage that the entry was not asked to track is returned as zero.
+ * which is what a statement's totals are usually understood to be.
  *
  * Either of 'bufusage' and 'walusage' may be NULL, if the caller is not
  * interested in that kind of usage.
@@ -425,6 +528,17 @@ InstrQueryUsage(const QueryInstrumentation *qinstr,
 	}
 }
 
+/*
+ * The innermost running query entry, i.e. the entry of the innermost
+ * enclosing statement for which instrumentation was requested, or NULL if
+ * there is none.
+ */
+QueryInstrumentation *
+InstrQueryCurrent(void)
+{
+	return instr_stack.current_query;
+}
+
 /* Query entries that can have child entries */
 static void ResOwnerReleaseInstrumentation(Datum res);
 static const ResourceOwnerDesc instrumentation_resowner_desc =
@@ -442,25 +556,9 @@ InstrQueryRelease(QueryInstrumentation *qinstr)
 {
 	MemoryContext instr_cxt = qinstr->instr_cxt;
 
-	/*
-	 * If an error abandoned the entry while it was running, stop it now. The
-	 * entry that was current when it was started is given what happened
-	 * since.  If that belongs to code that goes on running, e.g. the plan
-	 * node of a statement that ran a function which caught the error, that is
-	 * what it is supposed to show; if it belongs to another abandoned
-	 * statement, nobody is going to look at it, and it is still allocated, as
-	 * its own query entry has not been released yet, or this one would no
-	 * longer be marked as running.
-	 *
-	 * The order in which the resource owner releases the entries of nested
-	 * statements thus does not matter.  As the entries on the stack above
-	 * where this one started are the child entries about to be freed, this
-	 * also ensures that the stack never points into freed memory.
-	 */
-	if (qinstr->running)
-		InstrQueryStopInternal(qinstr);
-
-	pfree(qinstr);
+	/* Unless the entry is part of its context, it is freed on its own */
+	if (!qinstr->in_context)
+		pfree(qinstr);
 
 	if (instr_cxt != NULL)
 		MemoryContextDelete(instr_cxt);
@@ -469,22 +567,27 @@ InstrQueryRelease(QueryInstrumentation *qinstr)
 static void
 ResOwnerReleaseInstrumentation(Datum res)
 {
-	InstrQueryRelease((QueryInstrumentation *) DatumGetPointer(res));
+	QueryInstrumentation *qinstr = (QueryInstrumentation *) DatumGetPointer(res);
+
+	/*
+	 * Ensure the stack is reset as expected, and pass on the entry's total.
+	 * The entry stays registered until it is released, so it may well not be
+	 * running at this point, or have been finalized already, e.g. because an
+	 * outer entry popped it off the stack (see InstrUnwindStack).
+	 */
+	InstrQueryFinish(qinstr, true);
+
+	InstrQueryRelease(qinstr);
 }
 
 /*
- * Allocate a query entry that can have child entries, to be released with
- * InstrQueryFree.
- *
- * 'instrument_options' is what its child entries are going to track, which
- * determines whether they go on the instrumentation stack, and 'total_options'
- * is what is wanted for the statement as a whole (see InstrQueryUsage).
+ * Allocate a query entry, to be released with InstrQueryFree.
  *
  * The entry is handed to the current ResourceOwner right away, which releases
  * it on abort.
  */
 QueryInstrumentation *
-InstrQueryAlloc(int instrument_options, int total_options)
+InstrQueryAlloc(int instrument_options)
 {
 	QueryInstrumentation *qinstr;
 
@@ -495,8 +598,7 @@ InstrQueryAlloc(int instrument_options, int total_options)
 
 	qinstr = MemoryContextAlloc(TopMemoryContext,
 								sizeof(QueryInstrumentation));
-	InstrQueryInit(qinstr, total_options);
-	qinstr->need_stack = InstrNeedStack(instrument_options);
+	InstrQueryInit(qinstr, instrument_options);
 
 	qinstr->owner = CurrentResourceOwner;
 	ResourceOwnerRemember(qinstr->owner, PointerGetDatum(qinstr),
@@ -512,11 +614,36 @@ InstrQueryAlloc(int instrument_options, int total_options)
 void
 InstrQueryFree(QueryInstrumentation *qinstr)
 {
-	Assert(qinstr->owner != NULL);
+	Assert(!qinstr->in_context && qinstr->owner != NULL);
+
+	/* Make sure nothing is lost if the caller did not finalize the entry */
+	InstrQueryFinish(qinstr, true);
 
 	ResourceOwnerForget(qinstr->owner, PointerGetDatum(qinstr),
 						&instrumentation_resowner_desc);
 	InstrQueryRelease(qinstr);
+}
+
+/*
+ * Allocate a query entry in a memory context of its own, which goes away with
+ * the current memory context, so that the caller does not have to release it.
+ */
+QueryInstrumentation *
+InstrQueryAllocInContext(int instrument_options)
+{
+	QueryInstrumentation *qinstr;
+	MemoryContext instr_cxt;
+
+	instr_cxt = AllocSetContextCreate(CurrentMemoryContext,
+									  "Instrumentation",
+									  ALLOCSET_SMALL_SIZES);
+
+	qinstr = MemoryContextAlloc(instr_cxt, sizeof(QueryInstrumentation));
+	InstrQueryInit(qinstr, instrument_options);
+	qinstr->instr_cxt = instr_cxt;
+	qinstr->in_context = true;
+
+	return qinstr;
 }
 
 /*
@@ -538,7 +665,7 @@ InstrQueryGetContext(QueryInstrumentation *qinstr)
 	 * Entries in caller-provided memory, which no resource owner is
 	 * responsible for, cannot have children.
 	 */
-	if (qinstr->owner == NULL)
+	if (qinstr->owner == NULL && !qinstr->in_context)
 		elog(ERROR, "query instrumentation entry cannot have child entries");
 
 	/*
@@ -554,92 +681,61 @@ InstrQueryGetContext(QueryInstrumentation *qinstr)
 }
 
 /*
- * Handling of what was imported from parallel workers, kept out of line so
- * that it doesn't affect the code generated for the common case, where the
- * process imported nothing while the entry was running.
- */
-static pg_noinline void
-InstrQuerySaveWorkerStart(QueryInstrumentation *qinstr)
-{
-	qinstr->worker_start.bufusage = pgWorkerBufferUsage;
-	qinstr->worker_start.walusage = pgWorkerWalUsage;
-}
-
-static pg_noinline void
-InstrAddWorkerDiff(BufferUsage *bufusage, WalUsage *walusage,
-				   const QueryInstrumentation *qinstr)
-{
-	if (bufusage)
-		BufferUsageAccumDiff(bufusage,
-							 &pgWorkerBufferUsage, &qinstr->worker_start.bufusage);
-	if (walusage)
-		WalUsageAccumDiff(walusage,
-						  &pgWorkerWalUsage, &qinstr->worker_start.walusage);
-}
-
-/*
- * Add what the workers of a nested statement did to the worker part of the
- * entry that ran the statement, if it keeps one (see
- * Instrumentation.nested_worker_usage), allocating it on first use.  'owner'
- * is the query entry the entry is a child of.
+ * Register a child entry with its query entry, whose total will include it.
+ * The child must be allocated in the query entry's memory context (see
+ * InstrQueryGetContext), and describe this process' activity.
  */
 static void
-InstrAddNestedWorkerUsage(Instrumentation *entry, QueryInstrumentation *owner,
-						  const BufferUsage *bufusage,
-						  const WalUsage *walusage)
+InstrQueryRememberChild(QueryInstrumentation *parent, Instrumentation *child)
 {
-	if (!entry->nested_workers)
+	if (!child->need_stack)
 		return;
 
-	if (entry->nested_worker_usage == NULL)
+	if (parent->nchildren >= parent->children_space)
 	{
-		Assert(owner != NULL);
-		entry->nested_worker_usage =
-			MemoryContextAllocZero(InstrQueryGetContext(owner),
-								   sizeof(InstrUsage));
+		int			new_space;
+
+		/*
+		 * Make room.  children_space is only updated once everything has been
+		 * allocated, so that an out of memory error here leaves the entry in
+		 * a consistent state, with at least as much room as it says.
+		 */
+		if (parent->children == NULL)
+		{
+			new_space = 16;
+			parent->children = MemoryContextAlloc(InstrQueryGetContext(parent),
+												  new_space * sizeof(Instrumentation *));
+		}
+		else
+		{
+			new_space = parent->children_space * 2;
+			parent->children = repalloc(parent->children,
+										new_space * sizeof(Instrumentation *));
+		}
+
+		parent->children_space = new_space;
 	}
 
-	BufferUsageAdd(&entry->nested_worker_usage->bufusage, bufusage);
-	WalUsageAdd(&entry->nested_worker_usage->walusage, walusage);
-}
-
-/*
- * Add what was imported from parallel workers while 'qinstr' was running to
- * the worker part of 'entry', the entry that was current when 'qinstr' was
- * started (see InstrAddNestedWorkerUsage).  This is done when stopping
- * 'qinstr', once the query entry that 'entry' is a child of is the innermost
- * running one again, as that is what provides the memory.
- */
-static pg_noinline void
-InstrAddNestedWorkerDiff(Instrumentation *entry,
-						 const QueryInstrumentation *qinstr)
-{
-	InstrUsage	diff = {0};
-
-	InstrAddWorkerDiff(&diff.bufusage, &diff.walusage, qinstr);
-	InstrAddNestedWorkerUsage(entry, instr_stack.current_query,
-							  &diff.bufusage, &diff.walusage);
+	parent->children[parent->nchildren++] = child;
 }
 
 /* Node instrumentation handling */
 
 /*
- * Allocate a child entry of a query entry, for measuring the buffer/WAL usage
- * of a part of a plan node separately from the rest of it, e.g. the table
- * accesses of an index scan.  The caller pushes it around the activity to
- * measure (InstrPushStack/InstrPopStack), which must be while the plan node
- * runs, and thereby while the query entry is running (see InstrQueryStart).
+ * Allocate a child entry of a query entry, for measuring a part of the
+ * statement separately from its plan nodes, e.g. the serialization done by
+ * EXPLAIN (SERIALIZE).  The caller pushes it onto the stack around the
+ * activity to measure.
  */
 Instrumentation *
 InstrAllocChild(QueryInstrumentation *qinstr, int instrument_options)
 {
 	Instrumentation *entry;
 
-	Assert(InstrNeedStack(instrument_options));
-
 	entry = MemoryContextAllocZero(InstrQueryGetContext(qinstr),
 								   sizeof(Instrumentation));
 	InstrInitChild(entry, instrument_options);
+	InstrQueryRememberChild(qinstr, entry);
 
 	return entry;
 }
@@ -656,6 +752,8 @@ InstrAllocNode(QueryInstrumentation *qinstr, int instrument_options,
 
 	/* see Instrumentation.nested_worker_usage */
 	instr->instr.nested_workers = instr->instr.need_stack;
+
+	InstrQueryRememberChild(qinstr, &instr->instr);
 
 	return instr;
 }
@@ -754,7 +852,7 @@ InstrPopStackTo(Instrumentation *instr, Instrumentation *prev)
 {
 	Assert(instr_stack.stack_size > 0);
 	Assert(instr_stack.entries[instr_stack.stack_size - 1] == instr);
-	Assert(instr_stack.stack_size > 1 ? instr_stack.entries[instr_stack.stack_size - 2] == prev : &instr_sink == prev);
+	Assert(instr_stack.stack_size > 1 ? instr_stack.entries[instr_stack.stack_size - 2] == prev : &instr_top == prev);
 	instr_stack.stack_size--;
 	instr_stack.current = prev;
 }
@@ -933,6 +1031,8 @@ InstrAllocTriggerChildren(QueryInstrumentation *qinstr, int n,
 
 		/* see Instrumentation.nested_worker_usage */
 		tginstr[i].instr.nested_workers = tginstr[i].instr.need_stack;
+
+		InstrQueryRememberChild(qinstr, &tginstr[i].instr);
 	}
 
 	return tginstr;
@@ -951,89 +1051,91 @@ InstrStopTrigger(TriggerInstrumentation *tginstr, int64 firings)
 	tginstr->firings += firings;
 }
 
-/* note current values during parallel executor startup */
-void
+/* start instrumentation during parallel worker startup */
+QueryInstrumentation *
 InstrStartParallelQuery(void)
 {
-	save_pgBufferUsage = pgBufferUsage;
-	save_pgWalUsage = pgWalUsage;
+	QueryInstrumentation *qinstr = InstrQueryAlloc(INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
+
+	InstrQueryStart(qinstr);
+	return qinstr;
 }
 
 /*
- * Report usage after parallel executor shutdown.  The totals include what the
- * worker's plan nodes did, since the global counters are kept updated
- * alongside the instrumentation stack.
+ * Report what a parallel worker did, to be handed to the leader.  The totals
+ * include what the worker's plan nodes did.
+ *
+ * This releases the entry, so the caller must not use it afterwards.
  */
 void
-InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
+InstrEndParallelQuery(QueryInstrumentation *qinstr, BufferUsage *bufusage, WalUsage *walusage)
 {
-	memset(bufusage, 0, sizeof(BufferUsage));
-	BufferUsageAccumDiff(bufusage, &pgBufferUsage, &save_pgBufferUsage);
-	memset(walusage, 0, sizeof(WalUsage));
-	WalUsageAccumDiff(walusage, &pgWalUsage, &save_pgWalUsage);
+	InstrQueryStopFinalize(qinstr);
+	memcpy(bufusage, &qinstr->instr.bufusage, sizeof(BufferUsage));
+	memcpy(walusage, &qinstr->instr.walusage, sizeof(WalUsage));
+	InstrQueryFree(qinstr);
 }
 
 /*
- * Import what a parallel worker did, in its leader.  This is for parallel
- * index builds and parallel vacuum, and for a parallel query whose statement
- * has no query entry running (see InstrQueryAddWorkerUsage otherwise).
+ * Import what parallel workers did on behalf of a statement that has no query
+ * entry of its own, or of a parallel index build or vacuum.
  *
- * Each worker reports its own activity to the cumulative statistics system,
- * so this must never reach the counters of the leader's own activity.  The
- * usage goes to the separate counters of what was imported from workers,
- * which the totals of the statements being run include (see
- * InstrQueryUsage).
- *
- * For display, it is also added to the worker part of whatever entry is
- * current on the stack, e.g. the plan node of an enclosing statement that ran
- * this one through a function.
+ * The usage goes to the innermost running query entry (InstrQueryCurrent),
+ * and to the display-only worker part of the current entry, i.e. what ran the
+ * nested statement.  Without a running query entry, nobody is interested.
  */
 void
 InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
 {
-	BufferUsageAdd(&pgWorkerBufferUsage, bufusage);
-	WalUsageAdd(&pgWorkerWalUsage, walusage);
-	worker_imports++;
+	QueryInstrumentation *qinstr = InstrQueryCurrent();
 
-	/* The current entry, if it keeps a worker part, belongs to that entry */
-	InstrAddNestedWorkerUsage(instr_stack.current, instr_stack.current_query,
-							  bufusage, walusage);
+	if (qinstr == NULL)
+		return;
+
+	/* The current entry, if it keeps a worker part, belongs to qinstr */
+	InstrAddNestedWorkerUsage(instr_stack.current, qinstr, bufusage, walusage);
+
+	InstrQueryAddToWorkerPart(qinstr, bufusage, walusage);
 }
 
 /*
- * Import what a parallel worker of a statement did, given the query entry of
- * the statement, if it has one.
+ * Import what the parallel workers of a statement did into its query entry.
  *
- * If that entry is running, i.e. the statement is instrumented per node with
- * buffer/WAL usage and is being run right now, the usage only goes to the
- * counters of what was imported from workers.  The leader shows what the
- * workers did with the plan nodes they ran, from the per-node statistics it
- * retrieves (see ExecParallelRetrieveInstrumentation), while the current
- * stack entry is typically the Gather node, which EXPLAIN would then show
- * that activity in twice.  The entry that ran the statement gets the usage
- * when the entry is stopped, like everything else the statement did.
+ * Nothing is attributed to a plan node of the statement itself: the leader
+ * shows what the workers did on each node from the per-worker copies it
+ * retrieves (see ExecParallelRetrieveInstrumentation).
  *
- * Otherwise, e.g. if the plan is only shut down in ExecutorEnd, this is the
- * same as InstrAccumParallelQuery.
+ * A statement that nobody asked to instrument has no query entry; this is
+ * then the same as InstrAccumParallelQuery.
  */
 void
 InstrQueryAddWorkerUsage(QueryInstrumentation *qinstr,
 						 BufferUsage *bufusage, WalUsage *walusage)
 {
-	if (qinstr == NULL || !qinstr->running)
+	if (qinstr == NULL)
 	{
 		InstrAccumParallelQuery(bufusage, walusage);
 		return;
 	}
 
-	BufferUsageAdd(&pgWorkerBufferUsage, bufusage);
-	WalUsageAdd(&pgWorkerWalUsage, walusage);
-	worker_imports++;
+	/*
+	 * Once the entry is finalized, its worker part has been passed on, and
+	 * what is added now would reach nobody.  Workers are expected to be shut
+	 * down before that, at the end of ExecutorRun.
+	 */
+	Assert(!qinstr->finalized);
+
+	InstrQueryAddToWorkerPart(qinstr, bufusage, walusage);
 }
 
-/* dst += add */
-void
-BufferUsageAdd(BufferUsage *dst, const BufferUsage *add)
+/*
+ * dst += add
+ *
+ * Always inlined within this file, where it's used for computing statement
+ * totals; dst and add never overlap, which lets the compiler vectorize it.
+ */
+pg_always_inline void
+BufferUsageAdd(BufferUsage *pg_restrict dst, const BufferUsage *pg_restrict add)
 {
 	dst->shared_blks_hit += add->shared_blks_hit;
 	dst->shared_blks_read += add->shared_blks_read;
@@ -1053,39 +1155,9 @@ BufferUsageAdd(BufferUsage *dst, const BufferUsage *add)
 	INSTR_TIME_ADD(dst->temp_blk_write_time, add->temp_blk_write_time);
 }
 
-/* dst += add - sub */
-inline void
-BufferUsageAccumDiff(BufferUsage *pg_restrict dst,
-					 const BufferUsage *pg_restrict add,
-					 const BufferUsage *pg_restrict sub)
-{
-	dst->shared_blks_hit += add->shared_blks_hit - sub->shared_blks_hit;
-	dst->shared_blks_read += add->shared_blks_read - sub->shared_blks_read;
-	dst->shared_blks_dirtied += add->shared_blks_dirtied - sub->shared_blks_dirtied;
-	dst->shared_blks_written += add->shared_blks_written - sub->shared_blks_written;
-	dst->local_blks_hit += add->local_blks_hit - sub->local_blks_hit;
-	dst->local_blks_read += add->local_blks_read - sub->local_blks_read;
-	dst->local_blks_dirtied += add->local_blks_dirtied - sub->local_blks_dirtied;
-	dst->local_blks_written += add->local_blks_written - sub->local_blks_written;
-	dst->temp_blks_read += add->temp_blks_read - sub->temp_blks_read;
-	dst->temp_blks_written += add->temp_blks_written - sub->temp_blks_written;
-	INSTR_TIME_ACCUM_DIFF(dst->shared_blk_read_time,
-						  add->shared_blk_read_time, sub->shared_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->shared_blk_write_time,
-						  add->shared_blk_write_time, sub->shared_blk_write_time);
-	INSTR_TIME_ACCUM_DIFF(dst->local_blk_read_time,
-						  add->local_blk_read_time, sub->local_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->local_blk_write_time,
-						  add->local_blk_write_time, sub->local_blk_write_time);
-	INSTR_TIME_ACCUM_DIFF(dst->temp_blk_read_time,
-						  add->temp_blk_read_time, sub->temp_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->temp_blk_write_time,
-						  add->temp_blk_write_time, sub->temp_blk_write_time);
-}
-
-/* helper functions for WAL usage accumulation */
-void
-WalUsageAdd(WalUsage *dst, const WalUsage *add)
+/* helper functions for WAL usage accumulation; see BufferUsageAdd */
+pg_always_inline void
+WalUsageAdd(WalUsage *pg_restrict dst, const WalUsage *pg_restrict add)
 {
 	dst->wal_bytes += add->wal_bytes;
 	dst->wal_records += add->wal_records;

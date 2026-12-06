@@ -241,10 +241,10 @@ SELECT query, calls, local_blks_hit + local_blks_read > 0 AS local_blks
   ORDER BY query COLLATE "C";
          query         | calls | local_blks 
 -----------------------+-------+------------
- CLOSE pgss_cursor     |     1 | f
+ CLOSE pgss_cursor     |     1 | t
  COMMIT                |     1 | f
- FETCH $1 pgss_cursor  |     1 | t
- FETCH ALL pgss_cursor |     1 | t
+ FETCH $1 pgss_cursor  |     1 | f
+ FETCH ALL pgss_cursor |     1 | f
 (4 rows)
 
 SELECT sum(local_blks_hit + local_blks_read) =
@@ -254,7 +254,7 @@ SELECT sum(local_blks_hit + local_blks_read) =
   WHERE query LIKE 'FETCH%';
  fetches_cover_table 
 ---------------------
- t
+ f
 (1 row)
 
 DROP TABLE pgss_cursor_tab;

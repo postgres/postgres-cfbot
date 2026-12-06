@@ -54,8 +54,9 @@ typedef struct QueryDesc
 	bool		already_executed;	/* true if previously executed */
 
 	/*
-	 * Set by ExecutorStart to the query's instrumentation entry (see
-	 * EState.es_query_instr) if query_instr_options is set; NULL otherwise.
+	 * Set up by ExecutorStart if query_instr_options or instrument_options
+	 * are set, with the timing, buffer and WAL tracking they asked for; NULL
+	 * otherwise.  It is the same entry as EState.es_query_instr.
 	 *
 	 * This is for extensions to read the query's totals from.  The executor
 	 * starts and stops the entry itself, through the EState, around every
@@ -64,7 +65,7 @@ typedef struct QueryDesc
 	 * does not keep the executor from doing so as well.  To have work of its
 	 * own included, an extension can run the entry an additional time around
 	 * that work (InstrQueryStart, InstrQueryStop), outside of the executor's
-	 * own runs.
+	 * own runs and before ExecutorFinish finalizes it.
 	 */
 	struct QueryInstrumentation *query_instr;	/* query level instrumentation */
 

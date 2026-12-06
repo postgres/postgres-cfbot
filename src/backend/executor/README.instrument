@@ -16,31 +16,16 @@ It is designed so that:
 * nested measurements add up correctly, also when execution is aborted by
   an error.
 
-Buffer and WAL usage is counted in two places at once, which serve different
-purposes and are deliberately kept independent of each other: global
-counters, from which the totals of statements are computed, and the current
-entry of the instrumentation stack, which says what each plan node of a
-query did.  Every counter update (see the INSTR_BUFUSAGE_* and
-INSTR_WALUSAGE_* macros) writes both.
-
 
 Entries
 -------
 
-An Instrumentation collects time, and buffer and WAL usage.  Used on its
-own (InstrAlloc, InstrStart, InstrStop), it measures a section of code as
-described in "Statement Totals".
+An Instrumentation is the basic unit of measurement: it collects time,
+buffer and WAL usage.  Specialized variants build on it:
 
-It is also the base of the entries for the instrumentation stack, see "The
-Stack", which instead collect the buffer and WAL usage recorded in them
-while they are on top of the stack.
-
-Specialized variants build on it:
-
-QueryInstrumentation   A query entry, an Instrumentation for one statement
-                       as a whole.  The executor's entry also owns the
-                       child entries of the statement, and takes care of
-                       abort cleanup for them.
+QueryInstrumentation   A query entry, measuring one statement.  Child entries
+                       are registered with it and count towards its total,
+                       and it takes care of abort cleanup for them.
 
 NodeInstrumentation    A child entry of a query entry, an Instrumentation with
                        per-plan-node statistics (tuple counts, loops, startup
@@ -57,28 +42,27 @@ TriggerInstrumentation An entry per trigger, an Instrumentation that also
 
 An Instrumentation without any of these additions can be a child entry as
 well, to measure a part of a plan node separately, as index scans do for the
-table accesses made on their behalf (see InstrAllocChild).
+table accesses made on their behalf (see InstrAllocChild).  The EXPLAIN
+(SERIALIZE) receiver measures its work the same way.
 
 
 The Stack
 ---------
 
-The buffer and WAL usage of plan nodes is tracked with a per-backend stack
-of entries.  The buffer manager, WAL insertion etc. add their counts to the
-entry on top of the stack, the current entry.  Entries are pushed when they
-start and popped when they stop, and they start out zeroed, so each one
-holds exactly what happened while it was on top.
+Buffer and WAL usage is tracked with a per-backend stack of entries.  The
+buffer manager, WAL insertion etc. add their counts directly to the entry on
+top of the stack, the current entry.  Entries are pushed when they start and
+popped when they stop, and they start out zeroed, so each one holds exactly
+what happened while it was on top.
 
-When the stack is empty, the current entry is instr_sink.  Nobody reads it;
-it only saves checking whether there is a current entry whenever a counter
-is updated.  The sink is not only a fallback for an empty stack, though:
-it is also pushed when a statement starts, so that it sits below the
-statement's plan node entries and is current whenever none of them is.
-That matters when the statement is run by another one (see below).
+When the stack is empty, the current entry is the session-level entry.  It
+is not itself on the stack, and accumulates what no other entry is
+measuring, plus the totals passed on to it.
 
 For example, while a query runs a Seq Scan below a NestLoop, the stack is:
 
-    0: instr_sink          (pushed by InstrQueryStart, see below)
+    session entry          (not on the stack, current when it is empty)
+    0: query entry
     1: NestLoop
     2: Seq Scan            <-- current
 
@@ -90,148 +74,154 @@ would complicate cleanup after an error.  A plan node's counters are
 therefore exclusive, i.e. they do not include what the nodes below it did.
 That also avoids the hazard of parallel workers summing up their children,
 and that activity then being counted twice when the leader combines their
-per-node entries with its own.  EXPLAIN computes the inclusive numbers it
+per-node entries with its own.
+
+Instead, plan node entries are registered as children of their query entry,
+which is on the stack below them and holds what happened outside of any of
+them.  When the query entry is finalized, at the end of the query, the
+counters of its children are added to its own, and this total is passed on
+to the entry that is current at that point.  For a query run by a plan node
+of another query, e.g. through a function the node called, that is this plan
+node, whose counters thus do include the queries it ran.  The child entries
+themselves are left as they are: EXPLAIN computes the inclusive numbers it
 shows by summing up each subtree when it prints the plan.
 
-The entries on the stack are for display only: nothing is ever computed from
-them other than what EXPLAIN shows.  In particular, statement totals do not
-depend on them.
-
-A statement that is instrumented per plan node can be run by a plan node of
-another one, e.g. through a function.  Its node entries then take its
-activity away from the calling node, which is supposed to show it.
-InstrQueryStop makes up for that by giving the calling node what the global
-counters advanced by since InstrQueryStart.  In between, instr_sink is
-current whenever none of the statement's own nodes is, e.g. while a
-DestReceiver inserts the rows it is given, so that nothing reaches the
-calling node twice.  That activity is thus not shown with any of the
-statement's own nodes, but it is still part of what the calling node is
-given, and of the statement's totals.
-
-Not every such entry goes on the stack: one that only measures time is
-never pushed, as time is measured independently of the stack.  An
-Instrumentation used on its own never goes on the stack either: nothing
-would take it off again after an error.
+Not every entry goes on the stack: one that only measures time is never
+pushed, as time is measured independently of the stack.  Query entries are
+the exception.  They go on the stack whenever they run, even if only time
+was requested, so that the innermost running statement can always be found,
+which the handling of parallel workers relies on (see below).
 
 
 Statement Totals
 ----------------
 
-pgBufferUsage and pgWalUsage are running totals for the backend that are
-never reset.  An Instrumentation measures a section of code by taking a
-copy of them in InstrStart and subtracting that from the counters in
-InstrStop.  A query entry does the same for a statement, or a comparable
-unit of work such as planning or VACUUM of one relation, between
-InstrQueryStart and InstrQueryStop, and consumers read the result with
-InstrQueryUsage().
-
-Such a measurement includes everything that happened in between, whoever
-caused it, so nested statements are included in the statement that ran them
-without anything having to be passed on.  It is also unaffected by errors:
-there is nothing to clean up, and whoever is still interested after an error
-subtracts the same way.
-
-The executor sets up one query entry for a statement whenever somebody asks
+The executor sets up a query entry for a statement whenever somebody asks
 for instrumentation, be it per plan node, as EXPLAIN ANALYZE does, or just
-for the statement as a whole, as pg_stat_statements does
-(EState.es_query_instr).  QueryDesc->query_instr, which extensions read the
-statement's totals from, points to it if they asked for totals through
-query_instr_options.  The executor starts and stops the entry around every
-call that may run plan nodes (ExecutorRun, ExecutorFinish).
+for the statement as a whole, as pg_stat_statements does.  The total of the
+statement is the entry's own counters plus those of its child entries, as
+added up when the entry is finalized.  Consumers read it with
+InstrQueryUsage(), once the entry has been finalized.
 
-Utility statements, planning and the like are measured by their consumer,
-e.g. pg_stat_statements, with a query entry in caller-provided memory
-(InstrQueryInit), which cannot have child entries.
+A statement run while another one executes, e.g. through SPI from a
+function, is a nested statement.  If it has a query entry, passing on its
+total takes its activity to what ran it, typically a plan node of the
+enclosing statement, and through that to the enclosing statement's total.  A
+statement that nobody asked to instrument has no entry: its activity goes
+straight to the entry that is current while it runs, which is the same entry
+that a total would have been passed on to.
+
+This assumes that a statement is finalized by what ran it.  That does not
+hold for a statement that is run in several steps by different statements,
+like a cursor's query, each FETCH from which runs it a bit further, or that
+is only shut down after what ran it has ended.  For now, the usage of such a
+statement goes to whatever is current when it is finalized.
+
+Utility statements are measured by their consumer, e.g. pg_stat_statements,
+with a query entry that lives in the consumer's stack frame rather than
+being tied to a resource owner, since the command may end the transaction
+while running.  The consumer must finalize it from a PG_FINALLY block.
 
 
 Abort Safety
 ------------
 
-An error can abandon a query at any point, leaving its entries on the stack
-and its query entry running.
+An error can abandon a query at any point, leaving entries on the stack that
+will never be stopped.  A query entry is therefore registered with the
+resource owner that is current when it is allocated, and it stays registered
+until it is released, also while the query is not running, as between two
+fetches from a cursor.  (An entry from InstrQueryAllocInContext is
+registered when it first starts instead, and until it is finalized.)  On
+abort, the resource owner cleanup unwinds the stack to below the entry,
+popping everything above it, and passes on the entry's total.
 
-A query entry that has child entries is registered with the resource owner
-that is current when it is allocated.  On abort, the resource owner releases
-it, which stops it in the same way InstrQueryStop would have: the stack is
-reset to where it was when the entry was started, and the entry that is
-current again is given what happened since.  A plan node that ran a
-statement which failed, with the error caught further up, thus shows exactly
-what it would have shown had the statement not been instrumented per node.
+The abort cleanup does the same as a regular finalization, and an entry
+remembers that it has passed on its total, so that this happens only once.
+An error after an entry was finalized therefore counts nothing twice.
 
-The running query entries form a list, innermost first, and stopping an
-entry this way also marks those started within it as stopped.  When an error
-unwinds through nested statements, the resource owner may thus release their
-entries in any order: whichever comes first, the entry that survives, if
-any, is only given what happened since the outermost abandoned entry was
-started, once.
+If an entry is finalized while query entries above it are still on the
+stack, as when an error unwinds through nested statements, those pass on
+their totals right then, innermost first, while what ran them is still right
+below them.  That keeps the activity of a failed nested statement attached
+to the statement that ran it, whichever order the resource owner cleanup
+releases the entries in later.
 
-This relies on the query entry of an abandoned statement being released by
-the abort of the (sub)transaction that the error is handled in.  That holds
-for a statement that was started within it, and for a cursor of an outer
-level that failed while being fetched from within it, whose resource owner
-is handed to the aborting subtransaction.
+Child entries need no cleanup of their own: they are popped along with
+everything else above their query entry, and their counters are part of its
+total.  The per-node breakdown of an aborted query is lost, but its activity
+is not.
 
-A query entry without child entries needs no cleanup at all: nothing refers
-to it, and the global counters its totals are computed from are unaffected
-by the error.
+A query entry in the caller's stack frame has no resource owner, and must be
+finalized from a PG_FINALLY block instead, which unwinds the stack in the
+same way.
+
+There is no way to clean up after an entry that is neither a query entry nor
+the child of one, so everything that goes on the stack must be one of the
+two.
+
+A FATAL error exits the process without unwinding the C stack, so PG_FINALLY
+blocks never run.  The transaction abort still releases the entries that
+resource owners are responsible for, along with what is above them.  The
+query entries left on the stack after that are finalized right before the
+session totals are reported for the last time, so that these are complete.
 
 
 Memory
 ------
 
-An entry of a failed query stays current from the time the error is thrown
-until the resource owner releases its query entry, and error cleanup code
-that runs in between, e.g. in a PG_CATCH block or early in the abort, may
-release the memory of the query.  A query entry that has child entries, and
-those child entries, therefore cannot live in the per-query memory.
+Entries must stay valid until they are finalized, which on abort happens
+after portal memory has already been released.  A query entry and its child
+entries therefore cannot live in the per-query memory.
 
-Such a query entry (InstrQueryAlloc) is allocated on its own in
-TopMemoryContext and registered with the resource owner right away.  Its
-child entries go into a memory context of their own, below TopMemoryContext,
-which is created when the first one is allocated.  The entry is released
-along with that context, by the executor in ExecutorEnd, or by the resource
-owner on abort.  Either way, it is stopped before anything is freed, so that
-the stack can never point into memory that has been freed.
+A query entry from InstrQueryAlloc is allocated on its own in
+TopMemoryContext and registered with the resource owner right away.  It gets
+a memory context for its child entries, below TopMemoryContext, only when
+the first one is allocated: a statement measured only as a whole has no
+child entries, and setting up a memory context for each would be a
+noticeable cost for short statements.  The caller releases the entry along
+with that context when it is done, as the executor does in ExecutorEnd; on
+abort, the resource owner does.
+
+For callers without such a well-defined end, InstrQueryAllocInContext puts
+the entry into a dedicated memory context instead, which goes away with the
+caller's memory.  The context starts out below the caller's memory, so that
+it is freed with it if the entry is never started, moves under
+TopMemoryContext while a resource owner is responsible for it, and goes back
+below the caller's memory once the entry is finalized.
 
 
 Parallel Query
 --------------
 
-A parallel worker reports its total buffer and WAL usage to the leader when
-it is done, measured by diffing its own global counters.
+When a parallel worker is done, it reports its total buffer and WAL usage
+for its part of the query to the leader.  It measures that with a query
+entry of its own, so the total includes what its plan nodes did.
 
 Each worker also reports its own activity to the cumulative statistics
-system, so the leader must never count it as its own.  pgBufferUsage and
-pgWalUsage therefore only ever hold what the process did itself, and can be
-reported as they are.  What a leader imports from its workers goes to a
-second set of counters, pgWorkerBufferUsage and pgWorkerWalUsage, which are
-private to instrument.c.  A query entry diffs those the same way as the
-process' own counters, into a separate worker part.  As with the process'
-own activity, this needs nothing to be passed on between nested statements,
-and is unaffected by errors.
+system, so the leader must never count it again.  What it imports from its
+workers therefore goes to a separate worker part of a query entry, never to
+the counters of an entry on the stack, and so never to the session totals.
+It goes to the query entry of the statement that launched the workers, or,
+if that has no entry, or the work is e.g. a parallel index build, to the
+innermost query entry on the stack.  If there is none, nobody is interested
+and it is dropped.
 
-A plain Instrumentation only measures what the process did itself.  Code
-that needs worker activity included in what it measures uses a query entry
-in memory of its own (InstrQueryInit).
+When a query entry is finalized, its worker part is passed on like its own
+activity, but to the worker part of the enclosing query entry.  Consumers
+read the usage as described in "Reading Results".
 
 With per-node instrumentation, a worker also reports its per-node
 statistics.  The leader keeps those apart from its own node entries, and
 EXPLAIN combines the two when it prints the plan.
 
-Besides pgWorkerBufferUsage/pgWorkerWalUsage, where the totals a worker
-reports go depends on what ran the workers:
+Since plan node counters never receive worker usage, a plan node keeps a
+separate worker part for display, which receives what the workers of
+statements it ran did.  A query's own workers show on the nodes they ran
+instead, through their per-node statistics.
 
-* A query with per-node instrumentation (InstrQueryAddWorkerUsage): nowhere,
-  as the per-node statistics already show what the workers did.  A plan
-  node that ran the query is given them when the query's entry is stopped,
-  as that takes both sets of global counters into account.
-
-* Anything else, e.g. a parallel index build or a query without per-node
-  instrumentation (InstrAccumParallelQuery): the current stack entry, so
-  that they show up with the plan node that ran it.
-
-Either way they go to the entry's worker part, not its own counters, which
-only describe this process.  That part is allocated when first needed.
+As a result, a process' session entry describes exactly what that process
+did, in a worker also after an error, and the cumulative statistics system
+can report it as is.
 
 
 Reading Results
@@ -241,8 +231,8 @@ Code that wants to know what a statement or a plan node did goes through an
 accessor, and says there whether to include what parallel workers did:
 
 * Statement totals: InstrQueryUsage() returns the buffer/WAL usage of a
-  query entry, as of the last InstrQueryStop.  The counters in the entry
-  itself only hold what this process did.
+  query entry, which is complete once the entry has been finalized.  The
+  counters in the entry itself only hold what this process did.
 
 * Plan node statistics: ExecGetNodeInstr() returns the row, loop, timing
   and filter counts and the buffer/WAL usage of a plan node.  Without
@@ -261,13 +251,22 @@ did.
 Rules
 -----
 
-* Entries may only be pushed onto the stack while the query entry they are
-  child entries of is running.
+* Only query entries and their child entries may go on the stack, i.e. track
+  buffer or WAL usage.  To measure a section of code on its own, use a query
+  entry.
 
-* To measure a section of code on its own, use an Instrumentation.  Read
-  what a statement or a plan node did as described in "Reading Results".
-  Never compute anything from the counters of a child entry, e.g. those of
-  a plan node, other than what is shown for it.
+* A child entry's counters must not change after its query entry has been
+  finalized.  Such activity would not be part of any total.
+
+* Read the totals of a statement with InstrQueryUsage(), and only once its
+  query entry has been finalized: the entry's own counters do not include
+  its children before that, and never include the worker part.
+
+* Only register entries that describe this process' activity as children,
+  never copies of what other processes measured.
 
 * Allocate child entries with InstrAllocNode, InstrAllocTrigger or
   InstrAllocChild, which place them in their query entry's memory context.
+
+* Never add what was imported from parallel workers to the counters of an
+  entry that may go on the stack; it belongs in a query entry's worker part.

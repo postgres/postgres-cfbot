@@ -363,20 +363,28 @@ pgstat_update_dbstats(TimestampTz ts)
 	dbentry->xact_rollback += pgStatXactRollback;
 
 	/*
-	 * Accumulate block I/O timings from the buffer usage counters, which only
-	 * count shared and local blocks here (not temporary files). pgBufferUsage
-	 * describes this process' own activity: what a parallel query leader
-	 * imports from its workers, which report themselves, never reaches it.
+	 * Accumulate block I/O timings from the session-level buffer usage totals
+	 * in instr_top, which only count shared and local blocks (not temporary
+	 * files).  These totals are updated directly while no entry is on the
+	 * instrumentation stack, and are passed on what query entries measured
+	 * when they are finalized.  The stack is empty at the points where
+	 * pgstat_report_stat() gets called, so this reflects the activity so far,
+	 * other than that of a statement which is suspended at that point and
+	 * only passes on its usage once it is finalized; that arrives later.
+	 *
+	 * The totals only describe this process' own activity: what a parallel
+	 * query leader imports from its workers, which report themselves, is kept
+	 * apart on the statement-level entries and never reaches instr_top.
 	 */
 	{
 		instr_time	read_time,
 					write_time,
 					diff;
 
-		read_time = pgstat_block_io_time(&pgBufferUsage.shared_blk_read_time,
-										 &pgBufferUsage.local_blk_read_time);
-		write_time = pgstat_block_io_time(&pgBufferUsage.shared_blk_write_time,
-										  &pgBufferUsage.local_blk_write_time);
+		read_time = pgstat_block_io_time(&instr_top.bufusage.shared_blk_read_time,
+										 &instr_top.bufusage.local_blk_read_time);
+		write_time = pgstat_block_io_time(&instr_top.bufusage.shared_blk_write_time,
+										  &instr_top.bufusage.local_blk_write_time);
 
 		diff = read_time;
 		INSTR_TIME_SUBTRACT(diff, prevBlockReadTime);

@@ -17,9 +17,12 @@
 
 
 /*
- * BufferUsage and WalUsage counters keep being incremented infinitely,
- * i.e., must never be reset to zero, so that we can calculate how much
- * the counters are incremented in an arbitrary period.
+ * BufferUsage and WalUsage counters.
+ *
+ * The session totals in instr_top keep being incremented infinitely, i.e.,
+ * must never be reset to zero, so that we can calculate how much the counters
+ * are incremented in an arbitrary period.  The counters of other
+ * instrumentation entries start out as zero.
  */
 typedef struct BufferUsage
 {
@@ -78,30 +81,30 @@ typedef struct InstrUsage
 } InstrUsage;
 
 /*
- * General purpose instrumentation that can capture time and WAL/buffer usage
+ * Instrumentation base class for capturing time and WAL/buffer usage
  *
- * Initialized through InstrAlloc, followed by one or more calls to a pair of
- * InstrStart/InstrStop (activity is measured in between).  WAL/buffer usage
- * is measured by diffing the global pgBufferUsage/pgWalUsage counters.
+ * This is not meant to be used on its own: an entry that tracks WAL/buffer
+ * usage is on the instrumentation stack while it runs, and has to be taken
+ * off it again if an error abandons the code being measured.  Only query
+ * entries take care of that, for themselves and for their child entries.  So
+ * to measure a section of code use a QueryInstrumentation, and to measure a
+ * part of a statement separately register a child entry with its query entry
+ * (see InstrAllocChild).
  *
- * This is also the base of the child entries that record what a part of a
- * statement did, such as a plan node (NodeInstrumentation).  With need_stack
- * set, such an entry goes on the instrumentation stack while it runs, so that
- * all activity is recorded in it directly, in addition to the global
- * counters.  Such an entry may only be pushed while its QueryInstrumentation
- * is running, which takes it off the stack again after an error.  need_stack
- * is therefore only set by the functions that set up child entries, never by
- * InstrAlloc/InstrInitOptions.
+ * InstrStart/InstrStop may be called multiple times.
+ *
+ * The buffer/WAL usage only ever describes the activity of this process.
+ * What a parallel query leader imports from its workers is kept apart, on the
+ * statement-level QueryInstrumentation entries (see InstrAccumParallelQuery),
+ * so that the session totals in instr_top never include it.
  */
 typedef struct Instrumentation
 {
 	/* Parameters set at creation: */
 	bool		need_timer;		/* true if we need timer data */
-	bool		need_bufusage;	/* true if we need buffer usage data, by
-								 * diffing the global counters */
-	bool		need_walusage;	/* true if we need WAL usage data, likewise */
-	bool		need_stack;		/* true if we need WAL/buffer usage data, by
-								 * the entry going on the stack while running */
+	bool		need_stack;		/* true if we need WAL/buffer usage data, i.e.
+								 * the entry goes on the stack while running
+								 * (always set for query entries) */
 	bool		nested_workers; /* true if nested_worker_usage is wanted, see
 								 * below */
 	/* Internal state keeping: */
@@ -112,94 +115,86 @@ typedef struct Instrumentation
 	WalUsage	walusage;		/* total WAL usage */
 
 	/*
-	 * Usage of the parallel workers launched by statements this entry ran,
-	 * kept apart from the counters above, which only describe this process.
-	 * Allocated on first use, if nested_workers is set.
+	 * Display only: usage of the parallel workers launched by statements this
+	 * entry ran.  Allocated on first use, if nested_workers is set.
 	 */
 	InstrUsage *nested_worker_usage;
-
-	/*
-	 * Global counters at the last InstrStart, for diffing.  Kept last, as
-	 * stack entries don't use them, so that what a plan node updates on each
-	 * call stays close together.
-	 */
-	BufferUsage bufusage_start; /* buffer usage at start */
-	WalUsage	walusage_start; /* WAL usage at start */
 } Instrumentation;
 
 /*
  * Query-related instrumentation tracking.
  *
  * A QueryInstrumentation is the entry for a statement, whether a query or a
- * utility command, or for a comparable unit of work such as planning or
- * VACUUM of one relation.  It measures the statement as a whole like any
- * Instrumentation, by diffing the global pgBufferUsage/pgWalUsage counters
- * between InstrQueryStart and InstrQueryStop.  Unlike a plain
- * Instrumentation, it also measures what parallel workers did on the
- * statement's behalf, from the counters of what this process imported from
- * workers.  Consumers read the buffer/WAL usage from it with InstrQueryUsage,
- * which has them say whether they want the worker part included.
- *
- * The one the executor sets up for a statement that is instrumented per plan
- * node also owns the instrumentation entries of its plan nodes: they are its
- * child entries.
- *
- * Child entries can be current on the instrumentation stack at the time an
- * error abandons the statement, and stay so until the abort of the
- * (sub)transaction releases the QueryInstrumentation, which resets the stack.
- * They therefore cannot live in the per-query memory, which error cleanup may
- * release earlier.  Instead, they are kept in a memory context of their own,
- * which is released along with the QueryInstrumentation: by InstrQueryFree,
- * or on abort by the resource owner it is registered with.
+ * utility command, or for a comparable unit of work such as a parallel
+ * worker's run or VACUUM of one relation.  It is referred to as a query entry
+ * throughout, as opposed to its child entries (e.g. plan nodes).
  *
  * Usage:
- * - Set up caller-provided memory with InstrQueryInit; or, for an entry that
- *   is to have child entries, allocate with InstrQueryAlloc, and release with
- *   InstrQueryFree
+ * - Allocate with InstrQueryAlloc, and release with InstrQueryFree
+ *   (or allocate with InstrQueryAllocInContext, if it should go away with
+ *   the current memory context instead)
  * - Call InstrQueryStart before the activity you want to measure
- * - Call InstrQueryStop afterwards
- * - Read the buffer/WAL usage with InstrQueryUsage
+ * - Call InstrQueryStop / InstrQueryStopFinalize afterwards
+ * - Read the buffer/WAL usage with InstrQueryUsage once the entry is
+ *   finalized
  *
  * InstrQueryStart/InstrQueryStop may be called multiple times, e.g. once for
- * each fetch from a cursor.
+ * each fetch from a cursor.  The last stop call must be to
+ * InstrQueryStopFinalize.
  *
- * For child entries, allocate them with InstrAllocNode, and bracket the code
- * that pushes them with InstrQueryStart/InstrQueryStop.
+ * Aborts are handled through the resource owner the entry is registered with.
+ * An entry in caller-provided memory (see InstrQueryInit) has none, and must
+ * be finalized from a PG_FINALLY block instead.  That is for utility
+ * statements, which may end the transaction, and for short sections such as
+ * planning, where it avoids an allocation.
  */
 struct ResourceOwnerData;
 typedef struct QueryInstrumentation
 {
-	/* The statement as a whole, for this process; workers are kept below */
 	Instrumentation instr;
 
-	/*
-	 * Usage imported from parallel workers while the statement ran.
-	 * worker_start is only set once anything was imported, see
-	 * worker_imports_start.
-	 */
+	/* Usage imported from parallel workers, see InstrQueryAddWorkerUsage */
 	InstrUsage	worker_usage;
-	InstrUsage	worker_start;
-	uint64		worker_imports_start;
 	bool		has_worker_usage;	/* anything in worker_usage? */
 
-	bool		need_stack;		/* true if child entries go on the stack */
+	/* total computed and passed on, see InstrQueryPassOnUsage */
+	bool		finalized;
+
+	bool		started;		/* InstrQueryStart has been called */
+	bool		in_context;		/* entry is allocated in instr_cxt, see
+								 * InstrQueryAllocInContext */
 
 	/*
-	 * Set while running with child entries on the stack, along with the
-	 * global counters, stack depth and innermost running query entry at
-	 * start.  After an error, 'running' stays set until the entry, or one it
-	 * was started within, is released.
+	 * Whether the entry is running, i.e. on the instrumentation stack.  Other
+	 * entries are always popped by the code that pushed them, or by unwinding
+	 * the stack after an error, after which nobody looks at them again.  A
+	 * query entry can be finalized while it is not running, e.g. between two
+	 * fetches from a cursor, or by the abort cleanup after unwinding the
+	 * stack already popped it, so it has to keep track.
 	 */
-	bool		running;
-	InstrUsage	usage_start;
-	int			stack_base;
-	struct QueryInstrumentation *parent_query;
+	bool		on_stack;
 
-	/* Resource owner responsible for the entry; NULL for caller memory */
+	/*
+	 * While running: the query entry that was innermost before, and this
+	 * entry's position on the stack
+	 */
+	struct QueryInstrumentation *parent_query;
+	int			stack_pos;
+
+	/* Resource owner responsible for the entry until it is released */
 	struct ResourceOwnerData *owner;
 
-	/* Memory context for the child entries, created on first use */
+	/*
+	 * Memory context for the child entries, created on first use (see
+	 * InstrQueryGetContext).  For an entry from InstrQueryAllocInContext, it
+	 * also holds the entry itself.
+	 */
 	MemoryContext instr_cxt;
+
+	/* Child entries, whose counters are part of the statement's total */
+	Instrumentation **children;
+	int			nchildren;		/* number of entries in children */
+	int			children_space; /* allocated size of children */
 } QueryInstrumentation;
 
 /*
@@ -253,10 +248,10 @@ typedef struct TriggerInstrumentation
 } TriggerInstrumentation;
 
 /*
- * Dynamic array-based stack of the child entries that record WAL/buffer usage
- * as it happens.
+ * Dynamic array-based stack for tracking current WAL/buffer usage context.
  *
- * When the stack is empty, 'current' points to instr_sink.
+ * When the stack is empty, 'current' points to instr_top which accumulates
+ * session-level totals.
  */
 typedef struct InstrStackState
 {
@@ -264,31 +259,33 @@ typedef struct InstrStackState
 	int			stack_size;		/* current number of entries */
 
 	Instrumentation **entries;	/* dynamic array of pointers */
-	Instrumentation *current;	/* top of stack, or &instr_sink when empty */
+	Instrumentation *current;	/* top of stack, or &instr_top when empty */
 
-	/* innermost running query entry with child entries on the stack */
+	/* innermost running query entry, or NULL; see InstrQueryCurrent */
 	struct QueryInstrumentation *current_query;
 } InstrStackState;
 
 /*
- * Running totals of this process' own buffer/WAL usage, which are never
- * reset, and what the cumulative statistics system reports for it.
- * Statements and other sections of code are measured by diffing them.
+ * The top instrumentation represents a running total of the current backend
+ * WAL/buffer usage information.  It is updated directly while the stack is
+ * empty.  What happens while there are entries on the stack only reaches it
+ * when their query entry passes on its usage, which typically happens at
+ * query end.
+ *
+ * It only ever describes this process' own activity, which is what the
+ * cumulative statistics system reports.  Usage imported from parallel workers
+ * stays on the statement-level query entries (see InstrAccumParallelQuery)
+ * and never reaches it.
  */
-extern PGDLLIMPORT BufferUsage pgBufferUsage;
-extern PGDLLIMPORT WalUsage pgWalUsage;
-
-/*
- * The current entry when no other entry is to record activity: when the
- * stack is empty, and outside of the plan nodes of a running query.  Nobody
- * reads it; it only saves checking for a current entry on every update.
- */
-extern PGDLLIMPORT Instrumentation instr_sink;
+extern PGDLLIMPORT Instrumentation instr_top;
 
 /*
  * The instrumentation stack state. The 'current' field points to the
- * currently active stack entry, which is updated as activity happens,
- * alongside the global counters.
+ * currently active stack entry that is getting updated as activity happens,
+ * and will be accumulated to parent stacks when its query entry is finalized
+ * (see InstrQueryPassOnUsage): a query entry passes on its own counters and
+ * those of its children, including by ResOwnerReleaseInstrumentation on
+ * abort.
  */
 extern PGDLLIMPORT InstrStackState instr_stack;
 
@@ -296,14 +293,13 @@ extern void InstrStackGrow(void);
 
 /*
  * Pushes the stack so that all WAL/buffer usage updates go to the passed in
- * instrumentation entry (too).  Only allowed while its query entry is running.
+ * instrumentation entry.
+ *
+ * See note on InstrPopStack regarding safe use of these functions.
  */
 static inline void
 InstrPushStack(Instrumentation *instr)
 {
-	/* Nothing would take the entry off the stack again after an error */
-	Assert(instr_stack.current_query != NULL);
-
 	if (unlikely(instr_stack.stack_size == instr_stack.stack_space))
 		InstrStackGrow();
 
@@ -313,8 +309,12 @@ InstrPushStack(Instrumentation *instr)
 
 /*
  * Pops the stack entry back to the previous one that was effective at
- * InstrPushStack.  Never done after an error: releasing the query entry takes
- * care of the entries left behind.
+ * InstrPushStack.
+ *
+ * Callers must ensure that no intermediate stack entries are skipped, to
+ * handle aborts correctly. If you're thinking of calling this in a PG_FINALLY
+ * block, consider instead using a query entry with InstrQueryStart +
+ * InstrQueryStopFinalize, which can skip intermediate stack entries.
  */
 static inline void
 InstrPopStack(Instrumentation *instr)
@@ -324,24 +324,26 @@ InstrPopStack(Instrumentation *instr)
 	instr_stack.stack_size--;
 	instr_stack.current = instr_stack.stack_size > 0
 		? instr_stack.entries[instr_stack.stack_size - 1]
-		: &instr_sink;
+		: &instr_top;
 }
 
-extern Instrumentation *InstrAlloc(int instrument_options);
 extern void InstrInitOptions(Instrumentation *instr, int instrument_options);
 extern void InstrStart(Instrumentation *instr);
 extern void InstrStop(Instrumentation *instr);
+extern void InstrStackFinalizeAll(void);
 
-extern QueryInstrumentation *InstrQueryAlloc(int instrument_options,
-											 int total_options);
+extern QueryInstrumentation *InstrQueryAlloc(int instrument_options);
 extern void InstrQueryFree(QueryInstrumentation *qinstr);
+extern QueryInstrumentation *InstrQueryAllocInContext(int instrument_options);
 extern void InstrQueryInit(QueryInstrumentation *qinstr,
-						   int total_options);
+						   int instrument_options);
 extern void InstrQueryStart(QueryInstrumentation *qinstr);
 extern void InstrQueryStop(QueryInstrumentation *qinstr);
+extern void InstrQueryStopFinalize(QueryInstrumentation *qinstr);
 extern void InstrQueryUsage(const QueryInstrumentation *qinstr,
 							BufferUsage *bufusage, WalUsage *walusage,
 							bool include_workers);
+extern QueryInstrumentation *InstrQueryCurrent(void);
 
 extern Instrumentation *InstrAllocChild(QueryInstrumentation *qinstr,
 										int instrument_options);
@@ -364,42 +366,34 @@ extern TriggerInstrumentation *InstrAllocTriggerChildren(QueryInstrumentation *q
 extern void InstrStartTrigger(TriggerInstrumentation *tginstr);
 extern void InstrStopTrigger(TriggerInstrumentation *tginstr, int64 firings);
 
-extern void InstrStartParallelQuery(void);
-extern void InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage);
+pg_nodiscard extern QueryInstrumentation *InstrStartParallelQuery(void);
+extern void InstrEndParallelQuery(QueryInstrumentation *qinstr, BufferUsage *bufusage, WalUsage *walusage);
 extern void InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage);
 extern void InstrQueryAddWorkerUsage(QueryInstrumentation *qinstr,
 									 BufferUsage *bufusage,
 									 WalUsage *walusage);
-extern void BufferUsageAccumDiff(BufferUsage *dst,
-								 const BufferUsage *add, const BufferUsage *sub);
 extern void BufferUsageAdd(BufferUsage *dst, const BufferUsage *add);
 extern void WalUsageAdd(WalUsage *dst, const WalUsage *add);
 extern void WalUsageAccumDiff(WalUsage *dst, const WalUsage *add,
 							  const WalUsage *sub);
 
 #define INSTR_BUFUSAGE_INCR(fld) do { \
-		pgBufferUsage.fld++; \
 		instr_stack.current->bufusage.fld++; \
 	} while (0)
 #define INSTR_BUFUSAGE_ADD(fld,val) do { \
-		pgBufferUsage.fld += (val); \
 		instr_stack.current->bufusage.fld += (val); \
 	} while (0)
 #define INSTR_BUFUSAGE_TIME_ADD(fld,val) do { \
-		INSTR_TIME_ADD(pgBufferUsage.fld, val); \
 		INSTR_TIME_ADD(instr_stack.current->bufusage.fld, val); \
 	} while (0)
 #define INSTR_BUFUSAGE_TIME_ACCUM_DIFF(fld,endval,startval) do { \
-		INSTR_TIME_ACCUM_DIFF(pgBufferUsage.fld, endval, startval); \
 		INSTR_TIME_ACCUM_DIFF(instr_stack.current->bufusage.fld, endval, startval); \
 	} while (0)
 
 #define INSTR_WALUSAGE_INCR(fld) do { \
-		pgWalUsage.fld++; \
 		instr_stack.current->walusage.fld++; \
 	} while (0)
 #define INSTR_WALUSAGE_ADD(fld,val) do { \
-		pgWalUsage.fld += (val); \
 		instr_stack.current->walusage.fld += (val); \
 	} while (0)
 

@@ -105,9 +105,10 @@ pgstat_prepare_io_time(bool track_io_guc)
  * Buffer usage instrumentation tracks read and write times for shared and
  * local blocks (IOOP_EXTEND counts as a write).  Besides EXPLAIN and
  * pg_stat_statements, this also feeds pg_stat_database, which derives its
- * blk_read_time/blk_write_time from the buffer usage counters at flush time,
- * see pgstat_update_dbstats().  Buffer usage additionally tracks temporary
- * file blocks, but pg_stat_io does not track those, so they are ignored here.
+ * blk_read_time/blk_write_time from the session-level totals in instr_top at
+ * flush time, see pgstat_update_dbstats().  Buffer usage additionally tracks
+ * temporary file blocks, but pg_stat_io does not track those, so they are
+ * ignored here.
  */
 void
 pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,

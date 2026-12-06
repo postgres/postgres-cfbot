@@ -637,7 +637,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 				new_rel_allfrozen;
 	PGRUsage	ru0;
 	TimestampTz starttime = 0;
-	QueryInstrumentation instr = {0};
+	QueryInstrumentation *instr = NULL;
 	ErrorContextCallback errcallback;
 	char	  **indnames = NULL;
 	Size		dead_items_max_bytes = 0;
@@ -648,8 +648,8 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	if (instrument)
 	{
 		pg_rusage_init(&ru0);
-		InstrQueryInit(&instr, INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
-		InstrQueryStart(&instr);
+		instr = InstrQueryAllocInContext(INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
+		InstrQueryStart(instr);
 	}
 
 	/* Used for instrumentation and stats report */
@@ -990,7 +990,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	{
 		TimestampTz endtime = GetCurrentTimestamp();
 
-		InstrQueryStop(&instr);
+		InstrQueryStopFinalize(instr);
 
 		if (verbose || params->log_vacuum_min_duration == 0 ||
 			TimestampDifferenceExceeds(starttime, endtime,
@@ -1011,7 +1011,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 
 			TimestampDifference(starttime, endtime, &secs_dur, &usecs_dur);
 
-			InstrQueryUsage(&instr, &bufferusage, &walusage, true);
+			InstrQueryUsage(instr, &bufferusage, &walusage, true);
 
 			total_blks_hit = bufferusage.shared_blks_hit +
 				bufferusage.local_blks_hit;

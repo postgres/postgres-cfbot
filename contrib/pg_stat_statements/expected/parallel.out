@@ -246,8 +246,8 @@ SELECT query, calls,
   ORDER BY query COLLATE "C";
               query              | calls | has_worker_block_accesses 
 ---------------------------------+-------+---------------------------
- CLOSE pgss_parallel_cur         |     1 | f
- FETCH $1 FROM pgss_parallel_cur |     2 | t
+ CLOSE pgss_parallel_cur         |     1 | t
+ FETCH $1 FROM pgss_parallel_cur |     2 | f
 (2 rows)
 
 SET pg_stat_statements.track_utility = FALSE;

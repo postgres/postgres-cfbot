@@ -420,7 +420,9 @@ explain_ExecutorFinish(QueryDesc *queryDesc)
 static void
 explain_ExecutorEnd(QueryDesc *queryDesc)
 {
-	if (queryDesc->query_instr && auto_explain_enabled())
+	if (queryDesc->query_instr &&
+		(queryDesc->query_instr_options & INSTRUMENT_TIMER) &&
+		auto_explain_enabled())
 	{
 		MemoryContext oldcxt;
 		double		msec;
