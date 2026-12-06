@@ -260,7 +260,7 @@ static bool use_quiet;			/* quiet logging onto stderr */
 static int	agg_interval;		/* log aggregates instead of individual
 								 * transactions */
 static bool per_script_stats = false;	/* whether to collect stats per script */
-static int	progress = 0;		/* thread progress report every this seconds */
+static double progress = 0;		/* thread progress report every this seconds */
 static bool progress_timestamp = false; /* progress report with Unix time */
 static int	nclients = 1;		/* number of clients */
 static int	nthreads = 1;		/* number of threads */
@@ -6329,7 +6329,8 @@ printProgressReport(TState *threads, int64 test_start, pg_time_usec_t now,
 				latency,
 				sqlat,
 				lag,
-				stdev;
+				stdev,
+				intp;
 	char		tbuf[315];
 	StatsData	cur;
 
@@ -6380,6 +6381,11 @@ printProgressReport(TState *threads, int64 test_start, pg_time_usec_t now,
 	{
 		snprintf(tbuf, sizeof(tbuf), "%.3f s",
 				 PG_TIME_GET_DOUBLE(now + epoch_shift));
+	}
+	else if (modf(progress, &intp) != 0)
+	{
+		/* fractional progress interval: keep sub-second precision visible */
+		snprintf(tbuf, sizeof(tbuf), "%.3f s", total_run);
 	}
 	else
 	{
@@ -6734,6 +6740,50 @@ set_random_seed(const char *seed)
 	return true;
 }
 
+/*
+ * option_parse_double
+ *
+ * Parse double value for an option, in the same way option_parse_int() does
+ * for integers.  If the parsing is successful, returns true and stores the
+ * result in *result if that's given; if parsing fails, returns false.
+ */
+static bool
+option_parse_double(const char *optarg, const char *optname,
+					double min_range, double max_range,
+					double *result)
+{
+	char	   *endptr;
+	double		val;
+
+	errno = 0;
+	val = strtod(optarg, &endptr);
+
+	/*
+	 * Skip any trailing whitespace; if anything but whitespace remains before
+	 * the terminating character, fail.
+	 */
+	while (*endptr != '\0' && isspace((unsigned char) *endptr))
+		endptr++;
+
+	if (*endptr != '\0')
+	{
+		pg_log_error("invalid value \"%s\" for option %s",
+					 optarg, optname);
+		return false;
+	}
+
+	if (errno == ERANGE || isnan(val) || val < min_range || val > max_range)
+	{
+		pg_log_error("%s must be in range %.17g..%.17g",
+					 optname, min_range, max_range);
+		return false;
+	}
+
+	if (result)
+		*result = val;
+	return true;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6995,8 +7045,8 @@ main(int argc, char **argv)
 				break;
 			case 'P':
 				benchmarking_option_set = true;
-				if (!option_parse_int(optarg, "-P/--progress", 1, INT_MAX,
-									  &progress))
+				if (!option_parse_double(optarg, "-P/--progress", 0.001,
+										 (double) INT_MAX, &progress))
 					exit(1);
 				break;
 			case 'q':
@@ -7577,7 +7627,7 @@ threadRun(void *arg)
 	thread->started_time = thread_start;
 	thread->conn_duration = 0;
 	last_report = thread_start;
-	next_report = last_report + (int64) 1000000 * progress;
+	next_report = last_report + (int64) (1000000.0 * progress);
 
 	/* STEADY */
 	if (!is_connect)
@@ -7795,7 +7845,7 @@ threadRun(void *arg)
 				 */
 				do
 				{
-					next_report += (int64) 1000000 * progress;
+					next_report += (int64) (1000000.0 * progress);
 				} while (now2 >= next_report);
 			}
 		}
