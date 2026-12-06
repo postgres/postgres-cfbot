@@ -930,6 +930,19 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
       </listitem>
      </varlistentry>
 
+     <varlistentry id="pgbench-option-socket-wait">
+      <term><option>--socket-wait=</option><replaceable>method</replaceable></term>
+      <listitem>
+       <para>
+        Select the method that <application>pgbench</application> uses to
+        wait for client socket input: <literal>epoll</literal>,
+        <literal>ppoll</literal>, or <literal>select</literal>.  By default,
+        <literal>ppoll</literal> is used. It is an error to request a method
+        that is not supported on the current platform.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="pgbench-option-verbose-errors">
       <term><option>--verbose-errors</option></term>
       <listitem>
@@ -1049,6 +1062,19 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
     <listitem>
      <para>
       Default connection parameters.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="pgbench-environment-pgbenchsocketwait">
+    <term><envar>PGBENCH_SOCKET_WAIT</envar></term>
+    <listitem>
+     <para>
+      Behaves the same as the <option>--socket-wait</option> option, in
+      that it selects the method used to wait for client socket input
+      (<literal>epoll</literal>, <literal>ppoll</literal>, or
+      <literal>select</literal>).  The option takes precedence over the
+      environment variable.
      </para>
     </listitem>
    </varlistentry>

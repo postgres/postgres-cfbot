@@ -130,6 +130,9 @@
 /* Define to 1 if you have the `elf_aux_info' function. */
 #undef HAVE_ELF_AUX_INFO
 
+/* Define to 1 if you have the `epoll_pwait2' function. */
+#undef HAVE_EPOLL_PWAIT2
+
 /* Define to 1 if you have the <execinfo.h> header file. */
 #undef HAVE_EXECINFO_H
 

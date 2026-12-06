@@ -4298,6 +4298,7 @@ slist_mutable_iter
 slist_node
 slock_t
 socket_set
+socket_wait_method
 socklen_t
 spgBulkDeleteState
 spgChooseIn
