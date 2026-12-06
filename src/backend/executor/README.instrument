@@ -111,11 +111,35 @@ statement that nobody asked to instrument has no entry: its activity goes
 straight to the entry that is current while it runs, which is the same entry
 that a total would have been passed on to.
 
-This assumes that a statement is finalized by what ran it.  That does not
-hold for a statement that is run in several steps by different statements,
-like a cursor's query, each FETCH from which runs it a bit further, or that
-is only shut down after what ran it has ended.  For now, the usage of such a
-statement goes to whatever is current when it is finalized.
+A statement can also be run in several steps: each FETCH from a cursor runs
+the cursor's query a bit further, with other statements running in between.
+Whoever starts such a query passes EXEC_FLAG_INSTR_EACH_RUN, for which the
+executor has its query entry pass on its usage whenever it is popped at the
+end of a step, so that the activity of each step goes to the statement that
+caused it, as it would for a statement without an entry.  To keep this cheap
+for a query that is run in many small steps, only the child entries that
+were pushed during the step are visited, as recognized by their touched
+flag.  Their counters, and the entry's own, are zeroed once passed on, with
+what was passed on so far kept aside, and put back when the entry is
+finalized.  Thus, the counters of such an entry and of its child entries
+only hold their totals once the entry is finalized, which is when consumers
+read them anyway.
+
+A lazily evaluated set-returning SQL function is run this way as well: it
+returns one row per call, and if its caller stops reading early, its query
+is only shut down when the calling query ends, after that query's entry was
+finalized and read.  Other statements are finalized by what ran them, and
+pass on their total only once at that point, which has the same result and
+is cheaper.
+
+A portal of the extended query protocol is the exception.  It is normally
+run from the top level, by Execute messages, but if one of them leaves it
+suspended, it can end up being dropped, and thereby finalized, by a
+statement such as CLOSE.  Its entry therefore passes on its total to the
+session entry directly, whatever is current at that point (see
+InstrQueryPassOnToSession).  The price is that a statement which runs such
+a portal itself, as FETCH or a PL/pgSQL cursor variable holding the
+portal's name can, is not shown with what that took.
 
 Utility statements are measured by their consumer, e.g. pg_stat_statements,
 with a query entry that lives in the consumer's stack frame rather than
@@ -261,6 +285,11 @@ Rules
 * Read the totals of a statement with InstrQueryUsage(), and only once its
   query entry has been finalized: the entry's own counters do not include
   its children before that, and never include the worker part.
+
+* Read a child entry's counters, e.g. those of a plan node, only once its
+  query entry has been finalized.  Until then, the child entries of a query
+  that passes on its usage after each run, e.g. a cursor's, only hold what
+  has not been passed on yet, see InstrQueryPassOnEachRun.
 
 * Only register entries that describe this process' activity as children,
   never copies of what other processes measured.

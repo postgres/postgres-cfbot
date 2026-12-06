@@ -41,6 +41,7 @@
 #include "commands/prepare.h"
 #include "commands/repack.h"
 #include "common/pg_prng.h"
+#include "executor/executor.h"
 #include "jit/jit.h"
 #include "libpq/libpq.h"
 #include "libpq/pqformat.h"
@@ -2101,8 +2102,14 @@ exec_bind_message(StringInfo input_message)
 
 	/*
 	 * And we're ready to start portal execution.
+	 *
+	 * The portal is normally run from the top level, by Execute messages (see
+	 * exec_execute_message), but if one of them leaves it suspended, a
+	 * statement such as CLOSE can end up dropping it.  Make sure its
+	 * instrumentation goes to the session totals, and not to whatever drops
+	 * the portal.
 	 */
-	PortalStart(portal, params, 0, InvalidSnapshot);
+	PortalStart(portal, params, EXEC_FLAG_INSTR_TOP_LEVEL, InvalidSnapshot);
 
 	/*
 	 * Apply the result format requests to the portal.

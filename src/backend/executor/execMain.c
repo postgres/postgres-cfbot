@@ -144,6 +144,8 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	EState	   *estate;
 	MemoryContext oldcontext;
+	bool		instr_each_run;
+	bool		instr_top_level;
 
 	/* sanity checks: queryDesc must not be started already */
 	Assert(queryDesc != NULL);
@@ -246,6 +248,10 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	estate->es_snapshot = RegisterSnapshot(queryDesc->snapshot);
 	estate->es_crosscheck_snapshot = RegisterSnapshot(queryDesc->crosscheck_snapshot);
+	instr_each_run = (eflags & EXEC_FLAG_INSTR_EACH_RUN) != 0;
+	instr_top_level = (eflags & EXEC_FLAG_INSTR_TOP_LEVEL) != 0;
+	/* these are only of interest here */
+	eflags &= ~(EXEC_FLAG_INSTR_EACH_RUN | EXEC_FLAG_INSTR_TOP_LEVEL);
 	estate->es_top_eflags = eflags;
 	estate->es_instrument = queryDesc->instrument_options;
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
@@ -270,6 +276,27 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options |
 												 queryDesc->query_instr_options);
 		queryDesc->query_instr = estate->es_query_instr;
+
+		/*
+		 * A cursor's query is run piecemeal by different statements (e.g.
+		 * each FETCH), so pass on its usage after every run, to have it
+		 * attributed to the statement that caused it.  The same goes for a
+		 * lazily evaluated set-returning SQL function, whose query may only
+		 * be shut down after its caller is done.  Other queries are finalized
+		 * by what ran them, and pass on their usage once at that point, with
+		 * the same result.
+		 */
+		if (instr_each_run)
+			InstrQueryPassOnEachRun(estate->es_query_instr);
+
+		/*
+		 * A portal of the extended query protocol is normally run from the
+		 * top level, but can be dropped by a statement, e.g. CLOSE, if it was
+		 * left suspended.  Its usage goes to the session totals whatever is
+		 * current when it is finalized.
+		 */
+		if (instr_top_level)
+			InstrQueryPassOnToSession(estate->es_query_instr);
 	}
 
 	/*

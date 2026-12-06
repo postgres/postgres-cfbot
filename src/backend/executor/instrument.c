@@ -253,6 +253,30 @@ InstrStackFinalizeAll(void)
 	instr_stack.current = &instr_top;
 }
 
+/*
+ * Add the counters of 'src' to those of 'dst' and to 'passed', and, if given,
+ * to 'src_passed'; then zero them in 'src' if 'zero' is set.
+ */
+static void
+InstrUsagePassOn(Instrumentation *src, Instrumentation *dst,
+				 InstrUsage *passed, InstrUsage *src_passed, bool zero)
+{
+	BufferUsageAdd(&dst->bufusage, &src->bufusage);
+	WalUsageAdd(&dst->walusage, &src->walusage);
+	BufferUsageAdd(&passed->bufusage, &src->bufusage);
+	WalUsageAdd(&passed->walusage, &src->walusage);
+	if (src_passed != NULL)
+	{
+		BufferUsageAdd(&src_passed->bufusage, &src->bufusage);
+		WalUsageAdd(&src_passed->walusage, &src->walusage);
+	}
+	if (zero)
+	{
+		memset(&src->bufusage, 0, sizeof(BufferUsage));
+		memset(&src->walusage, 0, sizeof(WalUsage));
+	}
+}
+
 /* Query instrumentation handling */
 
 /*
@@ -335,16 +359,20 @@ InstrAccumStack(Instrumentation *dst, Instrumentation *add)
 
 /*
  * Pass on the worker part of a query entry, i.e. what parallel workers did on
- * the statement's behalf: to the worker part of the statement it is nested in
- * (the innermost running query entry), and to the display-only worker part of
- * the entry that ran it.  Without an enclosing statement, nobody is
- * interested in it.
+ * the statement's behalf since it was last passed on: to the worker part of
+ * the statement it is nested in (the innermost running query entry), and to
+ * the display-only worker part of the entry that ran it.  Without an
+ * enclosing statement, nobody is interested in it.  Like the entry's own
+ * counters, the worker part is zeroed once passed on, with what was passed on
+ * so far kept in worker_passed, see InstrQueryPassOnUsage; unless 'once' is
+ * set, for an entry that passes on its usage only once, whose worker part is
+ * its total already and stays as it is.
  *
  * The entry must have been popped off the stack, and must no longer be the
  * innermost running query entry.
  */
 static void
-InstrQueryPassOnWorkerUsage(QueryInstrumentation *qinstr)
+InstrQueryPassOnWorkerUsage(QueryInstrumentation *qinstr, bool once)
 {
 	QueryInstrumentation *parent = instr_stack.current_query;
 
@@ -362,13 +390,78 @@ InstrQueryPassOnWorkerUsage(QueryInstrumentation *qinstr)
 								  &qinstr->worker_usage.bufusage,
 								  &qinstr->worker_usage.walusage);
 	}
+
+	if (once)
+		return;
+
+	BufferUsageAdd(&qinstr->worker_passed.bufusage, &qinstr->worker_usage.bufusage);
+	WalUsageAdd(&qinstr->worker_passed.walusage, &qinstr->worker_usage.walusage);
+	memset(&qinstr->worker_usage, 0, sizeof(InstrUsage));
 }
 
 /*
- * Pass on what a query entry that is being finalized did: its own counters
- * and those of all its children, to the entry that is now current.
- * Afterwards, the entry's counters hold the statement's total, including what
- * its children did; the child entries are left as they are.
+ * Pass on what a query entry did since it last passed anything on: its own
+ * counters and those of all its children.  It goes to the entry that is now
+ * current, and is added to what the entry passed on before.  If the entry
+ * passes on usage after each run, the counters are zeroed afterwards, see
+ * QueryInstrumentation.passed.
+ *
+ * Called when the entry is finalized, including in the abort cleanup, with
+ * 'final' set, and for an entry that passes on its usage after each run,
+ * also each time it is stopped.  The entry must have been popped off the
+ * stack, and must no longer be the innermost running query entry.
+ */
+static void
+InstrQueryPassOnRun(QueryInstrumentation *qinstr, bool final)
+{
+	Instrumentation *cur = instr_stack.current;
+	Instrumentation **children = qinstr->children;
+	int			nchildren = qinstr->nchildren;
+	InstrUsage *child_passed;
+
+	Assert(!qinstr->on_stack);
+
+	/*
+	 * When the entry is stopped, set up what's needed to keep track of the
+	 * children's counters across runs, before passing anything on, so that an
+	 * error here can't make us lose or double count anything.  At
+	 * finalization, without this, the children's counters stay as they are,
+	 * as their totals.
+	 */
+	if (!final && qinstr->child_passed == NULL && nchildren > 0)
+		qinstr->child_passed = MemoryContextAllocZero(InstrQueryGetContext(qinstr),
+													  qinstr->children_space * sizeof(InstrUsage));
+	child_passed = qinstr->child_passed;
+
+	/* The entry's own counters */
+	InstrUsagePassOn(&qinstr->instr, cur, &qinstr->passed, NULL, true);
+
+	/*
+	 * When the entry is stopped, the children that ran; at finalization, all
+	 * children, as they may also have done something while not marked as
+	 * touched (see InstrStartNodeShutdown).
+	 */
+	for (int i = 0; i < nchildren; i++)
+	{
+		if (!final && !children[i]->touched)
+			continue;
+		children[i]->touched = false;
+
+		if (child_passed != NULL)
+			InstrUsagePassOn(children[i], cur, &qinstr->passed,
+							 &child_passed[i], true);
+		else
+			InstrUsagePassOn(children[i], cur, &qinstr->passed, NULL, false);
+	}
+
+	InstrQueryPassOnWorkerUsage(qinstr, false);
+}
+
+/*
+ * Pass on what a query entry that is being finalized has not passed on yet,
+ * see InstrQueryPassOnRun.  Afterwards, the entry's counters hold the
+ * statement's total, including what its children did, and its worker part
+ * the total of that; the child entries hold their own totals.
  *
  * This is only ever done once for an entry, however often it is finalized.
  * The entry must have been popped off the stack, and must no longer be the
@@ -382,20 +475,57 @@ InstrQueryPassOnUsage(QueryInstrumentation *qinstr)
 	if (qinstr->finalized)
 		return;
 
-	/* Add up the statement's total in place, and pass that on */
-	for (int i = 0; i < qinstr->nchildren; i++)
+	/*
+	 * An entry that passes on its usage only once has not passed on anything
+	 * so far, so its counters and those of its children are their totals
+	 * already.  Add up the statement's total in place and pass that on, which
+	 * saves the bookkeeping InstrQueryPassOnRun needs for the other case.
+	 */
+	if (!qinstr->pass_on_each_run)
 	{
-		const Instrumentation *child = qinstr->children[i];
+		for (int i = 0; i < qinstr->nchildren; i++)
+		{
+			const Instrumentation *child = qinstr->children[i];
 
-		BufferUsageAdd(&qinstr->instr.bufusage, &child->bufusage);
-		WalUsageAdd(&qinstr->instr.walusage, &child->walusage);
+			BufferUsageAdd(&qinstr->instr.bufusage, &child->bufusage);
+			WalUsageAdd(&qinstr->instr.walusage, &child->walusage);
+		}
+
+		/*
+		 * A statement that is normally run from the top level is treated as
+		 * having no enclosing statement: its usage goes to the session
+		 * totals, and its worker part is not passed on, whatever is current
+		 * now (see InstrQueryPassOnToSession).
+		 */
+		if (qinstr->pass_on_to_session)
+			InstrAccumStack(&instr_top, &qinstr->instr);
+		else
+		{
+			InstrAccumStack(instr_stack.current, &qinstr->instr);
+
+			/* Likewise for what was imported from parallel workers */
+			InstrQueryPassOnWorkerUsage(qinstr, true);
+		}
+
+		qinstr->finalized = true;
+		return;
 	}
 
-	InstrAccumStack(instr_stack.current, &qinstr->instr);
+	/* Pass on what wasn't passed on when the entry was last stopped */
+	InstrQueryPassOnRun(qinstr, true);
 
-	/* Likewise for what was imported from parallel workers */
-	InstrQueryPassOnWorkerUsage(qinstr);
-
+	/* From now on, the counters hold the totals again */
+	qinstr->instr.bufusage = qinstr->passed.bufusage;
+	qinstr->instr.walusage = qinstr->passed.walusage;
+	if (qinstr->child_passed != NULL)
+	{
+		for (int i = 0; i < qinstr->nchildren; i++)
+		{
+			qinstr->children[i]->bufusage = qinstr->child_passed[i].bufusage;
+			qinstr->children[i]->walusage = qinstr->child_passed[i].walusage;
+		}
+	}
+	qinstr->worker_usage = qinstr->worker_passed;
 	qinstr->finalized = true;
 }
 
@@ -454,6 +584,48 @@ InstrQueryStop(QueryInstrumentation *qinstr)
 	InstrStop(&qinstr->instr);
 	qinstr->on_stack = false;
 	instr_stack.current_query = qinstr->parent_query;
+
+	/* If requested, pass on what this run (e.g. a FETCH from a cursor) did */
+	if (qinstr->pass_on_each_run)
+		InstrQueryPassOnRun(qinstr, false);
+}
+
+/*
+ * Have a query entry pass on its usage each time it is stopped, rather than
+ * only when it is finalized.  This is for statements that are run piecemeal
+ * by other statements, such as cursors, so that what each run did is
+ * attributed to the statement that caused it.  For other statements, passing
+ * on usage once at the end has the same result, as the same entry is current
+ * when the entry is stopped and when it is finalized, and is cheaper.  (See
+ * InstrQueryPassOnToSession for the one case where that is not so.)
+ */
+void
+InstrQueryPassOnEachRun(QueryInstrumentation *qinstr)
+{
+	/* children registered before this would not be tracked */
+	Assert(qinstr->nchildren == 0);
+	Assert(!qinstr->pass_on_to_session);
+	qinstr->pass_on_each_run = true;
+}
+
+/*
+ * Have a query entry pass on its usage to the session totals when it is
+ * finalized, rather than to the entry that is current at that point.  This is
+ * for a statement that is normally run from the top level, but may be
+ * finalized while another statement runs: a portal of the extended query
+ * protocol that an Execute message left suspended, and that is then dropped
+ * by e.g. CLOSE.  The statement that drops it must not be shown with what the
+ * portal did.
+ *
+ * Such a portal can also be run by a statement, as FETCH or a PL/pgSQL cursor
+ * variable holding its name can find any portal.  That statement is then not
+ * shown with what the run did either.
+ */
+void
+InstrQueryPassOnToSession(QueryInstrumentation *qinstr)
+{
+	Assert(!qinstr->pass_on_each_run);
+	qinstr->pass_on_to_session = true;
 }
 
 void
@@ -711,10 +883,17 @@ InstrQueryRememberChild(QueryInstrumentation *parent, Instrumentation *child)
 			new_space = parent->children_space * 2;
 			parent->children = repalloc(parent->children,
 										new_space * sizeof(Instrumentation *));
+			if (parent->child_passed != NULL)
+				parent->child_passed = repalloc0(parent->child_passed,
+												 parent->children_space * sizeof(InstrUsage),
+												 new_space * sizeof(InstrUsage));
 		}
 
 		parent->children_space = new_space;
 	}
+
+	/* Only children of such entries need to tell which of them ran */
+	child->track_touched = parent->pass_on_each_run;
 
 	parent->children[parent->nchildren++] = child;
 }
@@ -772,6 +951,36 @@ InstrInitNode(NodeInstrumentation *instr, int instrument_options, bool async_mod
 	memset(instr, 0, sizeof(NodeInstrumentation));
 	InstrInitChild(&instr->instr, instrument_options);
 	instr->async_mode = async_mode;
+}
+
+/* Push without setting the touched flag */
+static inline void
+InstrPushStackNoMark(Instrumentation *instr)
+{
+	if (unlikely(instr_stack.stack_size == instr_stack.stack_space))
+		InstrStackGrow();
+	instr_stack.entries[instr_stack.stack_size++] = instr;
+	instr_stack.current = instr;
+}
+
+/*
+ * Like InstrStartNode, for ExecShutdownNode, but without marking the node as
+ * having run since its usage was last passed on.  Otherwise, passing on usage
+ * after every fetch from a non-scrollable cursor, which shuts the plan down
+ * after every fetch, would process every node that has run so far.  Whatever
+ * little the node does while being shut down is passed on later, at the
+ * latest when the statement is finalized, which processes all children.
+ */
+void
+InstrStartNodeShutdown(NodeInstrumentation *instr)
+{
+	Instrumentation *base = &instr->instr;
+
+	if (base->need_timer)
+		InstrStartTimer(base);
+
+	if (base->need_stack)
+		InstrPushStackNoMark(base);
 }
 
 /* Entry to a plan node. If you modify this, check ExecProcNodeInstr. */
@@ -858,14 +1067,18 @@ InstrPopStackTo(Instrumentation *instr, Instrumentation *prev)
 }
 
 static pg_always_inline TupleTableSlot *
-ExecProcNodeInstr(PlanState *node, bool need_timer, bool need_stack)
+ExecProcNodeInstr(PlanState *node, bool need_timer, bool need_stack, bool mark)
 {
 	NodeInstrumentation *instr = node->instrument;
 	Instrumentation *prev = instr_stack.current;
 	TupleTableSlot *result;
 
 	if (need_stack)
-		InstrPushStack(&instr->instr);
+	{
+		InstrPushStackNoMark(&instr->instr);
+		if (mark)
+			instr->instr.touched = true;
+	}
 	if (need_timer)
 		InstrStartTimer(&instr->instr);
 
@@ -884,25 +1097,38 @@ ExecProcNodeInstr(PlanState *node, bool need_timer, bool need_stack)
 static TupleTableSlot *
 ExecProcNodeInstrFull(PlanState *node)
 {
-	return ExecProcNodeInstr(node, true, true);
+	return ExecProcNodeInstr(node, true, true, false);
 }
 
 static TupleTableSlot *
 ExecProcNodeInstrRowsStackOnly(PlanState *node)
 {
-	return ExecProcNodeInstr(node, false, true);
+	return ExecProcNodeInstr(node, false, true, false);
 }
 
 static TupleTableSlot *
 ExecProcNodeInstrRowsTimerOnly(PlanState *node)
 {
-	return ExecProcNodeInstr(node, true, false);
+	return ExecProcNodeInstr(node, true, false, false);
 }
 
 static TupleTableSlot *
 ExecProcNodeInstrRowsOnly(PlanState *node)
 {
-	return ExecProcNodeInstr(node, false, false);
+	return ExecProcNodeInstr(node, false, false, false);
+}
+
+/* Variants for nodes of queries that pass on usage after each run */
+static TupleTableSlot *
+ExecProcNodeInstrFullMark(PlanState *node)
+{
+	return ExecProcNodeInstr(node, true, true, true);
+}
+
+static TupleTableSlot *
+ExecProcNodeInstrRowsStackOnlyMark(PlanState *node)
+{
+	return ExecProcNodeInstr(node, false, true, true);
 }
 
 /*
@@ -914,11 +1140,12 @@ InstrNodeSetupExecProcNode(NodeInstrumentation *instr)
 {
 	bool		need_timer = instr->instr.need_timer;
 	bool		need_stack = instr->instr.need_stack;
+	bool		mark = instr->instr.track_touched;
 
 	if (need_timer && need_stack)
-		return ExecProcNodeInstrFull;
+		return mark ? ExecProcNodeInstrFullMark : ExecProcNodeInstrFull;
 	else if (need_stack)
-		return ExecProcNodeInstrRowsStackOnly;
+		return mark ? ExecProcNodeInstrRowsStackOnlyMark : ExecProcNodeInstrRowsStackOnly;
 	else if (need_timer)
 		return ExecProcNodeInstrRowsTimerOnly;
 	else

@@ -28,13 +28,14 @@
  * previous counters from the current ones.
  *
  * instr_top is updated directly while no entry is on the instrumentation
- * stack, and is passed on what query entries measured when they are
- * finalized.  The stack is empty at the points where the WAL statistics get
- * flushed (between transactions, when idle, in auxiliary processes, and at
- * process exit after the stack was finalized), so the totals reflect the
- * activity so far, other than that of a statement which is suspended at that
- * point and only passes on its usage once it is finalized.  Nothing is lost
- * in that case, it only arrives later.
+ * stack, and is passed on what query entries measured when they are finalized
+ * (or stopped, for those that pass on their usage after each run).  The
+ * stack is empty at the points where the WAL statistics get flushed (between
+ * transactions, when idle, in auxiliary processes, and at process exit after
+ * the stack was finalized), so the totals reflect the activity so far, other
+ * than that of a statement which is suspended at that point and only passes
+ * on its usage once it is finalized.  Nothing is lost in that case, it only
+ * arrives later.
  *
  * The totals only describe this process' own activity: what a parallel query
  * leader imports from its workers, which report themselves, never reaches

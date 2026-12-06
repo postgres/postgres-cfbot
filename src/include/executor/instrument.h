@@ -22,7 +22,9 @@
  * The session totals in instr_top keep being incremented infinitely, i.e.,
  * must never be reset to zero, so that we can calculate how much the counters
  * are incremented in an arbitrary period.  The counters of other
- * instrumentation entries start out as zero.
+ * instrumentation entries start out as zero, and those of an entry that
+ * passes on its usage after each run are zeroed in between (see
+ * InstrQueryPassOnEachRun).
  */
 typedef struct BufferUsage
 {
@@ -107,7 +109,10 @@ typedef struct Instrumentation
 								 * (always set for query entries) */
 	bool		nested_workers; /* true if nested_worker_usage is wanted, see
 								 * below */
+	bool		track_touched;	/* child of an entry that passes on usage
+								 * after each run, see InstrQueryPassOnRun */
 	/* Internal state keeping: */
+	bool		touched;		/* pushed since its usage was last passed on */
 	instr_time	starttime;		/* start time of last InstrStart */
 	/* Accumulated statistics: */
 	instr_time	total;			/* total runtime */
@@ -153,12 +158,33 @@ typedef struct QueryInstrumentation
 {
 	Instrumentation instr;
 
-	/* Usage imported from parallel workers, see InstrQueryAddWorkerUsage */
+	/*
+	 * Usage imported from parallel workers, see InstrQueryAddWorkerUsage. For
+	 * an entry that passes on its usage after each run, this only holds what
+	 * has not been passed on yet while the statement runs, and the total once
+	 * it is finalized.
+	 */
 	InstrUsage	worker_usage;
 	bool		has_worker_usage;	/* anything in worker_usage? */
 
+	/*
+	 * For an entry that passes on its usage after each run (see
+	 * InstrQueryPassOnEachRun), what has been passed on so far: the
+	 * statement's total, its worker part, and, parallel to children, each
+	 * child's counters.  While the statement runs, the counters of the entry
+	 * itself and of its children only hold what has not been passed on yet;
+	 * finalization puts the totals back.  child_passed is only set up once
+	 * such an entry is stopped with children.
+	 */
+	InstrUsage	passed;
+	InstrUsage	worker_passed;
+	InstrUsage *child_passed;
+
 	/* total computed and passed on, see InstrQueryPassOnUsage */
 	bool		finalized;
+
+	bool		pass_on_each_run;	/* see InstrQueryPassOnEachRun */
+	bool		pass_on_to_session; /* see InstrQueryPassOnToSession */
 
 	bool		started;		/* InstrQueryStart has been called */
 	bool		in_context;		/* entry is allocated in instr_cxt, see
@@ -305,6 +331,7 @@ InstrPushStack(Instrumentation *instr)
 
 	instr_stack.entries[instr_stack.stack_size++] = instr;
 	instr_stack.current = instr;
+	instr->touched = true;
 }
 
 /*
@@ -340,6 +367,8 @@ extern void InstrQueryInit(QueryInstrumentation *qinstr,
 extern void InstrQueryStart(QueryInstrumentation *qinstr);
 extern void InstrQueryStop(QueryInstrumentation *qinstr);
 extern void InstrQueryStopFinalize(QueryInstrumentation *qinstr);
+extern void InstrQueryPassOnEachRun(QueryInstrumentation *qinstr);
+extern void InstrQueryPassOnToSession(QueryInstrumentation *qinstr);
 extern void InstrQueryUsage(const QueryInstrumentation *qinstr,
 							BufferUsage *bufusage, WalUsage *walusage,
 							bool include_workers);
@@ -354,6 +383,7 @@ extern NodeInstrumentation *InstrAllocNode(QueryInstrumentation *qinstr,
 extern void InstrInitNode(NodeInstrumentation *instr, int instrument_options,
 						  bool async_mode);
 extern void InstrStartNode(NodeInstrumentation *instr);
+extern void InstrStartNodeShutdown(NodeInstrumentation *instr);
 extern void InstrStopNode(NodeInstrumentation *instr, double nTuples);
 extern void InstrUpdateTupleCount(NodeInstrumentation *instr, double nTuples);
 extern void InstrEndLoop(NodeInstrumentation *instr);

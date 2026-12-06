@@ -367,7 +367,8 @@ pgstat_update_dbstats(TimestampTz ts)
 	 * in instr_top, which only count shared and local blocks (not temporary
 	 * files).  These totals are updated directly while no entry is on the
 	 * instrumentation stack, and are passed on what query entries measured
-	 * when they are finalized.  The stack is empty at the points where
+	 * when they are finalized (or stopped, for those that pass on their usage
+	 * after each run).  The stack is empty at the points where
 	 * pgstat_report_stat() gets called, so this reflects the activity so far,
 	 * other than that of a statement which is suspended at that point and
 	 * only passes on its usage once it is finalized; that arrives later.

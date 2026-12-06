@@ -1664,7 +1664,7 @@ SELECT toplevel, calls, local_blks_hit + local_blks_read > 0 AS local_blks, quer
  toplevel | calls | local_blks |               query                
 ----------+-------+------------+------------------------------------
  f        |     1 | t          | SELECT a FROM pgss_srf_tab
- t        |     1 | f          | SELECT pg_temp.pgss_srf() LIMIT $1
+ t        |     1 | t          | SELECT pg_temp.pgss_srf() LIMIT $1
 (2 rows)
 
 DROP FUNCTION pg_temp.pgss_srf();

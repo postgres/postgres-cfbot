@@ -775,7 +775,7 @@ ExecShutdownNode_walker(PlanState *node, void *context)
 	 * it appear that it has.
 	 */
 	if (node->instrument && node->instrument->running)
-		InstrStartNode(node->instrument);
+		InstrStartNodeShutdown(node->instrument);
 
 	planstate_tree_walker(node, ExecShutdownNode_walker, context);
 
