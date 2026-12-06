@@ -1868,6 +1868,7 @@ AC_CHECK_FUNCS(m4_normalize([
 	copyfile
 	copy_file_range
 	elf_aux_info
+	epoll_pwait2
 	explicit_memset
 	getauxval
 	getifaddrs

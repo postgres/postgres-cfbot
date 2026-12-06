@@ -42,14 +42,46 @@
 #include <sys/time.h>
 #include <sys/resource.h>		/* for getrlimit */
 
-/* For testing, PGBENCH_USE_SELECT can be defined to force use of that code */
-#if defined(HAVE_PPOLL) && !defined(PGBENCH_USE_SELECT)
+/*
+ * For testing, PGBENCH_USE_SELECT, PGBENCH_USE_EPOLL, or PGBENCH_USE_PPOLL
+ * can be defined to force use of that backend at compile time.
+ *
+ * At runtime, the backend is chosen by the --socket-wait option or by the
+ * PGBENCH_SOCKET_WAIT environment variable (value "epoll", "ppoll", or
+ * "select").  If not set, a default is chosen in
+ * choose_socket_wait_backend() from the backends compiled in.
+ */
+
+/* Determine which backends are compiled in. */
+#if defined(PGBENCH_USE_EPOLL)
+#if !defined(HAVE_SYS_EPOLL_H) || !defined(HAVE_EPOLL_PWAIT2)
+#error "epoll_pwait2 function is not found"
+#endif
+#define POLL_USING_EPOLL
+#elif defined(PGBENCH_USE_PPOLL)
 #define POLL_USING_PPOLL
+#elif defined(PGBENCH_USE_SELECT)
+#define POLL_USING_SELECT
+#else
+#if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_EPOLL_PWAIT2)
+#define POLL_USING_EPOLL
+#endif
+#ifdef HAVE_PPOLL
+#define POLL_USING_PPOLL
+#endif
+/* select() is POSIX and always available */
+#define POLL_USING_SELECT
+#endif
+
+#if defined(POLL_USING_EPOLL)
+#include <sys/epoll.h>
+#endif
+#if defined(POLL_USING_PPOLL)
 #ifdef HAVE_POLL_H
 #include <poll.h>
 #endif
-#else							/* no ppoll(), so use select() */
-#define POLL_USING_SELECT
+#endif
+#if defined(POLL_USING_SELECT)
 #include <sys/select.h>
 #endif
 
@@ -94,34 +126,54 @@
 
 typedef struct CState CState;
 
-#ifdef POLL_USING_PPOLL
-#define SOCKET_WAIT_METHOD "ppoll"
+typedef enum
+{
+	SOCKET_WAIT_SELECT,
+	SOCKET_WAIT_PPOLL,
+	SOCKET_WAIT_EPOLL,
+} socket_wait_method;
 
+/*
+ * socket_set: the client sockets that a thread is waiting on.  All wait
+ * backends share this struct, their specific fields gathered in a union,
+ * so that the backend can be selected at runtime (see
+ * choose_socket_wait_backend()).  Fields are grouped into #if blocks, as
+ * they depend on types from headers that may not be available.
+ */
 typedef struct socket_set
 {
-	int			maxfds;			/* allocated length of pollfds[] array */
+	int			maxfds;			/* allocated length of states[] array */
 	int			curfds;			/* number currently in use */
-	CState	  **states;			/* same length as pollfds; states[i] is the
-								 * CState whose socket is in pollfds[i] */
-	struct pollfd *pollfds;
-} socket_set;
+	CState	  **states;			/* maps slot index (0..curfds-1) to CState */
+	socket_wait_method method;	/* wait backend, chosen at runtime */
 
-#endif							/* POLL_USING_PPOLL */
+	union
+	{
+#ifdef POLL_USING_EPOLL
+		struct
+		{
+			int			epfd;	/* epoll file descriptor */
+			struct epoll_event *revents;	/* received events */
+		}			epoll;
+#endif
+
+#ifdef POLL_USING_PPOLL
+		struct
+		{
+			struct pollfd *pollfds; /* poll descriptor array, maxfds entries */
+		}			ppoll;
+#endif
 
 #ifdef POLL_USING_SELECT
-#define SOCKET_WAIT_METHOD "select"
-
-typedef struct socket_set
-{
-	int			maxfd;			/* largest FD currently set in fds */
-	int			maxfds;			/* allocated length of states[] array */
-	int			curfds;			/* number of sockets currently in the set */
-	fd_set		fds;			/* registration set: sockets we are waiting on */
-	CState	  **states;			/* maps slot index (0..curfds-1) to CState */
-	int		   *state_fds;		/* stored connection fds */
+		struct
+		{
+			int			maxfd;	/* largest FD currently set in fds */
+			fd_set		fds;	/* registration set: sockets we wait on */
+			int		   *state_fds;	/* stored connection fds */
+		}			select;
+#endif
+	}			u;
 } socket_set;
-
-#endif							/* POLL_USING_SELECT */
 
 /*
  * Multi-platform thread implementations
@@ -822,6 +874,8 @@ static bool verbose_errors = false; /* print verbose messages of all errors */
 
 static bool exit_on_abort = false;	/* exit when any client is aborted */
 static bool continue_on_error = false;	/* continue after errors */
+static char *socket_wait_opt = NULL;	/* --socket-wait option */
+static socket_wait_method socket_wait_engine;
 
 /* Builtin test scripts */
 typedef struct BuiltinScript
@@ -890,6 +944,8 @@ static void free_socket_set(socket_set *sa);
 static void add_socket_to_set(socket_set *sa, CState *st);
 static void remove_socket_from_set(socket_set *sa, CState *st);
 static int	wait_on_socket_set(RunState *run, int64 usecs);
+static socket_wait_method choose_socket_wait_backend(void);
+static const char *socket_wait_backend_name(socket_wait_method method);
 
 static int	wakeup_heap_compare(bh_node_type a, bh_node_type b, void *arg);
 static void wakeup_heap_insert(binaryheap *heap, CState *st, pg_time_usec_t when);
@@ -1015,6 +1071,7 @@ usage(void)
 		   "  --random-seed=SEED       set random seed (\"time\", \"rand\", integer)\n"
 		   "  --sampling-rate=NUM      fraction of transactions to log (e.g., 0.01 for 1%%)\n"
 		   "  --show-script=NAME       show builtin script code, then exit\n"
+		   "  --socket-wait=METHOD     socket wait method (\"epoll\", \"ppoll\", \"select\")\n"
 		   "  --verbose-errors         print messages of all errors\n"
 		   "\nCommon options:\n"
 		   "  --debug                  print debugging output\n"
@@ -6901,6 +6958,7 @@ main(int argc, char **argv)
 		{"exit-on-abort", no_argument, NULL, 16},
 		{"debug", no_argument, NULL, 17},
 		{"continue-on-error", no_argument, NULL, 18},
+		{"socket-wait", required_argument, NULL, 19},
 		{NULL, 0, NULL, 0}
 	};
 
@@ -6999,30 +7057,6 @@ main(int argc, char **argv)
 				{
 					exit(1);
 				}
-#ifdef HAVE_GETRLIMIT
-				if (getrlimit(RLIMIT_NOFILE, &rlim) == -1)
-					pg_fatal("getrlimit failed: %m");
-
-				if (rlim.rlim_max < nclients + 3)
-				{
-					pg_log_error("need at least %d open files, but system limit is %ld",
-								 nclients + 3, (long) rlim.rlim_max);
-					pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
-					exit(1);
-				}
-
-				if (rlim.rlim_cur < nclients + 3)
-				{
-					rlim.rlim_cur = nclients + 3;
-					if (setrlimit(RLIMIT_NOFILE, &rlim) == -1)
-					{
-						pg_log_error("need at least %d open files, but couldn't raise the limit: %m",
-									 nclients + 3);
-						pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
-						exit(1);
-					}
-				}
-#endif							/* HAVE_GETRLIMIT */
 				break;
 			case 'C':
 				benchmarking_option_set = true;
@@ -7261,6 +7295,10 @@ main(int argc, char **argv)
 				benchmarking_option_set = true;
 				continue_on_error = true;
 				break;
+			case 19:			/* socket-wait */
+				benchmarking_option_set = true;
+				socket_wait_opt = pg_strdup(optarg);
+				break;
 			default:
 				/* getopt_long already emitted a complaint */
 				pg_log_error_hint("Try \"%s --help\" for more information.", progname);
@@ -7377,6 +7415,41 @@ main(int argc, char **argv)
 	{
 		if (initialization_option_set)
 			pg_fatal("some of the specified options cannot be used in benchmarking mode");
+
+		socket_wait_engine = choose_socket_wait_backend();
+
+#ifdef HAVE_GETRLIMIT
+		{
+			int			need_fds = nclients + 3;
+
+			/* epoll needs file descriptor on its own */
+			if (socket_wait_engine == SOCKET_WAIT_EPOLL)
+				need_fds += nthreads;
+
+			if (getrlimit(RLIMIT_NOFILE, &rlim) == -1)
+				pg_fatal("getrlimit failed: %m");
+
+			if (rlim.rlim_max < need_fds)
+			{
+				pg_log_error("need at least %d open files, but system limit is %ld",
+							 need_fds, (long) rlim.rlim_max);
+				pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
+				exit(1);
+			}
+
+			if (rlim.rlim_cur < need_fds)
+			{
+				rlim.rlim_cur = need_fds;
+				if (setrlimit(RLIMIT_NOFILE, &rlim) == -1)
+				{
+					pg_log_error("need at least %d open files, but couldn't raise the limit: %m",
+								 need_fds);
+					pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
+					exit(1);
+				}
+			}
+		}
+#endif							/* HAVE_GETRLIMIT */
 	}
 
 	check_mut_excl_opts(nxacts > 0, "-t/--transactions",
@@ -7804,7 +7877,8 @@ threadRun(void *arg)
 					continue;
 				}
 				/* must be something wrong */
-				pg_log_error("%s() failed: %m", SOCKET_WAIT_METHOD);
+				pg_log_error("%s() failed: %m",
+							 socket_wait_backend_name(run.sockets->method));
 				goto done;
 			}
 
@@ -7812,8 +7886,8 @@ threadRun(void *arg)
 		}
 
 		/*
-		 * Move any clients whose wakeup time has arrived from the wakeup
-		 * heap to the ready list.
+		 * Move any clients whose wakeup time has arrived from the wakeup heap
+		 * to the ready list.
 		 */
 		while (!binaryheap_empty(run.wakeup_heap))
 		{
@@ -8024,7 +8098,8 @@ setalarm(int seconds)
  * These functions provide an abstraction layer that hides the syscall
  * we use to wait for input on a set of sockets.
  *
- * Currently there are two implementations, based on ppoll(2) and select(2).
+ * Currently there are three implementations, based on ppoll(2), select(2)
+ * and epoll(7).
  * ppoll() is preferred where available due to its typically higher ceiling
  * on the number of usable sockets.  We do not use the more-widely-available
  * poll(2) because it only offers millisecond timeout resolution, which could
@@ -8053,7 +8128,81 @@ setalarm(int seconds)
  * in the set, and -1 otherwise.
  */
 
+/*
+ * Runtime selection of the socket-wait backend.  The chosen backend is
+ * stored in each socket_set.  The --socket-wait option and the
+ * PGBENCH_SOCKET_WAIT environment variable override the default chosen
+ * below, which never selects a backend that is not compiled in.
+ */
+
+static socket_wait_method
+choose_socket_wait_backend(void)
+{
+	const char *sel;
+
+	/* the --socket-wait option takes priority over the environment variable */
+	if (socket_wait_opt != NULL)
+		sel = socket_wait_opt;
+	else
+		sel = getenv("PGBENCH_SOCKET_WAIT");
+
+	if (sel != NULL)
+	{
+		if (strcmp(sel, "epoll") == 0)
+		{
+#ifdef POLL_USING_EPOLL
+			return SOCKET_WAIT_EPOLL;
+#else
+			pg_fatal("epoll wait backend is not available in this build");
+#endif
+		}
+		else if (strcmp(sel, "ppoll") == 0)
+		{
 #ifdef POLL_USING_PPOLL
+			return SOCKET_WAIT_PPOLL;
+#else
+			pg_fatal("ppoll wait backend is not available in this build");
+#endif
+		}
+		else if (strcmp(sel, "select") == 0)
+		{
+#ifdef POLL_USING_SELECT
+			return SOCKET_WAIT_SELECT;
+#else
+			pg_fatal("select wait backend is not available in this build");
+#endif
+		}
+		else
+			pg_fatal("invalid socket wait method: \"%s\" "
+					 "(expected \"epoll\", \"ppoll\", or \"select\")",
+					 sel);
+	}
+
+	/* prefer ppoll, then epoll, then select */
+#if defined(POLL_USING_PPOLL)
+	return SOCKET_WAIT_PPOLL;
+#elif defined(POLL_USING_EPOLL)
+	return SOCKET_WAIT_EPOLL;
+#else
+	return SOCKET_WAIT_SELECT;
+#endif
+}
+
+static const char *
+socket_wait_backend_name(socket_wait_method method)
+{
+	switch (method)
+	{
+		case SOCKET_WAIT_EPOLL:
+			return "epoll";
+		case SOCKET_WAIT_PPOLL:
+			return "ppoll";
+		case SOCKET_WAIT_SELECT:
+			return "select";
+	}
+
+	return "unknown";
+}
 
 static socket_set *
 alloc_socket_set(int count)
@@ -8063,15 +8212,65 @@ alloc_socket_set(int count)
 	sa = pg_malloc0_object(socket_set);
 	sa->maxfds = count;
 	sa->curfds = 0;
-	sa->pollfds = pg_malloc0_array(struct pollfd, count);
+	sa->method = socket_wait_engine;
 	sa->states = pg_malloc0_array(CState *, count);
+
+	if (sa->method == SOCKET_WAIT_EPOLL)
+	{
+#ifdef POLL_USING_EPOLL
+		sa->u.epoll.epfd = epoll_create1(EPOLL_CLOEXEC);
+		if (sa->u.epoll.epfd < 0)
+			pg_fatal("could not create epoll set: %m");
+		sa->u.epoll.revents = pg_malloc0_array(struct epoll_event, count);
+#else
+		pg_fatal("epoll wait backend is not available in this build");
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		sa->u.ppoll.pollfds = pg_malloc0_array(struct pollfd, count);
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
+	}
+	else
+	{
+#ifdef POLL_USING_SELECT
+		sa->u.select.maxfd = -1;
+		sa->u.select.state_fds = pg_malloc0_array(int, count);
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
+	}
+
 	return sa;
 }
 
 static void
 free_socket_set(socket_set *sa)
 {
-	pg_free(sa->pollfds);
+	if (sa->method == SOCKET_WAIT_EPOLL)
+	{
+#ifdef POLL_USING_EPOLL
+		close(sa->u.epoll.epfd);
+		pg_free(sa->u.epoll.revents);
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		pg_free(sa->u.ppoll.pollfds);
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_SELECT)
+	{
+#ifdef POLL_USING_SELECT
+		pg_free(sa->u.select.state_fds);
+#endif
+	}
+
+
 	pg_free(sa->states);
 	pg_free(sa);
 }
@@ -8079,142 +8278,71 @@ free_socket_set(socket_set *sa)
 static void
 add_socket_to_set(socket_set *sa, CState *st)
 {
+	int			fd;
+
 	if (st->sockidx >= 0)
 	{
-		Assert(st->sockidx < sa->curfds &&
-			   sa->pollfds[st->sockidx].events == POLLIN);
+		Assert(st->sockidx < sa->curfds && sa->states[st->sockidx] == st);
 		return;
 	}
 
 	Assert(sa->curfds < sa->maxfds);
-	sa->pollfds[sa->curfds].fd = PQsocket(st->con);
-	sa->pollfds[sa->curfds].events = POLLIN;
-	sa->pollfds[sa->curfds].revents = 0;
-	sa->states[sa->curfds] = st;
-	st->sockidx = sa->curfds;
-	sa->curfds++;
-}
 
-static void
-remove_socket_from_set(socket_set *sa, CState *st)
-{
-	int			idx = st->sockidx;
+	fd = PQsocket(st->con);
 
-	/*
-	 * Removing a client that is not in the set (sockidx == -1) is a no-op, so
-	 * callers can invoke it unconditionally.
-	 */
-	if (idx < 0)
-		return;
-
-	Assert(idx < sa->curfds);
-	st->sockidx = -1;
-
-	/* Compact the arrays by swapping with the last element */
-	if (idx != sa->curfds - 1)
+	if (sa->method == SOCKET_WAIT_EPOLL)
 	{
-		sa->pollfds[idx] = sa->pollfds[sa->curfds - 1];
-		sa->states[idx] = sa->states[sa->curfds - 1];
-		sa->states[idx]->sockidx = idx;
+#ifdef POLL_USING_EPOLL
+		struct epoll_event ev;
+
+		ev.events = EPOLLIN;
+		ev.data.ptr = st;
+		if (epoll_ctl(sa->u.epoll.epfd, EPOLL_CTL_ADD, fd, &ev) < 0)
+			pg_fatal("epoll_ctl(EPOLL_CTL_ADD) failed: %m");
+#else
+		pg_fatal("epoll wait backend is not available in this build");
+#endif
 	}
-	sa->curfds--;
-}
-
-static int
-wait_on_socket_set(RunState *run, int64 usecs)
-{
-	socket_set *sa = run->sockets;
-	int			n;
-
-	if (sa->curfds == 0)
-		return 0;
-
-	if (usecs > 0)
+	else if (sa->method == SOCKET_WAIT_PPOLL)
 	{
-		struct timespec timeout;
-
-		timeout.tv_sec = usecs / 1000000;
-		timeout.tv_nsec = (usecs % 1000000) * 1000;
-		n = ppoll(sa->pollfds, sa->curfds, &timeout, NULL);
+#ifdef POLL_USING_PPOLL
+		sa->u.ppoll.pollfds[sa->curfds].fd = fd;
+		sa->u.ppoll.pollfds[sa->curfds].events = POLLIN;
+		sa->u.ppoll.pollfds[sa->curfds].revents = 0;
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
 	}
 	else
 	{
-		n = ppoll(sa->pollfds, sa->curfds, NULL, NULL);
-	}
-
-	if (n <= 0)
-		return n;
-
-	for (int i = 0; i < sa->curfds; i++)
-	{
-		if ((sa->pollfds[i].revents & POLLIN) != 0)
-			ready_add(run, sa->states[i]);
-	}
-
-	return n;
-}
-
-#endif							/* POLL_USING_PPOLL */
-
 #ifdef POLL_USING_SELECT
-
-static socket_set *
-alloc_socket_set(int count)
-{
-	socket_set *sa;
-
-	sa = pg_malloc0_object(socket_set);
-	sa->curfds = 0;
-	sa->maxfd = -1;
-	sa->maxfds = count;
-	sa->states = pg_malloc0_array(CState *, count);
-	sa->state_fds = pg_malloc0_array(int, count);
-	return sa;
-}
-
-static void
-free_socket_set(socket_set *sa)
-{
-	pg_free(sa->states);
-	pg_free(sa->state_fds);
-	pg_free(sa);
-}
-
-static void
-add_socket_to_set(socket_set *sa, CState *st)
-{
-	int			fd = PQsocket(st->con);
-
-	if (st->sockidx >= 0)
-	{
-		Assert(st->sockidx < sa->curfds && FD_ISSET(fd, &sa->fds));
-		return;
-	}
-
-	/* See connect_slot() for background on this code. */
 #ifdef WIN32
-	if (sa->fds.fd_count + 1 >= FD_SETSIZE)
-	{
-		pg_log_error("too many concurrent database clients for this platform: %d",
-					 sa->fds.fd_count + 1);
-		exit(1);
-	}
+		if (sa->u.select.fds.fd_count + 1 >= FD_SETSIZE)
+		{
+			pg_log_error("too many concurrent database clients for this platform: %d",
+						 sa->u.select.fds.fd_count + 1);
+			exit(1);
+		}
 #else
-	if (fd < 0 || fd >= FD_SETSIZE)
-	{
-		pg_log_error("socket file descriptor out of range for select(): %d",
-					 fd);
-		pg_log_error_hint("Try fewer concurrent database clients.");
-		exit(1);
-	}
+		if (fd < 0 || fd >= FD_SETSIZE)
+		{
+			pg_log_error("socket file descriptor out of range for select(): %d",
+						 fd);
+			pg_log_error_hint("Try fewer concurrent database clients.");
+			exit(1);
+		}
 #endif
 
-	Assert(sa->curfds < sa->maxfds);
-	FD_SET(fd, &sa->fds);
-	if (fd > sa->maxfd)
-		sa->maxfd = fd;
+		FD_SET(fd, &sa->u.select.fds);
+		sa->u.select.state_fds[sa->curfds] = fd;
+		if (fd > sa->u.select.maxfd)
+			sa->u.select.maxfd = fd;
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
+	}
+
 	sa->states[sa->curfds] = st;
-	sa->state_fds[sa->curfds] = fd;
 	st->sockidx = sa->curfds;
 	sa->curfds++;
 }
@@ -8233,14 +8361,44 @@ remove_socket_from_set(socket_set *sa, CState *st)
 
 	Assert(idx < sa->curfds);
 	st->sockidx = -1;
-	FD_CLR(sa->state_fds[idx], &sa->fds);
 
-	/* Compact the arrays by swapping with the last element */
+	if (sa->method == SOCKET_WAIT_EPOLL)
+	{
+#ifdef POLL_USING_EPOLL
+		int			fd = PQsocket(st->con);
+
+		if (fd >= 0 &&
+			epoll_ctl(sa->u.epoll.epfd, EPOLL_CTL_DEL, fd, NULL) < 0)
+			pg_fatal("epoll_ctl(EPOLL_CTL_DEL) failed: %m");
+#else
+		pg_fatal("epoll wait backend is not available in this build");
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		/* Compact the pollfds by swapping with the last element */
+		if (idx != sa->curfds - 1)
+			sa->u.ppoll.pollfds[idx] = sa->u.ppoll.pollfds[sa->curfds - 1];
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
+	}
+	else
+	{
+#ifdef POLL_USING_SELECT
+		FD_CLR(sa->u.select.state_fds[idx], &sa->u.select.fds);
+		sa->u.select.state_fds[idx] = sa->u.select.state_fds[sa->curfds - 1];
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
+	}
+
+	/* Compact the states array by swapping with the last element */
 	if (idx != sa->curfds - 1)
 	{
 		sa->states[idx] = sa->states[sa->curfds - 1];
 		sa->states[idx]->sockidx = idx;
-		sa->state_fds[idx] = sa->state_fds[sa->curfds - 1];
 	}
 	sa->curfds--;
 }
@@ -8250,41 +8408,111 @@ wait_on_socket_set(RunState *run, int64 usecs)
 {
 	socket_set *sa = run->sockets;
 	int			n;
-	fd_set		rfds;
 
 	if (sa->curfds == 0)
 		return 0;
 
-	/*
-	 * select() destructively modifies its input set, clearing bits for
-	 * sockets that are not ready.  So we pass a copy of our registration set
-	 * (sa->fds) as the input.
-	 */
-	memcpy(&rfds, &sa->fds, sizeof(fd_set));
-	if (usecs > 0)
+	if (sa->method == SOCKET_WAIT_EPOLL)
 	{
-		struct timeval timeout;
+#ifdef POLL_USING_EPOLL
+		struct epoll_event *events = sa->u.epoll.revents;
 
-		timeout.tv_sec = usecs / 1000000;
-		timeout.tv_usec = usecs % 1000000;
+		if (usecs > 0)
+		{
+			struct timespec timeout;
 
-		n = select(sa->maxfd + 1, &rfds, NULL, NULL, &timeout);
+			timeout.tv_sec = usecs / 1000000;
+			timeout.tv_nsec = (usecs % 1000000) * 1000;
+			n = epoll_pwait2(sa->u.epoll.epfd, events, sa->curfds,
+							 &timeout, NULL);
+		}
+		else
+		{
+			n = epoll_pwait2(sa->u.epoll.epfd, events, sa->curfds,
+							 NULL, NULL);
+		}
+
+		if (n <= 0)
+			return n;
+
+		for (int i = 0; i < n; i++)
+		{
+			CState	   *st = (CState *) events[i].data.ptr;
+
+			if (st != NULL)
+				ready_add(run, st);
+		}
+#else
+		pg_fatal("epoll wait backend is not available in this build");
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		if (usecs > 0)
+		{
+			struct timespec timeout;
+
+			timeout.tv_sec = usecs / 1000000;
+			timeout.tv_nsec = (usecs % 1000000) * 1000;
+			n = ppoll(sa->u.ppoll.pollfds, sa->curfds, &timeout, NULL);
+		}
+		else
+		{
+			n = ppoll(sa->u.ppoll.pollfds, sa->curfds, NULL, NULL);
+		}
+
+		if (n <= 0)
+			return n;
+
+		for (int i = 0; i < sa->curfds; i++)
+		{
+			if ((sa->u.ppoll.pollfds[i].revents & POLLIN) != 0)
+				ready_add(run, sa->states[i]);
+		}
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
 	}
 	else
 	{
-		n = select(sa->maxfd + 1, &rfds, NULL, NULL, NULL);
-	}
+#ifdef POLL_USING_SELECT
+		fd_set		rfds;
 
-	if (n <= 0)
-		return n;
+		/*
+		 * select() destructively modifies its input set, clearing bits for
+		 * sockets that are not ready.  So we pass a copy of our registration
+		 * set (sa->u.select.fds) as the input.
+		 */
+		memcpy(&rfds, &sa->u.select.fds, sizeof(fd_set));
+		if (usecs > 0)
+		{
+			struct timeval timeout;
 
-	for (int i = 0; i < sa->curfds; i++)
-	{
-		if (FD_ISSET(sa->state_fds[i], &rfds) != 0)
-			ready_add(run, sa->states[i]);
+			timeout.tv_sec = usecs / 1000000;
+			timeout.tv_usec = usecs % 1000000;
+
+			n = select(sa->u.select.maxfd + 1, &rfds, NULL, NULL,
+					   &timeout);
+		}
+		else
+		{
+			n = select(sa->u.select.maxfd + 1, &rfds, NULL, NULL,
+					   NULL);
+		}
+
+		if (n <= 0)
+			return n;
+
+		for (int i = 0; i < sa->curfds; i++)
+		{
+			if (FD_ISSET(sa->u.select.state_fds[i], &rfds) != 0)
+				ready_add(run, sa->states[i]);
+		}
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
 	}
 
 	return n;
 }
-
-#endif							/* POLL_USING_SELECT */
