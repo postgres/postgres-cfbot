@@ -57,14 +57,17 @@ $node->command_ok(
 	],
 	'parallel dump');
 
-$node->command_ok(
+$node->command_checks_all(
 	[
 		'pg_restore', '--verbose',
 		'--dbname' => $node->connstr($dbname2),
 		'--jobs' => 3,
 		"$backupdir/dump1",
 	],
-	'parallel restore');
+	0,
+	[qr/^$/],
+	[qr/restored 1000 rows of table "public.tplain"/],
+	'parallel restore reports rows restored');
 
 $node->command_ok(
 	[
