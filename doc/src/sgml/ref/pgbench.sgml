@@ -835,6 +835,19 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
       </listitem>
      </varlistentry>
 
+     <varlistentry id="pgbench-option-low-latency">
+      <term><option>--low-latency</option></term>
+      <listitem>
+       <para>
+        Run in low-latency mode: <application>pgbench</application> threads
+        check client sockets on every pass of the event loop, so a response
+        that arrived while the thread was busy with other clients is
+        dispatched immediately, rather than waiting for the next blocking
+        check.  This can slightly increase CPU usage.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="pgbench-option-max-tries">
       <term><option>--max-tries=<replaceable>number_of_tries</replaceable></option></term>
       <listitem>
@@ -1062,6 +1075,16 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
     <listitem>
      <para>
       Default connection parameters.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="pgbench-environment-pgbenchlowlatency">
+    <term><envar>PGBENCH_LOW_LATENCY</envar></term>
+    <listitem>
+     <para>
+      Behaves the same as the <option>--low-latency</option> option.  The
+      option takes precedence over the environment variable.
      </para>
     </listitem>
    </varlistentry>
