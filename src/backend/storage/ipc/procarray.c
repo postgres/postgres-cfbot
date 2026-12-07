@@ -50,6 +50,7 @@
 #include "access/subtrans.h"
 #include "access/transam.h"
 #include "access/twophase.h"
+#include "access/varsup.h"
 #include "access/xact.h"
 #include "access/xlogutils.h"
 #include "catalog/catalog.h"
@@ -446,7 +447,7 @@ ProcArrayShmemInit(void *arg)
 	procArray->lastOverflowedXid = InvalidTransactionId;
 	procArray->replication_slot_xmin = InvalidTransactionId;
 	procArray->replication_slot_catalog_xmin = InvalidTransactionId;
-	TransamVariables->xactCompletionCount = 1;
+	pg_atomic_init_u64(&TransamVariables->xactCompletionCount, 1);
 
 	allProcs = ProcGlobal->allProcs;
 }
@@ -587,7 +588,7 @@ ProcArrayRemove(PGPROC *proc, TransactionId latestXid)
 		MaintainLatestCompletedXid(latestXid);
 
 		/* Same with xactCompletionCount  */
-		TransamVariables->xactCompletionCount++;
+		IncrementXactCompletionCount();
 
 		ProcGlobal->xids[myoff] = InvalidTransactionId;
 		ProcGlobal->subxidStates[myoff].overflowed = false;
@@ -765,7 +766,7 @@ ProcArrayEndTransactionInternal(PGPROC *proc, TransactionId latestXid)
 	MaintainLatestCompletedXid(latestXid);
 
 	/* Same with xactCompletionCount  */
-	TransamVariables->xactCompletionCount++;
+	IncrementXactCompletionCount();
 }
 
 /*
@@ -934,7 +935,7 @@ ProcArrayClearTransaction(PGPROC *proc)
 	 * otherwise could end up reusing the snapshot later. Which would be bad,
 	 * because it might not count the prepared transaction as running.
 	 */
-	TransamVariables->xactCompletionCount++;
+	IncrementXactCompletionCount();
 
 	/* Clear the subtransaction-XID cache too */
 	Assert(ProcGlobal->subxidStates[pgxactoff].count == proc->subxidStatus.count &&
@@ -2026,46 +2027,86 @@ GetMaxSnapshotSubxidCount(void)
  * visibility information in the snapshot is still valid. If so, it updates
  * the fields that need to change and returns true. Otherwise it returns
  * false.
- *
- * This very likely can be evolved to not need ProcArrayLock held (at very
- * least in the case we already hold a snapshot), but that's for another day.
  */
 static bool
 GetSnapshotDataReuse(Snapshot snapshot)
 {
-	uint64		curXactCompletionCount;
-
-	Assert(LWLockHeldByMe(ProcArrayLock));
+	uint64			curXactCompletionCount;
+	TransactionId	prevProcXmin;
 
 	if (unlikely(snapshot->snapXactCompletionCount == 0))
 		return false;
 
-	curXactCompletionCount = TransamVariables->xactCompletionCount;
+	curXactCompletionCount =
+		pg_atomic_read_u64(&TransamVariables->xactCompletionCount);
+
 	if (curXactCompletionCount != snapshot->snapXactCompletionCount)
 		return false;
 
-	/*
-	 * If the current xactCompletionCount is still the same as it was at the
-	 * time the snapshot was built, we can be sure that rebuilding the
-	 * contents of the snapshot the hard way would result in the same snapshot
-	 * contents:
-	 *
-	 * As explained in transam/README, the set of xids considered running by
-	 * GetSnapshotData() cannot change while ProcArrayLock is held. Snapshot
-	 * contents only depend on transactions with xids and xactCompletionCount
-	 * is incremented whenever a transaction with an xid finishes (while
-	 * holding ProcArrayLock exclusively). Thus the xactCompletionCount check
-	 * ensures we would detect if the snapshot would have changed.
-	 *
-	 * As the snapshot contents are the same as it was before, it is safe to
-	 * re-enter the snapshot's xmin into the PGPROC array. None of the rows
-	 * visible under the snapshot could already have been removed (that'd
-	 * require the set of running transactions to change) and it fulfills the
-	 * requirement that concurrent GetSnapshotData() calls yield the same
-	 * xmin.
-	 */
-	if (!TransactionIdIsValid(MyProc->xmin))
-		MyProc->xmin = TransactionXmin = snapshot->xmin;
+	prevProcXmin = MyProc->xmin;
+
+	if (!TransactionIdIsValid(prevProcXmin))
+	{
+		/*
+		 * If the current xactCompletionCount is still the same as it was at the
+		 * time the snapshot was built, we can be sure that rebuilding the
+		 * contents of the snapshot the hard way would result in the same snapshot
+		 * contents:
+		 *
+		 * As explained in transam/README, the set of xids considered running by
+		 * GetSnapshotData() cannot change while ProcArrayLock is held. Snapshot
+		 * contents only depend on transactions with xids and xactCompletionCount
+		 * is incremented whenever a transaction with an xid finishes (while
+		 * holding ProcArrayLock exclusively). Thus the xactCompletionCount check
+		 * ensures we would detect if the snapshot would have changed.
+		 *
+		 * As the snapshot contents are the same as it was before, it is safe to
+		 * re-enter the snapshot's xmin into the PGPROC array. None of the rows
+		 * visible under the snapshot could already have been removed (that'd
+		 * require the set of running transactions to change) and it fulfills the
+		 * requirement that concurrent GetSnapshotData() calls yield the same
+		 * xmin.
+		 *
+		 * However, we must make sure that a concurrent commit doesn't happen
+		 * while we're installing our xmin, so we have to make sure the
+		 * completion count doesn't change under our feet, or roll back our
+		 * changes and stop reusing this snapshot.
+		 *
+		 * We *must* do the validation check, because the data contained in the
+		 * reused snapshot could be cleaned up with a visibility horizon
+		 * constructed between the completion count test and us publishing the
+		 * reused snapshot's xmin.
+		 *
+		 * It is safe to install and later remove the xmin: visibility horizons
+		 * are only approximate, and are known to move backwards in some cases.
+		 */
+		MyProc->xmin = snapshot->xmin;
+		/*
+		 * Barrier is used here to make sure our xmin is installed before we
+		 * read the completion count again, so that no concurrent commit has
+		 * invalidated the snapshot.
+		 */
+		curXactCompletionCount = pg_atomic_read_membarrier_u64(
+			&TransamVariables->xactCompletionCount
+		);
+
+		if (curXactCompletionCount != snapshot->snapXactCompletionCount)
+		{
+			/*
+			 * We published a new xmin, but a transaction completed
+			 * concurrently, so the snapshot's data may now possibly be
+			 * cleaned up.  Better roll back our xmin update, and get new
+			 * snapshot data.
+			 */
+			MyProc->xmin = prevProcXmin;
+
+			return false;
+		}
+
+		TransactionXmin = snapshot->xmin;
+	}
+
+	/* If we reach here, we can reuse the snapshot's data */
 
 	RecentXmin = snapshot->xmin;
 	Assert(TransactionIdPrecedesOrEquals(TransactionXmin, RecentXmin));
@@ -2171,17 +2212,19 @@ GetSnapshotData(Snapshot snapshot)
 		}
 	}
 
+	/* try to reuse the snapshot data */
+	if (GetSnapshotDataReuse(snapshot))
+		return snapshot;
+
 	/*
 	 * It is sufficient to get shared lock on ProcArrayLock, even if we are
 	 * going to set MyProc->xmin.
+	 *
+	 * GetSnapshotDataReuse guarantees that we can't reuse our current
+	 * snapshot data, so we don't need to try that again after taking the
+	 * lock.
 	 */
 	LWLockAcquire(ProcArrayLock, LW_SHARED);
-
-	if (GetSnapshotDataReuse(snapshot))
-	{
-		LWLockRelease(ProcArrayLock);
-		return snapshot;
-	}
 
 	latest_completed = TransamVariables->latestCompletedXid;
 	mypgxactoff = MyProc->pgxactoff;
@@ -2189,7 +2232,8 @@ GetSnapshotData(Snapshot snapshot)
 	Assert(myxid == MyProc->xid);
 
 	oldestxid = TransamVariables->oldestXid;
-	curXactCompletionCount = TransamVariables->xactCompletionCount;
+	curXactCompletionCount =
+		pg_atomic_read_u64(&TransamVariables->xactCompletionCount);
 
 	/* xmax is always latestCompletedXid + 1 */
 	xmax = XidFromFullTransactionId(latest_completed);
@@ -4094,7 +4138,7 @@ XidCacheRemoveRunningXids(TransactionId xid,
 	MaintainLatestCompletedXid(latestXid);
 
 	/* ... and xactCompletionCount */
-	TransamVariables->xactCompletionCount++;
+	IncrementXactCompletionCount();
 
 	LWLockRelease(ProcArrayLock);
 }
@@ -4547,7 +4591,7 @@ ExpireTreeKnownAssignedTransactionIds(TransactionId xid, int nsubxids,
 	MaintainLatestCompletedXidRecovery(max_xid);
 
 	/* ... and xactCompletionCount */
-	TransamVariables->xactCompletionCount++;
+	IncrementXactCompletionCount();
 
 	LWLockRelease(ProcArrayLock);
 }
@@ -4574,7 +4618,7 @@ ExpireAllKnownAssignedTransactionIds(void)
 	 * Any transactions that were in-progress were effectively aborted, so
 	 * advance xactCompletionCount.
 	 */
-	TransamVariables->xactCompletionCount++;
+	IncrementXactCompletionCount();
 
 	/*
 	 * Reset lastOverflowedXid.  Currently, lastOverflowedXid has no use after
@@ -4603,7 +4647,7 @@ ExpireOldKnownAssignedTransactionIds(TransactionId xid)
 	MaintainLatestCompletedXidRecovery(latestXid);
 
 	/* ... and xactCompletionCount */
-	TransamVariables->xactCompletionCount++;
+	IncrementXactCompletionCount();
 
 	/*
 	 * Reset lastOverflowedXid if we know all transactions that have been
