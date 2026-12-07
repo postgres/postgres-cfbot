@@ -908,8 +908,8 @@ ERROR:  row type of datum tuple was altered after the datum's creation
 HINT:  See server log for additional details.
 CONTEXT:  PL/pgSQL function inline_code_block line 7 at RAISE
 DROP TABLE rta_parent, rta_child;
--- Storing a datum formed before the ALTER, only reading the datum after the
--- INSERT
+-- Storing a datum formed before the ALTER is refused, rather than leaving a
+-- row that can only be found to be unreadable after the INSERT
 CREATE TYPE rta_type AS (b bytea);
 DO $$
 DECLARE
@@ -923,16 +923,21 @@ BEGIN
   INSERT INTO rta_sink VALUES (r);
 END;
 $$;
-SELECT c FROM rta_sink;
 ERROR:  row type of datum tuple was altered after the datum's creation
 HINT:  See server log for additional details.
+CONTEXT:  SQL statement "INSERT INTO rta_sink VALUES (r)"
+PL/pgSQL function inline_code_block line 10 at SQL statement
+SELECT c FROM rta_sink;
+ c 
+---
+(0 rows)
+
 -- remove the potentially stored outdated datum
 UPDATE rta_sink SET c = NULL;
 SELECT c IS NULL FROM rta_sink;
  ?column? 
 ----------
- t
-(1 row)
+(0 rows)
 
 DROP TABLE rta_sink;
 DROP TYPE rta_type;
@@ -950,15 +955,20 @@ BEGIN
   INSERT INTO rta_sink VALUES (r);
 END;
 $$;
-SELECT c FROM rta_sink;
 ERROR:  row type of datum tuple was altered after the datum's creation
 HINT:  See server log for additional details.
+CONTEXT:  SQL statement "INSERT INTO rta_sink VALUES (r)"
+PL/pgSQL function inline_code_block line 10 at SQL statement
+SELECT c FROM rta_sink;
+ c 
+---
+(0 rows)
+
 UPDATE rta_sink SET c = NULL;
 SELECT c IS NULL FROM rta_sink;
  ?column? 
 ----------
- t
-(1 row)
+(0 rows)
 
 DROP TABLE rta_sink;
 DROP TYPE rta_type;
