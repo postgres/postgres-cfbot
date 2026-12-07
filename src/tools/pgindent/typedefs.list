@@ -185,6 +185,7 @@ AuthRequest
 AuthToken
 AutoPrewarmReadStreamData
 AutoPrewarmSharedState
+AutoPrewarmStartupStatus
 AutoVacOpts
 AutoVacuumScores
 AutoVacuumShmemStruct

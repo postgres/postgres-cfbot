@@ -82,6 +82,92 @@ autoprewarm_dump_now() RETURNS int8
    after the next restart.  The return value is the number of records written
    to <filename>autoprewarm.blocks</filename>.
   </para>
+
+<synopsis>
+autoprewarm_startup_status(OUT status text,
+                           OUT prewarmed_blocks int8,
+                           OUT total_blocks int8) RETURNS record
+</synopsis>
+
+  <para>
+   Return the status of initial startup prewarming performed by the
+   autoprewarm background worker.  This is useful for monitoring prewarm
+   progress after a server restart or for readiness probes that need to wait
+   until initial prewarming has completed.
+  </para>
+
+  <para>
+   The <structfield>status</structfield> column reports one of the following
+   values:
+   <itemizedlist>
+    <listitem>
+     <para>
+      <literal>disabled</literal>: <filename>pg_prewarm</filename> was not
+      loaded via <xref linkend="guc-shared-preload-libraries"/> or
+      <varname>pg_prewarm.autoprewarm</varname> is set to <literal>off</literal>
+      (and the autoprewarm worker has not been started manually).
+     </para>
+    </listitem>
+    <listitem>
+     <para>
+      <literal>pending</literal>: autoprewarm is enabled, but the leader worker
+      has not yet begun initial prewarming.
+     </para>
+    </listitem>
+    <listitem>
+     <para>
+      <literal>loading</literal>: the autoprewarm worker is currently reading
+      <filename>autoprewarm.blocks</filename>, sorting block records, or
+      prewarming blocks into shared buffers.
+     </para>
+    </listitem>
+    <listitem>
+     <para>
+      <literal>done</literal>: initial startup prewarming has completed
+      (including the case where <filename>autoprewarm.blocks</filename> did not
+      exist or contained no loadable blocks).
+     </para>
+    </listitem>
+    <listitem>
+     <para>
+      <literal>skipped</literal>: initial startup prewarming was skipped, for
+      example because <function>autoprewarm_dump_now()</function> wrote a new
+      dump file before initial prewarming began.
+     </para>
+    </listitem>
+    <listitem>
+     <para>
+      <literal>failed</literal>: initial startup prewarming failed due to an
+      error (such as a corrupted <filename>autoprewarm.blocks</filename> file)
+      or was interrupted by a shutdown request before completion.
+     </para>
+    </listitem>
+   </itemizedlist>
+  </para>
+
+  <para>
+   <structfield>prewarmed_blocks</structfield> reports the number of blocks
+   prewarmed during initial startup prewarming so far (or the final count once
+   finished).  <structfield>total_blocks</structfield> reports the total number
+   of block records to be processed (capped at <varname>shared_buffers</varname>),
+   or <literal>NULL</literal> if the count is not yet known or not applicable
+   (for example, when <structfield>status</structfield> is
+   <literal>disabled</literal>, <literal>pending</literal>,
+   <literal>skipped</literal>, or before
+   <filename>autoprewarm.blocks</filename> has been parsed).  When
+   <filename>autoprewarm.blocks</filename> does not exist,
+   <structfield>status</structfield> becomes <literal>done</literal> with both
+   <structfield>prewarmed_blocks</structfield> and
+   <structfield>total_blocks</structfield> equal to <literal>0</literal>.
+  </para>
+
+  <para>
+   By default, execution of <function>autoprewarm_startup_status()</function>
+   is restricted to superusers and roles with privileges of the
+   <literal>pg_read_all_stats</literal> role (which includes
+   <literal>pg_monitor</literal>).  Access may be granted to others using
+   <command>GRANT</command>.
+  </para>
  </sect2>
 
  <sect2 id="pgprewarm-config-params">

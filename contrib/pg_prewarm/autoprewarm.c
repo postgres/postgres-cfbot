@@ -28,9 +28,12 @@
 
 #include <unistd.h>
 
+#include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/xact.h"
+#include "funcapi.h"
 #include "pgstat.h"
+#include "port/atomics.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
 #include "storage/buf_internals.h"
@@ -44,6 +47,7 @@
 #include "storage/read_stream.h"
 #include "storage/smgr.h"
 #include "tcop/tcopprot.h"
+#include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/rel.h"
 #include "utils/relfilenumbermap.h"
@@ -51,6 +55,17 @@
 #include "utils/wait_event.h"
 
 #define AUTOPREWARM_FILE "autoprewarm.blocks"
+#define AUTOPREWARM_STARTUP_STATUS_COLS 3
+
+/* Status of initial startup prewarming. */
+typedef enum AutoPrewarmStartupStatus
+{
+	APW_STARTUP_PENDING = 0,	/* not yet started */
+	APW_STARTUP_LOADING,		/* reading/sorting dumpfile or prewarming */
+	APW_STARTUP_DONE,			/* initial prewarm completed (incl. no file) */
+	APW_STARTUP_SKIPPED,		/* skipped (e.g. dumpfile already overwritten) */
+	APW_STARTUP_FAILED,			/* leader errored or shut down mid-preload */
+} AutoPrewarmStartupStatus;
 
 /* Metadata for each block we dump. */
 typedef struct BlockInfoRecord
@@ -69,12 +84,17 @@ typedef struct AutoPrewarmSharedState
 	pid_t		bgworker_pid;	/* for main bgworker */
 	pid_t		pid_using_dumpfile; /* for autoprewarm or block dump */
 
+	/* Startup prewarm status */
+	AutoPrewarmStartupStatus startup_status;
+	int64		total_blocks;
+	bool		total_blocks_known;
+
 	/* Following items are for communication with per-database worker */
 	dsm_handle	block_info_handle;
 	Oid			database;
 	int			prewarm_start_idx;
 	int			prewarm_stop_idx;
-	int			prewarmed_blocks;
+	pg_atomic_uint64 prewarmed_blocks;
 } AutoPrewarmSharedState;
 
 /*
@@ -104,17 +124,21 @@ PGDLLEXPORT void autoprewarm_database_main(Datum main_arg);
 
 PG_FUNCTION_INFO_V1(autoprewarm_start_worker);
 PG_FUNCTION_INFO_V1(autoprewarm_dump_now);
+PG_FUNCTION_INFO_V1(autoprewarm_startup_status);
 
 static void apw_load_buffers(void);
 static int	apw_dump_now(bool is_bgworker, bool dump_unlogged);
 static void apw_start_leader_worker(void);
 static void apw_start_database_worker(void);
-static bool apw_init_shmem(void);
+static void apw_init_shmem(void);
 static void apw_detach_shmem(int code, Datum arg);
 static int	apw_compare_blockinfo(const void *p, const void *q);
 
 /* Pointer to shared-memory state. */
 static AutoPrewarmSharedState *apw_state = NULL;
+
+/* Whether pg_prewarm was loaded via shared_preload_libraries. */
+static bool autoprewarm_preloaded = false;
 
 /* GUC variables. */
 static bool autoprewarm = true; /* start worker? */
@@ -140,6 +164,8 @@ _PG_init(void)
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;
+
+	autoprewarm_preloaded = true;
 
 	/* can't define PGC_POSTMASTER variable after startup */
 	DefineCustomBoolVariable("pg_prewarm.autoprewarm",
@@ -167,7 +193,7 @@ _PG_init(void)
 void
 autoprewarm_main(Datum main_arg)
 {
-	bool		first_time = true;
+	bool		should_load = false;
 	bool		final_dump_allowed = true;
 	TimestampTz last_dump_time = 0;
 
@@ -178,8 +204,7 @@ autoprewarm_main(Datum main_arg)
 	BackgroundWorkerUnblockSignals();
 
 	/* Create (if necessary) and attach to our shared memory area. */
-	if (apw_init_shmem())
-		first_time = false;
+	apw_init_shmem();
 
 	/*
 	 * Set on-detach hook so that our PID will be cleared on exit.
@@ -204,13 +229,18 @@ autoprewarm_main(Datum main_arg)
 		return;
 	}
 	apw_state->bgworker_pid = MyProcPid;
+	if (apw_state->startup_status == APW_STARTUP_PENDING)
+	{
+		apw_state->startup_status = APW_STARTUP_LOADING;
+		should_load = true;
+	}
 	LWLockRelease(&apw_state->lock);
 
 	/*
-	 * Preload buffers from the dump file only if we just created the shared
-	 * memory region.  Otherwise, it's either already been done or shouldn't
-	 * be done - e.g. because the old dump file has been overwritten since the
-	 * server was started.
+	 * Preload buffers from the dump file only if startup prewarming is still
+	 * pending.  Otherwise, it's either already been done, failed on an
+	 * earlier attempt, or been skipped - e.g. because the old dump file has
+	 * been overwritten since the server was started.
 	 *
 	 * There's not much point in performing a dump immediately after we finish
 	 * preloading; so, if we do end up preloading, consider the last dump time
@@ -220,7 +250,7 @@ autoprewarm_main(Datum main_arg)
 	 * prevent dumping out our state below the loop, because we'd effectively
 	 * just truncate the saved state to however much we'd managed to preload.
 	 */
-	if (first_time)
+	if (should_load)
 	{
 		apw_load_buffers();
 		final_dump_allowed = !ShutdownRequestPending;
@@ -297,6 +327,7 @@ apw_load_buffers(void)
 				i;
 	BlockInfoRecord *blkinfo;
 	dsm_segment *seg;
+	bool		completed;
 
 	/*
 	 * Skip the prewarm if the dump file is in use; otherwise, prevent any
@@ -307,10 +338,13 @@ apw_load_buffers(void)
 		apw_state->pid_using_dumpfile = MyProcPid;
 	else
 	{
+		pid_t		pid = apw_state->pid_using_dumpfile;
+
+		apw_state->startup_status = APW_STARTUP_SKIPPED;
 		LWLockRelease(&apw_state->lock);
 		ereport(LOG,
 				(errmsg("skipping prewarm because block dump file is being written by PID %d",
-						(int) apw_state->pid_using_dumpfile)));
+						(int) pid)));
 		return;
 	}
 	LWLockRelease(&apw_state->lock);
@@ -325,6 +359,9 @@ apw_load_buffers(void)
 		if (errno == ENOENT)
 		{
 			LWLockAcquire(&apw_state->lock, LW_EXCLUSIVE);
+			apw_state->total_blocks = 0;
+			apw_state->total_blocks_known = true;
+			apw_state->startup_status = APW_STARTUP_DONE;
 			apw_state->pid_using_dumpfile = InvalidPid;
 			LWLockRelease(&apw_state->lock);
 			return;				/* No file to load. */
@@ -366,11 +403,6 @@ apw_load_buffers(void)
 	qsort(blkinfo, num_elements, sizeof(BlockInfoRecord),
 		  apw_compare_blockinfo);
 
-	/* Populate shared memory state. */
-	apw_state->block_info_handle = dsm_segment_handle(seg);
-	apw_state->prewarm_start_idx = apw_state->prewarm_stop_idx = 0;
-	apw_state->prewarmed_blocks = 0;
-
 	/* Don't prewarm more than we can fit. */
 	if (num_elements > NBuffers)
 	{
@@ -379,6 +411,15 @@ apw_load_buffers(void)
 				(errmsg("autoprewarm capping prewarmed blocks to %d (shared_buffers size)",
 						NBuffers)));
 	}
+
+	/* Populate shared memory state. */
+	LWLockAcquire(&apw_state->lock, LW_EXCLUSIVE);
+	apw_state->block_info_handle = dsm_segment_handle(seg);
+	apw_state->prewarm_start_idx = apw_state->prewarm_stop_idx = 0;
+	pg_atomic_write_u64(&apw_state->prewarmed_blocks, 0);
+	apw_state->total_blocks = num_elements;
+	apw_state->total_blocks_known = true;
+	LWLockRelease(&apw_state->lock);
 
 	/* Get the info position of the first block of the next database. */
 	while (apw_state->prewarm_start_idx < num_elements)
@@ -441,14 +482,18 @@ apw_load_buffers(void)
 	dsm_detach(seg);
 	LWLockAcquire(&apw_state->lock, LW_EXCLUSIVE);
 	apw_state->block_info_handle = DSM_HANDLE_INVALID;
+	completed = !ShutdownRequestPending;
+	apw_state->startup_status = completed ?
+		APW_STARTUP_DONE : APW_STARTUP_FAILED;
 	apw_state->pid_using_dumpfile = InvalidPid;
 	LWLockRelease(&apw_state->lock);
 
 	/* Report our success, if we were able to finish. */
-	if (!ShutdownRequestPending)
+	if (completed)
 		ereport(LOG,
-				(errmsg("autoprewarm successfully prewarmed %d of %d previously-loaded blocks",
-						apw_state->prewarmed_blocks, num_elements)));
+				(errmsg("autoprewarm successfully prewarmed %" PRIu64 " of %d previously-loaded blocks",
+						pg_atomic_read_u64(&apw_state->prewarmed_blocks),
+						num_elements)));
 }
 
 /*
@@ -644,7 +689,7 @@ autoprewarm_database_main(Datum main_arg)
 			 */
 			while ((buf = read_stream_next_buffer(stream, NULL)) != InvalidBuffer)
 			{
-				apw_state->prewarmed_blocks++;
+				pg_atomic_fetch_add_u64(&apw_state->prewarmed_blocks, 1);
 				ReleaseBuffer(buf);
 			}
 
@@ -810,7 +855,12 @@ apw_dump_now(bool is_bgworker, bool dump_unlogged)
 	}
 
 	(void) durable_rename(transient_dump_file_path, AUTOPREWARM_FILE, ERROR);
+
+	LWLockAcquire(&apw_state->lock, LW_EXCLUSIVE);
 	apw_state->pid_using_dumpfile = InvalidPid;
+	if (apw_state->startup_status == APW_STARTUP_PENDING)
+		apw_state->startup_status = APW_STARTUP_SKIPPED;
+	LWLockRelease(&apw_state->lock);
 
 	ereport(DEBUG1,
 			(errmsg_internal("wrote block details for %d blocks", num_blocks)));
@@ -868,6 +918,81 @@ autoprewarm_dump_now(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64((int64) num_blocks);
 }
 
+/*
+ * SQL-callable function to inspect the status of initial autoprewarm
+ * preloading.
+ */
+Datum
+autoprewarm_startup_status(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	Datum		values[AUTOPREWARM_STARTUP_STATUS_COLS] = {0};
+	bool		nulls[AUTOPREWARM_STARTUP_STATUS_COLS] = {0};
+	AutoPrewarmStartupStatus status;
+	pid_t		bgworker_pid;
+	uint64		prewarmed_blocks;
+	int64		total_blocks;
+	bool		total_blocks_known;
+	const char *status_str;
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	apw_init_shmem();
+
+	LWLockAcquire(&apw_state->lock, LW_SHARED);
+	status = apw_state->startup_status;
+	bgworker_pid = apw_state->bgworker_pid;
+	prewarmed_blocks = pg_atomic_read_u64(&apw_state->prewarmed_blocks);
+	total_blocks = apw_state->total_blocks;
+	total_blocks_known = apw_state->total_blocks_known;
+	LWLockRelease(&apw_state->lock);
+
+	/*
+	 * If pg_prewarm was not preloaded or autoprewarm is disabled via GUC,
+	 * report "disabled" unless a worker was manually started via
+	 * autoprewarm_start_worker() and either is currently running or already
+	 * ran initial prewarming.
+	 */
+	if ((!autoprewarm_preloaded || !autoprewarm) &&
+		bgworker_pid == InvalidPid &&
+		(status == APW_STARTUP_PENDING || status == APW_STARTUP_SKIPPED))
+		status_str = "disabled";
+	else
+	{
+		switch (status)
+		{
+			case APW_STARTUP_PENDING:
+				status_str = "pending";
+				break;
+			case APW_STARTUP_LOADING:
+				status_str = "loading";
+				break;
+			case APW_STARTUP_DONE:
+				status_str = "done";
+				break;
+			case APW_STARTUP_SKIPPED:
+				status_str = "skipped";
+				break;
+			case APW_STARTUP_FAILED:
+				status_str = "failed";
+				break;
+			default:
+				elog(ERROR, "unrecognized autoprewarm startup status: %d",
+					 (int) status);
+		}
+	}
+
+	values[0] = CStringGetTextDatum(status_str);
+	values[1] = Int64GetDatum((int64) prewarmed_blocks);
+	if (total_blocks_known)
+		values[2] = Int64GetDatum(total_blocks);
+	else
+		nulls[2] = true;
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
 static void
 apw_init_state(void *ptr, void *arg)
 {
@@ -876,14 +1001,21 @@ apw_init_state(void *ptr, void *arg)
 	LWLockInitialize(&state->lock, LWLockNewTrancheId("autoprewarm"));
 	state->bgworker_pid = InvalidPid;
 	state->pid_using_dumpfile = InvalidPid;
+	state->startup_status = APW_STARTUP_PENDING;
+	state->total_blocks = 0;
+	state->total_blocks_known = false;
+	state->block_info_handle = DSM_HANDLE_INVALID;
+	state->database = InvalidOid;
+	state->prewarm_start_idx = 0;
+	state->prewarm_stop_idx = 0;
+	pg_atomic_init_u64(&state->prewarmed_blocks, 0);
 }
 
 /*
  * Allocate and initialize autoprewarm related shared memory, if not already
- * done, and set up backend-local pointer to that state.  Returns true if an
- * existing shared memory segment was found.
+ * done, and set up backend-local pointer to that state.
  */
-static bool
+static void
 apw_init_shmem(void)
 {
 	bool		found;
@@ -892,8 +1024,6 @@ apw_init_shmem(void)
 								   sizeof(AutoPrewarmSharedState),
 								   apw_init_state,
 								   &found, NULL);
-
-	return found;
 }
 
 /*
@@ -906,7 +1036,12 @@ apw_detach_shmem(int code, Datum arg)
 	if (apw_state->pid_using_dumpfile == MyProcPid)
 		apw_state->pid_using_dumpfile = InvalidPid;
 	if (apw_state->bgworker_pid == MyProcPid)
+	{
+		if (apw_state->startup_status == APW_STARTUP_LOADING)
+			apw_state->startup_status = APW_STARTUP_FAILED;
+		apw_state->block_info_handle = DSM_HANDLE_INVALID;
 		apw_state->bgworker_pid = InvalidPid;
+	}
 	LWLockRelease(&apw_state->lock);
 }
 
