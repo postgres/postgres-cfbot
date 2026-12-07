@@ -2249,7 +2249,10 @@ SELECT pg_restore_extended_stats(
          object's schema, <literal>statistics_name</literal> with a value of
          type <type>name</type>, which specifies the name of the statistics
          object and <literal>inherited</literal>, which specifies whether
-         the statistics include values from child tables.
+         the statistics include values from child tables.  Join statistics
+         belong to none of their tables, so for them
+         <literal>schemaname</literal> and <literal>relname</literal> are
+         omitted.
         </para>
         <para>
          Other arguments are the names and values of statistics corresponding
@@ -2282,7 +2285,8 @@ SELECT pg_restore_extended_stats(
         </para>
         <para>
          The caller must have the <literal>MAINTAIN</literal> privilege on the
-         table or be the owner of the database.
+         table, or for join statistics on every table of the join, or be the
+         owner of the database.
         </para>
        </entry>
       </row>
@@ -2308,10 +2312,13 @@ SELECT pg_restore_extended_stats(
          are cleared, as well as <literal>statistics_schemaname</literal>
          and <literal>statistics_name</literal> to specify the schema and
          extended statistics name of the extended statistics object to clear.
+         For join statistics, <literal>schemaname</literal> and
+         <literal>relname</literal> are null.
         </para>
         <para>
          The caller must have the <literal>MAINTAIN</literal> privilege on
-         the table or be the owner of the database.
+         the table, or for join statistics on every table of the join, or be
+         the owner of the database.
         </para>
        </entry>
       </row>

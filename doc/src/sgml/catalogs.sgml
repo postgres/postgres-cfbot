@@ -311,6 +311,11 @@
      </row>
 
      <row>
+      <entry><link linkend="catalog-pg-statistic-ext-rel"><structname>pg_statistic_ext_rel</structname></link></entry>
+      <entry>tables of join statistics</entry>
+     </row>
+
+     <row>
       <entry><link linkend="catalog-pg-subscription"><structname>pg_subscription</structname></link></entry>
       <entry>logical replication subscriptions</entry>
      </row>
@@ -7803,7 +7808,9 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        (references <link linkend="catalog-pg-class"><structname>pg_class</structname></link>.<structfield>oid</structfield>)
       </para>
       <para>
-       Table containing the columns described by this object
+       Table containing the columns described by this object, or zero for
+       join statistics, whose tables are listed in
+       <link linkend="catalog-pg-statistic-ext-rel"><structname>pg_statistic_ext_rel</structname></link>
       </para></entry>
      </row>
 
@@ -7836,18 +7843,6 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
       </para></entry>
      </row>
 
-     <row>
-      <entry role="catalog_table_entry"><para role="column_definition">
-       <structfield>stxkeys</structfield> <type>int2vector</type>
-       (references <link linkend="catalog-pg-attribute"><structname>pg_attribute</structname></link>.<structfield>attnum</structfield>)
-      </para>
-      <para>
-       An array of attribute numbers, indicating which table columns are
-       covered by this statistics object;
-       for example a value of <literal>1 3</literal> would
-       mean that the first and the third table columns are covered
-      </para></entry>
-     </row>
 
      <row>
       <entry role="catalog_table_entry"><para role="column_definition">
@@ -7886,9 +7881,22 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
       </para>
       <para>
        Expression trees (in <function>nodeToString()</function>
-       representation) for statistics object attributes that are not simple
-       column references.  This is a list with one element per expression.
-       Null if all statistics object attributes are simple references.
+       representation) for the columns and expressions the statistics object
+       is defined on.  Both column
+       references and expressions are stored here, with one element per
+       column or expression, in the order they were written.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>stxjoinconds</structfield> <type>pg_node_tree</type>
+      </para>
+      <para>
+       For join statistics, expression trees (in
+       <function>nodeToString()</function> representation) for the join
+       conditions, one element per equality between two columns.
+       Null for statistics on a single table.
       </para></entry>
      </row>
 
@@ -8025,6 +8033,74 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
    </tgroup>
   </table>
 
+ </sect1>
+
+ <sect1 id="catalog-pg-statistic-ext-rel">
+  <title><structname>pg_statistic_ext_rel</structname></title>
+
+  <indexterm zone="catalog-pg-statistic-ext-rel">
+   <primary>pg_statistic_ext_rel</primary>
+  </indexterm>
+
+  <para>
+   The catalog <structname>pg_statistic_ext_rel</structname> lists the tables
+   of join statistics defined in
+   <link linkend="catalog-pg-statistic-ext"><structname>pg_statistic_ext</structname></link>.
+   Join statistics belong to none of their tables, so their tables cannot be
+   found through <structfield>stxrelid</structfield>.  There is one row for
+   each position in the join, so a table joined to itself has a row for each
+   of its positions.  Statistics on a single table have no rows here.
+  </para>
+
+  <table>
+   <title><structname>pg_statistic_ext_rel</structname> Columns</title>
+   <tgroup cols="1">
+    <thead>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       Column Type
+      </para>
+      <para>
+       Description
+      </para></entry>
+     </row>
+    </thead>
+
+    <tbody>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>stxoid</structfield> <type>oid</type>
+       (references <link linkend="catalog-pg-statistic-ext"><structname>pg_statistic_ext</structname></link>.<structfield>oid</structfield>)
+      </para>
+      <para>
+       The join statistics object
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>stxrpos</structfield> <type>int4</type>
+      </para>
+      <para>
+       Position of the table in the join, starting at 1.  Column references
+       in <structfield>stxexprs</structfield> and
+       <structfield>stxjoinconds</structfield> identify their table by this
+       position.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>stxrrelid</structfield> <type>oid</type>
+       (references <link linkend="catalog-pg-class"><structname>pg_class</structname></link>.<structfield>oid</structfield>)
+      </para>
+      <para>
+       The table at this position
+      </para></entry>
+     </row>
+    </tbody>
+   </tgroup>
+  </table>
  </sect1>
 
  <sect1 id="catalog-pg-subscription">

@@ -2327,8 +2327,8 @@ selectDumpablePublicationObject(DumpableObject *dobj, Archive *fout)
  *		Mark an extended statistics object as to be dumped or not
  *
  * We dump an extended statistics object if the schema it's in and the table
- * it's for are being dumped.  (This'll need more thought if statistics
- * objects ever support cross-table stats.)
+ * it's for are being dumped.  Join statistics are for several tables, and
+ * can't be restored without any of them, so all of them must be dumped.
  */
 static void
 selectDumpableStatisticsObject(StatsExtInfo *sobj, Archive *fout)
@@ -2337,8 +2337,17 @@ selectDumpableStatisticsObject(StatsExtInfo *sobj, Archive *fout)
 		return;					/* extension membership overrides all else */
 
 	sobj->dobj.dump = sobj->dobj.namespace->dobj.dump_contains;
-	if (sobj->stattable == NULL ||
-		!(sobj->stattable->dobj.dump & DUMP_COMPONENT_DEFINITION))
+	if (sobj->njointables > 0)
+	{
+		for (int i = 0; i < sobj->njointables; i++)
+		{
+			if (sobj->jointables[i] == NULL ||
+				!(sobj->jointables[i]->dobj.dump & DUMP_COMPONENT_DEFINITION))
+				sobj->dobj.dump = DUMP_COMPONENT_NONE;
+		}
+	}
+	else if (sobj->stattable == NULL ||
+			 !(sobj->stattable->dobj.dump & DUMP_COMPONENT_DEFINITION))
 		sobj->dobj.dump = DUMP_COMPONENT_NONE;
 }
 
@@ -8237,18 +8246,30 @@ getExtendedStatistics(Archive *fout)
 	int			i_stxowner;
 	int			i_stxrelid;
 	int			i_stattarget;
+	int			i_stxjoinrels;
 	int			i;
 
 	query = createPQExpBuffer();
 
+	appendPQExpBufferStr(query, "SELECT s.tableoid, s.oid, s.stxname, "
+						 "s.stxnamespace, s.stxowner, s.stxrelid, ");
+
 	if (fout->remoteVersion < 130000)
-		appendPQExpBufferStr(query, "SELECT tableoid, oid, stxname, "
-							 "stxnamespace, stxowner, stxrelid, NULL AS stxstattarget "
-							 "FROM pg_catalog.pg_statistic_ext");
+		appendPQExpBufferStr(query, "NULL AS stxstattarget, ");
 	else
-		appendPQExpBufferStr(query, "SELECT tableoid, oid, stxname, "
-							 "stxnamespace, stxowner, stxrelid, stxstattarget "
-							 "FROM pg_catalog.pg_statistic_ext");
+		appendPQExpBufferStr(query, "s.stxstattarget, ");
+
+	/* join statistics were introduced in v20 */
+	if (fout->remoteVersion < 200000)
+		appendPQExpBufferStr(query, "NULL AS stxjoinrels ");
+	else
+		appendPQExpBufferStr(query,
+							 "ARRAY(SELECT r.stxrrelid "
+							 "FROM pg_catalog.pg_statistic_ext_rel r "
+							 "WHERE r.stxoid = s.oid "
+							 "ORDER BY r.stxrpos) AS stxjoinrels ");
+
+	appendPQExpBufferStr(query, "FROM pg_catalog.pg_statistic_ext s");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -8261,6 +8282,7 @@ getExtendedStatistics(Archive *fout)
 	i_stxowner = PQfnumber(res, "stxowner");
 	i_stxrelid = PQfnumber(res, "stxrelid");
 	i_stattarget = PQfnumber(res, "stxstattarget");
+	i_stxjoinrels = PQfnumber(res, "stxjoinrels");
 
 	statsextinfo = pg_malloc_array(StatsExtInfo, ntups);
 
@@ -8280,6 +8302,28 @@ getExtendedStatistics(Archive *fout)
 			statsextinfo[i].stattarget = -1;
 		else
 			statsextinfo[i].stattarget = atoi(PQgetvalue(res, i, i_stattarget));
+
+		statsextinfo[i].njointables = 0;
+		statsextinfo[i].jointables = NULL;
+		if (!PQgetisnull(res, i, i_stxjoinrels))
+		{
+			char	  **relids;
+			int			nrelids;
+
+			if (!parsePGArray(PQgetvalue(res, i, i_stxjoinrels),
+							  &relids, &nrelids))
+				pg_fatal("could not parse %s array", "stxjoinrels");
+			if (nrelids > 0)
+			{
+				statsextinfo[i].njointables = nrelids;
+				statsextinfo[i].jointables =
+					pg_malloc_array(TableInfo *, nrelids);
+				for (int k = 0; k < nrelids; k++)
+					statsextinfo[i].jointables[k] =
+						findTableByOid(atooid(relids[k]));
+			}
+			free(relids);
+		}
 
 		/* Decide whether we want to dump it */
 		selectDumpableStatisticsObject(&(statsextinfo[i]), fout);
@@ -18888,14 +18932,18 @@ dumpStatisticsExtStats(Archive *fout, const StatsExtInfo *statsextinfo)
 			appendPQExpBuffer(out, "\t'version', '%d'::integer,\n",
 							  fout->remoteVersion);
 
-			/* Relation information */
-			appendPQExpBufferStr(out, "\t'schemaname', ");
-			appendStringLiteralAH(out, tbinfo->dobj.namespace->dobj.name, fout);
-			appendPQExpBufferStr(out, ",\n\t'relname', ");
-			appendStringLiteralAH(out, tbinfo->dobj.name, fout);
+			/* Relation information, which join statistics don't have */
+			if (statsextinfo->njointables == 0)
+			{
+				appendPQExpBufferStr(out, "\t'schemaname', ");
+				appendStringLiteralAH(out, tbinfo->dobj.namespace->dobj.name, fout);
+				appendPQExpBufferStr(out, ",\n\t'relname', ");
+				appendStringLiteralAH(out, tbinfo->dobj.name, fout);
+				appendPQExpBufferStr(out, ",\n");
+			}
 
 			/* Extended statistics information */
-			appendPQExpBufferStr(out, ",\n\t'statistics_schemaname', ");
+			appendPQExpBufferStr(out, "\t'statistics_schemaname', ");
 			appendStringLiteralAH(out, statsextinfo->dobj.namespace->dobj.name, fout);
 			appendPQExpBufferStr(out, ",\n\t'statistics_name', ");
 			appendStringLiteralAH(out, statsextinfo->dobj.name, fout);

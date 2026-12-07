@@ -22,6 +22,7 @@ PostgreSQL documentation
  <refsynopsisdiv>
 <synopsis>
 ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <replaceable class="parameter">table_and_columns</replaceable> [, ...] ]
+ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] STATISTICS <replaceable class="parameter">statistics_name</replaceable> [, ...]
 
 <phrase>where <replaceable class="parameter">option</replaceable> can be one of:</phrase>
 
@@ -50,10 +51,19 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
   <para>
    Without a <replaceable class="parameter">table_and_columns</replaceable>
    list, <command>ANALYZE</command> processes every table and materialized view
-   in the current database that the current user has permission to analyze.
+   in the current database that the current user has permission to analyze,
+   and then every join statistics object (see
+   <xref linkend="sql-createstatistics"/>) whose tables the current user has
+   permission to analyze.
    With a list, <command>ANALYZE</command> processes only those table(s).
    It is further possible to give a list of column names for a table,
    in which case only the statistics for those columns are collected.
+  </para>
+
+  <para>
+   The second form, <command>ANALYZE STATISTICS</command>, builds the named
+   join statistics objects.  <command>ANALYZE</command> of one of their
+   tables does not build them.
   </para>
  </refsect1>
 
@@ -161,6 +171,17 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
      </para>
     </listitem>
    </varlistentry>
+
+   <varlistentry>
+    <term><replaceable class="parameter">statistics_name</replaceable></term>
+    <listitem>
+     <para>
+      The name (optionally schema-qualified) of a join statistics object to
+      build.  Statistics on a single table are built by
+      <command>ANALYZE</command> of that table instead.
+     </para>
+    </listitem>
+   </varlistentry>
   </variablelist>
  </refsect1>
 
@@ -187,6 +208,19 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
   </para>
 
   <para>
+   To build join statistics, one must have the <literal>MAINTAIN</literal>
+   privilege on every table of the join, or be the owner of the database.
+   <command>ANALYZE</command> skips the statistics object with a warning
+   otherwise.  The statistics are computed with the privileges of the
+   statistics object's owner, who must have the <literal>MAINTAIN</literal>
+   and <literal>SELECT</literal> privileges on every table of the join, or
+   <command>ANALYZE</command> skips the object with a warning, keeping any
+   existing data.  <command>ANALYZE</command> waits for locks on the tables
+   of the join as it does for a table, unless <literal>SKIP_LOCKED</literal>
+   is specified.
+  </para>
+
+  <para>
    Foreign tables are analyzed only when explicitly selected.  Not all
    foreign data wrappers support <command>ANALYZE</command>.  If the table's
    wrapper does not support <command>ANALYZE</command>, the command prints a
@@ -206,6 +240,12 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
    strategy for read-mostly databases is to run <link linkend="sql-vacuum"><command>VACUUM</command></link>
    and <command>ANALYZE</command> once a day during a low-usage time of day.
    (This will not be sufficient if there is heavy update activity.)
+  </para>
+
+  <para>
+   The autovacuum daemon does not build join statistics.  Run
+   <command>ANALYZE STATISTICS</command>, or <command>ANALYZE</command> without
+   a list of tables, after major changes in the contents of their tables.
   </para>
 
   <para>

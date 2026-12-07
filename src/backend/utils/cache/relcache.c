@@ -60,12 +60,14 @@
 #include "catalog/pg_parameter_acl.h"
 #include "catalog/pg_shseclabel.h"
 #include "catalog/pg_statistic_ext.h"
+#include "catalog/pg_statistic_ext_rel.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
 #include "catalog/schemapg.h"
 #include "catalog/storage.h"
+#include "commands/defrem.h"
 #include "commands/policy.h"
 #include "commands/publicationcmds.h"
 #include "commands/trigger.h"
@@ -80,6 +82,7 @@
 #include "storage/fd.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
+#include "statistics/statistics.h"
 #include "storage/smgr.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -274,6 +277,19 @@ typedef struct opclasscacheent
 } OpClassCacheEnt;
 
 static HTAB *OpClassCache = NULL;
+
+/*
+ * The parsed entries of an extended statistics object, as cached in its
+ * relation's rd_statexprs by RelationGetStatExtExprs().
+ */
+typedef struct StatExtExprsCacheEnt
+{
+	Oid			statOid;		/* OID of the statistics object */
+	List	   *exprs;			/* all its entries, columns included */
+	Bitmapset  *columns;		/* positions in exprs of plain columns */
+	List	   *joinrels;		/* tables of join statistics, or NIL */
+	List	   *joinconds;		/* join conditions of join statistics */
+} StatExtExprsCacheEnt;
 
 
 /* non-export function prototypes */
@@ -2529,6 +2545,8 @@ RelationDestroyRelation(Relation relation, bool remember_tupdesc)
 		pfree(relation->rd_fdwroutine);
 	if (relation->rd_indexcxt)
 		MemoryContextDelete(relation->rd_indexcxt);
+	if (relation->rd_statexprcxt)
+		MemoryContextDelete(relation->rd_statexprcxt);
 	if (relation->rd_rulescxt)
 		MemoryContextDelete(relation->rd_rulescxt);
 	if (relation->rd_rsdesc)
@@ -5000,11 +5018,12 @@ RelationGetIndexList(Relation relation)
  *
  * The statistics list is created only if someone requests it, in a way
  * similar to RelationGetIndexList().  We scan pg_statistic_ext to find
- * relevant statistics, and add the list to the relcache entry so that we
- * won't have to compute it again.  Note that shared cache inval of a
- * relcache entry will delete the old list and set rd_statvalid to 0,
- * so that we must recompute the statistics list on next request.  This
- * handles creation or deletion of a statistics object.
+ * relevant statistics, and pg_statistic_ext_rel for the join statistics
+ * joining this relation, which belong to no relation, and add the list to
+ * the relcache entry so that we won't have to compute it again.  Note that
+ * shared cache inval of a relcache entry will delete the old list and set
+ * rd_statvalid to 0, so that we must recompute the statistics list on next
+ * request.  This handles creation or deletion of a statistics object.
  *
  * The returned list is guaranteed to be sorted in order by OID, although
  * this is not currently needed.
@@ -5062,8 +5081,35 @@ RelationGetStatExtList(Relation relation)
 
 	table_close(indrel, AccessShareLock);
 
+	/* Now the join statistics, which belong to no relation */
+	ScanKeyInit(&skey,
+				Anum_pg_statistic_ext_rel_stxrrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(RelationGetRelid(relation)));
+
+	indrel = table_open(StatisticExtRelRelationId, AccessShareLock);
+	indscan = systable_beginscan(indrel, StatisticExtRelRelidIndexId, true,
+								 NULL, 1, &skey);
+
+	while (HeapTupleIsValid(htup = systable_getnext(indscan)))
+	{
+		Oid			oid = ((Form_pg_statistic_ext_rel) GETSTRUCT(htup))->stxoid;
+
+		result = lappend_oid(result, oid);
+	}
+
+	systable_endscan(indscan);
+
+	table_close(indrel, AccessShareLock);
+
 	/* Sort the result list into OID order, per API spec. */
 	list_sort(result, list_oid_cmp);
+
+	/*
+	 * A relation joined to itself has a pg_statistic_ext_rel row for each of
+	 * its positions, but its statistics are listed once.
+	 */
+	list_deduplicate_oid(result);
 
 	/* Now save a copy of the completed list in the relcache entry. */
 	oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
@@ -5077,6 +5123,96 @@ RelationGetStatExtList(Relation relation)
 	list_free(oldlist);
 
 	return result;
+}
+
+/*
+ * RelationGetStatExtExprs
+ *		get the parsed entries of a statistics object on this relation
+ *
+ * Returns the entries as statext_get_stxexprs() prepares them, and sets
+ * *columns to the positions of those that are plain columns.  For join
+ * statistics, which this relation is one of the tables of, they are as
+ * statext_get_join_stxexprs() decodes them, and *joinrels and *joinconds are
+ * set to the tables and join conditions, which are NIL otherwise.  They are
+ * cached in the relcache entry, as RelationGetIndexExpressions() caches
+ * index expressions, because parsing them on every planning is expensive.
+ * They are found by OID, which ALTER TABLE changes when it re-creates a
+ * statistics object.  The result is copied into the caller's memory
+ * context, since the relcache copy could disappear due to relcache
+ * invalidation.
+ */
+List *
+RelationGetStatExtExprs(Relation relation, Oid statOid, Bitmapset **columns,
+						List **joinrels, List **joinconds)
+{
+	HeapTuple	htup;
+	Form_pg_statistic_ext stxform;
+	List	   *exprs;
+	Bitmapset  *cols;
+	List	   *jrels = NIL;
+	List	   *jconds = NIL;
+	StatExtExprsCacheEnt *entry;
+	MemoryContext oldcxt;
+
+	/* Quick exit if we already computed the result. */
+	foreach_ptr(StatExtExprsCacheEnt, cached, relation->rd_statexprs)
+	{
+		if (cached->statOid == statOid)
+		{
+			*columns = bms_copy(cached->columns);
+			*joinrels = list_copy(cached->joinrels);
+			*joinconds = copyObject(cached->joinconds);
+			return copyObject(cached->exprs);
+		}
+	}
+
+	/*
+	 * We build the entries we intend to return in the caller's context. After
+	 * successfully completing the work, we copy them into the relcache entry.
+	 * This avoids problems if we get some sort of error partway through.
+	 */
+	htup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(statOid));
+	if (!HeapTupleIsValid(htup))
+		elog(ERROR, "cache lookup failed for statistics object %u", statOid);
+	stxform = (Form_pg_statistic_ext) GETSTRUCT(htup);
+	if (OidIsValid(stxform->stxrelid))
+	{
+		Assert(stxform->stxrelid == RelationGetRelid(relation));
+		exprs = statext_get_stxexprs(htup, relation, &cols);
+		ReleaseSysCache(htup);
+	}
+	else
+	{
+		exprs = statext_get_join_stxexprs(htup, &cols, &jconds);
+		ReleaseSysCache(htup);
+		jrels = StatisticsGetJoinRelations(statOid);
+		Assert(list_member_oid(jrels, RelationGetRelid(relation)));
+	}
+
+	if (relation->rd_statexprcxt == NULL)
+	{
+		relation->rd_statexprcxt =
+			AllocSetContextCreate(CacheMemoryContext,
+								  "relation statistics expressions",
+								  ALLOCSET_SMALL_SIZES);
+		MemoryContextCopyAndSetIdentifier(relation->rd_statexprcxt,
+										  RelationGetRelationName(relation));
+	}
+
+	oldcxt = MemoryContextSwitchTo(relation->rd_statexprcxt);
+	entry = palloc_object(StatExtExprsCacheEnt);
+	entry->statOid = statOid;
+	entry->exprs = copyObject(exprs);
+	entry->columns = bms_copy(cols);
+	entry->joinrels = list_copy(jrels);
+	entry->joinconds = copyObject(jconds);
+	relation->rd_statexprs = lappend(relation->rd_statexprs, entry);
+	MemoryContextSwitchTo(oldcxt);
+
+	*columns = cols;
+	*joinrels = jrels;
+	*joinconds = jconds;
+	return exprs;
 }
 
 /*
@@ -6604,6 +6740,8 @@ load_relcache_init_file(bool shared)
 		rel->rd_pubdesc = NULL;
 		rel->rd_statvalid = false;
 		rel->rd_statlist = NIL;
+		rel->rd_statexprcxt = NULL;
+		rel->rd_statexprs = NIL;
 		rel->rd_fkeyvalid = false;
 		rel->rd_fkeylist = NIL;
 		rel->rd_createSubid = InvalidSubTransactionId;

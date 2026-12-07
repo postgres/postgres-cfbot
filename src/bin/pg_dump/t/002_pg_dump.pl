@@ -4266,6 +4266,24 @@ my %tests = (
 		},
 	},
 
+	'CREATE STATISTICS extended_stats_join' => {
+		create_order => 99,
+		create_sql => 'CREATE STATISTICS dump_test.test_ext_stats_join (mcv)
+							ON f.col2, t.col3
+							FROM dump_test.test_fifth_table f
+							JOIN dump_test.test_table t ON (f.col1 = t.col1)',
+		regexp => qr/^
+			\QCREATE STATISTICS dump_test.test_ext_stats_join (mcv) ON test_fifth_table.col2, test_table.col3 FROM dump_test.test_fifth_table JOIN dump_test.test_table ON (test_fifth_table.col1 = test_table.col1);\E
+		    /xms,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_post_data => 1, },
+		unlike => {
+			exclude_dump_test_schema => 1,
+			exclude_test_table => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
 	'CREATE SEQUENCE test_table_col1_seq' => {
 		regexp => qr/^
 			\QCREATE SEQUENCE dump_test.test_table_col1_seq\E
@@ -5078,6 +5096,41 @@ my %tests = (
 			ANALYZE dump_test.has_ext_stats;',
 		regexp => qr/^
 			\QSELECT * FROM pg_catalog.pg_restore_extended_stats(\E\s+/xm,
+		like => {
+			%full_runs,
+			%dump_test_schema_runs,
+			no_data_no_schema => 1,
+			no_schema => 1,
+			section_post_data => 1,
+			statistics_only => 1,
+			statistics_only_with_schema => 1,
+		},
+		unlike => {
+			exclude_dump_test_schema => 1,
+			no_statistics => 1,
+			only_dump_measurement => 1,
+			schema_only => 1,
+		},
+	},
+
+	# Join statistics are restored without a table name.
+	'extended_statistics_import_join' => {
+		create_sql => '
+			CREATE TABLE dump_test.has_join_stats_dim (id int PRIMARY KEY, label text);
+			CREATE TABLE dump_test.has_join_stats_fact (dim_id int);
+			INSERT INTO dump_test.has_join_stats_dim
+			SELECT g, g % 3 FROM generate_series(1, 10) g;
+			INSERT INTO dump_test.has_join_stats_fact
+			SELECT 1 + g % 10 FROM generate_series(1, 100) g;
+			CREATE STATISTICS dump_test.join_es (mcv) ON d.label
+			FROM dump_test.has_join_stats_fact f
+			JOIN dump_test.has_join_stats_dim d ON (f.dim_id = d.id);
+			ANALYZE STATISTICS dump_test.join_es;',
+		regexp => qr/^
+			\QSELECT * FROM pg_catalog.pg_restore_extended_stats(\E\s+
+			\Q'version', '\E\d+\Q'::integer,\E\s+
+			\Q'statistics_schemaname', 'dump_test',\E\s+
+			\Q'statistics_name', 'join_es',\E/xm,
 		like => {
 			%full_runs,
 			%dump_test_schema_runs,
