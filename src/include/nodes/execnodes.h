@@ -513,6 +513,11 @@ typedef struct ResultRelInfo
 	/* true if the above has been computed */
 	bool		ri_extraUpdatedCols_valid;
 
+	/* zero-based offsets of composite columns, see ExecGetCompositeAttrs() */
+	Bitmapset  *ri_CompositeAttrs;
+	/* true if the above has been computed */
+	bool		ri_CompositeAttrs_valid;
+
 	/* Projection to generate new tuple in an INSERT/UPDATE */
 	ProjectionInfo *ri_projectNew;
 	/* Slot to hold that tuple */
