@@ -1101,6 +1101,12 @@ ExecInsert(ModifyTableContext *context,
 			ExecWithCheckOptions(wco_kind, resultRelInfo, slot, estate);
 
 		/*
+		 * Refuse composite values formed with an outdated version of their
+		 * row type.
+		 */
+		ExecCheckResultRelCompositeDatums(resultRelInfo, slot, estate);
+
+		/*
 		 * Check the constraints of the tuple.
 		 */
 		if (resultRelationDesc->rd_att->constr)
@@ -2323,6 +2329,12 @@ lreplace:
 	 */
 	if (resultRelationDesc->rd_att->constr)
 		ExecConstraints(resultRelInfo, slot, estate);
+
+	/*
+	 * Refuse composite values formed with an outdated version of their row
+	 * type.
+	 */
+	ExecCheckResultRelCompositeDatums(resultRelInfo, slot, estate);
 
 	/*
 	 * replace the heap tuple

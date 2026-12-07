@@ -1355,6 +1355,15 @@ CopyFrom(CopyFromState cstate)
 											   CMD_INSERT);
 
 				/*
+				 * Refuse composite values formed with an outdated version of
+				 * their row type, e.g. returned by a BEFORE ROW trigger or a
+				 * volatile column default.
+				 */
+				if (resultRelInfo->ri_FdwRoutine == NULL)
+					ExecCheckResultRelCompositeDatums(resultRelInfo, myslot,
+													  estate);
+
+				/*
 				 * If the target is a plain table, check the constraints of
 				 * the tuple.
 				 */

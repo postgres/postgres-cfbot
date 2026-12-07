@@ -317,6 +317,170 @@ SELECT (rowfunc()).b;
 
 
 ----
+-- storing a composite value formed with an outdated row type is refused,
+-- instead of creating a row that cannot be read back
+----
+
+CREATE TYPE rowstore_comp AS (b bytea);
+
+-- INSERT of a PL/pgSQL variable assigned before ALTER TYPE
+DO $$
+DECLARE r rowstore_comp;
+BEGIN
+  r := ROW('\x4649584d45');
+  ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+  CREATE TABLE rowstore_tbl (c rowstore_comp);
+  INSERT INTO rowstore_tbl VALUES (r);
+END $$;
+
+-- UPDATE
+DO $$
+DECLARE r rowstore_comp;
+BEGIN
+  r := ROW('\x4649584d45');
+  ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+  CREATE TABLE rowstore_tbl (c rowstore_comp);
+  INSERT INTO rowstore_tbl VALUES (NULL);
+  UPDATE rowstore_tbl SET c = r;
+END $$;
+
+-- CREATE TABLE AS
+DO $$
+DECLARE r rowstore_comp;
+BEGIN
+  r := ROW('\x4649584d45');
+  ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+  CREATE TABLE rowstore_tbl AS SELECT r AS c;
+END $$;
+
+-- inside an array
+DO $$
+DECLARE r rowstore_comp[];
+BEGIN
+  r := ARRAY[ROW('\x4649584d45')::rowstore_comp];
+  ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+  CREATE TABLE rowstore_tbl (c rowstore_comp[]);
+  INSERT INTO rowstore_tbl VALUES (r);
+END $$;
+
+-- nested in another composite
+CREATE TYPE rowstore_outer AS (x rowstore_comp);
+DO $$
+DECLARE r rowstore_outer;
+BEGIN
+  r := ROW(ROW('\x4649584d45')::rowstore_comp);
+  ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+  CREATE TABLE rowstore_tbl (c rowstore_outer);
+  INSERT INTO rowstore_tbl VALUES (r);
+END $$;
+DROP TYPE rowstore_outer;
+
+-- inside a range and a multirange
+CREATE TYPE rowstore_range AS RANGE (subtype = rowstore_comp,
+  multirange_type_name = rowstore_mrange);
+DO $$
+DECLARE r rowstore_range;
+BEGIN
+  r := rowstore_range(ROW('\x4649584d45')::rowstore_comp, NULL);
+  ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+  CREATE TABLE rowstore_tbl (c rowstore_range);
+  INSERT INTO rowstore_tbl VALUES (r);
+END $$;
+DO $$
+DECLARE r rowstore_mrange;
+BEGIN
+  r := rowstore_mrange(rowstore_range(NULL, ROW('\x4649584d45')::rowstore_comp));
+  ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+  CREATE TABLE rowstore_tbl (c rowstore_mrange);
+  INSERT INTO rowstore_tbl VALUES (r);
+END $$;
+DROP TYPE rowstore_range;
+
+-- COPY, with a BEFORE ROW trigger returning a value fetched from a holdable
+-- cursor declared before ALTER TYPE
+BEGIN;
+DECLARE rowstore_cur CURSOR WITH HOLD FOR
+  SELECT ROW('\x4649584d45')::rowstore_comp AS c;
+COMMIT;
+ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+CREATE TABLE rowstore_tbl (c rowstore_comp, n int);
+CREATE FUNCTION rowstore_trig() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE cur refcursor := 'rowstore_cur'; r record;
+BEGIN
+  FETCH cur INTO r;
+  NEW.c := r.c;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER rowstore_trig BEFORE INSERT ON rowstore_tbl
+  FOR EACH ROW EXECUTE FUNCTION rowstore_trig();
+COPY rowstore_tbl (n) FROM stdin;
+1
+\.
+SELECT * FROM rowstore_tbl;
+CLOSE rowstore_cur;
+DROP TABLE rowstore_tbl;
+DROP FUNCTION rowstore_trig();
+ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE bytea;
+
+-- column defaults and ALTER TABLE expressions returning a value fetched from
+-- a holdable cursor declared before ALTER TYPE
+BEGIN;
+DECLARE rowstore_cur CURSOR WITH HOLD FOR
+  SELECT ROW('\x4649584d45')::rowstore_comp AS c FROM generate_series(1, 10);
+COMMIT;
+ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE text;
+CREATE FUNCTION rowstore_fetch() RETURNS rowstore_comp LANGUAGE plpgsql AS $$
+DECLARE cur refcursor := 'rowstore_cur'; r record;
+BEGIN
+  FETCH cur INTO r;
+  RETURN r.c;
+END $$;
+CREATE FUNCTION rowstore_fetch_stable() RETURNS rowstore_comp STABLE
+  LANGUAGE plpgsql AS $$
+DECLARE cur refcursor := 'rowstore_cur'; r record;
+BEGIN
+  FETCH cur INTO r;
+  RETURN r.c;
+END $$;
+-- COPY with a volatile column default
+CREATE TABLE rowstore_tbl (n int, c rowstore_comp DEFAULT rowstore_fetch());
+COPY rowstore_tbl (n) FROM stdin;
+1
+\.
+DROP TABLE rowstore_tbl;
+CREATE TABLE rowstore_tbl (n int);
+INSERT INTO rowstore_tbl VALUES (1);
+-- table rewrite for a volatile default
+ALTER TABLE rowstore_tbl ADD COLUMN c rowstore_comp DEFAULT rowstore_fetch();
+-- table rewrite for a type change
+ALTER TABLE rowstore_tbl ADD COLUMN c int;
+ALTER TABLE rowstore_tbl ALTER COLUMN c TYPE rowstore_comp
+  USING rowstore_fetch();
+-- missing value of a non-volatile default
+ALTER TABLE rowstore_tbl ADD COLUMN d rowstore_comp
+  DEFAULT rowstore_fetch_stable();
+SELECT * FROM rowstore_tbl;
+CLOSE rowstore_cur;
+DROP TABLE rowstore_tbl;
+DROP FUNCTION rowstore_fetch();
+DROP FUNCTION rowstore_fetch_stable();
+ALTER TYPE rowstore_comp ALTER ATTRIBUTE b TYPE bytea;
+
+-- a value formed before ADD ATTRIBUTE is still compatible
+DO $$
+DECLARE r rowstore_comp;
+BEGIN
+  r := ROW('\x4649584d45');
+  ALTER TYPE rowstore_comp ADD ATTRIBUTE n int;
+  CREATE TABLE rowstore_tbl (c rowstore_comp);
+  INSERT INTO rowstore_tbl VALUES (r);
+END $$;
+SELECT * FROM rowstore_tbl;
+DROP TABLE rowstore_tbl;
+DROP TYPE rowstore_comp;
+
+
+----
 -- clean up
 ----
 
