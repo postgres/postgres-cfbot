@@ -691,6 +691,7 @@ GetFileBackupMethod(IncrementalBackupInfo *ib, const char *path,
 	BlockNumber limit_block;
 	BlockNumber start_blkno;
 	BlockNumber stop_blkno;
+	bool		include_last_block;
 	RelFileLocator rlocator;
 	BlockRefTableEntry *brtentry;
 	unsigned	i;
@@ -820,11 +821,22 @@ GetFileBackupMethod(IncrementalBackupInfo *ib, const char *path,
 								segno, size));
 
 	/*
-	 * This will write *absolute* block numbers into the output array, but
-	 * we'll transpose them below.
+	 * If the segment has grown past limit_block, trailing zero-filled blocks
+	 * may have been added without generating WAL. Include the segment's final
+	 * block explicitly so reconstruction zero-fills unwritten blocks and
+	 * preserves the segment length, since a short segment would hide any
+	 * subsequent segments. Exclude that block from the summary lookup so it
+	 * appears once. This writes *absolute* block numbers into the output
+	 * array, which we'll transpose below.
 	 */
-	nblocks = BlockRefTableEntryGetBlocks(brtentry, start_blkno, stop_blkno,
+	include_last_block = limit_block < stop_blkno;
+	nblocks = BlockRefTableEntryGetBlocks(brtentry, start_blkno,
+										  include_last_block ? stop_blkno - 1 : stop_blkno,
 										  relative_block_numbers, RELSEG_SIZE);
+
+	if (include_last_block)
+		relative_block_numbers[nblocks++] = stop_blkno - 1;
+
 	Assert(nblocks <= RELSEG_SIZE);
 
 	/*
@@ -880,17 +892,11 @@ GetFileBackupMethod(IncrementalBackupInfo *ib, const char *path,
 		 * treat blocks from older backups as valid current contents even if
 		 * they were subsequently truncated away.
 		 */
-		if (*truncation_block_length < relative_limit)
+		if (*truncation_block_length > relative_limit)
 			*truncation_block_length = relative_limit;
-
-		/*
-		 * We also can't set a truncation_block_length in excess of the
-		 * segment size, since the reconstructed file can't be larger than
-		 * that.
-		 */
-		if (*truncation_block_length > RELSEG_SIZE)
-			*truncation_block_length = RELSEG_SIZE;
 	}
+
+	Assert(*truncation_block_length <= RELSEG_SIZE);
 
 	/* Send it incrementally. */
 	return BACK_UP_FILE_INCREMENTALLY;
