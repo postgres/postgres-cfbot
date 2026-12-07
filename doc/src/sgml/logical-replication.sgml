@@ -2255,7 +2255,10 @@ DETAIL:  <replaceable class="parameter">detailed_explanation</replaceable>[: <re
         <listitem>
          <para>
           <replaceable class="parameter">column_value</replaceable> is the column value.
-          The large column values are truncated to 64 bytes.
+          For <literal>local row</literal>, <literal>remote row</literal>, and
+          <literal>replica identity full</literal> cases, column values longer
+          than 64 bytes are truncated to 64 bytes. Key values, including those
+          of a replica identity key, are shown in full.
          </para>
         </listitem>
         <listitem>
