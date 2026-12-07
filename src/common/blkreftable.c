@@ -680,6 +680,19 @@ BlockRefTableReaderNextRelation(BlockRefTableReader *reader,
 		return false;
 	}
 
+	/*
+	 * Block numbers are 32 bits wide, so no relation fork can need more than
+	 * 2^32 / BLOCKS_PER_CHUNK chunks.  A larger value would make the block
+	 * numbers computed from later chunks wrap around and alias earlier ones.
+	 */
+	if (sentry.nchunks > ((uint64) 1 << 32) / BLOCKS_PER_CHUNK)
+	{
+		reader->error_callback(reader->error_callback_arg,
+							   "file \"%s\" has too many chunks for one relation fork: %u",
+							   reader->error_filename, sentry.nchunks);
+		return false;
+	}
+
 	/* Read chunk size array. */
 	if (reader->chunk_size != NULL)
 		pfree(reader->chunk_size);
