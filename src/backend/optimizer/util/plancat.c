@@ -424,33 +424,16 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 			 * Fetch the index expressions and predicate, if any.  We must
 			 * modify the copies we obtain from the relcache to have the
 			 * correct varno for the parent relation, so that they match up
-			 * correctly against qual clauses.
-			 *
-			 * After fixing the varnos, we need to run the index expressions
-			 * and predicate through const-simplification again, using a valid
-			 * "root".  This ensures that NullTest quals for Vars can be
-			 * properly reduced.
+			 * correctly against qual clauses.  For the same reason, they must
+			 * have been const-simplified knowing the table's NOT NULL
+			 * columns, as the qual clauses were.
 			 */
-			info->indexprs = RelationGetIndexExpressions(indexRelation);
-			info->indpred = RelationGetIndexPredicate(indexRelation);
-			if (info->indexprs)
-			{
-				if (varno != 1)
-					ChangeVarNodes((Node *) info->indexprs, 1, varno, 0);
-
-				info->indexprs = (List *)
-					eval_const_expressions(root, (Node *) info->indexprs);
-			}
-			if (info->indpred)
-			{
-				if (varno != 1)
-					ChangeVarNodes((Node *) info->indpred, 1, varno, 0);
-
-				info->indpred = (List *)
-					eval_const_expressions(root,
-										   (Node *) make_ands_explicit(info->indpred));
-				info->indpred = make_ands_implicit((Expr *) info->indpred);
-			}
+			RelationGetIndexExprsNotNull(indexRelation, rel->notnullattnums,
+										 &info->indexprs, &info->indpred);
+			if (info->indexprs && varno != 1)
+				ChangeVarNodes((Node *) info->indexprs, 1, varno, 0);
+			if (info->indpred && varno != 1)
+				ChangeVarNodes((Node *) info->indpred, 1, varno, 0);
 
 			/* Build targetlist using the completed indexprs data */
 			info->indextlist = build_index_tlist(root, info, relation);
@@ -812,6 +795,7 @@ infer_arbiter_indexes(PlannerInfo *root)
 	/* Iteration state */
 	Index		varno;
 	RangeTblEntry *rte;
+	Bitmapset  *notnullattnums = NULL;
 	Relation	relation,
 				indexRelFromConstraint = NULL;
 	Oid			indexOidFromConstraint = InvalidOid;
@@ -843,6 +827,10 @@ infer_arbiter_indexes(PlannerInfo *root)
 	 */
 	varno = root->parse->resultRelation;
 	rte = rt_fetch(varno, root->parse->rtable);
+
+	/* Get the NOT NULL columns as var_is_nonnullable() sees them */
+	if (!rte->inh || rte->relkind == RELKIND_PARTITIONED_TABLE)
+		notnullattnums = find_relation_notnullatts(root, rte->relid);
 
 	relation = table_open(rte->relid, NoLock);
 
@@ -1046,15 +1034,13 @@ infer_arbiter_indexes(PlannerInfo *root)
 		if (idxForm->indisexclusion)
 			continue;
 
-		/* Simplify the index expressions the same way arbiterElems were */
-		idxExprs = RelationGetIndexExpressions(idxRel);
-		if (idxExprs)
-		{
-			if (varno != 1)
-				ChangeVarNodes((Node *) idxExprs, 1, varno, 0);
-
-			idxExprs = (List *) eval_const_expressions(root, (Node *) idxExprs);
-		}
+		/* Get the index expressions simplified the way arbiterElems were */
+		RelationGetIndexExprsNotNull(idxRel, notnullattnums,
+									 &idxExprs, &predExprs);
+		if (idxExprs && varno != 1)
+			ChangeVarNodes((Node *) idxExprs, 1, varno, 0);
+		if (predExprs && varno != 1)
+			ChangeVarNodes((Node *) predExprs, 1, varno, 0);
 
 		/*
 		 * Build BMS representation of plain index attrs.  An index expression
@@ -1145,18 +1131,6 @@ infer_arbiter_indexes(PlannerInfo *root)
 		 */
 		if (list_difference(idxNonVarExprs, inferElems) != NIL)
 			continue;
-
-		predExprs = RelationGetIndexPredicate(idxRel);
-		if (predExprs)
-		{
-			if (varno != 1)
-				ChangeVarNodes((Node *) predExprs, 1, varno, 0);
-
-			predExprs = (List *)
-				eval_const_expressions(root,
-									   (Node *) make_ands_explicit(predExprs));
-			predExprs = make_ands_implicit((Expr *) predExprs);
-		}
 
 		/*
 		 * If it's a partial index, its predicate must be implied by the ON

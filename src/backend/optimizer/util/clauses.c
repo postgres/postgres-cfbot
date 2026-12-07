@@ -68,10 +68,18 @@ typedef struct
 {
 	ParamListInfo boundParams;
 	PlannerInfo *root;
+	Bitmapset  *notnullattnums;
 	List	   *active_fns;
 	Node	   *case_val;
 	bool		estimate;
 } eval_const_expressions_context;
+
+typedef struct
+{
+	PlannerInfo *root;
+	NotNullSource source;		/* where to look, if root is given */
+	Bitmapset  *notnullattnums; /* NOT NULL attnums of varno 1, if no root */
+} expr_is_nonnullable_context;
 
 typedef struct
 {
@@ -169,6 +177,10 @@ static Expr *evaluate_function(Oid funcid, Oid result_type, int32 result_typmod,
 							   bool funcvariadic,
 							   HeapTuple func_tuple,
 							   eval_const_expressions_context *context);
+static bool ece_expr_is_nonnullable(eval_const_expressions_context *context,
+									Expr *expr);
+static bool expr_is_nonnullable_recurse(Expr *expr,
+										expr_is_nonnullable_context *context);
 static Expr *inline_function(Oid funcid, Oid result_type, Oid result_collid,
 							 Oid input_collid, List *args,
 							 bool funcvariadic,
@@ -2826,7 +2838,10 @@ rowtype_field_matches(Oid rowtypeid, int fieldnum,
  *
  * NOTE: "root" can be passed as NULL if the caller never wants to do any
  * Param substitutions nor receive info about inlined functions nor reduce
- * NullTest for Vars to constant true or constant false.
+ * NullTest for Vars to constant true or constant false.  The result must
+ * then not be compared to expressions that were simplified with a root,
+ * since those can be reduced further for NOT NULL columns.  Callers that
+ * need such a comparison should use eval_const_expressions_notnull.
  *
  * NOTE: the planner assumes that this will always flatten nested AND and
  * OR clauses into N-argument form.  See comments in prepqual.c.
@@ -2845,11 +2860,47 @@ eval_const_expressions(PlannerInfo *root, Node *node)
 		context.boundParams = root->glob->boundParams;	/* bound Params */
 	else
 		context.boundParams = NULL;
-	context.root = root;		/* for inlined-function dependencies */
+	context.root = root;		/* for dependencies and NOT NULL lookups */
+	context.notnullattnums = NULL;	/* no caller-supplied NOT NULL attnums */
 	context.active_fns = NIL;	/* nothing being recursively simplified */
 	context.case_val = NULL;	/* no CASE being examined */
 	context.estimate = false;	/* safe transformations only */
-	return eval_const_expressions_mutator(node, &context);
+	node = eval_const_expressions_mutator(node, &context);
+	/* Simplifying the result again must not change it */
+	Assert(equal(eval_const_expressions_mutator(copyObject(node), &context),
+				 node));
+	return node;
+}
+
+/*--------------------
+ * eval_const_expressions_notnull
+ *
+ * Like eval_const_expressions(NULL, node), but for an expression in which
+ * all Vars belong to one relation and have varno 1, such as an index
+ * expression in its catalog form.  "notnullattnums" are the NOT NULL columns
+ * of that relation.
+ *
+ * The result is what eval_const_expressions would make of the same
+ * expression in a query on that relation, apart from the varnos.  This allows
+ * expressions cached outside the planner to be matched against qual clauses.
+ *--------------------
+ */
+Node *
+eval_const_expressions_notnull(Node *node, Bitmapset *notnullattnums)
+{
+	eval_const_expressions_context context;
+
+	context.boundParams = NULL;
+	context.root = NULL;
+	context.notnullattnums = notnullattnums;	/* NOT NULL attnums of varno 1 */
+	context.active_fns = NIL;	/* nothing being recursively simplified */
+	context.case_val = NULL;	/* no CASE being examined */
+	context.estimate = false;	/* safe transformations only */
+	node = eval_const_expressions_mutator(node, &context);
+	/* Simplifying the result again must not change it */
+	Assert(equal(eval_const_expressions_mutator(copyObject(node), &context),
+				 node));
+	return node;
 }
 
 #define MIN_ARRAY_SIZE_FOR_HASHED_SAOP 9
@@ -2988,6 +3039,7 @@ estimate_expression_value(PlannerInfo *root, Node *node)
 	context.boundParams = root->glob->boundParams;	/* bound Params */
 	/* we do not need to mark the plan as depending on inlined functions */
 	context.root = NULL;
+	context.notnullattnums = NULL;	/* no caller-supplied NOT NULL attnums */
 	context.active_fns = NIL;	/* nothing being recursively simplified */
 	context.case_val = NULL;	/* no CASE being examined */
 	context.estimate = true;	/* unsafe transformations OK */
@@ -3314,9 +3366,8 @@ eval_const_expressions_mutator(Node *node,
 						all_null_input = false;
 
 						if (!has_nullable_nonconst &&
-							!expr_is_nonnullable(context->root,
-												 (Expr *) lfirst(arg),
-												 NOTNULL_SOURCE_HASHTABLE))
+							!ece_expr_is_nonnullable(context,
+													 (Expr *) lfirst(arg)))
 							has_nullable_nonconst = true;
 					}
 				}
@@ -4049,8 +4100,7 @@ eval_const_expressions_mutator(Node *node,
 						newargs = lappend(newargs, e);
 						break;
 					}
-					if (expr_is_nonnullable(context->root, (Expr *) e,
-											NOTNULL_SOURCE_HASHTABLE))
+					if (ece_expr_is_nonnullable(context, (Expr *) e))
 					{
 						newargs = lappend(newargs, e);
 						break;
@@ -4263,8 +4313,7 @@ eval_const_expressions_mutator(Node *node,
 						 * discard it.
 						 */
 						if (relem &&
-							expr_is_nonnullable(context->root, (Expr *) relem,
-												NOTNULL_SOURCE_HASHTABLE))
+							ece_expr_is_nonnullable(context, (Expr *) relem))
 						{
 							if (ntest->nulltesttype == IS_NULL)
 								return makeBoolConst(false, false);
@@ -4316,8 +4365,7 @@ eval_const_expressions_mutator(Node *node,
 					return makeBoolConst(result, false);
 				}
 				if (!ntest->argisrow && arg &&
-					expr_is_nonnullable(context->root, (Expr *) arg,
-										NOTNULL_SOURCE_HASHTABLE))
+					ece_expr_is_nonnullable(context, (Expr *) arg))
 				{
 					bool		result;
 
@@ -4403,8 +4451,7 @@ eval_const_expressions_mutator(Node *node,
 					return makeBoolConst(result, false);
 				}
 				if (arg &&
-					expr_is_nonnullable(context->root, (Expr *) arg,
-										NOTNULL_SOURCE_HASHTABLE))
+					ece_expr_is_nonnullable(context, (Expr *) arg))
 				{
 					/*
 					 * If arg is proven non-nullable, simplify to boolean
@@ -5208,6 +5255,39 @@ var_is_nonnullable(PlannerInfo *root, Var *var, NotNullSource source)
 bool
 expr_is_nonnullable(PlannerInfo *root, Expr *expr, NotNullSource source)
 {
+	expr_is_nonnullable_context context;
+
+	context.root = root;
+	context.source = source;
+	context.notnullattnums = NULL;
+
+	return expr_is_nonnullable_recurse(expr, &context);
+}
+
+/*
+ * ece_expr_is_nonnullable: expr_is_nonnullable for eval_const_expressions
+ *
+ * With a root, Vars are looked up in the global hash table.  Without one,
+ * they are checked against the NOT NULL attnums the caller supplied, if any.
+ */
+static bool
+ece_expr_is_nonnullable(eval_const_expressions_context *context, Expr *expr)
+{
+	expr_is_nonnullable_context nncontext;
+
+	nncontext.root = context->root;
+	nncontext.source = NOTNULL_SOURCE_HASHTABLE;
+	nncontext.notnullattnums = context->notnullattnums;
+
+	return expr_is_nonnullable_recurse(expr, &nncontext);
+}
+
+/*
+ * expr_is_nonnullable_recurse: workhorse for expr_is_nonnullable
+ */
+static bool
+expr_is_nonnullable_recurse(Expr *expr, expr_is_nonnullable_context *context)
+{
 	/* since this function recurses, it could be driven to stack overflow */
 	check_stack_depth();
 
@@ -5215,8 +5295,23 @@ expr_is_nonnullable(PlannerInfo *root, Expr *expr, NotNullSource source)
 	{
 		case T_Var:
 			{
-				if (root)
-					return var_is_nonnullable(root, (Var *) expr, source);
+				Var		   *var = (Var *) expr;
+
+				if (context->root)
+					return var_is_nonnullable(context->root, var,
+											  context->source);
+
+				/*
+				 * Without a root, we can only check the Var against the NOT
+				 * NULL attnums the caller supplied for varno 1, if any.
+				 */
+				if (var->varno == 1 &&
+					var->varattno > 0 &&
+					var->varlevelsup == 0 &&
+					bms_is_empty(var->varnullingrels) &&
+					var->varreturningtype == VAR_RETURNING_DEFAULT)
+					return bms_is_member(var->varattno,
+										 context->notnullattnums);
 			}
 			break;
 		case T_Const:
@@ -5233,7 +5328,7 @@ expr_is_nonnullable(PlannerInfo *root, Expr *expr, NotNullSource source)
 
 				foreach_ptr(Expr, arg, coalesceexpr->args)
 				{
-					if (expr_is_nonnullable(root, arg, source))
+					if (expr_is_nonnullable_recurse(arg, context))
 						return true;
 				}
 			}
@@ -5248,7 +5343,7 @@ expr_is_nonnullable(PlannerInfo *root, Expr *expr, NotNullSource source)
 
 				foreach_ptr(Expr, arg, minmaxexpr->args)
 				{
-					if (expr_is_nonnullable(root, arg, source))
+					if (expr_is_nonnullable_recurse(arg, context))
 						return true;
 				}
 			}
@@ -5264,13 +5359,13 @@ expr_is_nonnullable(PlannerInfo *root, Expr *expr, NotNullSource source)
 
 				/* The default result must be present and non-nullable */
 				if (caseexpr->defresult == NULL ||
-					!expr_is_nonnullable(root, caseexpr->defresult, source))
+					!expr_is_nonnullable_recurse(caseexpr->defresult, context))
 					return false;
 
 				/* All branch results must be non-nullable */
 				foreach_ptr(CaseWhen, casewhen, caseexpr->args)
 				{
-					if (!expr_is_nonnullable(root, casewhen->result, source))
+					if (!expr_is_nonnullable_recurse(casewhen->result, context))
 						return false;
 				}
 
@@ -5309,8 +5404,8 @@ expr_is_nonnullable(PlannerInfo *root, Expr *expr, NotNullSource source)
 				 * The result is non-nullable if and only if the argument is
 				 * non-nullable.
 				 */
-				return expr_is_nonnullable(root, ((RelabelType *) expr)->arg,
-										   source);
+				return expr_is_nonnullable_recurse(((RelabelType *) expr)->arg,
+												   context);
 			}
 		default:
 			break;

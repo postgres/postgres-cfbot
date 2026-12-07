@@ -60,6 +60,9 @@ extern Oid	RelationGetToastChunkIdType(Relation relation);
 extern List *RelationGetIndexExpressions(Relation relation);
 extern List *RelationGetDummyIndexExpressions(Relation relation);
 extern List *RelationGetIndexPredicate(Relation relation);
+extern void RelationGetIndexExprsNotNull(Relation relation,
+										 Bitmapset *notnullattnums,
+										 List **indexprs, List **indpred);
 extern bytea **RelationGetIndexAttOptions(Relation relation, bool copy);
 
 /*
