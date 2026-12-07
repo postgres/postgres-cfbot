@@ -144,6 +144,8 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	EState	   *estate;
 	MemoryContext oldcontext;
+	bool		instr_each_run;
+	bool		instr_top_level;
 
 	/* sanity checks: queryDesc must not be started already */
 	Assert(queryDesc != NULL);
@@ -246,18 +248,56 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	estate->es_snapshot = RegisterSnapshot(queryDesc->snapshot);
 	estate->es_crosscheck_snapshot = RegisterSnapshot(queryDesc->crosscheck_snapshot);
+	instr_each_run = (eflags & EXEC_FLAG_INSTR_EACH_RUN) != 0;
+	instr_top_level = (eflags & EXEC_FLAG_INSTR_TOP_LEVEL) != 0;
+	/* these are only of interest here */
+	eflags &= ~(EXEC_FLAG_INSTR_EACH_RUN | EXEC_FLAG_INSTR_TOP_LEVEL);
 	estate->es_top_eflags = eflags;
 	estate->es_instrument = queryDesc->instrument_options;
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
 
 	/*
-	 * Set up query-level instrumentation if extensions have requested it via
-	 * query_instr_options. Ensure an extension has not allocated query_instr
-	 * itself.
+	 * Set up the query-level instrumentation entry, if anybody asked for
+	 * instrumentation: it is the parent of the node and trigger
+	 * instrumentation of EXPLAIN (ANALYZE), it receives what parallel workers
+	 * did on behalf of the query, and it is the innermost query entry on the
+	 * instrumentation stack while the query runs (see InstrQueryCurrent).
+	 * Extensions request timing, buffer or WAL usage via query_instr_options
+	 * and read query_instr afterwards; ensure none has allocated it itself.
+	 *
+	 * A query without an entry (e.g. a statement nested in a top-level one
+	 * that pg_stat_statements tracks) is accounted to whatever entry is
+	 * current while it runs, including what its parallel workers did (see
+	 * ExecParallelFinish), so nothing is lost by not setting one up.
 	 */
 	Assert(queryDesc->query_instr == NULL);
-	if (queryDesc->query_instr_options)
-		queryDesc->query_instr = InstrAlloc(queryDesc->query_instr_options);
+	if (queryDesc->instrument_options || queryDesc->query_instr_options)
+	{
+		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options |
+												 queryDesc->query_instr_options);
+		queryDesc->query_instr = estate->es_query_instr;
+
+		/*
+		 * A cursor's query is run piecemeal by different statements (e.g.
+		 * each FETCH), so pass on its usage after every run, to have it
+		 * attributed to the statement that caused it.  The same goes for a
+		 * lazily evaluated set-returning SQL function, whose query may only
+		 * be shut down after its caller is done.  Other queries are finalized
+		 * by what ran them, and pass on their usage once at that point, with
+		 * the same result.
+		 */
+		if (instr_each_run)
+			InstrQueryPassOnEachRun(estate->es_query_instr);
+
+		/*
+		 * A portal of the extended query protocol is normally run from the
+		 * top level, but can be dropped by a statement, e.g. CLOSE, if it was
+		 * left suspended.  Its usage goes to the session totals whatever is
+		 * current when it is finalized.
+		 */
+		if (instr_top_level)
+			InstrQueryPassOnToSession(estate->es_query_instr);
+	}
 
 	/*
 	 * Set up an AFTER-trigger statement context, unless told not to, or
@@ -341,8 +381,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
 	/* Allow instrumentation of Executor overall runtime */
-	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStart(estate->es_query_instr);
 
 	/*
 	 * extract information from the query descriptor and the query feature.
@@ -393,8 +433,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	if (sendTuples)
 		dest->rShutdown(dest);
 
-	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStop(estate->es_query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -443,8 +483,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
 	/* Allow instrumentation of Executor overall runtime */
-	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStart(estate->es_query_instr);
 
 	/* Run ModifyTable nodes to completion */
 	ExecPostprocessPlan(estate);
@@ -453,8 +493,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	if (!(estate->es_top_eflags & EXEC_FLAG_SKIP_TRIGGERS))
 		AfterTriggerEndQuery(estate);
 
-	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStopFinalize(estate->es_query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -486,6 +526,7 @@ void
 standard_ExecutorEnd(QueryDesc *queryDesc)
 {
 	EState	   *estate;
+	QueryInstrumentation *query_instr;
 	MemoryContext oldcontext;
 
 	/* sanity checks */
@@ -494,6 +535,8 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	estate = queryDesc->estate;
 
 	Assert(estate != NULL);
+
+	query_instr = estate->es_query_instr;
 
 	if (estate->es_parallel_workers_to_launch > 0)
 		pgstat_update_parallel_workers_stats((PgStat_Counter) estate->es_parallel_workers_to_launch,
@@ -528,6 +571,14 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	 * everything the executor has allocated.
 	 */
 	FreeExecutorState(estate);
+
+	/*
+	 * Release the query entry and the instrumentation of plan nodes, which do
+	 * not live in the per-query memory.  Whoever wanted to look at them had
+	 * to do so before calling us.
+	 */
+	if (query_instr)
+		InstrQueryFree(query_instr);
 
 	/* Reset queryDesc fields that no longer point to anything */
 	queryDesc->tupDesc = NULL;
@@ -1308,6 +1359,13 @@ InitResultRelInfo(ResultRelInfo *resultRelInfo,
 			palloc0_array(FmgrInfo, n);
 		resultRelInfo->ri_TrigWhenExprs = (ExprState **)
 			palloc0_array(ExprState *, n);
+
+		/*
+		 * This only measures the time spent in the triggers, and counts their
+		 * firings.  Their buffer/WAL usage stays with whatever entry is
+		 * current while they run, e.g. the plan node that fires them; see
+		 * ExecInitTriggerInstrumentation for tracking it per trigger.
+		 */
 		if (instrument_options)
 			resultRelInfo->ri_TrigInstrument = InstrAllocTrigger(n, instrument_options);
 	}
@@ -1362,6 +1420,36 @@ InitResultRelInfo(ResultRelInfo *resultRelInfo,
 	resultRelInfo->ri_ChildToRootMap = NULL;
 	resultRelInfo->ri_ChildToRootMapValid = false;
 	resultRelInfo->ri_CopyMultiInsertBuffer = NULL;
+}
+
+/*
+ * ExecInitTriggerInstrumentation
+ *
+ * Set up a result relation's triggers to have their buffer/WAL usage tracked
+ * per trigger, for EXPLAIN to show, instead of having it counted in whatever
+ * entry is current while they run.  The trigger entries then are child
+ * entries of the query's instrumentation entry.
+ *
+ * This is to be called after InitResultRelInfo, and only for result relations
+ * that EXPLAIN prints the triggers of, i.e. those in
+ * es_opened_result_relations, es_tuple_routing_result_relations or
+ * es_trig_target_relations.  For any other, the usage would be taken away
+ * from the plan node that fires the triggers, and be shown nowhere.
+ */
+void
+ExecInitTriggerInstrumentation(ResultRelInfo *resultRelInfo, EState *estate)
+{
+	if (resultRelInfo->ri_TrigDesc == NULL || estate->es_instrument == 0)
+		return;
+
+	/* replaces what InitResultRelInfo set up */
+	if (resultRelInfo->ri_TrigInstrument != NULL)
+		pfree(resultRelInfo->ri_TrigInstrument);
+
+	resultRelInfo->ri_TrigInstrument =
+		InstrAllocTriggerChildren(estate->es_query_instr,
+								  resultRelInfo->ri_TrigDesc->numtriggers,
+								  estate->es_instrument);
 }
 
 /*
@@ -1448,6 +1536,7 @@ ExecGetTriggerResultRel(EState *estate, Oid relid,
 					  0,		/* dummy rangetable index */
 					  rootRelInfo,
 					  estate->es_instrument);
+	ExecInitTriggerInstrumentation(rInfo, estate);
 	estate->es_trig_target_relations =
 		lappend(estate->es_trig_target_relations, rInfo);
 	MemoryContextSwitchTo(oldcontext);
@@ -3095,13 +3184,18 @@ EvalPlanQualStart(EPQState *epqstate, Plan *planTree)
 	rcestate->es_queryEnv = parentestate->es_queryEnv;
 
 	/*
+	 * es_instrument and es_query_instr must NOT be copied. EPQ is intended to
+	 * be called from within other plan nodes, and we already track things on
+	 * those plan nodes themselves, if needed.
+	 */
+
+	/*
 	 * ResultRelInfos needed by subplans are initialized from scratch when the
 	 * subplans themselves are initialized.
 	 */
 	rcestate->es_result_relations = NULL;
 	/* es_trig_target_relations must NOT be copied */
 	rcestate->es_top_eflags = parentestate->es_top_eflags;
-	rcestate->es_instrument = parentestate->es_instrument;
 	/* es_auxmodifytables must NOT be copied */
 
 	/*

@@ -18,6 +18,8 @@
 #ifndef INSTRUMENT_NODE_H
 #define INSTRUMENT_NODE_H
 
+#include "executor/instrument.h"
+
 /*
  * Offset added to plan_node_id to create a second TOC key for per-worker scan
  * instrumentation. Instrumentation and parallel-awareness are independent, so
@@ -108,7 +110,31 @@ typedef struct IndexScanInstrumentation
 
 	/* Table tuples fetched count (incremented during index-only scans) */
 	uint64		ntabletuplefetches;
+
+	/*
+	 * Buffer/WAL usage of table accesses made on behalf of the index scan,
+	 * which EXPLAIN shows as "Table Buffers".  This is a child entry of the
+	 * query's instrumentation (see InstrAllocChild), or NULL if buffer usage
+	 * is not being tracked.  The table AM is responsible for pushing this
+	 * entry around such accesses when it is set (see heapam_indexscan.c); for
+	 * a table AM that does not, they are counted towards the scan node as a
+	 * whole.
+	 */
+	Instrumentation *table_instr;
 } IndexScanInstrumentation;
+
+/*
+ * What a parallel worker reports about an index scan to the leader.  This is
+ * kept in shared memory, so it holds the usage of the worker's table_instr by
+ * value.
+ */
+typedef struct IndexScanWorkerInstrumentation
+{
+	uint64		nsearches;
+	uint64		ntabletuplefetches;
+	BufferUsage table_bufusage;
+	WalUsage	table_walusage;
+} IndexScanWorkerInstrumentation;
 
 /*
  * Shared memory container for per-worker information
@@ -116,7 +142,7 @@ typedef struct IndexScanInstrumentation
 typedef struct SharedIndexScanInstrumentation
 {
 	int			num_workers;
-	pg_attribute_counted_by(num_workers) IndexScanInstrumentation winstrument[FLEXIBLE_ARRAY_MEMBER];
+	pg_attribute_counted_by(num_workers) IndexScanWorkerInstrumentation winstrument[FLEXIBLE_ARRAY_MEMBER];
 } SharedIndexScanInstrumentation;
 
 

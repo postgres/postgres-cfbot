@@ -528,6 +528,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 					  0,
 					  rootResultRelInfo,
 					  estate->es_instrument);
+	ExecInitTriggerInstrumentation(leaf_part_rri, estate);
 
 	/*
 	 * Verify result relation is a valid target for an INSERT.  An UPDATE of a

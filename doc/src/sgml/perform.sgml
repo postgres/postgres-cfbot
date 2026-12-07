@@ -735,6 +735,7 @@ WHERE t1.unique1 &lt; 10 AND t1.unique2 = t2.unique2;
    -&gt;  Index Scan using tenk2_unique2 on tenk2 t2  (cost=0.29..7.90 rows=1 width=244) (actual time=0.003..0.003 rows=1.00 loops=10)
          Index Cond: (unique2 = t1.unique2)
          Index Searches: 10
+         Table Buffers: shared hit=10
          Buffers: shared hit=24 read=6
  Planning:
    Buffers: shared hit=15 dirtied=9
@@ -1006,7 +1007,8 @@ EXPLAIN ANALYZE SELECT * FROM polygon_tbl WHERE f1 @&gt; polygon '(0.5,2.0)';
    Index Cond: (f1 @&gt; '((0.5,2))'::polygon)
    Rows Removed by Index Recheck: 1
    Index Searches: 1
-   Buffers: shared hit=1
+   Table Buffers: shared hit=1
+   Buffers: shared hit=2
  Planning Time: 0.039 ms
  Execution Time: 0.098 ms
 </screen>
@@ -1015,7 +1017,9 @@ EXPLAIN ANALYZE SELECT * FROM polygon_tbl WHERE f1 @&gt; polygon '(0.5,2.0)';
     then rejected by a recheck of the index condition.  This happens because a
     GiST index is <quote>lossy</quote> for polygon containment tests: it actually
     returns the rows with polygons that overlap the target, and then we have
-    to do the exact containment test on those rows.
+    to do the exact containment test on those rows. The <literal>Table Buffers</literal>
+    counts indicate how many operations were performed on the table instead of
+    the index. This number is included in the <literal>Buffers</literal> counts.
    </para>
 
    <para>
@@ -1023,7 +1027,8 @@ EXPLAIN ANALYZE SELECT * FROM polygon_tbl WHERE f1 @&gt; polygon '(0.5,2.0)';
     provides additional detail about I/O operations performed during the
     planning and execution of the given query.  The buffer numbers displayed
     show the count of the non-distinct buffers hit, read, dirtied, and written
-    for the given node and all of its child nodes.  The
+    for the given node and all of its child nodes, including the initplans
+    and subplans shown under it.  The
     <literal>ANALYZE</literal> option implicitly enables the
     <literal>BUFFERS</literal> option.  If this
     is undesired, <literal>BUFFERS</literal> may be explicitly disabled:
@@ -1144,6 +1149,11 @@ EXPLAIN UPDATE gtest_parent SET f1 = CURRENT_DATE WHERE f2 = 101;
     <literal>AFTER</literal> triggers are fired after completion of the whole plan.
     The total time spent in each trigger
     (either <literal>BEFORE</literal> or <literal>AFTER</literal>) is also shown separately.
+    With the <literal>BUFFERS</literal> and <literal>WAL</literal> options,
+    the buffer and WAL usage of each trigger is shown separately as well,
+    but unlike the time, the usage of <literal>BEFORE</literal> and
+    <literal>INSTEAD OF</literal> triggers is not included in the related
+    node.
     Note that deferred constraint triggers will not be executed
     until end of transaction and are thus not considered at all by
     <command>EXPLAIN ANALYZE</command>.
@@ -1204,13 +1214,14 @@ EXPLAIN ANALYZE SELECT * FROM tenk1 WHERE unique1 &lt; 100 AND unique2 &gt; 9000
                                                           QUERY PLAN
 -------------------------------------------------------------------&zwsp;------------------------------------------------------------
  Limit  (cost=0.29..14.33 rows=2 width=244) (actual time=0.051..0.071 rows=2.00 loops=1)
-   Buffers: shared hit=16
+   Buffers: shared hit=14
    -&gt;  Index Scan using tenk1_unique2 on tenk1  (cost=0.29..70.50 rows=10 width=244) (actual time=0.051..0.070 rows=2.00 loops=1)
          Index Cond: (unique2 &gt; 9000)
          Filter: (unique1 &lt; 100)
          Rows Removed by Filter: 287
          Index Searches: 1
-         Buffers: shared hit=16
+         Table Buffers: shared hit=11
+         Buffers: shared hit=14
  Planning Time: 0.077 ms
  Execution Time: 0.086 ms
 </screen>
@@ -1242,6 +1253,19 @@ EXPLAIN ANALYZE SELECT * FROM tenk1 WHERE unique1 &lt; 100 AND unique2 &gt; 9000
    <para>
     BitmapAnd and BitmapOr nodes always report their actual row counts as zero,
     due to implementation limitations.
+   </para>
+
+   <para>
+    The buffer usage and the time of a subplan can show up in different
+    nodes.  Its buffer usage is included in the node it is shown under,
+    and that node's parents, while its time is included in whichever node
+    ran it.  For example, the subplan of a materialized <literal>WITH</literal>
+    query is shown under the top node of the query that defines it, so its
+    buffer usage appears there, while its time appears in the CTE Scan nodes
+    that read its result.  Likewise, a subplan that several plan nodes
+    reference, for example because the same condition is applied to each
+    partition of a table, is shown, and has its buffer usage included, only
+    under the first of these nodes.
    </para>
 
    <para>

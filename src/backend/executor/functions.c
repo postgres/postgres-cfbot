@@ -1387,6 +1387,18 @@ postquel_start(execution_state *es, SQLFunctionCachePtr fcache)
 			eflags = EXEC_FLAG_SKIP_TRIGGERS;
 		else
 			eflags = 0;			/* default run-to-completion flags */
+
+		/*
+		 * A lazily evaluated set-returning function is run one row at a time
+		 * like a cursor, and if its caller stops reading early, the query is
+		 * only shut down once the calling query ends (ShutdownSQLFunction).
+		 * Have the executor attribute what each call did right away, since
+		 * that would be too late for the calling query's instrumentation.
+		 * Other functions always complete their queries before returning.
+		 */
+		if (es->lazyEval && fcache->func->returnsSet)
+			eflags |= EXEC_FLAG_INSTR_EACH_RUN;
+
 		ExecutorStart(es->qd, eflags);
 	}
 

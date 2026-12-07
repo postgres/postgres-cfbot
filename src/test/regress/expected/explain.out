@@ -261,6 +261,69 @@ explain_filter
 ]
 (1 row)
 \a
+-- Index scans track table buffer accesses separately; make sure EXPLAIN
+-- (BUFFERS) copes without ANALYZE, i.e. when the plan was never run
+select explain_filter('explain (buffers, costs off) select * from tenk1 where unique1 = 42');
+             explain_filter              
+-----------------------------------------
+ Index Scan using tenk1_unique1 on tenk1
+   Index Cond: (unique1 = N)
+(2 rows)
+
+\a
+select explain_filter('explain (buffers, costs off, format json) select * from tenk1 where unique1 = 42');
+explain_filter
+[
+  {
+    "Plan": {
+      "Node Type": "Index Scan",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Scan Direction": "Forward",
+      "Index Name": "tenk1_unique1",
+      "Relation Name": "tenk1",
+      "Alias": "tenk1",
+      "Disabled": false,
+      "Index Cond": "(unique1 = N)",
+      "Table Buffers": {
+        "Shared Hit Blocks": N,
+        "Shared Read Blocks": N,
+        "Shared Dirtied Blocks": N,
+        "Shared Written Blocks": N,
+        "Local Hit Blocks": N,
+        "Local Read Blocks": N,
+        "Local Dirtied Blocks": N,
+        "Local Written Blocks": N,
+        "Temp Read Blocks": N,
+        "Temp Written Blocks": N
+      },
+      "Shared Hit Blocks": N,
+      "Shared Read Blocks": N,
+      "Shared Dirtied Blocks": N,
+      "Shared Written Blocks": N,
+      "Local Hit Blocks": N,
+      "Local Read Blocks": N,
+      "Local Dirtied Blocks": N,
+      "Local Written Blocks": N,
+      "Temp Read Blocks": N,
+      "Temp Written Blocks": N
+    },
+    "Planning": {
+      "Shared Hit Blocks": N,
+      "Shared Read Blocks": N,
+      "Shared Dirtied Blocks": N,
+      "Shared Written Blocks": N,
+      "Local Hit Blocks": N,
+      "Local Read Blocks": N,
+      "Local Dirtied Blocks": N,
+      "Local Written Blocks": N,
+      "Temp Read Blocks": N,
+      "Temp Written Blocks": N
+    }
+  }
+]
+(1 row)
+\a
 -- Check expansion of window definitions
 select explain_filter('explain verbose select sum(unique1) over w, sum(unique2) over (w order by hundred), sum(tenthous) over (w order by hundred) from tenk1 window w as (partition by ten)');
                                             explain_filter                                             
@@ -791,6 +854,36 @@ select explain_filter('explain (analyze,buffers off,serialize) create temp table
  Execution Time: N.N ms
 (4 rows)
 
+-- Buffer usage of serialization, here of detoasting the values, should be
+-- shown for serialization and not for the plan, which only reads the main
+-- table.  So serialization must show at least one local block access per
+-- page of the TOAST table, and the plan fewer than that.
+create temp table explain_serialize_tab as
+  select g as a, (select string_agg(md5((g * 10000 + i)::text), '')
+                  from generate_series(1, 1000) i) as t
+  from generate_series(1, 10) g;
+do $$
+declare
+    plan_json json;
+    toast_pages int;
+begin
+    select pg_relation_size(reltoastrelid) / current_setting('block_size')::int
+      into toast_pages
+      from pg_class where oid = 'explain_serialize_tab'::regclass;
+    execute 'explain (analyze, serialize, buffers, costs off, format json)
+             select * from explain_serialize_tab' into plan_json;
+    raise notice 'serialization buffers ok: %, plan buffers ok: %',
+        toast_pages > 0 AND
+        coalesce((plan_json->0->'Serialization'->>'Local Hit Blocks')::int, 0) +
+        coalesce((plan_json->0->'Serialization'->>'Local Read Blocks')::int, 0)
+          >= toast_pages,
+        coalesce((plan_json->0->'Plan'->>'Local Hit Blocks')::int, 0) +
+        coalesce((plan_json->0->'Plan'->>'Local Read Blocks')::int, 0)
+          < toast_pages;
+end
+$$;
+NOTICE:  serialization buffers ok: t, plan buffers ok: t
+drop table explain_serialize_tab;
 -- Test tuplestore storage usage in Window aggregate (memory case)
 select explain_filter('explain (analyze,buffers off,costs off) select sum(n) over() from generate_series(1,10) a(n)');
                                   explain_filter                                  
@@ -869,3 +962,639 @@ select explain_filter('explain (analyze,buffers off,costs off) select count(*) f
 (5 rows)
 
 reset work_mem;
+-- EXPLAIN (ANALYZE, BUFFERS) should report buffer usage from PL/pgSQL
+-- EXCEPTION blocks, even after subtransaction rollback.
+CREATE TEMP TABLE explain_exc_tab (a int, b char(20));
+INSERT INTO explain_exc_tab VALUES (0, 'zzz');
+CREATE FUNCTION explain_exc_func() RETURNS void AS $$
+DECLARE
+    v int;
+BEGIN
+    WITH ins AS (INSERT INTO explain_exc_tab VALUES (1, 'aaa') RETURNING a)
+    SELECT a / 0 INTO v FROM ins;
+EXCEPTION WHEN division_by_zero THEN
+    NULL;
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION check_explain_exception_buffers() RETURNS boolean AS $$
+DECLARE
+    plan_json json;
+    node json;
+    total_buffers int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT explain_exc_func()' INTO plan_json;
+    node := plan_json->0->'Plan';
+    total_buffers :=
+        COALESCE((node->>'Local Hit Blocks')::int, 0) +
+        COALESCE((node->>'Local Read Blocks')::int, 0);
+    RETURN total_buffers > 0;
+END;
+$$ LANGUAGE plpgsql;
+SELECT check_explain_exception_buffers() AS exception_buffers_visible;
+ exception_buffers_visible 
+---------------------------
+ t
+(1 row)
+
+-- Also test with nested EXPLAIN ANALYZE (two levels of instrumentation)
+CREATE FUNCTION check_explain_exception_buffers_nested() RETURNS boolean AS $$
+DECLARE
+    plan_json json;
+    node json;
+    total_buffers int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT check_explain_exception_buffers()' INTO plan_json;
+    node := plan_json->0->'Plan';
+    total_buffers :=
+        COALESCE((node->>'Local Hit Blocks')::int, 0) +
+        COALESCE((node->>'Local Read Blocks')::int, 0);
+    RETURN total_buffers > 0;
+END;
+$$ LANGUAGE plpgsql;
+SELECT check_explain_exception_buffers_nested() AS exception_buffers_nested_visible;
+ exception_buffers_nested_visible 
+----------------------------------
+ t
+(1 row)
+
+DROP FUNCTION check_explain_exception_buffers_nested;
+DROP FUNCTION check_explain_exception_buffers;
+DROP FUNCTION explain_exc_func;
+DROP TABLE explain_exc_tab;
+-- Cursor instrumentation test.
+-- Verify that buffer usage is correctly tracked through cursor execution paths.
+-- Non-scrollable cursors exercise ExecShutdownNode after each ExecutorRun
+-- (EXEC_FLAG_BACKWARD is not set), while for scrollable cursors
+-- ExecShutdownNode never runs and nodes are only cleaned up in ExecutorEnd.
+-- In both cases, buffer usage from the inner cursor scan should be
+-- correctly reported.  The table is temporary, so that its local buffer
+-- accesses can be told apart from the shared buffer accesses of catalog
+-- lookups, and compared exactly.
+CREATE TEMP TABLE cursor_buf_test AS SELECT * FROM tenk1;
+CREATE FUNCTION cursor_noscroll_scan() RETURNS bigint AS $$
+DECLARE
+    cur NO SCROLL CURSOR FOR SELECT * FROM cursor_buf_test;
+    rec RECORD;
+    cnt bigint := 0;
+BEGIN
+    OPEN cur;
+    LOOP
+        FETCH NEXT FROM cur INTO rec;
+        EXIT WHEN NOT FOUND;
+        cnt := cnt + 1;
+    END LOOP;
+    CLOSE cur;
+    RETURN cnt;
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION cursor_scroll_scan() RETURNS bigint AS $$
+DECLARE
+    cur SCROLL CURSOR FOR SELECT * FROM cursor_buf_test;
+    rec RECORD;
+    cnt bigint := 0;
+BEGIN
+    OPEN cur;
+    LOOP
+        FETCH NEXT FROM cur INTO rec;
+        EXIT WHEN NOT FOUND;
+        cnt := cnt + 1;
+    END LOOP;
+    CLOSE cur;
+    RETURN cnt;
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION check_cursor_explain_buffers() RETURNS TABLE(noscroll_ok boolean, scroll_ok boolean) AS $$
+DECLARE
+    plan_json json;
+    node json;
+    direct_buf int;
+    noscroll_buf int;
+    scroll_buf int;
+    pages int;
+BEGIN
+    pages := pg_relation_size('cursor_buf_test') / current_setting('block_size')::int;
+
+    -- Direct scan: get leaf Seq Scan node buffers.  As the first scan of the
+    -- table this can access more blocks than the table has pages, since it
+    -- also updates the visibility map, which the later scans then do not
+    -- have to repeat.
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT * FROM cursor_buf_test' INTO plan_json;
+    node := plan_json->0->'Plan';
+    WHILE node->'Plans' IS NOT NULL LOOP
+        node := node->'Plans'->0;
+    END LOOP;
+    direct_buf :=
+        COALESCE((node->>'Local Hit Blocks')::int, 0) +
+        COALESCE((node->>'Local Read Blocks')::int, 0);
+
+    -- Non-scrollable cursor path: ExecShutdownNode runs after each ExecutorRun
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT cursor_noscroll_scan()' INTO plan_json;
+    node := plan_json->0->'Plan';
+    noscroll_buf :=
+        COALESCE((node->>'Local Hit Blocks')::int, 0) +
+        COALESCE((node->>'Local Read Blocks')::int, 0);
+
+    -- Scrollable cursor path: ExecShutdownNode is skipped
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT cursor_scroll_scan()' INTO plan_json;
+    node := plan_json->0->'Plan';
+    scroll_buf :=
+        COALESCE((node->>'Local Hit Blocks')::int, 0) +
+        COALESCE((node->>'Local Read Blocks')::int, 0);
+
+    -- Both cursor paths should report exactly one local buffer access per
+    -- page of the table, neither lost nor double-counted
+    RETURN QUERY SELECT
+        (direct_buf >= pages AND noscroll_buf = pages),
+        (direct_buf >= pages AND scroll_buf = pages);
+END;
+$$ LANGUAGE plpgsql;
+SELECT * FROM check_cursor_explain_buffers();
+ noscroll_ok | scroll_ok 
+-------------+-----------
+ t           | t
+(1 row)
+
+-- Local buffer accesses of the top plan node of an EXPLAIN ANALYZE
+CREATE FUNCTION explain_local_blocks(query text) RETURNS int AS $$
+DECLARE
+    plan_json json;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON) ' || query
+        INTO plan_json;
+    RETURN COALESCE((plan_json->0->'Plan'->>'Local Hit Blocks')::int, 0) +
+        COALESCE((plan_json->0->'Plan'->>'Local Read Blocks')::int, 0);
+END;
+$$ LANGUAGE plpgsql;
+-- Buffer usage of an EXPLAIN ANALYZE that fails after scanning the whole
+-- table, with the error caught by an exception block, should be included in
+-- the statement that ran it: at least one local block access per page, and
+-- not twice that.  (The lower bound shows that nothing was lost, the upper
+-- one that nothing was counted twice, with room for the few additional
+-- blocks a statement can access.)
+CREATE FUNCTION explain_fail_after_scan() RETURNS void AS $$
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS)
+        SELECT 1 / (count(*) - 10000) FROM cursor_buf_test';
+EXCEPTION WHEN division_by_zero THEN
+    NULL;
+END;
+$$ LANGUAGE plpgsql;
+SELECT explain_local_blocks('SELECT explain_fail_after_scan()')
+    BETWEEN pages AND 2 * pages - 1 AS failed_explain_buffers_ok
+FROM (SELECT pg_relation_size('cursor_buf_test') /
+      current_setting('block_size')::int AS pages) s;
+ failed_explain_buffers_ok 
+---------------------------
+ t
+(1 row)
+
+DROP FUNCTION explain_fail_after_scan;
+DROP FUNCTION explain_local_blocks;
+DROP FUNCTION check_cursor_explain_buffers;
+DROP FUNCTION cursor_noscroll_scan;
+DROP FUNCTION cursor_scroll_scan;
+DROP TABLE cursor_buf_test;
+-- Test buffer usage of CTEs.
+-- The subplan of a CTE is printed as an InitPlan under the node it is attached
+-- to.  Like that of any child, its buffer usage should be included there and
+-- in the nodes above, once, and not in the CTE Scan(s) reading from it, nor in
+-- the nodes between them and the node the CTE is attached to.
+CREATE TEMP TABLE cte_buf_test AS SELECT a FROM generate_series(1, 1000) a;
+CREATE FUNCTION check_cte_explain_buffers(query text,
+    OUT cte_scans int, OUT on_cte_scan boolean, OUT on_parent boolean,
+    OUT on_top boolean) AS $$
+DECLARE
+    plan jsonb;
+    seq_buf int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON) ' || query
+        INTO plan;
+    plan := plan->0->'Plan';
+
+    SELECT (n->>'Local Hit Blocks')::int + (n->>'Local Read Blocks')::int
+        INTO seq_buf
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Node Type" == "Seq Scan")') n;
+
+    SELECT count(*),
+           bool_or((n->>'Local Hit Blocks')::int + (n->>'Local Read Blocks')::int > 0)
+        INTO cte_scans, on_cte_scan
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Node Type" == "CTE Scan")') n;
+
+    -- The node between the top node, which the CTE is attached to, and the
+    -- CTE Scan(s)
+    SELECT (n->>'Local Hit Blocks')::int + (n->>'Local Read Blocks')::int > 0
+        INTO on_parent
+        FROM jsonb_path_query(plan, '$.Plans[*]?(@."Parent Relationship" != "InitPlan")') n;
+
+    on_top := seq_buf > 0 AND
+        (plan->>'Local Hit Blocks')::int + (plan->>'Local Read Blocks')::int = seq_buf;
+END;
+$$ LANGUAGE plpgsql;
+SELECT * FROM check_cte_explain_buffers($$
+    WITH c AS MATERIALIZED (SELECT * FROM cte_buf_test)
+    SELECT * FROM c ORDER BY a LIMIT 1$$);
+ cte_scans | on_cte_scan | on_parent | on_top 
+-----------+-------------+-----------+--------
+         1 | f           | f         | t
+(1 row)
+
+SELECT * FROM check_cte_explain_buffers($$
+    WITH c AS MATERIALIZED (SELECT * FROM cte_buf_test)
+    SELECT * FROM (SELECT count(*) FROM c c1, c c2 WHERE c1.a = c2.a) s LIMIT 1$$);
+ cte_scans | on_cte_scan | on_parent | on_top 
+-----------+-------------+-----------+--------
+         2 | f           | f         | t
+(1 row)
+
+DROP FUNCTION check_cte_explain_buffers;
+DROP TABLE cte_buf_test;
+-- Test buffer usage of a subplan that several plan nodes reference.
+-- The qual is copied to each partition's scan, so both scans run the same
+-- subplan.  It is printed under the first of them only, and like that of any
+-- child, its buffer usage should be included in the node it is printed under,
+-- and not in the other node that ran it.
+CREATE TEMP TABLE subplan_buf_test (a int) PARTITION BY RANGE (a);
+CREATE TEMP TABLE subplan_buf_test_1 PARTITION OF subplan_buf_test
+    FOR VALUES FROM (0) TO (20);
+CREATE TEMP TABLE subplan_buf_test_2 PARTITION OF subplan_buf_test
+    FOR VALUES FROM (20) TO (40);
+INSERT INTO subplan_buf_test SELECT generate_series(0, 39);
+CREATE TEMP TABLE subplan_buf_inner AS SELECT a FROM generate_series(1, 1000) a;
+CREATE FUNCTION check_shared_subplan_explain_buffers(
+    OUT subplans_first int, OUT subplans_second int,
+    OUT on_first boolean, OUT on_second boolean) AS $$
+DECLARE
+    plan jsonb;
+    first jsonb;
+    second jsonb;
+    subplan_buf int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT count(*) FROM subplan_buf_test t
+        WHERE t.a < (SELECT max(i.a) FROM subplan_buf_inner i WHERE i.a > t.a)'
+        INTO plan;
+    plan := plan->0->'Plan';
+
+    SELECT n INTO first
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Relation Name" == "subplan_buf_test_1")') n;
+    SELECT n INTO second
+        FROM jsonb_path_query(plan, 'strict $.**?(@."Relation Name" == "subplan_buf_test_2")') n;
+
+    subplans_first := jsonb_array_length(COALESCE(first->'Plans', '[]'));
+    subplans_second := jsonb_array_length(COALESCE(second->'Plans', '[]'));
+
+    subplan_buf := (first->'Plans'->0->>'Local Hit Blocks')::int +
+        (first->'Plans'->0->>'Local Read Blocks')::int;
+
+    on_first := subplan_buf > 0 AND
+        (first->>'Local Hit Blocks')::int + (first->>'Local Read Blocks')::int > subplan_buf;
+    on_second :=
+        (second->>'Local Hit Blocks')::int + (second->>'Local Read Blocks')::int >= subplan_buf;
+END;
+$$ LANGUAGE plpgsql;
+SELECT * FROM check_shared_subplan_explain_buffers();
+ subplans_first | subplans_second | on_first | on_second 
+----------------+-----------------+----------+-----------
+              1 |               0 | t        | f
+(1 row)
+
+DROP FUNCTION check_shared_subplan_explain_buffers;
+DROP TABLE subplan_buf_test, subplan_buf_inner;
+-- Test trigger instrumentation.
+-- The trigger scans a multi-page temporary table, so wherever its buffer
+-- usage is reported, there must be at least one local block access per page
+-- of it.
+CREATE TEMP TABLE trig_test_tab (a int);
+CREATE TEMP TABLE trig_work_tab (a int);
+INSERT INTO trig_work_tab SELECT generate_series(1, 10000);
+CREATE FUNCTION trig_test_func() RETURNS trigger AS $$
+BEGIN
+    PERFORM * FROM trig_work_tab;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trig_test_trig
+    BEFORE INSERT ON trig_test_tab
+    FOR EACH ROW EXECUTE FUNCTION trig_test_func();
+-- The buffer usage of a trigger is reported for the trigger itself, whether
+-- it is a BEFORE or an AFTER trigger, and is not part of any plan node, not
+-- even the ModifyTable node that fires BEFORE triggers.
+CREATE FUNCTION check_trigger_own_buffers(
+    OUT calls int, OUT on_trigger boolean, OUT on_node boolean) AS $$
+DECLARE
+    plan_json json;
+    node json;
+    trig json;
+    pages int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        INSERT INTO trig_test_tab VALUES (1)' INTO plan_json;
+    node := plan_json->0->'Plan';
+    trig := plan_json->0->'Triggers'->0;
+    pages := pg_relation_size('trig_work_tab') / current_setting('block_size')::int;
+    calls := (trig->>'Calls')::int;
+    on_trigger :=
+        COALESCE((trig->>'Local Hit Blocks')::int, 0) +
+        COALESCE((trig->>'Local Read Blocks')::int, 0) >= pages;
+    on_node :=
+        COALESCE((node->>'Local Hit Blocks')::int, 0) +
+        COALESCE((node->>'Local Read Blocks')::int, 0) >= pages;
+END;
+$$ LANGUAGE plpgsql;
+SELECT * FROM check_trigger_own_buffers();
+ calls | on_trigger | on_node 
+-------+------------+---------
+     1 | t          | f
+(1 row)
+
+DROP TRIGGER trig_test_trig ON trig_test_tab;
+CREATE TRIGGER trig_test_trig
+    AFTER INSERT ON trig_test_tab
+    FOR EACH ROW EXECUTE FUNCTION trig_test_func();
+SELECT * FROM check_trigger_own_buffers();
+ calls | on_trigger | on_node 
+-------+------------+---------
+     1 | t          | f
+(1 row)
+
+-- A trigger that fails leaves its entry on the instrumentation stack.  With
+-- the error caught by a function that an outer EXPLAIN ANALYZE runs, the plan
+-- node that ran the function should show what the trigger did before it
+-- failed, and what the function did after catching the error: at least two
+-- local block accesses per page of the table both of them scan, and not three.
+CREATE FUNCTION trig_fail_func() RETURNS trigger AS $$
+BEGIN
+    PERFORM * FROM trig_work_tab;
+    RAISE EXCEPTION 'trigger failed';
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION trig_fail_caught() RETURNS void AS $$
+BEGIN
+    BEGIN
+        EXECUTE 'EXPLAIN (ANALYZE, BUFFERS)
+            INSERT INTO trig_test_tab VALUES (1)';
+    EXCEPTION WHEN raise_exception THEN
+        NULL;
+    END;
+    PERFORM * FROM trig_work_tab;
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION check_trigger_error_buffers() RETURNS boolean AS $$
+DECLARE
+    plan_json json;
+    node json;
+    pages int;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT trig_fail_caught()' INTO plan_json;
+    node := plan_json->0->'Plan';
+    pages := pg_relation_size('trig_work_tab') / current_setting('block_size')::int;
+    RETURN COALESCE((node->>'Local Hit Blocks')::int, 0) +
+        COALESCE((node->>'Local Read Blocks')::int, 0)
+        BETWEEN 2 * pages AND 3 * pages - 1;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER trig_test_trig ON trig_test_tab;
+CREATE TRIGGER trig_test_trig
+    BEFORE INSERT ON trig_test_tab
+    FOR EACH ROW EXECUTE FUNCTION trig_fail_func();
+SELECT check_trigger_error_buffers() AS before_trigger_error_buffers_ok;
+ before_trigger_error_buffers_ok 
+---------------------------------
+ t
+(1 row)
+
+DROP TRIGGER trig_test_trig ON trig_test_tab;
+CREATE TRIGGER trig_test_trig
+    AFTER INSERT ON trig_test_tab
+    FOR EACH ROW EXECUTE FUNCTION trig_fail_func();
+SELECT check_trigger_error_buffers() AS after_trigger_error_buffers_ok;
+ after_trigger_error_buffers_ok 
+--------------------------------
+ t
+(1 row)
+
+DROP FUNCTION check_trigger_error_buffers;
+DROP FUNCTION trig_fail_caught;
+DROP FUNCTION check_trigger_own_buffers;
+DROP TRIGGER trig_test_trig ON trig_test_tab;
+DROP FUNCTION trig_fail_func;
+DROP FUNCTION trig_test_func;
+DROP TABLE trig_test_tab;
+DROP TABLE trig_work_tab;
+-- EXPLAIN (ANALYZE, BUFFERS) should report buffer usage of parallel workers
+-- launched by a nested statement on the plan node that ran the function.
+-- With the leader not participating, the workers do all the scanning, so the
+-- node must show at least one block access per page of the table (given a
+-- sequential scan, which is forced so that the page count is a known
+-- quantity).
+CREATE FUNCTION nested_parallel_count() RETURNS bigint AS $$
+BEGIN
+    RETURN (SELECT count(*) FROM tenk1);
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION check_nested_parallel_buffers() RETURNS boolean AS $$
+DECLARE
+    plan_json json;
+    node json;
+    node_buf int;
+    pages int;
+BEGIN
+    SET LOCAL enable_indexscan = off;
+    SET LOCAL enable_indexonlyscan = off;
+    SET LOCAL enable_bitmapscan = off;
+    SET LOCAL parallel_setup_cost = 0;
+    SET LOCAL parallel_tuple_cost = 0;
+    SET LOCAL min_parallel_table_scan_size = 0;
+    SET LOCAL max_parallel_workers_per_gather = 2;
+    SET LOCAL parallel_leader_participation = off;
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT nested_parallel_count()' INTO plan_json;
+    node := plan_json->0->'Plan';
+    node_buf :=
+        COALESCE((node->>'Shared Hit Blocks')::int, 0) +
+        COALESCE((node->>'Shared Read Blocks')::int, 0);
+    pages := pg_relation_size('tenk1') / current_setting('block_size')::int;
+    RETURN node_buf >= pages;
+END;
+$$ LANGUAGE plpgsql;
+SELECT check_nested_parallel_buffers() AS nested_parallel_buffers_on_node;
+ nested_parallel_buffers_on_node 
+---------------------------------
+ t
+(1 row)
+
+DROP FUNCTION check_nested_parallel_buffers;
+DROP FUNCTION nested_parallel_count;
+-- Likewise, EXPLAIN (ANALYZE, BUFFERS) should report the buffer usage of
+-- parallel workers launched by a statement a trigger ran with the trigger.
+CREATE TEMP TABLE trig_par_tab (a int);
+CREATE FUNCTION trig_par_func() RETURNS trigger AS $$
+BEGIN
+    PERFORM count(*) FROM tenk1;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trig_par_trig
+    BEFORE INSERT ON trig_par_tab
+    FOR EACH ROW EXECUTE FUNCTION trig_par_func();
+CREATE FUNCTION check_trigger_parallel_buffers() RETURNS boolean AS $$
+DECLARE
+    plan_json json;
+    trig json;
+    trig_buf int;
+    pages int;
+BEGIN
+    SET LOCAL enable_indexscan = off;
+    SET LOCAL enable_indexonlyscan = off;
+    SET LOCAL enable_bitmapscan = off;
+    SET LOCAL parallel_setup_cost = 0;
+    SET LOCAL parallel_tuple_cost = 0;
+    SET LOCAL min_parallel_table_scan_size = 0;
+    SET LOCAL max_parallel_workers_per_gather = 2;
+    SET LOCAL parallel_leader_participation = off;
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        INSERT INTO trig_par_tab VALUES (1)' INTO plan_json;
+    trig := plan_json->0->'Triggers'->0;
+    trig_buf :=
+        COALESCE((trig->>'Shared Hit Blocks')::int, 0) +
+        COALESCE((trig->>'Shared Read Blocks')::int, 0);
+    pages := pg_relation_size('tenk1') / current_setting('block_size')::int;
+    RETURN trig_buf >= pages;
+END;
+$$ LANGUAGE plpgsql;
+SELECT check_trigger_parallel_buffers() AS trigger_parallel_buffers;
+ trigger_parallel_buffers 
+--------------------------
+ t
+(1 row)
+
+DROP FUNCTION check_trigger_parallel_buffers;
+DROP TRIGGER trig_par_trig ON trig_par_tab;
+DROP FUNCTION trig_par_func;
+DROP TABLE trig_par_tab;
+-- EXPLAIN (ANALYZE, BUFFERS) should report the buffer usage of a parallel
+-- scan on the scan node, combined across the leader and its workers.  Each
+-- page of the table is scanned by exactly one process, so with a sequential
+-- scan the node must show exactly one block access per page, however many
+-- workers were launched.  The Gather node above includes its children.
+CREATE FUNCTION check_parallel_scan_buffers()
+    RETURNS TABLE(is_parallel_scan boolean, scan_ok boolean, gather_ok boolean) AS $$
+DECLARE
+    plan_json json;
+    node json;
+    gather json;
+    scan_buf int;
+    gather_buf int;
+    pages int;
+BEGIN
+    SET LOCAL enable_indexscan = off;
+    SET LOCAL enable_indexonlyscan = off;
+    SET LOCAL enable_bitmapscan = off;
+    SET LOCAL parallel_setup_cost = 0;
+    SET LOCAL parallel_tuple_cost = 0;
+    SET LOCAL min_parallel_table_scan_size = 0;
+    SET LOCAL max_parallel_workers_per_gather = 2;
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT count(*) FROM tenk1' INTO plan_json;
+    node := plan_json->0->'Plan';
+    WHILE node->'Plans' IS NOT NULL LOOP
+        IF node->>'Node Type' = 'Gather' THEN
+            gather := node;
+        END IF;
+        node := node->'Plans'->0;
+    END LOOP;
+    scan_buf :=
+        COALESCE((node->>'Shared Hit Blocks')::int, 0) +
+        COALESCE((node->>'Shared Read Blocks')::int, 0);
+    gather_buf :=
+        COALESCE((gather->>'Shared Hit Blocks')::int, 0) +
+        COALESCE((gather->>'Shared Read Blocks')::int, 0);
+    pages := pg_relation_size('tenk1') / current_setting('block_size')::int;
+    RETURN QUERY SELECT
+        (node->>'Node Type' = 'Seq Scan' AND (node->>'Parallel Aware')::boolean),
+        scan_buf = pages,
+        gather_buf >= scan_buf;
+END;
+$$ LANGUAGE plpgsql;
+SELECT * FROM check_parallel_scan_buffers();
+ is_parallel_scan | scan_ok | gather_ok 
+------------------+---------+-----------
+ t                | t       | t
+(1 row)
+
+DROP FUNCTION check_parallel_scan_buffers;
+-- Parallel index scan buffer usage.
+-- Table accesses of an index scan are tracked separately from the index
+-- accesses, and parallel workers report them to the leader separately as
+-- well.  Verify that the total shown for the scan node matches between a
+-- serial and a parallel execution where only workers do the scanning.
+CREATE TABLE par_idx_buf_test AS SELECT * FROM tenk1;
+CREATE INDEX ON par_idx_buf_test (unique1);
+VACUUM ANALYZE par_idx_buf_test;
+CREATE FUNCTION check_parallel_indexscan_buffers() RETURNS boolean AS $$
+DECLARE
+    plan_json json;
+    node json;
+    serial_buf int;
+    parallel_buf int;
+BEGIN
+    -- Serial index scan: get the leaf scan node buffers as baseline
+    SET LOCAL max_parallel_workers_per_gather = 0;
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT count(stringu1) FROM par_idx_buf_test WHERE unique1 >= 0' INTO plan_json;
+    node := plan_json->0->'Plan';
+    WHILE node->'Plans' IS NOT NULL LOOP
+        node := node->'Plans'->0;
+    END LOOP;
+    IF node->>'Node Type' <> 'Index Scan' THEN
+        RAISE EXCEPTION 'expected Index Scan, got %', node->>'Node Type';
+    END IF;
+    serial_buf :=
+        COALESCE((node->>'Shared Hit Blocks')::int, 0) +
+        COALESCE((node->>'Shared Read Blocks')::int, 0);
+
+    -- Parallel index scan with only workers scanning
+    SET LOCAL parallel_setup_cost = 0;
+    SET LOCAL parallel_tuple_cost = 0;
+    SET LOCAL min_parallel_index_scan_size = 0;
+    SET LOCAL min_parallel_table_scan_size = 0;
+    SET LOCAL max_parallel_workers_per_gather = 2;
+    SET LOCAL parallel_leader_participation = off;
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON)
+        SELECT count(stringu1) FROM par_idx_buf_test WHERE unique1 >= 0' INTO plan_json;
+    node := plan_json->0->'Plan';
+    WHILE node->'Plans' IS NOT NULL LOOP
+        node := node->'Plans'->0;
+    END LOOP;
+    IF node->>'Node Type' <> 'Index Scan' OR NOT (node->>'Parallel Aware')::bool THEN
+        RAISE EXCEPTION 'expected Parallel Index Scan, got %', node->>'Node Type';
+    END IF;
+    parallel_buf :=
+        COALESCE((node->>'Shared Hit Blocks')::int, 0) +
+        COALESCE((node->>'Shared Read Blocks')::int, 0);
+
+    -- Workers may each fetch some heap pages the other also fetched, so
+    -- allow for a little slack, but the totals must be in the same ballpark.
+    RETURN parallel_buf >= serial_buf * 0.9 AND parallel_buf <= serial_buf * 1.5;
+END;
+$$ LANGUAGE plpgsql;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SET enable_indexonlyscan = off;
+SELECT check_parallel_indexscan_buffers() AS parallel_indexscan_buffers_match;
+ parallel_indexscan_buffers_match 
+----------------------------------
+ t
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+RESET enable_indexonlyscan;
+DROP FUNCTION check_parallel_indexscan_buffers;
+DROP TABLE par_idx_buf_test;

@@ -1788,7 +1788,7 @@ SPI_cursor_open_internal(const char *name, SPIPlanPtr plan,
 	/*
 	 * Start portal execution.
 	 */
-	PortalStart(portal, paramLI, 0, snapshot);
+	PortalStart(portal, paramLI, EXEC_FLAG_INSTR_EACH_RUN, snapshot);
 
 	Assert(portal->strategy != PORTAL_MULTI_QUERY);
 

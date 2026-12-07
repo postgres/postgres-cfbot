@@ -172,3 +172,163 @@ SELECT pg_stat_statements_reset() IS NOT NULL AS t;
  t
 (1 row)
 
+-- Buffer usage of an AFTER trigger should be counted towards the statement
+-- that fired it.  AFTER triggers run once the plan has finished executing, so
+-- this usage is not part of any plan node.  The trigger scans a multi-page
+-- temporary table, so the statement must show at least one local block access
+-- per page of it.
+CREATE TEMP TABLE pgss_trig_tab (a int);
+CREATE TEMP TABLE pgss_trig_work_tab (a int);
+INSERT INTO pgss_trig_work_tab SELECT generate_series(1, 10000);
+CREATE FUNCTION pgss_trig_func() RETURNS trigger AS $$
+BEGIN
+    PERFORM count(*) FROM pgss_trig_work_tab;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER pgss_trig AFTER INSERT ON pgss_trig_tab
+    FOR EACH ROW EXECUTE FUNCTION pgss_trig_func();
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+ t 
+---
+ t
+(1 row)
+
+INSERT INTO pgss_trig_tab VALUES (1);
+SELECT query, calls,
+  local_blks_hit + local_blks_read >=
+    pg_relation_size('pgss_trig_work_tab') / current_setting('block_size')::int
+    AS has_trigger_block_accesses
+  FROM pg_stat_statements
+  WHERE query LIKE 'INSERT INTO pgss_trig_tab%'
+  ORDER BY query COLLATE "C";
+                 query                 | calls | has_trigger_block_accesses 
+---------------------------------------+-------+----------------------------
+ INSERT INTO pgss_trig_tab VALUES ($1) |     1 | t
+(1 row)
+
+-- Buffer usage of a cursor's query should be counted towards the statement
+-- that fetched from the cursor, also when the cursor's query is tracked
+-- itself (track = all), and different statements fetch from the same cursor.
+-- Each of the two statements moves through half of the table's rows, so each
+-- must show between a quarter and three quarters of its pages, and both
+-- together at least all of them.  (Bounds rather than exact counts, as the
+-- scan need not stop at exactly half of the pages; they still catch usage
+-- that is lost or attributed to the wrong statement.)
+SET pg_stat_statements.track = 'all';
+CREATE FUNCTION pgss_cursor_open_half() RETURNS void AS $$
+DECLARE
+    cur refcursor := 'pgss_split_cursor';
+BEGIN
+    OPEN cur NO SCROLL FOR SELECT * FROM pgss_trig_work_tab;
+    MOVE FORWARD 5000 IN cur;
+END;
+$$ LANGUAGE plpgsql;
+CREATE FUNCTION pgss_cursor_move_rest() RETURNS void AS $$
+DECLARE
+    cur refcursor := 'pgss_split_cursor';
+BEGIN
+    MOVE FORWARD ALL IN cur;
+    CLOSE cur;
+END;
+$$ LANGUAGE plpgsql;
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+ t 
+---
+ t
+(1 row)
+
+BEGIN;
+SELECT pgss_cursor_open_half();
+ pgss_cursor_open_half 
+-----------------------
+ 
+(1 row)
+
+SELECT pgss_cursor_move_rest();
+ pgss_cursor_move_rest 
+-----------------------
+ 
+(1 row)
+
+COMMIT;
+SELECT query, calls,
+  local_blks_hit + local_blks_read BETWEEN pages / 4 AND pages * 3 / 4
+    AS has_half_block_accesses
+  FROM pg_stat_statements,
+    (SELECT pg_relation_size('pgss_trig_work_tab') /
+       current_setting('block_size')::int AS pages) s
+  WHERE query LIKE 'SELECT pgss_cursor_%'
+  ORDER BY query COLLATE "C";
+             query              | calls | has_half_block_accesses 
+--------------------------------+-------+-------------------------
+ SELECT pgss_cursor_move_rest() |     1 | t
+ SELECT pgss_cursor_open_half() |     1 | t
+(2 rows)
+
+SELECT sum(local_blks_hit + local_blks_read) >=
+    pg_relation_size('pgss_trig_work_tab') / current_setting('block_size')::int
+    AS has_all_block_accesses
+  FROM pg_stat_statements
+  WHERE query LIKE 'SELECT pgss_cursor_%';
+ has_all_block_accesses 
+------------------------
+ t
+(1 row)
+
+DROP FUNCTION pgss_cursor_open_half;
+DROP FUNCTION pgss_cursor_move_rest;
+-- Likewise when the cursor's query fails after an earlier fetch has
+-- completed, and the error is caught.  The first fetch moves through half of
+-- the table, the second one through the rest before it fails at the last row.
+-- The statement must show clearly more than half of the table's pages (none
+-- lost) and clearly less than one and a half times them (none counted twice).
+CREATE FUNCTION pgss_cursor_fail_func() RETURNS void AS $$
+DECLARE
+    cur CURSOR FOR SELECT a, 1 / (a - 10000) FROM pgss_trig_work_tab;
+BEGIN
+    OPEN cur;
+    MOVE FORWARD 5000 IN cur;
+    BEGIN
+        MOVE FORWARD ALL IN cur;
+    EXCEPTION WHEN division_by_zero THEN
+        NULL;
+    END;
+END;
+$$ LANGUAGE plpgsql;
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+ t 
+---
+ t
+(1 row)
+
+SELECT pgss_cursor_fail_func();
+ pgss_cursor_fail_func 
+-----------------------
+ 
+(1 row)
+
+SELECT query, calls,
+  local_blks_hit + local_blks_read BETWEEN pages * 3 / 4 AND pages * 5 / 4
+    AS has_cursor_block_accesses
+  FROM pg_stat_statements,
+    (SELECT pg_relation_size('pgss_trig_work_tab') /
+       current_setting('block_size')::int AS pages) s
+  WHERE query LIKE 'SELECT pgss_cursor_fail_func%'
+  ORDER BY query COLLATE "C";
+             query              | calls | has_cursor_block_accesses 
+--------------------------------+-------+---------------------------
+ SELECT pgss_cursor_fail_func() |     1 | t
+(1 row)
+
+RESET pg_stat_statements.track;
+DROP FUNCTION pgss_cursor_fail_func;
+DROP TABLE pgss_trig_tab;
+DROP TABLE pgss_trig_work_tab;
+DROP FUNCTION pgss_trig_func;
+SELECT pg_stat_statements_reset() IS NOT NULL AS t;
+ t 
+---
+ t
+(1 row)
+

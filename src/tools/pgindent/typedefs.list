@@ -804,9 +804,12 @@ ExplainExtensionOption
 ExplainForeignModify_function
 ExplainForeignScan_function
 ExplainFormat
+ExplainNodeInstrContext
+ExplainNodeInstrumentation
 ExplainOneQuery_hook_type
 ExplainOptionGUCCheckHandler
 ExplainOptionHandler
+ExplainPreScanContext
 ExplainSerializeOption
 ExplainState
 ExplainStmt
@@ -1328,6 +1331,7 @@ IndexScanDescData
 IndexScanHeapData
 IndexScanInstrumentation
 IndexScanState
+IndexScanWorkerInstrumentation
 IndexStateFlagsAction
 IndexStmt
 IndexTuple
@@ -1354,6 +1358,8 @@ InjectionPointSharedState
 InjectionPointsCtl
 InlineCodeBlock
 InsertStmt
+InstrStackState
+InstrUsage
 Instrumentation
 Int128AggState
 Int8TransTypeData
@@ -2486,6 +2492,7 @@ QueryCompletion
 QueryDesc
 QueryEnvironment
 QueryInfo
+QueryInstrumentation
 QueryItem
 QueryItemType
 QueryMode

@@ -413,7 +413,8 @@ ExecInitNode(Plan *node, EState *estate, int eflags)
 
 	/* Set up instrumentation for this node if requested */
 	if (estate->es_instrument)
-		result->instrument = InstrAllocNode(estate->es_instrument,
+		result->instrument = InstrAllocNode(estate->es_query_instr,
+											estate->es_instrument,
 											result->async_capable);
 
 	return result;
@@ -462,7 +463,7 @@ ExecProcNodeFirst(PlanState *node)
 	 * have ExecProcNode() directly call the relevant function from now on.
 	 */
 	if (node->instrument)
-		node->ExecProcNode = ExecProcNodeInstr;
+		node->ExecProcNode = InstrNodeSetupExecProcNode(node->instrument);
 	else
 		node->ExecProcNode = node->ExecProcNodeReal;
 
@@ -767,14 +768,14 @@ ExecShutdownNode_walker(PlanState *node, void *context)
 	 * Treat the node as running while we shut it down, but only if it's run
 	 * at least once already.  We don't expect much CPU consumption during
 	 * node shutdown, but in the case of Gather or Gather Merge, we may shut
-	 * down workers at this stage.  If so, their buffer usage will get
-	 * propagated into pgBufferUsage at this point, and we want to make sure
-	 * that it gets associated with the Gather node.  We skip this if the node
-	 * has never been executed, so as to avoid incorrectly making it appear
-	 * that it has.
+	 * down workers at this stage, and we want the leader's own activity while
+	 * doing so to be associated with the Gather node.  (The workers' own
+	 * usage is not added to the node, see ExecParallelFinish.)  We skip this
+	 * if the node has never been executed, so as to avoid incorrectly making
+	 * it appear that it has.
 	 */
 	if (node->instrument && node->instrument->running)
-		InstrStartNode(node->instrument);
+		InstrStartNodeShutdown(node->instrument);
 
 	planstate_tree_walker(node, ExecShutdownNode_walker, context);
 
@@ -965,4 +966,67 @@ ExecSetTupleBound(int64 tuples_needed, PlanState *child_node)
 	 * can do that, we can't propagate the bound any further.  For the moment
 	 * it's unclear that any other cases are worth checking here.
 	 */
+}
+
+/*
+ * ExecGetNodeInstr
+ *
+ * Get a plan node's statistics, optionally including what the query's
+ * parallel workers reported for it, which planstate->instrument itself does
+ * not contain.  Returns false, with *result zeroed, if the node is not
+ * instrumented.
+ *
+ * The workers' share is only available once the Gather or Gather Merge node
+ * above this node has been shut down: normally at the end of ExecutorRun,
+ * otherwise in ExecutorEnd.
+ *
+ * The buffer/WAL usage covers the node alone, not its child nodes.  With
+ * include_workers it includes the workers of statements the node ran.
+ *
+ * This ends the node's current loop (see InstrEndLoop), so it must not be
+ * called while the plan is still being run.
+ */
+bool
+ExecGetNodeInstr(PlanState *planstate, NodeInstrumentation *result,
+				 bool include_workers)
+{
+	if (planstate->instrument == NULL)
+	{
+		memset(result, 0, sizeof(NodeInstrumentation));
+		return false;
+	}
+
+	/* The node's current loop is ended here, so the plan must be done */
+	Assert(planstate->state->es_finished ||
+		   (planstate->state->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY));
+
+	InstrEndLoop(planstate->instrument);
+	*result = *planstate->instrument;
+
+	/*
+	 * The per-worker copies have had their loops ended by the worker before
+	 * being reported.
+	 */
+	if (include_workers && planstate->worker_instrument)
+	{
+		WorkerNodeInstrumentation *w = planstate->worker_instrument;
+
+		for (int n = 0; n < w->num_workers; n++)
+			InstrAggNode(result, &w->instrument[n]);
+	}
+
+	/*
+	 * Likewise for what the workers launched by statements the node ran, e.g.
+	 * through a function, did.  The node's entry keeps that apart from its
+	 * own counters, see Instrumentation.nested_worker_usage.
+	 */
+	if (include_workers && planstate->instrument->instr.nested_worker_usage)
+	{
+		InstrUsage *nested = planstate->instrument->instr.nested_worker_usage;
+
+		BufferUsageAdd(&result->instr.bufusage, &nested->bufusage);
+		WalUsageAdd(&result->instr.walusage, &nested->walusage);
+	}
+
+	return true;
 }

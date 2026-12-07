@@ -41,6 +41,8 @@ typedef struct SerializeDestReceiver
 	MemoryContext tmpcontext;	/* per-row temporary memory context */
 	StringInfoData buf;			/* buffer to hold the constructed message */
 	SerializeMetrics metrics;	/* collected metrics */
+	QueryInstrumentation *qinstr;	/* parent instrumentation to accumulate to */
+	Instrumentation *instr;		/* per-tuple measurement, a child of qinstr */
 } SerializeDestReceiver;
 
 /*
@@ -110,15 +112,10 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContext oldcontext;
 	StringInfo	buf = &myState->buf;
 	int			natts = typeinfo->natts;
-	instr_time	start,
-				end;
-	BufferUsage instr_start;
+	Instrumentation *instr = myState->instr;
 
-	/* only measure time, buffers if requested */
-	if (myState->es->timing)
-		INSTR_TIME_SET_CURRENT(start);
-	if (myState->es->buffers)
-		instr_start = pgBufferUsage;
+	/* Start per-tuple measurement */
+	InstrStart(instr);
 
 	/* Set or update my derived attribute info, if needed */
 	if (myState->attrinfo != typeinfo || myState->nattrs != natts)
@@ -186,18 +183,8 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContextSwitchTo(oldcontext);
 	MemoryContextReset(myState->tmpcontext);
 
-	/* Update timing data */
-	if (myState->es->timing)
-	{
-		INSTR_TIME_SET_CURRENT(end);
-		INSTR_TIME_ACCUM_DIFF(myState->metrics.timeSpent, end, start);
-	}
-
-	/* Update buffer metrics */
-	if (myState->es->buffers)
-		BufferUsageAccumDiff(&myState->metrics.bufferUsage,
-							 &pgBufferUsage,
-							 &instr_start);
+	/* Stop per-tuple measurement */
+	InstrStop(instr);
 
 	return true;
 }
@@ -209,6 +196,7 @@ static void
 serializeAnalyzeStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 {
 	SerializeDestReceiver *receiver = (SerializeDestReceiver *) self;
+	int			instrument_options = 0;
 
 	Assert(receiver->es != NULL);
 
@@ -233,9 +221,21 @@ serializeAnalyzeStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 	/* The output buffer is re-used across rows, as in printtup.c */
 	initStringInfo(&receiver->buf);
 
-	/* Initialize results counters */
+	/* Initialize metrics */
 	memset(&receiver->metrics, 0, sizeof(SerializeMetrics));
 	INSTR_TIME_SET_ZERO(receiver->metrics.timeSpent);
+
+	/*
+	 * Set up the per-tuple instrumentation as a child of the query
+	 * instrumentation, so the usage measured below is part of the query's
+	 * total, also on error.
+	 */
+	Assert(receiver->qinstr != NULL);
+	if (receiver->es->timing)
+		instrument_options |= INSTRUMENT_TIMER;
+	if (receiver->es->buffers)
+		instrument_options |= INSTRUMENT_BUFFERS;
+	receiver->instr = InstrAllocChild(receiver->qinstr, instrument_options);
 }
 
 /*
@@ -245,6 +245,14 @@ static void
 serializeAnalyzeShutdown(DestReceiver *self)
 {
 	SerializeDestReceiver *receiver = (SerializeDestReceiver *) self;
+
+	/*
+	 * Keep what we measured in the metrics, which outlive the query's
+	 * instrumentation context.  The entry stays registered with the query
+	 * entry, whose total includes it (see InstrQueryPassOnUsage).
+	 */
+	receiver->metrics.timeSpent = receiver->instr->total;
+	receiver->metrics.bufferUsage = receiver->instr->bufusage;
 
 	if (receiver->finfos)
 		pfree(receiver->finfos);
@@ -287,6 +295,23 @@ CreateExplainSerializeDestReceiver(ExplainState *es)
 	self->es = es;
 
 	return (DestReceiver *) self;
+}
+
+/*
+ * Set the query instrumentation that a serialize receiver accumulates to.
+ *
+ * Must be called after ExecutorStart has created the instrumentation and
+ * before the query runs.  A no-op for other receivers.
+ */
+void
+SetExplainSerializeQueryInstr(DestReceiver *self, QueryInstrumentation *qinstr)
+{
+	SerializeDestReceiver *receiver = (SerializeDestReceiver *) self;
+
+	if (receiver->pub.mydest != DestExplainSerialize)
+		return;
+
+	receiver->qinstr = qinstr;
 }
 
 /*

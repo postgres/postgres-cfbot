@@ -192,7 +192,7 @@ ExecEndBitmapIndexScan(BitmapIndexScanState *node)
 	 */
 	if (node->biss_SharedInfo != NULL && IsParallelWorker())
 	{
-		IndexScanInstrumentation *winstrument;
+		IndexScanWorkerInstrumentation *winstrument;
 
 		Assert(ParallelWorkerNumber < node->biss_SharedInfo->num_workers);
 		winstrument = &node->biss_SharedInfo->winstrument[ParallelWorkerNumber];
@@ -369,7 +369,7 @@ ExecBitmapIndexScanEstimate(BitmapIndexScanState *node, ParallelContext *pcxt)
 		return;
 
 	size = offsetof(SharedIndexScanInstrumentation, winstrument) +
-		pcxt->nworkers * sizeof(IndexScanInstrumentation);
+		pcxt->nworkers * sizeof(IndexScanWorkerInstrumentation);
 	shm_toc_estimate_chunk(&pcxt->estimator, size);
 	shm_toc_estimate_keys(&pcxt->estimator, 1);
 }
@@ -391,7 +391,7 @@ ExecBitmapIndexScanInitializeDSM(BitmapIndexScanState *node,
 		return;
 
 	size = offsetof(SharedIndexScanInstrumentation, winstrument) +
-		pcxt->nworkers * sizeof(IndexScanInstrumentation);
+		pcxt->nworkers * sizeof(IndexScanWorkerInstrumentation);
 	node->biss_SharedInfo =
 		(SharedIndexScanInstrumentation *) shm_toc_allocate(pcxt->toc,
 															size);
@@ -443,7 +443,7 @@ ExecBitmapIndexScanRetrieveInstrumentation(BitmapIndexScanState *node)
 
 	/* Create a copy of SharedInfo in backend-local memory */
 	size = offsetof(SharedIndexScanInstrumentation, winstrument) +
-		SharedInfo->num_workers * sizeof(IndexScanInstrumentation);
+		SharedInfo->num_workers * sizeof(IndexScanWorkerInstrumentation);
 	node->biss_SharedInfo = palloc(size);
 	memcpy(node->biss_SharedInfo, SharedInfo, size);
 }
