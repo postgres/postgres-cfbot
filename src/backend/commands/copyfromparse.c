@@ -939,6 +939,16 @@ NextCopyFrom(CopyFromState cstate, ExprContext *econtext,
 	for (i = 0; i < num_defaults; i++)
 	{
 		/*
+		 * ON_ERROR IGNORE discards rows with input errors.  Skip the domain
+		 * checks for their implicit NULLs, but still evaluate declared
+		 * defaults, which may have side effects such as advancing a sequence.
+		 */
+		if (cstate->opts.on_error == COPY_ON_ERROR_IGNORE &&
+			cstate->escontext->error_occurred &&
+			bms_is_member(defmap[i], cstate->implicit_domain_nulls))
+			continue;
+
+		/*
 		 * The caller must supply econtext and have switched into the
 		 * per-tuple memory context in it.
 		 */
