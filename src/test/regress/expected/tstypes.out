@@ -1461,3 +1461,27 @@ SELECT ts_filter('base hidden rebel spaceship strike'::tsvector, '{a}');
 
 SELECT ts_filter('base hidden rebel spaceship strike'::tsvector, '{a,b,NULL}');
 ERROR:  weight array may not contain nulls
+-- tsquery comparison must consider weight restrictions and prefix flags
+SELECT 'a:*'::tsquery = 'a'::tsquery AS prefix_eq,
+       'a:A'::tsquery = 'a'::tsquery AS weight_eq,
+       'a:AB'::tsquery = 'a:BA'::tsquery AS same_weights_eq;
+ prefix_eq | weight_eq | same_weights_eq 
+-----------+-----------+-----------------
+ f         | f         | t
+(1 row)
+
+SELECT count(DISTINCT q) FROM (VALUES ('a'::tsquery), ('a:*'), ('a:A'), ('a:A*')) v(q);
+ count 
+-------
+     4
+(1 row)
+
+SELECT ts_rewrite('a:* & b'::tsquery, 'a'::tsquery, 'c'::tsquery);
+ ts_rewrite  
+-------------
+ 'b' & 'a':*
+(1 row)
+
+CREATE TEMP TABLE tsq_unique (q tsquery UNIQUE);
+INSERT INTO tsq_unique VALUES ('a'), ('a:*'), ('a:A'), ('a:A*');
+DROP TABLE tsq_unique;
