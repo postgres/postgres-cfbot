@@ -6789,10 +6789,15 @@ StartupXLOG(void)
 	XLogCtl->lastSegSwitchTime = (pg_time_t) time(NULL);
 	XLogCtl->lastSegSwitchLSN = EndOfLog;
 
-	/* also initialize latestCompletedXid, to nextXid - 1 */
+	/*
+	 * Also initialize latestCompletedXid to nextXid - 1.  This can change
+	 * snapshot xmax, so invalidate any snapshots cached by hot standby
+	 * backends.
+	 */
 	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
 	TransamVariables->latestCompletedXid = TransamVariables->nextXid;
 	FullTransactionIdRetreat(&TransamVariables->latestCompletedXid);
+	TransamVariables->xactCompletionCount++;
 	LWLockRelease(ProcArrayLock);
 
 	/*
@@ -6926,6 +6931,7 @@ StartupXLOG(void)
 	LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
 	ControlFile->state = DB_IN_PRODUCTION;
 
+	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
 	SpinLockAcquire(&XLogCtl->info_lck);
 	ControlFile->data_checksum_version = XLogCtl->data_checksum_version;
 	ControlFile->data_checksum_lsn = XLogCtl->data_checksum_lsn;
@@ -6933,8 +6939,19 @@ StartupXLOG(void)
 	XLogCtl->SharedRecoveryState = RECOVERY_STATE_DONE;
 	SpinLockRelease(&XLogCtl->info_lck);
 
+	/*
+	 * With SharedRecoveryState set to RECOVERY_STATE_DONE, new snapshots use
+	 * ProcArray instead of KnownAssignedXids and can have a later xmin.
+	 * Invalidate cached snapshots so a backend cannot take such a snapshot
+	 * and then reuse a recovery snapshot with an older xmin.
+	 */
+	TransamVariables->xactCompletionCount++;
+	LWLockRelease(ProcArrayLock);
+
 	UpdateControlFile();
 	LWLockRelease(ControlFileLock);
+
+	INJECTION_POINT("promotion-before-recovery-shutdown", NULL);
 
 	/*
 	 * Wake up the checkpointer process as there might be a request to disable
