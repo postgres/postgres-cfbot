@@ -112,6 +112,7 @@
 #include "access/xact.h"
 #include "datatype/timestamp.h"
 #include "lib/pairingheap.h"
+#include "libpq/protocol.h"
 #include "miscadmin.h"
 #include "port/pg_lfind.h"
 #include "storage/fd.h"
@@ -119,6 +120,7 @@
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "utils/builtins.h"
+#include "utils/hsearch.h"
 #include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
@@ -180,6 +182,9 @@ typedef struct ActiveSnapshotElt
 /* Top of the stack of active snapshots */
 static ActiveSnapshotElt *ActiveSnapshot = NULL;
 
+/* Backend-local identifiers for distinct MVCC snapshots. */
+static uint64 SnapshotIdCounter = 0;
+
 /*
  * Currently registered Snapshots.  Ordered in a heap by xmin, so that we can
  * quickly find the one with lowest xmin, to advance our MyProc->xmin.
@@ -188,6 +193,14 @@ static int	xmin_cmp(const pairingheap_node *a, const pairingheap_node *b,
 					 void *arg);
 
 static pairingheap RegisteredSnapshots = {&xmin_cmp, NULL, NULL};
+
+typedef struct PinnedQuerySnapshot
+{
+	uint64		wire_snap_id;	/* hash key */
+	Snapshot	snapshot;
+} PinnedQuerySnapshot;
+
+static HTAB *PinnedQuerySnapshots;
 
 /* first GetTransactionSnapshot call in a transaction? */
 bool		FirstSnapshotSet = false;
@@ -216,6 +229,8 @@ static List *exportedSnapshots = NIL;
 static Snapshot CopySnapshot(Snapshot snapshot);
 static void UnregisterSnapshotNoOwner(Snapshot snapshot);
 static void FreeSnapshot(Snapshot snapshot);
+static void PushActiveSnapshotInternal(Snapshot snapshot, int snap_level,
+									   bool force_copy);
 static void SnapshotResetXmin(void);
 
 /* ResourceOwner callbacks to track snapshot references */
@@ -657,6 +672,14 @@ CopySnapshot(Snapshot snapshot)
 	newsnap->copied = true;
 	newsnap->snapXactCompletionCount = 0;
 
+	/*
+	 * A copy of a persistent snapshot keeps the identity of its MVCC view
+	 * even if its command ID is updated.  Copying a freshly acquired static
+	 * snapshot starts a new view.
+	 */
+	if (IsMVCCSnapshot(snapshot) && !snapshot->copied)
+		newsnap->snapshot_id = ++SnapshotIdCounter;
+
 	/* setup XID array */
 	if (snapshot->xcnt > 0)
 	{
@@ -700,6 +723,85 @@ FreeSnapshot(Snapshot snapshot)
 	pfree(snapshot);
 }
 
+Snapshot
+GetPinnedQuerySnapshot(uint64 wire_snap_id, bool create)
+{
+	PinnedQuerySnapshot *entry;
+	Snapshot	snapshot;
+
+	Assert(IsTransactionState());
+	Assert(!IsInParallelMode());
+	Assert(!HistoricSnapshotActive());
+
+	if (IsolationUsesXactSnapshot())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("query snapshot pins require READ COMMITTED isolation")));
+
+	if (PinnedQuerySnapshots != NULL)
+	{
+		entry = hash_search(PinnedQuerySnapshots, &wire_snap_id, HASH_FIND, NULL);
+		if (entry != NULL)
+			return entry->snapshot;
+	}
+
+	if (!create)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("query snapshot ID " UINT64_FORMAT " does not exist", wire_snap_id)));
+
+	if (PinnedQuerySnapshots == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(uint64);
+		ctl.entrysize = sizeof(PinnedQuerySnapshot);
+		ctl.hcxt = TopTransactionContext;
+		PinnedQuerySnapshots = hash_create("Pinned query snapshots", 16, &ctl,
+										   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	if (hash_get_num_entries(PinnedQuerySnapshots) >= PQ_QUERY_SNAPSHOTS_MAX_IDS)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many pinned query snapshots")));
+
+	snapshot = CopySnapshot(GetTransactionSnapshot());
+	entry = hash_search(PinnedQuerySnapshots, &wire_snap_id, HASH_ENTER, NULL);
+
+	/* No allocation or error between insertion and registration. */
+	entry->snapshot = snapshot;
+	snapshot->regd_count = 1;
+	pairingheap_add(&RegisteredSnapshots, &snapshot->ph_node);
+	return snapshot;
+}
+
+void
+ReleasePinnedQuerySnapshots(int count, const uint64 *wire_snap_ids)
+{
+	if (PinnedQuerySnapshots != NULL)
+	{
+		for (int i = 0; i < count; i++)
+		{
+			PinnedQuerySnapshot *entry;
+
+			entry = hash_search(PinnedQuerySnapshots, &wire_snap_ids[i],
+								HASH_REMOVE, NULL);
+			if (entry != NULL)
+				UnregisterSnapshotNoOwner(entry->snapshot);
+		}
+	}
+
+	InvalidateCatalogSnapshot();
+	SnapshotResetXmin();
+}
+
+bool
+XactHasPinnedQuerySnapshots(void)
+{
+	return PinnedQuerySnapshots != NULL &&
+		hash_get_num_entries(PinnedQuerySnapshots) != 0;
+}
+
 /*
  * PushActiveSnapshot
  *		Set the given snapshot as the current active snapshot
@@ -725,6 +827,12 @@ PushActiveSnapshot(Snapshot snapshot)
 void
 PushActiveSnapshotWithLevel(Snapshot snapshot, int snap_level)
 {
+	PushActiveSnapshotInternal(snapshot, snap_level, false);
+}
+
+static void
+PushActiveSnapshotInternal(Snapshot snapshot, int snap_level, bool force_copy)
+{
 	ActiveSnapshotElt *newactive;
 
 	Assert(snapshot != InvalidSnapshot);
@@ -736,8 +844,8 @@ PushActiveSnapshotWithLevel(Snapshot snapshot, int snap_level)
 	 * Checking SecondarySnapshot is probably useless here, but it seems
 	 * better to be sure.
 	 */
-	if (snapshot == CurrentSnapshot || snapshot == SecondarySnapshot ||
-		!snapshot->copied)
+	if (force_copy || snapshot == CurrentSnapshot ||
+		snapshot == SecondarySnapshot || !snapshot->copied)
 		newactive->as_snap = CopySnapshot(snapshot);
 	else
 		newactive->as_snap = snapshot;
@@ -761,7 +869,13 @@ PushActiveSnapshotWithLevel(Snapshot snapshot, int snap_level)
 void
 PushCopiedSnapshot(Snapshot snapshot)
 {
-	PushActiveSnapshot(CopySnapshot(snapshot));
+	PushCopiedSnapshotWithLevel(snapshot, GetCurrentTransactionNestLevel());
+}
+
+void
+PushCopiedSnapshotWithLevel(Snapshot snapshot, int snap_level)
+{
+	PushActiveSnapshotInternal(snapshot, snap_level, true);
 }
 
 /*
@@ -1045,6 +1159,27 @@ AtSubAbort_Snapshot(int level)
 void
 AtEOXact_Snapshot(bool isCommit, bool resetXmin)
 {
+	if (PinnedQuerySnapshots != NULL)
+	{
+		HASH_SEQ_STATUS status;
+		PinnedQuerySnapshot *entry;
+
+		/* Leave xmin handling to the transaction-end path below. */
+		hash_seq_init(&status, PinnedQuerySnapshots);
+		while ((entry = hash_seq_search(&status)) != NULL)
+		{
+			Snapshot	snapshot = entry->snapshot;
+
+			if (--snapshot->regd_count == 0)
+			{
+				pairingheap_remove(&RegisteredSnapshots, &snapshot->ph_node);
+				if (snapshot->active_count == 0)
+					FreeSnapshot(snapshot);
+			}
+		}
+		PinnedQuerySnapshots = NULL;
+	}
+
 	/*
 	 * In transaction-snapshot mode we must release our privately-managed
 	 * reference to the transaction snapshot.  We must remove it from
@@ -1884,6 +2019,7 @@ RestoreSnapshot(char *start_address)
 	snapshot->takenDuringRecovery = serialized_snapshot.takenDuringRecovery;
 	snapshot->curcid = serialized_snapshot.curcid;
 	snapshot->snapXactCompletionCount = 0;
+	snapshot->snapshot_id = ++SnapshotIdCounter;
 
 	/* Copy XIDs, if present. */
 	if (serialized_snapshot.xcnt > 0)

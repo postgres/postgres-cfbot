@@ -578,7 +578,12 @@ PortalStart(Portal portal, ParamListInfo params,
 			case PORTAL_ONE_SELECT:
 
 				/* Must set snapshot before starting executor. */
-				if (snapshot)
+				if (portal->boundSnapshot != NULL)
+				{
+					PushCopiedSnapshot(portal->boundSnapshot);
+					UpdateActiveSnapshotCommandId();
+				}
+				else if (snapshot)
 					PushActiveSnapshot(snapshot);
 				else
 					PushActiveSnapshot(GetTransactionSnapshot());
@@ -1231,7 +1236,8 @@ PortalRunUtility(Portal portal, PlannedStmt *pstmt,
 	 */
 	if (PlannedStmtRequiresSnapshot(pstmt))
 	{
-		Snapshot	snapshot = GetTransactionSnapshot();
+		Snapshot	snapshot = portal->boundSnapshot != NULL ?
+			portal->boundSnapshot : GetTransactionSnapshot();
 
 		/* If told to, register the snapshot we're using and save in portal */
 		if (setHoldSnapshot)
@@ -1246,7 +1252,13 @@ PortalRunUtility(Portal portal, PlannedStmt *pstmt,
 		 * snapmgr.c that the snapshot belongs to the portal's transaction
 		 * level, else we risk portalSnapshot becoming a dangling pointer.
 		 */
-		PushActiveSnapshotWithLevel(snapshot, portal->createLevel);
+		if (portal->boundSnapshot != NULL)
+		{
+			PushCopiedSnapshotWithLevel(snapshot, portal->createLevel);
+			UpdateActiveSnapshotCommandId();
+		}
+		else
+			PushActiveSnapshotWithLevel(snapshot, portal->createLevel);
 		/* PushActiveSnapshotWithLevel might have copied the snapshot */
 		portal->portalSnapshot = GetActiveSnapshot();
 	}
@@ -1340,7 +1352,8 @@ PortalRunMulti(Portal portal,
 			 */
 			if (!active_snapshot_set)
 			{
-				Snapshot	snapshot = GetTransactionSnapshot();
+				Snapshot	snapshot = portal->boundSnapshot != NULL ?
+					portal->boundSnapshot : GetTransactionSnapshot();
 
 				/* If told to, register the snapshot and save in portal */
 				if (setHoldSnapshot)
@@ -1359,6 +1372,8 @@ PortalRunMulti(Portal portal,
 				 * from what holdSnapshot has.)
 				 */
 				PushCopiedSnapshot(snapshot);
+				if (portal->boundSnapshot != NULL)
+					UpdateActiveSnapshotCommandId();
 
 				/*
 				 * As for PORTAL_ONE_SELECT portals, it does not seem
