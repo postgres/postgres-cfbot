@@ -712,7 +712,7 @@ out:
 	/* Restore userid and security context */
 	SetUserIdAndSecContext(save_userid, save_sec_context);
 
-	pgstat_progress_end_command();
+	pgstat_progress_end_command(false);
 }
 
 /*
@@ -2050,11 +2050,19 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
 {
 	ObjectAddress object;
 	Oid			mapped_tables[4];
+	bool		is_repack;
 	int			i;
 
+	/*
+	 * XXX Shouldn't we add an argument indicating that the function is being
+	 * called from REPACK?
+	 */
+	is_repack = MyBEEntry->st_progress.command == PROGRESS_COMMAND_REPACK;
+
 	/* Report that we are now swapping relation files */
-	pgstat_progress_update_param(PROGRESS_REPACK_PHASE,
-								 PROGRESS_REPACK_PHASE_SWAP_REL_FILES);
+	if (is_repack)
+		pgstat_progress_update_param(PROGRESS_REPACK_PHASE,
+									 PROGRESS_REPACK_PHASE_SWAP_REL_FILES);
 
 	/* Zero out possible results from swapped_relation_files */
 	memset(mapped_tables, 0, sizeof(mapped_tables));
@@ -2111,15 +2119,17 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
 			reindex_flags |= REINDEX_REL_FORCE_INDEXES_PERMANENT;
 
 		/* Report that we are now reindexing relations */
-		pgstat_progress_update_param(PROGRESS_REPACK_PHASE,
-									 PROGRESS_REPACK_PHASE_REBUILD_INDEX);
+		if (is_repack)
+			pgstat_progress_update_param(PROGRESS_REPACK_PHASE,
+										 PROGRESS_REPACK_PHASE_REBUILD_INDEX);
 
 		reindex_relation(NULL, OIDOldHeap, reindex_flags, &reindex_params);
 	}
 
 	/* Report that we are now doing clean up */
-	pgstat_progress_update_param(PROGRESS_REPACK_PHASE,
-								 PROGRESS_REPACK_PHASE_FINAL_CLEANUP);
+	if (is_repack)
+		pgstat_progress_update_param(PROGRESS_REPACK_PHASE,
+									 PROGRESS_REPACK_PHASE_FINAL_CLEANUP);
 
 	/*
 	 * If the relation being rebuilt is pg_class, swap_relation_files()
@@ -3671,18 +3681,26 @@ build_new_indexes(Relation NewHeap, List *OldIndexes)
 		 * can we open the new index and build it.  This is necessary in case
 		 * a parallel build is chosen and the index is backing an exclusion
 		 * constraint.
+		 *
+		 * Due to the SKIP_BUILD flag, no progress should be reported before
+		 * the actual build, yet it seems cleaner to start progress reporting
+		 * right away. That way, copying of the constraints will take place in
+		 * the "initializing" phase.
 		 */
+		pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX,
+									  RelationGetRelid(NewHeap));
+		pgstat_progress_update_param(PROGRESS_CREATEIDX_COMMAND,
+									 PROGRESS_CREATEIDX_COMMAND_CREATE);
 		newindex = index_create_copy(NewHeap,
-									 INDEX_CREATE_SKIP_BUILD |
-									 INDEX_CREATE_SUPPRESS_PROGRESS,
+									 INDEX_CREATE_SKIP_BUILD,
 									 oldindex, ind->rd_rel->reltablespace,
 									 newName);
 		copy_index_constraints(ind, newindex, RelationGetRelid(NewHeap));
 
 		/* index_create_copy() already got lock */
 		newind = index_open(newindex, NoLock);
-		index_build(NewHeap, newind, BuildIndexInfo(newind), false, true,
-					false);
+		index_build(NewHeap, newind, BuildIndexInfo(newind), false, true);
+		pgstat_progress_end_command(false);
 		index_close(newind, NoLock);
 
 		result = lappend_oid(result, newindex);
