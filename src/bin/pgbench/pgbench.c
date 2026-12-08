@@ -678,6 +678,7 @@ typedef struct
 									 * delays */
 
 	StatsData	stats;
+	StatsData  *script_stats;	/* per-script stats owned by this thread */
 	int64		latency_late;	/* count executed but late transactions */
 } TState;
 
@@ -1408,6 +1409,10 @@ addToSimpleStats(SimpleStats *ss, double val)
 static void
 mergeSimpleStats(SimpleStats *acc, SimpleStats *ss)
 {
+	/* Empty stats have zeroed min/max and must not affect the accumulator */
+	if (ss->count == 0)
+		return;
+
 	if (acc->count == 0 || ss->min < acc->min)
 		acc->min = ss->min;
 	if (acc->count == 0 || ss->max > acc->max)
@@ -1434,6 +1439,23 @@ initStats(StatsData *sd, pg_time_usec_t start)
 	sd->other_sql_failures = 0;
 	initSimpleStats(&sd->latency);
 	initSimpleStats(&sd->lag);
+}
+
+/*
+ * Merge transaction statistics, leaving the aggregate interval start unchanged.
+ */
+static void
+mergeStats(StatsData *acc, StatsData *stats)
+{
+	mergeSimpleStats(&acc->latency, &stats->latency);
+	mergeSimpleStats(&acc->lag, &stats->lag);
+	acc->cnt += stats->cnt;
+	acc->cnt_skipped += stats->cnt_skipped;
+	acc->retries += stats->retries;
+	acc->retried += stats->retried;
+	acc->serialization_failures += stats->serialization_failures;
+	acc->deadlock_failures += stats->deadlock_failures;
+	acc->other_sql_failures += stats->other_sql_failures;
 }
 
 /*
@@ -4793,9 +4815,8 @@ processXactStats(TState *thread, CState *st, pg_time_usec_t *now,
 	if (use_log)
 		doLog(thread, st, agg, tx_skipped, latency, lag);
 
-	/* XXX could use a mutex here, but we choose not to */
 	if (per_script_stats)
-		accumStats(&sql_script[st->use_file].stats, tx_skipped, latency, lag,
+		accumStats(&thread->script_stats[st->use_file], tx_skipped, latency, lag,
 				   st->estatus, st->tries);
 }
 
@@ -7438,6 +7459,13 @@ main(int argc, char **argv)
 		thread->logfile = NULL; /* filled in later */
 		thread->latency_late = 0;
 		initStats(&thread->stats, 0);
+		thread->script_stats = NULL;
+		if (per_script_stats)
+		{
+			thread->script_stats = pg_malloc_array(StatsData, num_scripts);
+			for (int j = 0; j < num_scripts; j++)
+				initStats(&thread->script_stats[j], 0);
+		}
 
 		nclients_dealt += thread->nstate;
 	}
@@ -7487,20 +7515,20 @@ main(int argc, char **argv)
 		if (i > 0)
 			THREAD_JOIN(thread->thread);
 
+		/* The thread has finished updating its statistics. */
+		if (per_script_stats)
+		{
+			for (int j = 0; j < num_scripts; j++)
+				mergeStats(&sql_script[j].stats, &thread->script_stats[j]);
+			pg_free(thread->script_stats);
+		}
+
 		for (int j = 0; j < thread->nstate; j++)
 			if (thread->state[j].state != CSTATE_FINISHED)
 				exit_code = 2;
 
 		/* aggregate thread level stats */
-		mergeSimpleStats(&stats.latency, &thread->stats.latency);
-		mergeSimpleStats(&stats.lag, &thread->stats.lag);
-		stats.cnt += thread->stats.cnt;
-		stats.cnt_skipped += thread->stats.cnt_skipped;
-		stats.retries += thread->stats.retries;
-		stats.retried += thread->stats.retried;
-		stats.serialization_failures += thread->stats.serialization_failures;
-		stats.deadlock_failures += thread->stats.deadlock_failures;
-		stats.other_sql_failures += thread->stats.other_sql_failures;
+		mergeStats(&stats, &thread->stats);
 		latency_late += thread->latency_late;
 		conn_total_duration += thread->conn_duration;
 
