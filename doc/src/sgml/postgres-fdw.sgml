@@ -565,6 +565,19 @@ OPTIONS (ADD password_required 'false');
    <variablelist>
 
     <varlistentry>
+     <term><literal>use_read_committed</literal> (<type>boolean</type>)</term>
+     <listitem>
+      <para>
+       Open remote transactions at <literal>READ COMMITTED</literal> when
+       the local transaction uses that isolation level. This option is
+       available on foreign servers and defaults to <literal>false</literal>.
+       Enabling it requires a remote server that supports the
+       <link linkend="protocol-pinned-snapshots">pinned snapshot protocol</link>.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry>
      <term><literal>parallel_commit</literal> (<type>boolean</type>)</term>
      <listitem>
       <para>
@@ -1137,19 +1150,41 @@ CREATE SUBSCRIPTION my_subscription SERVER subscription_server PUBLICATION testp
   </para>
 
   <para>
-   The remote transaction uses <literal>SERIALIZABLE</literal>
-   isolation level when the local transaction has <literal>SERIALIZABLE</literal>
-   isolation level; otherwise it uses <literal>REPEATABLE READ</literal>
-   isolation level.  This choice ensures that if a query performs multiple
-   table scans on the remote server, it will get snapshot-consistent results
-   for all the scans.  A consequence is that successive queries within a
-   single transaction will see the same data from the remote server, even if
-   concurrent updates are occurring on the remote server due to other
-   activities.  That behavior would be expected anyway if the local
-   transaction uses <literal>SERIALIZABLE</literal> or <literal>REPEATABLE READ</literal>
-   isolation level, but it might be surprising for a <literal>READ
-   COMMITTED</literal> local transaction.  A future
-   <productname>PostgreSQL</productname> release might modify these rules.
+   The remote transaction uses <literal>SERIALIZABLE</literal> if the local
+   transaction uses that isolation level. Other transactions use
+   <literal>REPEATABLE READ</literal> by default. This gives scans on a
+   connection a consistent remote view across successive local statements.
+  </para>
+
+  <para>
+   With <literal>use_read_committed</literal> enabled, a
+   <literal>READ COMMITTED</literal> local transaction can see newly committed
+   remote changes between statements. For commands that share a local
+   snapshot, each foreign connection acquires its own remote snapshot on the
+   first remote command that needs it. For example, if a SQL cursor first
+   accesses a foreign table during <command>FETCH</command>, the corresponding
+   remote snapshot can see a commit between <command>DECLARE</command> and
+   that first <command>FETCH</command>. Later commands on that connection
+   using the same local snapshot reuse the remote snapshot. Different
+   connections can acquire their snapshots at different times.
+  </para>
+
+  <para>
+   Each remote connection keeps its pinned snapshots until its
+   transaction commits or rolls back. A remote transaction can hold up to
+   1024 pins. At that limit, a command that needs a new pin fails.
+   In a long transaction, the oldest pin can hold back the remote server's
+   <structfield>backend_xmin</structfield> and delay cleanup by
+   <command>VACUUM</command>.
+  </para>
+
+  <para>
+   Row-by-row <command>UPDATE</command> and <command>DELETE</command> use a
+   fresh remote snapshot for each identified row. Remote triggers and
+   row-level security policies for those operations can therefore see data
+   committed after the scan that identified the row. A pushed-down
+   <command>UPDATE</command> or <command>DELETE</command> uses the remote
+   snapshot associated with the local command.
   </para>
 
   <para>
