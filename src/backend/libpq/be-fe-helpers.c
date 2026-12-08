@@ -128,6 +128,8 @@ libpqsrv_is_valid_proxy_option(const char *keyword)
 				return true;
 			if (strcmp(keyword, "password") == 0)
 				return true;
+			if (strcmp(keyword, "pinned_snapshots") == 0)
+				return true;
 			if (strcmp(keyword, "port") == 0)
 				return true;
 			break;
