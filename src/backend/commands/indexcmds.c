@@ -1499,7 +1499,9 @@ DefineIndex(ParseState *pstate,
 										 parentIndex->rd_indcollation,
 										 cldidx->rd_opfamily,
 										 parentIndex->rd_opfamily,
-										 attmap))
+										 attmap) &&
+						cldidx->rd_index->indimmediate ==
+						parentIndex->rd_index->indimmediate)
 					{
 						Oid			cldConstrOid = InvalidOid;
 
