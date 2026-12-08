@@ -55,6 +55,7 @@
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_type.h"
 #include "catalog/storage.h"
+#include "commands/progress.h"
 #include "commands/tablecmds.h"
 #include "commands/typecmds.h"
 #include "common/int.h"
@@ -3914,10 +3915,17 @@ RelationTruncateIndexes(Relation heapRelation)
 		 */
 		RelationTruncate(currentIndex, 0);
 
-		/* Initialize the index and rebuild */
-		/* Note: we do not need to re-establish pkey setting */
-		index_build(heapRelation, currentIndex, indexInfo, true, false,
-					true);
+		/*
+		 * Initialize the index and rebuild
+		 *
+		 * Note: we do not need to re-establish pkey setting
+		 */
+		pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX,
+									  RelationGetRelid(heapRelation));
+		pgstat_progress_update_param(PROGRESS_CREATEIDX_COMMAND,
+									 PROGRESS_CREATEIDX_COMMAND_CREATE);
+		index_build(heapRelation, currentIndex, indexInfo, true, false);
+		pgstat_progress_end_command(false);
 
 		/* We're done with this index */
 		index_close(currentIndex, NoLock);
