@@ -200,9 +200,10 @@ my %pgdump_runs = (
 		dump_cmd => [
 			'pg_dump', '--no-sync',
 			'--file' => "$tempdir/privileged_internals.sql",
-			# these two tables are irrelevant to the test case
+			# these tables are irrelevant to the test case
 			'--exclude-table' => 'regress_pg_dump_schema.external_tab',
 			'--exclude-table' => 'regress_pg_dump_schema.extdependtab',
+			'--exclude-table' => 'regress_fk_*_dumpable',
 			'--username' => 'regress_dump_login_role',
 			'postgres',
 		],
