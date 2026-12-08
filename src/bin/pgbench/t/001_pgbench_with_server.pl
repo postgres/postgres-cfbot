@@ -217,6 +217,28 @@ my $nthreads = 2;
 	$nthreads = 1 if $stderr =~ m/threads are not supported on this platform/;
 }
 
+# Concurrent workers must not lose per-script transaction counts.
+{
+	my ($stdout, $stderr);
+	my $ok = $node->run_log(
+		[
+			'pgbench', '-n', '-c', '4', '-j', "$nthreads", '-t', '1000',
+			'-b', 'select-only', '-b', 'select-only@0', '-b', 'select-only@3',
+		],
+		'>' => \$stdout,
+		'2>' => \$stderr);
+	ok($ok, 'parallel per-script counts command succeeds');
+	is($stderr, '', 'parallel per-script counts have no errors');
+	like($stdout, qr{^number of transactions actually processed: 4000/4000\b}m,
+		'parallel overall count is complete');
+	my @counts = ($stdout =~ /^ - (\d+) transactions /mg);
+	is(scalar @counts, 3, 'three per-script counts reported');
+	is($counts[1], 0, 'zero-weight script was not selected');
+	my $sum = 0;
+	$sum += $_ for @counts;
+	is($sum, 4000, 'per-script counts sum to the overall count');
+}
+
 # run custom scripts
 $node->pgbench(
 	"-t 100 -c 1 -j $nthreads -M prepared -n",
