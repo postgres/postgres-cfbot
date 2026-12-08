@@ -2208,6 +2208,20 @@ postgresql://%2Fvar%2Flib%2Fpostgresql/dbname
       </listitem>
      </varlistentry>
 
+     <varlistentry id="libpq-connect-pinned-snapshots" xreflabel="pinned_snapshots">
+      <term><literal>pinned_snapshots</literal></term>
+      <listitem>
+       <para>
+        Set to <literal>on</literal> to request the
+        <link linkend="protocol-pinned-snapshots">pinned snapshot protocol</link>.
+        The default is <literal>off</literal>. A connection can succeed when
+        the server declines the extension. Use
+        <function>PQsupportsPinnedSnapshots</function> to test whether the
+        current connection negotiated it.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="libpq-connect-max-protocol-version" xreflabel="max_protocol_version">
       <term><literal>max_protocol_version</literal></term>
       <listitem>
@@ -5354,6 +5368,70 @@ int PQsendQuery(PGconn *conn, const char *command);
 
       <para>
        In pipeline mode, this function is disallowed.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry id="libpq-PQsupportsPinnedSnapshots">
+     <term><function>PQsupportsPinnedSnapshots</function></term>
+     <listitem>
+      <para>
+       Returns 1 if the server positively confirmed the pinned snapshot protocol
+       on the current connection, or 0 otherwise.
+<synopsis>
+int PQsupportsPinnedSnapshots(const PGconn *conn);
+</synopsis>
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry id="libpq-PQsendQueryParamsWithSnapshot">
+     <term><function>PQsendQueryParamsWithSnapshot</function></term>
+     <term><function>PQsendQueryPreparedWithSnapshot</function></term>
+     <listitem>
+      <para>
+       Like <function>PQsendQueryParams</function> and
+       <function>PQsendQueryPrepared</function>, with additional arguments
+       <parameter>snapMode</parameter>, <parameter>snapId</parameter>,
+       <parameter>nReleaseIds</parameter>, and <parameter>releaseIds</parameter>.
+       Use <literal>PGSNAP_FRESH</literal> with ID zero to acquire a new
+       snapshot, <literal>PGSNAP_PIN_OR_USE</literal> with a nonzero ID to
+       acquire or reuse a pin, and <literal>PGSNAP_USE</literal> with a nonzero
+       ID to reuse a pin. The functions send a release batch of up to 1024 IDs
+       before the query and close the unnamed portal after execution.
+       Call <xref linkend="libpq-PQgetResult"/> until it returns a null pointer
+       to finish the exchange. Pipeline mode and <command>COPY FROM STDIN</command>
+       are unsupported.
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry id="libpq-PQsendReleaseSnapshots">
+     <term><function>PQsendReleaseSnapshots</function></term>
+     <listitem>
+      <para>
+       Send a release-only exchange. A release acknowledgment produces a
+       <literal>PGRES_COMMAND_OK</literal> result. Call
+       <xref linkend="libpq-PQgetResult"/> until it returns a null pointer
+       to finish the exchange.
+<synopsis>
+int PQsendReleaseSnapshots(PGconn *conn, int nReleaseIds,
+                           const uint64_t *releaseIds);
+</synopsis>
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry id="libpq-PQsnapshotReleaseAcknowledged">
+     <term><function>PQsnapshotReleaseAcknowledged</function></term>
+     <listitem>
+      <para>
+       Returns 1 if libpq processed the release acknowledgment for the most
+       recent snapshot exchange, or 0 otherwise. A query error following the
+       acknowledgment does not undo the release.
+<synopsis>
+int PQsnapshotReleaseAcknowledged(const PGconn *conn);
+</synopsis>
       </para>
      </listitem>
     </varlistentry>
