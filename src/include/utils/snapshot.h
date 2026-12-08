@@ -207,6 +207,13 @@ typedef struct SnapshotData
 	 * unchanged.  Zero disables reuse.
 	 */
 	uint64		snapXactCompletionCount;
+
+	/*
+	 * Backend-local identity shared by copies of an MVCC snapshot, even
+	 * when they have different command IDs.  Set by the snapshot manager
+	 * when saving a static snapshot or restoring a serialized snapshot.
+	 */
+	uint64		snapshot_id;
 } SnapshotData;
 
 #endif							/* SNAPSHOT_H */
