@@ -4447,3 +4447,38 @@ ERROR:  insert or update on table "ri_fk_io" violates foreign key constraint "ri
 DETAIL:  Key (a)=(2) is not present in table "ri_pk".
 ROLLBACK TO SAVEPOINT s;
 ROLLBACK;
+-- SET CONSTRAINTS in a released savepoint must be undone by ROLLBACK TO
+-- an enclosing savepoint
+CREATE TABLE sc_pk (k int PRIMARY KEY);
+CREATE TABLE sc_fk (f int CONSTRAINT sc_fk_f REFERENCES sc_pk DEFERRABLE);
+BEGIN;
+SAVEPOINT s0;
+SAVEPOINT s1;
+SET CONSTRAINTS ALL DEFERRED;
+RELEASE s1;
+ROLLBACK TO s0;
+INSERT INTO sc_fk VALUES (99);  -- fails: constraint is immediate again
+ERROR:  insert or update on table "sc_fk" violates foreign key constraint "sc_fk_f"
+DETAIL:  Key (f)=(99) is not present in table "sc_pk".
+ROLLBACK;
+BEGIN;
+SAVEPOINT s0;
+SAVEPOINT s1;
+SAVEPOINT s2;
+SET CONSTRAINTS ALL DEFERRED;
+RELEASE s2;
+RELEASE s1;
+ROLLBACK TO s0;
+INSERT INTO sc_fk VALUES (99);  -- fails
+ERROR:  insert or update on table "sc_fk" violates foreign key constraint "sc_fk_f"
+DETAIL:  Key (f)=(99) is not present in table "sc_pk".
+ROLLBACK;
+BEGIN;
+SAVEPOINT s0;
+SAVEPOINT s1;
+SET CONSTRAINTS ALL DEFERRED;
+RELEASE s1;
+INSERT INTO sc_fk VALUES (99);  -- deferred, not rolled back
+DELETE FROM sc_fk;
+COMMIT;
+DROP TABLE sc_fk, sc_pk;
