@@ -771,6 +771,9 @@ static List *GetParentedForeignKeyRefs(Relation partition);
 static void ATDetachCheckNoForeignKeyRefs(Relation partition);
 static char GetAttributeCompression(Oid atttypid, const char *compression);
 static char GetAttributeStorage(Oid atttypid, const char *storagemode);
+static void ATPrepSetExpression(List **wqueue, AlteredTableInfo *tab, Relation rel,
+								AlterTableCmd *cmd, bool recurse, bool recursing,
+								LOCKMODE lockmode);
 
 
 /* ----------------------------------------------------------------
@@ -5097,6 +5100,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 			ATSimplePermissions(cmd->subtype, rel,
 								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_FOREIGN_TABLE);
 			ATSimpleRecursion(wqueue, rel, cmd, recurse, lockmode, context);
+			ATPrepSetExpression(wqueue, tab, rel, cmd, recurse, recursing, lockmode);
 			pass = AT_PASS_SET_EXPRESSION;
 			break;
 		case AT_DropExpression: /* ALTER COLUMN DROP EXPRESSION */
@@ -9419,6 +9423,38 @@ ATExecSetExpression(AlteredTableInfo *tab, Relation rel, const char *colName,
 	ObjectAddressSubSet(address, RelationRelationId,
 						RelationGetRelid(rel), attnum);
 	return address;
+}
+
+/*
+ * ALTER TABLE ALTER COLUMN SET EXPRESSION
+ */
+static void
+ATPrepSetExpression(List **wqueue, AlteredTableInfo *tab, Relation rel,
+					AlterTableCmd *cmd, bool recurse, bool recursing,
+					LOCKMODE lockmode)
+{
+
+	char	   *colName = cmd->name;
+	Form_pg_attribute attTup;
+	HeapTuple	tuple;
+
+	tuple = SearchSysCacheAttName(RelationGetRelid(rel),
+								  colName);
+	if (!HeapTupleIsValid(tuple))
+	{
+		/*
+		 * If a newly added generated column has its generation expression set
+		 * in the same command, the column has not been installed yet, so the
+		 * attribute lookup will return false.
+		 */
+		return;
+	}
+
+	attTup = (Form_pg_attribute) GETSTRUCT(tuple);
+	if (attTup->attgenerated == ATTRIBUTE_GENERATED_STORED)
+		tab->rewrite |= AT_REWRITE_DEFAULT_VAL;
+
+	ReleaseSysCache(tuple);
 }
 
 /*
@@ -16960,6 +16996,34 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 		tab->subcmds[AT_PASS_OLD_CONSTR] =
 			lappend(tab->subcmds[AT_PASS_OLD_CONSTR], cmd);
 	}
+	else
+	{
+		AlterTableCmd *ricmd = NULL;
+
+		/*
+		 * The replica identity index depends on the NOT NULL constraints of
+		 * its columns, so those must be dropped and re-created before the
+		 * replica identity is restored.  They may have been dropped by either
+		 * ALTER TYPE or SET EXPRESSION.  Move the command to the end of the
+		 * list so that it runs after them.
+		 */
+		foreach_node(AlterTableCmd, cmd, tab->subcmds[AT_PASS_OLD_CONSTR])
+		{
+			if (cmd->subtype == AT_ReplicaIdentity)
+			{
+				ricmd = cmd;
+				break;
+			}
+		}
+
+		if (ricmd)
+		{
+			tab->subcmds[AT_PASS_OLD_CONSTR] =
+				list_delete_ptr(tab->subcmds[AT_PASS_OLD_CONSTR], ricmd);
+			tab->subcmds[AT_PASS_OLD_CONSTR] =
+				lappend(tab->subcmds[AT_PASS_OLD_CONSTR], ricmd);
+		}
+	}
 
 	/*
 	 * Queue up command to restore marking of index used for cluster.
@@ -16983,6 +17047,29 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 	performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
 
 	free_object_addresses(objects);
+
+	/*
+	 * This function may be called a second time (once after the ALTER TYPE
+	 * pass, again after the SET EXPRESSION pass). Reset the lists so objects
+	 * already dropped and re-queued here aren't processed again.
+	 */
+	list_free(tab->changedConstraintOids);
+	list_free(tab->changedConstraintDefs);
+	list_free(tab->changedIndexOids);
+	list_free(tab->changedIndexDefs);
+	list_free(tab->changedStatisticsOids);
+	list_free(tab->changedStatisticsDefs);
+	list_free(tab->changedStatisticsOwners);
+
+	tab->changedConstraintOids = NIL;
+	tab->changedConstraintDefs = NIL;
+	tab->changedIndexOids = NIL;
+	tab->changedIndexDefs = NIL;
+	tab->changedStatisticsOids = NIL;
+	tab->changedStatisticsDefs = NIL;
+	tab->changedStatisticsOwners = NIL;
+	tab->replicaIdentityIndex = NULL;
+	tab->clusterOnIndex = NULL;
 
 	/*
 	 * The objects will get recreated during subsequent passes over the work

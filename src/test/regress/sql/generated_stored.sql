@@ -356,6 +356,46 @@ ALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 2::bigint);  -- index
 CREATE INDEX gtest20d_idx2 ON gtest20d ((gtest20d = ROW (1, 2)));
 ALTER TABLE gtest20d ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- index rebuild
 
+-- table rewrite corner case: set expression and set data type together
+CREATE TABLE gtest20_pk (x varchar(10), y int, PRIMARY KEY (x, y));
+INSERT INTO gtest20_pk VALUES ('a', 1);
+CREATE TABLE gtest20_fk (
+  f varchar(10),
+  a int,
+  e int GENERATED ALWAYS AS (a) STORED,
+  FOREIGN KEY (f, e) REFERENCES gtest20_pk);
+INSERT INTO gtest20_fk (f, a) VALUES ('a', 1);
+ALTER TABLE gtest20_fk
+  ALTER COLUMN f TYPE varchar(20),
+  ALTER COLUMN e SET EXPRESSION AS (a + 100); -- fail
+
+CREATE TABLE gtest20_ri2 (
+  f varchar(10),
+  a int,
+  g int GENERATED ALWAYS AS (a) STORED,
+  PRIMARY KEY (f, g));
+ALTER TABLE gtest20_ri2 REPLICA IDENTITY USING INDEX gtest20_ri2_pkey;
+
+-- replica identity index spanning columns changed by both ALTER TYPE and SET EXPRESSION
+ALTER TABLE gtest20_ri2
+  ALTER COLUMN f TYPE varchar(20),
+  ALTER COLUMN g SET EXPRESSION AS (a + 1); -- ok
+
+CREATE TABLE gtest20_ri3 (
+  f varchar(10) NOT NULL,
+  a int,
+  g int GENERATED ALWAYS AS (a) STORED NOT NULL,
+  UNIQUE (f, g));
+ALTER TABLE gtest20_ri3 REPLICA IDENTITY USING INDEX gtest20_ri3_f_g_key;
+
+-- replica identity index spanning columns changed by both ALTER TYPE and SET EXPRESSION
+ALTER TABLE gtest20_ri3 
+  ALTER COLUMN f TYPE varchar(20),
+  ALTER COLUMN g SET EXPRESSION AS (a + 1); -- ok
+
+SELECT indisreplident FROM pg_index
+WHERE indexrelid in ('gtest20_ri2_pkey'::regclass, 'gtest20_ri3_f_g_key'::regclass);
+
 -- not-null constraints
 CREATE TABLE gtest21a (a int PRIMARY KEY, b int GENERATED ALWAYS AS (nullif(a, 0)) STORED NOT NULL);
 INSERT INTO gtest21a (a) VALUES (1);  -- ok
@@ -598,6 +638,21 @@ ALTER TABLE gtest25 ALTER COLUMN d SET DATA TYPE float8,
   ADD COLUMN y float8 GENERATED ALWAYS AS (d * 4) STORED;
 SELECT * FROM gtest25 ORDER BY a;
 \d gtest25
+ALTER TABLE gtest25
+  ADD COLUMN z INT DEFAULT 11,
+  ADD CONSTRAINT cc CHECK(b > 9) NOT VALID,
+  ADD CONSTRAINT check_z CHECK(z > 9) NOT VALID;
+
+ALTER TABLE gtest25
+    ALTER COLUMN z SET DATA TYPE numeric,
+    ALTER COLUMN b SET EXPRESSION AS (z + 1); -- ok
+
+ALTER TABLE gtest25
+    ALTER COLUMN b SET DATA TYPE numeric,
+    ALTER COLUMN b SET EXPRESSION AS (z + 2); -- ok
+SELECT * FROM gtest25 ORDER BY a;
+\d gtest25
+
 
 -- ALTER TABLE ... ALTER COLUMN
 CREATE TABLE gtest27 (
