@@ -6429,7 +6429,7 @@ timestamp_izone(PG_FUNCTION_ARGS)
 	Interval   *zone = PG_GETARG_INTERVAL_P(0);
 	Timestamp	timestamp = PG_GETARG_TIMESTAMP(1);
 	TimestampTz result;
-	int			tz;
+	int64		tz;
 
 	if (TIMESTAMP_NOT_FINITE(timestamp))
 		PG_RETURN_TIMESTAMPTZ(timestamp);
@@ -6450,9 +6450,8 @@ timestamp_izone(PG_FUNCTION_ARGS)
 
 	tz = zone->time / USECS_PER_SEC;
 
-	result = dt2local(timestamp, tz);
-
-	if (!IS_VALID_TIMESTAMP(result))
+	if (pg_sub_s64_overflow(timestamp, tz * USECS_PER_SEC, &result) ||
+		!IS_VALID_TIMESTAMP(result))
 		ereport(ERROR,
 				(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
 				 errmsg("timestamp out of range")));
@@ -6698,7 +6697,7 @@ timestamptz_izone(PG_FUNCTION_ARGS)
 	Interval   *zone = PG_GETARG_INTERVAL_P(0);
 	TimestampTz timestamp = PG_GETARG_TIMESTAMPTZ(1);
 	Timestamp	result;
-	int			tz;
+	int64		tz;
 
 	if (TIMESTAMP_NOT_FINITE(timestamp))
 		PG_RETURN_TIMESTAMP(timestamp);
@@ -6719,9 +6718,8 @@ timestamptz_izone(PG_FUNCTION_ARGS)
 
 	tz = -(zone->time / USECS_PER_SEC);
 
-	result = dt2local(timestamp, tz);
-
-	if (!IS_VALID_TIMESTAMP(result))
+	if (pg_sub_s64_overflow(timestamp, tz * USECS_PER_SEC, &result) ||
+		!IS_VALID_TIMESTAMP(result))
 		ereport(ERROR,
 				(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
 				 errmsg("timestamp out of range")));
