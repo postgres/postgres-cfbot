@@ -839,26 +839,22 @@ spg_box_quad_leaf_consistent(PG_FUNCTION_ARGS)
 	if (flag && in->norderbys > 0)
 	{
 		Oid			distfnoid = in->orderbys[0].sk_func.fn_oid;
-
-		/* Recheck is necessary when computing distance to polygon */
-		out->recheckDistances = distfnoid == F_DIST_POLYP;
+		BOX		   *leafbox = DatumGetBoxP(leaf);
 
 		/*
-		 * For box_ops the leaf is the indexed box, and the index returns its
-		 * distance in place of the operator's, so compute it with the
-		 * operator.  For poly_ops it is a bound that gets rechecked.
+		 * For box_ops the leaf is the indexed box, so its distance is the
+		 * operator's.  For poly_ops it is the polygon's bounding box, a bound
+		 * that the polygon's own distance is rechecked against.
 		 */
-		if (out->recheckDistances)
-			out->distances = spg_key_orderbys_distances(leaf, false,
-														in->orderbys,
-														in->norderbys);
-		else
+		out->recheckDistances = distfnoid == F_DIST_POLYP;
+		out->distances = palloc_array(double, in->norderbys);
+		for (i = 0; i < in->norderbys; i++)
 		{
-			out->distances = palloc_array(double, in->norderbys);
-			for (i = 0; i < in->norderbys; i++)
-				out->distances[i] =
-					DatumGetFloat8(DirectFunctionCall2(dist_bp, leaf,
-													   in->orderbys[i].sk_argument));
+			Point	   *pt = DatumGetPointP(in->orderbys[i].sk_argument);
+
+			out->distances[i] = out->recheckDistances ?
+				point_box_distance_bound(pt, leafbox) :
+				point_box_distance(pt, leafbox);
 		}
 	}
 
