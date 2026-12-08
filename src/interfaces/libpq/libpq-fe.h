@@ -66,6 +66,10 @@ extern "C"
 /* Features added in PostgreSQL v19: */
 /* Indicates presence of PQgetThreadLock */
 #define LIBPQ_HAS_GET_THREAD_LOCK 1
+
+/* Features added in PostgreSQL v20: */
+/* Indicates presence of PQsupportsPinnedSnapshots and snapshot send routines */
+#define LIBPQ_HAS_PINNED_SNAPSHOTS 1
 /* Indicates presence of the PQAUTHDATA_OAUTH_BEARER_TOKEN_V2 authdata hook */
 #define LIBPQ_HAS_OAUTH_BEARER_TOKEN_V2 1
 
@@ -524,6 +528,31 @@ extern PGresult *PQexecPrepared(PGconn *conn,
 #define PQ_QUERY_PARAM_MAX_LIMIT 65535
 
 extern int	PQsendQuery(PGconn *conn, const char *query);
+typedef enum
+{
+	PGSNAP_FRESH = 0,
+	PGSNAP_PIN_OR_USE = 1,
+	PGSNAP_USE = 2,
+} PGsnapshotMode;
+
+extern int	PQsupportsPinnedSnapshots(const PGconn *conn);
+extern int	PQsnapshotReleaseAcknowledged(const PGconn *conn);
+extern int	PQsendQueryParamsWithSnapshot(PGconn *conn, const char *command,
+										  int nParams, const Oid *paramTypes,
+										  const char *const *paramValues,
+										  const int *paramLengths, const int *paramFormats,
+										  int resultFormat, PGsnapshotMode snapMode,
+										  uint64_t snapId, int nReleaseIds,
+										  const uint64_t *releaseIds);
+extern int	PQsendQueryPreparedWithSnapshot(PGconn *conn, const char *stmtName,
+											int nParams, const char *const *paramValues,
+											const int *paramLengths, const int *paramFormats,
+											int resultFormat, PGsnapshotMode snapMode,
+											uint64_t snapId, int nReleaseIds,
+											const uint64_t *releaseIds);
+extern int	PQsendReleaseSnapshots(PGconn *conn, int nReleaseIds,
+								   const uint64_t *releaseIds);
+
 extern int	PQsendQueryParams(PGconn *conn,
 							  const char *command,
 							  int nParams,

@@ -337,6 +337,10 @@ static const internalPQconninfoOption PQconninfoOptions[] = {
 		"Min-Protocol-Version", "", 6,	/* sizeof("latest") = 6 */
 	offsetof(struct pg_conn, min_protocol_version)},
 
+	{"pinned_snapshots", NULL, "off", NULL,
+		"Query-Snapshots", "", 3,
+	offsetof(struct pg_conn, pinned_snapshots)},
+
 	{"max_protocol_version", "PGMAXPROTOCOLVERSION",
 		NULL, NULL,
 		"Max-Protocol-Version", "", 6,	/* sizeof("latest") = 6 */
@@ -694,6 +698,8 @@ pqDropServerData(PGconn *conn)
 
 	/* Reset assorted other per-connection state */
 	conn->last_sqlstate[0] = '\0';
+	conn->pinned_snapshots_state = PGPINNED_SNAPSHOTS_OFF;
+	conn->query_snapshot_release_acked = false;
 	conn->pversion_negotiated = false;
 	conn->auth_req_received = false;
 	conn->client_finished_auth = false;
@@ -2132,6 +2138,15 @@ pqConnectOptions2(PGconn *conn)
 	else
 	{
 		conn->min_pversion = PG_PROTOCOL_EARLIEST;
+	}
+
+	if (conn->pinned_snapshots &&
+		strcmp(conn->pinned_snapshots, "on") != 0 &&
+		strcmp(conn->pinned_snapshots, "off") != 0)
+	{
+		libpq_append_conn_error(conn, "invalid %s value: \"%s\"",
+								"pinned_snapshots", conn->pinned_snapshots);
+		return false;
 	}
 
 	if (conn->max_protocol_version)
@@ -5129,6 +5144,7 @@ freePGconn(PGconn *conn)
 	free(conn->gsslib);
 	free(conn->gssdelegation);
 	free(conn->min_protocol_version);
+	free(conn->pinned_snapshots);
 	free(conn->max_protocol_version);
 	free(conn->ssl_min_protocol_version);
 	free(conn->ssl_max_protocol_version);

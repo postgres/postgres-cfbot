@@ -157,6 +157,16 @@ pqTraceOutputInt32(FILE *pfdebug, const char *data, int *cursor, bool suppress)
 	return result;
 }
 
+static void
+pqTraceOutputSnapshotId(FILE *f, const char *message, int *cursor)
+{
+	uint64		network_id;
+
+	memcpy(&network_id, message + *cursor, sizeof(network_id));
+	*cursor += sizeof(network_id);
+	fprintf(f, " " UINT64_FORMAT, pg_ntoh64(network_id));
+}
+
 /*
  *   pqTraceOutputString: output a string message to the log
  *
@@ -241,7 +251,7 @@ pqTraceOutput_Bind(FILE *f, const char *message, int *cursor)
 {
 	int			nparams;
 
-	fprintf(f, "Bind\t");
+	fprintf(f, "\t");
 	pqTraceOutputString(f, message, cursor, false);
 	pqTraceOutputString(f, message, cursor, false);
 	nparams = pqTraceOutputInt16(f, message, cursor);
@@ -673,7 +683,33 @@ pqTraceOutputMessage(PGconn *conn, const char *message, bool toServer)
 		case PqMsg_NotificationResponse:
 			pqTraceOutput_NotificationResponse(conn->Pfdebug, message, &logCursor, regress);
 			break;
+		case PqMsg_ReleaseSnapshotsComplete:
+			fprintf(conn->Pfdebug, "ReleaseSnapshotsComplete");
+			break;
+
+		case PqMsg_ReleaseSnapshots:
+			fprintf(conn->Pfdebug, "ReleaseSnapshots\t");
+			if (length >= 8)
+			{
+				int			count = pqTraceOutputInt32(conn->Pfdebug, message,
+													   &logCursor, false);
+
+				for (int i = 0; i < count && logCursor + 8 <= length + 1; i++)
+					pqTraceOutputSnapshotId(conn->Pfdebug, message, &logCursor);
+			}
+			break;
+
+		case PqMsg_BindWithSnapshot:
+			if (!toServer || length < 21)
+				break;
+			fprintf(conn->Pfdebug, "BindWithSnapshot\t%u",
+					(unsigned char) message[logCursor++]);
+			pqTraceOutputSnapshotId(conn->Pfdebug, message, &logCursor);
+			pqTraceOutput_Bind(conn->Pfdebug, message, &logCursor);
+			break;
+
 		case PqMsg_Bind:
+			fprintf(conn->Pfdebug, "Bind");
 			pqTraceOutput_Bind(conn->Pfdebug, message, &logCursor);
 			break;
 		case PqMsg_CopyDone:
