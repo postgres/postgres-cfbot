@@ -1833,12 +1833,19 @@ DoPortalRewind(Portal portal)
 bool
 PlannedStmtRequiresSnapshot(PlannedStmt *pstmt)
 {
-	Node	   *utilityStmt = pstmt->utilityStmt;
-
 	/* If it's not a utility statement, it definitely needs a snapshot */
-	if (utilityStmt == NULL)
+	if (pstmt->utilityStmt == NULL)
 		return true;
 
+	return StmtRequiresSnapshot(pstmt->utilityStmt);
+}
+
+/*
+ * StmtRequiresSnapshot - check a raw or utility statement node
+ */
+bool
+StmtRequiresSnapshot(Node *stmt)
+{
 	/*
 	 * Most utility statements need a snapshot, and the default presumption
 	 * about new ones should be that they do too.  Hence, enumerate those that
@@ -1852,18 +1859,18 @@ PlannedStmtRequiresSnapshot(PlannedStmt *pstmt)
 	 * say, it has to update an index with expressions that invoke
 	 * user-defined functions, then it had better have a snapshot.
 	 */
-	if (IsA(utilityStmt, TransactionStmt) ||
-		IsA(utilityStmt, LockStmt) ||
-		IsA(utilityStmt, VariableSetStmt) ||
-		IsA(utilityStmt, VariableShowStmt) ||
-		IsA(utilityStmt, ConstraintsSetStmt) ||
+	if (IsA(stmt, TransactionStmt) ||
+		IsA(stmt, LockStmt) ||
+		IsA(stmt, VariableSetStmt) ||
+		IsA(stmt, VariableShowStmt) ||
+		IsA(stmt, ConstraintsSetStmt) ||
 	/* efficiency hacks from here down */
-		IsA(utilityStmt, FetchStmt) ||
-		IsA(utilityStmt, ListenStmt) ||
-		IsA(utilityStmt, NotifyStmt) ||
-		IsA(utilityStmt, UnlistenStmt) ||
-		IsA(utilityStmt, CheckPointStmt) ||
-		IsA(utilityStmt, WaitStmt))
+		IsA(stmt, FetchStmt) ||
+		IsA(stmt, ListenStmt) ||
+		IsA(stmt, NotifyStmt) ||
+		IsA(stmt, UnlistenStmt) ||
+		IsA(stmt, CheckPointStmt) ||
+		IsA(stmt, WaitStmt))
 		return false;
 
 	return true;

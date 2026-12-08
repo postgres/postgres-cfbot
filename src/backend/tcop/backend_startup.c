@@ -831,12 +831,19 @@ retry:
 									valptr),
 							 errhint("Valid values are: \"false\", 0, \"true\", 1, \"database\".")));
 			}
+			else if (strcmp(nameptr, PQ_PINNED_SNAPSHOTS_OPTION) == 0)
+			{
+				if (strcmp(valptr, "1") != 0 || port->pinned_snapshots_enabled)
+					ereport(FATAL,
+							(errcode(ERRCODE_PROTOCOL_VIOLATION),
+							 errmsg("invalid startup option \"%s\"", nameptr)));
+				port->pinned_snapshots_enabled = true;
+			}
 			else if (strncmp(nameptr, "_pq_.", 5) == 0)
 			{
 				/*
 				 * Any option beginning with _pq_. is reserved for use as a
-				 * protocol-level option, but at present no such options are
-				 * defined.
+				 * protocol-level option.
 				 */
 				unrecognized_protocol_options =
 					lappend(unrecognized_protocol_options, pstrdup(nameptr));
@@ -871,6 +878,11 @@ retry:
 			ereport(FATAL,
 					(errcode(ERRCODE_PROTOCOL_VIOLATION),
 					 errmsg("invalid startup packet layout: expected terminator as last byte")));
+
+		if (port->pinned_snapshots_enabled && am_walsender)
+			ereport(FATAL,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("pinned snapshots are not supported on replication connections")));
 
 		/*
 		 * If the client requested a newer protocol version or if the client
