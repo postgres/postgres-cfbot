@@ -380,6 +380,12 @@ SELECT to_tsquery('english', '((foo <-> a) <-> the) <-> bar');
 SELECT to_tsquery('english', 'foo <-> a <-> the <-> bar');
 SELECT phraseto_tsquery('english', 'PostgreSQL can be extended by the user in many ways');
 
+-- Distances summed when a stopword is removed must not wrap around
+SELECT to_tsquery('english', 'foo <8192> the <8192> bar');
+SELECT to_tsquery('english', 'foo <16384> the <16384> bar');
+SELECT to_tsquery('english', 'foo <16384> the <16384> the <16384> bar');
+SELECT to_tsquery('english', 'foo <16384> the <16384> bar')::text::tsquery;
+
 
 SELECT ts_rank_cd(to_tsvector('english', '
 Day after day, day after day,
