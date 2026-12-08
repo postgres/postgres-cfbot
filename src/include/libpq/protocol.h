@@ -16,6 +16,14 @@
 
 /* These are the request codes sent by the frontend. */
 
+#define PQ_PINNED_SNAPSHOTS_OPTION "_pq_.pinned_snapshots"
+#define PQ_QUERY_SNAPSHOTS_MAX_IDS 1024
+#define PQ_SNAPSHOT_FRESH 0
+#define PQ_SNAPSHOT_PIN_OR_USE 1
+#define PQ_SNAPSHOT_USE 2
+
+#define PqMsg_BindWithSnapshot      'b'
+#define PqMsg_ReleaseSnapshots      'r'
 #define PqMsg_Bind					'B'
 #define PqMsg_Close					'C'
 #define PqMsg_Describe				'D'
@@ -38,6 +46,7 @@
 #define PqMsg_ParseComplete			'1'
 #define PqMsg_BindComplete			'2'
 #define PqMsg_CloseComplete			'3'
+#define PqMsg_ReleaseSnapshotsComplete '4'
 #define PqMsg_NotificationResponse	'A'
 #define PqMsg_CommandComplete		'C'
 #define PqMsg_DataRow				'D'

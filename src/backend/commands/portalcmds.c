@@ -281,6 +281,8 @@ PortalCleanup(Portal portal)
 	Assert(PortalIsValid(portal));
 	Assert(portal->cleanup == PortalCleanup);
 
+	PortalReleaseBoundSnapshot(portal);
+
 	/*
 	 * Shut down executor, if still running.  We skip this during error abort,
 	 * since other mechanisms will take care of releasing executor resources,
