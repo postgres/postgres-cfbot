@@ -709,6 +709,50 @@ SELECT count(*) AS total,
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 DROP TABLE box_knn_inf;
+-- A polygon with a NaN vertex has a NaN in its bounding box, which is its
+-- index key in GiST and SP-GiST, and then in the internal keys above it.  A
+-- key with a NaN has no distance to report and bounds its values by 0, so
+-- a kNN scan returns the rows in the same order as a sort of the operator's
+-- results, here with the NaN polygon at distance 0.
+CREATE TEMP TABLE poly_knn_nan (id int, g polygon);
+INSERT INTO poly_knn_nan
+  SELECT x * 100 + y, polygon(box(point(x, y), point(x + 1, y + 1)))
+    FROM generate_series(0, 44) x, generate_series(0, 44) y;
+INSERT INTO poly_knn_nan VALUES (-1, '((0,0),(NaN,1),(1,1))');
+CREATE TEMP TABLE poly_knn_nan_seq AS
+  SELECT row_number() OVER (ORDER BY g <-> point '(10,10)', id) AS rn,
+         g <-> point '(10,10)' AS dist
+    FROM poly_knn_nan;
+CREATE INDEX poly_knn_nan_idx ON poly_knn_nan USING gist (g);
+SET enable_seqscan = OFF;
+SET enable_bitmapscan = OFF;
+SELECT count(*) AS mismatches
+  FROM (SELECT row_number() OVER () AS rn, g <-> point '(10,10)' AS dist
+          FROM (SELECT g FROM poly_knn_nan
+                 ORDER BY g <-> point '(10,10)') s) i
+  FULL JOIN poly_knn_nan_seq q USING (rn)
+ WHERE i.dist IS DISTINCT FROM q.dist;
+ mismatches 
+------------
+          0
+(1 row)
+
+DROP INDEX poly_knn_nan_idx;
+CREATE INDEX poly_knn_nan_idx ON poly_knn_nan USING spgist (g poly_ops);
+SELECT count(*) AS mismatches
+  FROM (SELECT row_number() OVER () AS rn, g <-> point '(10,10)' AS dist
+          FROM (SELECT g FROM poly_knn_nan
+                 ORDER BY g <-> point '(10,10)') s) i
+  FULL JOIN poly_knn_nan_seq q USING (rn)
+ WHERE i.dist IS DISTINCT FROM q.dist;
+ mismatches 
+------------
+          0
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+DROP TABLE poly_knn_nan, poly_knn_nan_seq;
 -- test non-error-throwing API for some core types
 SELECT pg_input_is_valid('200', 'box');
  pg_input_is_valid 

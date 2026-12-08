@@ -3016,9 +3016,11 @@ box_closept_point_edges(Point *result, BOX *box, Point *pt)
  * given point, and return the distance of the two points.
  *
  * A box's edges are parallel to the axes, so the closest point is the point
- * clamped to the box, and the distance follows with no line arithmetic.
- * This is how the GiST and SP-GiST box opclasses compute the distance to a
- * box, so a kNN index scan returns rows in the operator's order.
+ * clamped to the box, and the distance follows with no line arithmetic.  The
+ * GiST and SP-GiST support functions use this through point_box_distance()
+ * for keys that are the indexed boxes, so the distances an index scan
+ * returns are the operator's, and through point_box_distance_bound() for
+ * keys that bound other values.
  */
 static float8
 box_closept_point(Point *result, BOX *box, Point *pt)
@@ -3077,6 +3079,39 @@ box_closept_point(Point *result, BOX *box, Point *pt)
 		*result = closept;
 
 	return hypot(dx, dy);
+}
+
+/*
+ * Distance from 'pt' to the nearest point of 'box', for the index support
+ * functions; see box_closept_point().  This is the operator's own result, so
+ * an index whose leaf keys are the indexed boxes returns it as is.
+ */
+float8
+point_box_distance(Point *pt, BOX *box)
+{
+	return box_closept_point(NULL, box, pt);
+}
+
+/*
+ * A lower bound on the distance from 'pt' to anything inside 'box', for an
+ * index key that bounds other values rather than being one.
+ *
+ * Without NaNs this is point_box_distance(), which is exact for the box and
+ * so a bound for what it contains, up to the rounding in building the box.
+ * A key with a NaN, which one NaN value below it is enough to make, says
+ * nothing about where those values are, and neither does a NaN query point.
+ * Whatever the distance computes then is no bound; NaN, which sorts after
+ * every number, is the worst case.  0 is always safe.
+ */
+float8
+point_box_distance_bound(Point *pt, BOX *box)
+{
+	if (isnan(pt->x) || isnan(pt->y) ||
+		isnan(box->low.x) || isnan(box->low.y) ||
+		isnan(box->high.x) || isnan(box->high.y))
+		return 0.0;
+
+	return point_box_distance(pt, box);
 }
 
 Datum
