@@ -90,8 +90,8 @@
  *     SELECT col1, col2, col3,               -- same as above
  *            CASE WHEN ROW(col1, col2) = ANY (ARRAY[cpa]) THEN 'Y' ELSE 'N' END,  -- compute cycle mark column
  *            cpa || ARRAY[ROW(col1, col2)]   -- record rows seen
- *       FROM (SELECT trosl, ctename.cmc, ctename.cpa FROM ctename) "*TROCRN*" (col1, col2, col3, cmc, cpa)
- *       WHERE cmc <> 'Y'
+ *       FROM (SELECT trosl, ctename.cmc, ctename.cpa FROM ctename
+ *             WHERE ctename.cmc <> 'Y') "*TROCRN*" (col1, col2, col3, cmc, cpa)
  * )
  *
  * The expression to compute the cycle mark column in the right-hand query is
@@ -495,8 +495,9 @@ rewriteSearchAndCycle(CommonTableExpr *cte)
 	/*
 	 * If the subquery had SELECT DISTINCT, rather than adding the new columns
 	 * to the DISTINCT semantics, let's just mark it DISTINCT ON.  (The new
-	 * columns should be immutable functions of the regular columns, or at
-	 * worst stable functions, so this doesn't break any semantics.)
+	 * columns carry the state of the parent worktable row, which can differ
+	 * among duplicates; but cyclic parents are filtered out below, so keeping
+	 * an arbitrary one's state doesn't break any semantics.)
 	 */
 	if (newsubquery->distinctClause)
 		newsubquery->hasDistinctOn = true;
@@ -513,10 +514,12 @@ rewriteSearchAndCycle(CommonTableExpr *cte)
 		Expr	   *expr;
 
 		/*
-		 * Add cmc <> cmv condition
+		 * Add cmc <> cmv condition.  This must go into the WHERE clause of
+		 * the original recursive term, so that cyclic rows are discarded
+		 * before any DISTINCT, GROUP BY or window functions there.
 		 */
 		expr = make_opclause(cte->cycle_clause->cycle_mark_neop, BOOLOID, false,
-							 (Expr *) makeVar(1, cmc_attno,
+							 (Expr *) makeVar(cte_rtindex, cmc_attno,
 											  cte->cycle_clause->cycle_mark_type,
 											  cte->cycle_clause->cycle_mark_typmod,
 											  cte->cycle_clause->cycle_mark_collation, 0),
@@ -524,10 +527,11 @@ rewriteSearchAndCycle(CommonTableExpr *cte)
 							 InvalidOid,
 							 cte->cycle_clause->cycle_mark_collation);
 
-		newq2->jointree = makeFromExpr(list_make1(rtr), (Node *) expr);
+		newsubquery->jointree->quals = make_and_qual(newsubquery->jointree->quals,
+													 (Node *) expr);
 	}
-	else
-		newq2->jointree = makeFromExpr(list_make1(rtr), NULL);
+
+	newq2->jointree = makeFromExpr(list_make1(rtr), NULL);
 
 	/*
 	 * Make target list
