@@ -6242,7 +6242,12 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 			{
 				have_grouping = true;
 
-				if (list_length(subquery->distinctClause) == 1)
+				/*
+				 * Set-returning functions in the target list run after the
+				 * DISTINCT step, so they can repeat each key.
+				 */
+				if (list_length(subquery->distinctClause) == 1 &&
+					!subquery->hasTargetSRFs)
 					vardata->isunique = true;
 			}
 			else
@@ -6256,7 +6261,9 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 			{
 				have_grouping = true;
 
-				if (list_length(subquery->groupClause) == 1)
+				/* As above, SRFs in the target list can repeat each key */
+				if (list_length(subquery->groupClause) == 1 &&
+					!subquery->hasTargetSRFs)
 					vardata->isunique = true;
 			}
 			else if (!have_grouping)
