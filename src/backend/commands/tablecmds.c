@@ -10442,6 +10442,25 @@ ATExecAddIndexConstraint(AlteredTableInfo *tab, Relation rel,
 
 	indexName = pstrdup(RelationGetRelationName(indexRel));
 
+	/*
+	 * An index that is a partition of a non-deferrable index can't be made
+	 * deferrable, since it must match its parent.
+	 */
+	if (stmt->deferrable && indexRel->rd_rel->relispartition)
+	{
+		Oid			parentIdxId = get_partition_parent(index_oid, false);
+		Relation	parentIdx = index_open(parentIdxId, AccessShareLock);
+		bool		parentImmediate = parentIdx->rd_index->indimmediate;
+
+		index_close(parentIdx, AccessShareLock);
+		if (parentImmediate)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot make index \"%s\" deferrable", indexName),
+					 errdetail("Index \"%s\" is a partition of non-deferrable index \"%s\".",
+							   indexName, get_rel_name(parentIdxId))));
+	}
+
 	indexInfo = BuildIndexInfo(indexRel);
 
 	/* this should have been checked at parse time */
@@ -22175,6 +22194,14 @@ AttachPartitionEnsureIndexes(List **wqueue, Relation rel, Relation attachrel)
 			if (!attachrelIdxRels[i]->rd_index->indisvalid)
 				continue;
 
+			/*
+			 * A deferrable index can't stand in for a non-deferrable one, nor
+			 * vice versa.
+			 */
+			if (attachrelIdxRels[i]->rd_index->indimmediate !=
+				idxRel->rd_index->indimmediate)
+				continue;
+
 			if (CompareIndexInfo(attachInfos[i], info,
 								 attachrelIdxRels[i]->rd_indcollation,
 								 idxRel->rd_indcollation,
@@ -23181,7 +23208,8 @@ ATExecAttachPartitionIdx(List **wqueue, Relation parentIdx, RangeVar *name)
 							  parentIdx->rd_indcollation,
 							  partIdx->rd_opfamily,
 							  parentIdx->rd_opfamily,
-							  attmap))
+							  attmap) ||
+			partIdx->rd_index->indimmediate != parentIdx->rd_index->indimmediate)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 					 errmsg("cannot attach index \"%s\" as a partition of index \"%s\"",

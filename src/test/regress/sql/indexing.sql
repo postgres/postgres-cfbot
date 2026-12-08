@@ -1019,3 +1019,32 @@ alter table idx_excl_part_1 drop constraint idxpart_1_id_data_excl;
 alter table idx_excl_part_1 add constraint idxpart_1_id_data_excl exclude using gist (a with =, b with &&);
 alter index idxpart_id_data_excl attach partition idxpart_1_id_data_excl;
 -- leave these tables around, for pg_upgrade testing
+
+-- A deferrable index must not be attached under a non-deferrable one, or
+-- the other way around
+create table idxpart_dfr (a int, primary key (a)) partition by range (a);
+create table idxpart_dfr1 (a int, primary key (a) deferrable);
+alter table idxpart_dfr attach partition idxpart_dfr1 for values from (0) to (10);
+drop table idxpart_dfr1;
+create table idxpart_dfr1 partition of idxpart_dfr for values from (0) to (10);
+create table idxpart_dfr2 (a int not null, unique (a) deferrable);
+alter table idxpart_dfr attach partition idxpart_dfr2 for values from (10) to (20);
+create unique index idxpart_dfr_u on only idxpart_dfr (a);
+alter index idxpart_dfr_u attach partition idxpart_dfr2_a_key;
+select c.relname, i.indimmediate, inh.inhparent::regclass as parent
+  from pg_index i join pg_class c on c.oid = i.indexrelid
+  left join pg_inherits inh on inh.inhrelid = c.oid
+  where c.relname like 'idxpart_dfr%' order by c.relname;
+drop table idxpart_dfr;
+-- the same through CREATE UNIQUE INDEX on the parent, and through making
+-- an attached index deferrable afterwards
+create table idxpart_dfr (a int not null) partition by range (a);
+create table idxpart_dfr1 partition of idxpart_dfr for values from (0) to (10);
+alter table idxpart_dfr1 add constraint idxpart_dfr1_d unique (a) deferrable;
+create unique index idxpart_dfr_a on idxpart_dfr (a);
+select c.relname, i.indimmediate, inh.inhparent::regclass as parent
+  from pg_index i join pg_class c on c.oid = i.indexrelid
+  left join pg_inherits inh on inh.inhrelid = c.oid
+  where c.relname like 'idxpart_dfr%' order by c.relname;
+alter table idxpart_dfr1 add constraint idxpart_dfr1_u unique using index idxpart_dfr1_a_idx deferrable;
+drop table idxpart_dfr;
