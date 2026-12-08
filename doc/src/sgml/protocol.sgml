@@ -335,9 +335,10 @@
 
      <tbody>
       <row>
-       <entry namest="last" align="center" valign="middle">
-        <emphasis>(No supported protocol extensions are currently defined.)</emphasis>
-       </entry>
+       <entry><literal>_pq_.pinned_snapshots</literal></entry>
+       <entry><literal>1</literal></entry>
+       <entry>PostgreSQL 20 and later</entry>
+       <entry>Enables the <link linkend="protocol-pinned-snapshots">pinned snapshot protocol</link>.</entry>
       </row>
      </tbody>
     </tgroup>
@@ -379,6 +380,50 @@
      </tbody>
     </tgroup>
    </table>
+   <sect3 id="protocol-pinned-snapshots">
+    <title>Pinned Snapshots</title>
+
+    <para>
+     A client requests this extension by including
+     <literal>_pq_.pinned_snapshots=1</literal> in its startup packet.
+     The server confirms support with a <literal>ParameterStatus</literal>
+     message for <literal>_pq_.pinned_snapshots</literal> with value
+     <literal>1</literal> before the first <literal>ReadyForQuery</literal>.
+     The client must receive that confirmation before sending
+     <literal>BindWithSnapshot</literal> or <literal>ReleaseSnapshots</literal>.
+     Replication connections and COPY transfers do not accept these messages.
+    </para>
+
+    <para>
+     <literal>BindWithSnapshot</literal> selects a fresh snapshot or
+     a transaction-local pinned snapshot. The selected snapshot controls
+     Bind parameter input and replanning, and is carried into execution
+     by the bound portal. Plannable queries and snapshot-taking utility
+     commands can use it, including <command>DECLARE CURSOR</command>.
+     Transaction and cursor control commands use ordinary Bind semantics.
+     Pinned modes require an active <literal>READ COMMITTED</literal>
+     transaction outside parallel operation and historic snapshot mode.
+    </para>
+
+    <para>
+     A transaction can hold up to 1024 pins. Each pin belongs to the whole
+     transaction and survives savepoint rollback and release. Clients can
+     release pins at any healthy savepoint depth, and releasing an absent
+     ID has no effect. A portal already bound to a snapshot keeps its own
+     reference. A transaction with pins cannot be prepared for two-phase
+     commit.
+    </para>
+
+    <para>
+     Both frontend messages follow the extended-query error recovery rules.
+     The server skips subsequent messages in the exchange after an error
+     until <literal>Sync</literal>. A <literal>ReleaseSnapshots</literal>
+     received after <literal>Sync</literal> in an aborted transaction reports
+     <literal>25P02</literal> (<symbol>in_failed_sql_transaction</symbol>). Releases already
+     acknowledged in the exchange survive later errors and savepoint rollback.
+    </para>
+   </sect3>
+
   </sect2>
  </sect1>
 
@@ -4424,6 +4469,24 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
     </listitem>
    </varlistentry>
 
+   <varlistentry id="protocol-message-formats-BindWithSnapshot">
+    <term>BindWithSnapshot (F)</term>
+    <listitem>
+     <para>
+      Byte1('b'), followed by Int32 message length including the length
+      word. The body starts with Int8 snapshot mode and Int64 snapshot ID,
+      followed by the body of a <literal>Bind</literal> message.
+     </para>
+     <para>
+      Mode 0 takes a fresh snapshot and requires ID zero. Mode 1 uses
+      the named pin or takes and pins a snapshot under that ID. Mode 2
+      uses an existing pin and reports an error if the pin is absent.
+      Modes 1 and 2 require a nonzero ID. A successful bind yields
+      <literal>BindComplete</literal>.
+     </para>
+    </listitem>
+   </varlistentry>
+
    <varlistentry id="protocol-message-formats-BindComplete">
     <term>BindComplete (B)</term>
     <listitem>
@@ -5952,6 +6015,28 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        </listitem>
       </varlistentry>
      </variablelist>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="protocol-message-formats-ReleaseSnapshots">
+    <term>ReleaseSnapshots (F)</term>
+    <listitem>
+     <para>
+      Byte1('r'), followed by Int32 message length including the length
+      word, Int32 snapshot ID count (0 through 1024), and that many Int64
+      nonzero snapshot IDs. The server validates the complete message before
+      releasing any pins. It responds with
+      <literal>ReleaseSnapshotsComplete</literal> or <literal>ErrorResponse</literal>.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="protocol-message-formats-ReleaseSnapshotsComplete">
+    <term>ReleaseSnapshotsComplete (B)</term>
+    <listitem>
+     <para>
+      Byte1('4'), followed by Int32(4). The message body is empty.
+     </para>
     </listitem>
    </varlistentry>
 
