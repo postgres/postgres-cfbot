@@ -424,6 +424,12 @@ SocketBackend(StringInfo inBuf)
 			ignore_till_sync = false;
 			break;
 
+		case PqMsg_ReleaseSnapshots:
+			maxmsglen = 8 + PQ_QUERY_SNAPSHOTS_MAX_IDS * sizeof(uint64);
+			doing_extended_query_message = true;
+			break;
+
+		case PqMsg_BindWithSnapshot:
 		case PqMsg_Bind:
 		case PqMsg_Parse:
 			maxmsglen = PQ_LARGE_MESSAGE_LIMIT;
@@ -1672,8 +1678,10 @@ exec_parse_message(const char *query_string,	/* string to execute */
  * Process a "Bind" message to create a portal from a prepared statement
  */
 static void
-exec_bind_message(StringInfo input_message)
+exec_bind_message(StringInfo input_message, bool with_snapshot)
 {
+	int			snapshot_mode = PQ_SNAPSHOT_FRESH;
+	uint64		wire_snap_id = 0;
 	const char *portal_name;
 	const char *stmt_name;
 	int			numPFormats;
@@ -1694,6 +1702,17 @@ exec_bind_message(StringInfo input_message)
 	ParamsErrorCbData params_data;
 	ErrorContextCallback params_errcxt;
 	ListCell   *lc;
+
+	if (with_snapshot)
+	{
+		snapshot_mode = pq_getmsgbyte(input_message);
+		wire_snap_id = pq_getmsgint64(input_message);
+		if (snapshot_mode > PQ_SNAPSHOT_USE ||
+			((snapshot_mode == PQ_SNAPSHOT_FRESH) != (wire_snap_id == 0)))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROTOCOL_VIOLATION),
+					 errmsg("invalid BindWithSnapshot mode or snapshot ID")));
+	}
 
 	/* Get the fixed part of the message */
 	portal_name = pq_getmsgstring(input_message);
@@ -1832,9 +1851,35 @@ exec_bind_message(StringInfo input_message)
 	 * snapshot active till we're done, so that plancache.c doesn't have to
 	 * take new ones.
 	 */
-	if (numParams > 0 ||
-		(psrc->raw_parse_tree &&
-		 analyze_requires_snapshot(psrc->raw_parse_tree)))
+	if (with_snapshot && psrc->raw_parse_tree)
+	{
+		Node	   *stmt = psrc->raw_parse_tree->stmt;
+
+		/*
+		 * BindWithSnapshot applies to plannable queries and snapshot-taking
+		 * utility commands (including DECLARE CURSOR, whose created cursor
+		 * inherits the active snapshot).  ClosePortalStmt uses ordinary Bind
+		 * semantics even though it normally requires a snapshot.
+		 */
+		if (!IsA(stmt, ClosePortalStmt) && StmtRequiresSnapshot(stmt))
+		{
+			Snapshot	snapshot;
+
+			if (snapshot_mode == PQ_SNAPSHOT_FRESH)
+				snapshot = GetTransactionSnapshot();
+			else
+				snapshot = GetPinnedQuerySnapshot(wire_snap_id,
+												  snapshot_mode == PQ_SNAPSHOT_PIN_OR_USE);
+			portal->boundSnapshot = RegisterSnapshotOnOwner(snapshot, portal->resowner);
+			PushCopiedSnapshot(portal->boundSnapshot);
+			UpdateActiveSnapshotCommandId();
+			snapshot_set = true;
+		}
+	}
+
+	if (!snapshot_set &&
+		(numParams > 0 ||
+		 (psrc->raw_parse_tree && analyze_requires_snapshot(psrc->raw_parse_tree))))
 	{
 		PushActiveSnapshot(GetTransactionSnapshot());
 		snapshot_set = true;
@@ -2102,7 +2147,9 @@ exec_bind_message(StringInfo input_message)
 	/*
 	 * And we're ready to start portal execution.
 	 */
-	PortalStart(portal, params, 0, InvalidSnapshot);
+	PortalStart(portal, params, 0, portal->boundSnapshot);
+	if (portal->strategy == PORTAL_ONE_SELECT)
+		PortalReleaseBoundSnapshot(portal);
 
 	/*
 	 * Apply the result format requests to the portal.
@@ -4503,6 +4550,15 @@ PostgresMain(const char *dbname, const char *username)
 	 * appropriate.
 	 */
 	BeginReportingGUCOptions();
+	if (MyProcPort && MyProcPort->pinned_snapshots_enabled)
+	{
+		StringInfoData buf;
+
+		pq_beginmessage(&buf, PqMsg_ParameterStatus);
+		pq_sendstring(&buf, PQ_PINNED_SNAPSHOTS_OPTION);
+		pq_sendstring(&buf, "1");
+		pq_endmessage(&buf);
+	}
 
 	/*
 	 * Also set up handler to log session end; we have to wait till now to be
@@ -4996,8 +5052,44 @@ PostgresMain(const char *dbname, const char *username)
 				}
 				break;
 
+			case PqMsg_ReleaseSnapshots:
+			case PqMsg_BindWithSnapshot:
 			case PqMsg_Bind:
 				forbidden_in_wal_sender(firstchar);
+				if (firstchar != PqMsg_Bind &&
+					(!MyProcPort || !MyProcPort->pinned_snapshots_enabled))
+					ereport(ERROR,
+							(errcode(ERRCODE_PROTOCOL_VIOLATION),
+							 errmsg("pinned snapshot protocol was not negotiated")));
+
+				if (firstchar == PqMsg_ReleaseSnapshots)
+				{
+					uint32		count = pq_getmsgint(&input_message, 4);
+					uint64		wire_snap_ids[PQ_QUERY_SNAPSHOTS_MAX_IDS];
+
+					if (count > PQ_QUERY_SNAPSHOTS_MAX_IDS)
+						ereport(ERROR,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg("too many pinned snapshot IDs in ReleaseSnapshots")));
+					for (uint32 i = 0; i < count; i++)
+					{
+						wire_snap_ids[i] = pq_getmsgint64(&input_message);
+						if (wire_snap_ids[i] == 0)
+							ereport(ERROR,
+									(errcode(ERRCODE_PROTOCOL_VIOLATION),
+									 errmsg("invalid pinned snapshot ID in ReleaseSnapshots")));
+					}
+					pq_getmsgend(&input_message);
+					if (IsAbortedTransactionBlockState())
+						ereport(ERROR,
+								(errcode(ERRCODE_IN_FAILED_SQL_TRANSACTION),
+								 errmsg("current transaction is aborted, "
+										"commands ignored until end of transaction block")));
+
+					ReleasePinnedQuerySnapshots(count, wire_snap_ids);
+					pq_putemptymessage(PqMsg_ReleaseSnapshotsComplete);
+					break;
+				}
 
 				/* Set statement_timestamp() */
 				SetCurrentStatementStartTimestamp();
@@ -5006,7 +5098,7 @@ PostgresMain(const char *dbname, const char *username)
 				 * this message is complex enough that it seems best to put
 				 * the field extraction out-of-line
 				 */
-				exec_bind_message(&input_message);
+				exec_bind_message(&input_message, firstchar == PqMsg_BindWithSnapshot);
 
 				/* exec_bind_message does valgrind_report_error_query */
 				break;

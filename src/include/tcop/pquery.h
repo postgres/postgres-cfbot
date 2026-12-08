@@ -45,6 +45,7 @@ extern uint64 PortalRunFetch(Portal portal,
 							 DestReceiver *dest);
 
 extern bool PlannedStmtRequiresSnapshot(PlannedStmt *pstmt);
+extern bool StmtRequiresSnapshot(Node *stmt);
 
 extern void EnsurePortalSnapshotExists(void);
 
