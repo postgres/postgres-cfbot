@@ -600,3 +600,46 @@ SELECT DISTINCT y, x FROM distinct_tbl ORDER BY y;
 
 RESET enable_hashagg;
 DROP TABLE distinct_tbl;
+-- A set-returning function in the target list runs after DISTINCT ON and
+-- GROUP BY, so it can repeat each key.  The planner must not treat the key
+-- as unique then, or it underestimates a filter on it.
+CREATE TABLE distinct_srf (k int);
+INSERT INTO distinct_srf SELECT (g % 100) + 1 FROM generate_series(1, 10000) g;
+ANALYZE distinct_srf;
+CREATE FUNCTION distinct_srf_est(query text) RETURNS int
+LANGUAGE plpgsql AS
+$$
+DECLARE
+    ln text;
+BEGIN
+    FOR ln IN EXECUTE format('EXPLAIN %s', query)
+    LOOP
+        RETURN substring(ln FROM ' rows=(\d+) ')::int;
+    END LOOP;
+END;
+$$;
+-- estimated rows of the outer scan: 1 would be wrong, 1000 are returned
+SELECT distinct_srf_est($$SELECT * FROM (SELECT DISTINCT ON (k) k, generate_series(1, 1000) AS e
+  FROM distinct_srf ORDER BY k OFFSET 0) s WHERE k = 1$$) > 100 AS srf_distinct_on;
+ srf_distinct_on 
+-----------------
+ t
+(1 row)
+
+SELECT distinct_srf_est($$SELECT * FROM (SELECT k, generate_series(1, 1000) AS e
+  FROM distinct_srf GROUP BY k OFFSET 0) s WHERE k = 1$$) > 100 AS srf_group_by;
+ srf_group_by 
+--------------
+ t
+(1 row)
+
+-- without a set-returning function the key is still known to be unique
+SELECT distinct_srf_est($$SELECT * FROM (SELECT DISTINCT ON (k) k, 1 AS e
+  FROM distinct_srf ORDER BY k OFFSET 0) s WHERE k = 1$$) = 1 AS plain_distinct_on;
+ plain_distinct_on 
+-------------------
+ t
+(1 row)
+
+DROP FUNCTION distinct_srf_est(text);
+DROP TABLE distinct_srf;
