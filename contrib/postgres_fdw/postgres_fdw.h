@@ -174,6 +174,12 @@ extern unsigned int GetCursorNumber(PGconn *conn);
 extern unsigned int GetPrepStmtNumber(PGconn *conn);
 extern void do_sql_command(PGconn *conn, const char *sql);
 extern PGresult *pgfdw_get_result(PGconn *conn);
+extern PGresult *pgfdw_exec_params(PgFdwConnState *state, const char *sql,
+								   int nparams, const char *const *values);
+extern PGresult *pgfdw_exec_prepared(PgFdwConnState *state, const char *stmt_name,
+									 int nparams, const char *const *values,
+									 bool fresh_snapshot,
+									 const char *sql_for_error);
 extern PGresult *pgfdw_exec_query(PGconn *conn, const char *query,
 								  PgFdwConnState *state);
 pg_noreturn extern void pgfdw_report_error(PGresult *res, PGconn *conn,
