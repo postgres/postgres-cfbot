@@ -1,0 +1,21 @@
+Parsed test spec with 3 sessions
+
+starting permutation: lock_parent detach update_const update_subquery check_rows unlock_parent
+step lock_parent: BEGIN; LOCK TABLE ONLY detach_route IN ACCESS SHARE MODE;
+step detach: ALTER TABLE detach_route DETACH PARTITION detach_route_p1 CONCURRENTLY; <waiting ...>
+step update_const: UPDATE detach_route SET a = 1 WHERE a = 0 RETURNING tableoid::regclass, a;
+ERROR:  no partition of relation "detach_route" found for row
+step update_subquery: UPDATE detach_route SET a = 1 WHERE a = (SELECT 0) RETURNING tableoid::regclass, a;
+ERROR:  no partition of relation "detach_route" found for row
+step check_rows: SELECT a FROM detach_route_p0; SELECT a FROM detach_route_p1;
+a
+-
+0
+(1 row)
+
+a
+-
+(0 rows)
+
+step unlock_parent: COMMIT;
+step detach: <... completed>
