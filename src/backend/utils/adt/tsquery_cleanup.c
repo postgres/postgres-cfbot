@@ -340,8 +340,15 @@ clean_stopword_intree(NODE *node, int *ladd, int *radd)
 		}
 		else if (isphrase)
 		{
-			/* Absorb appropriate corrections at this level */
-			node->valnode->qoperator.distance += lradd + rladd;
+			/*
+			 * Absorb appropriate corrections at this level.  The sum is
+			 * computed in an int and clamped to MAXENTRYPOS, the largest
+			 * distance the parser accepts, so it cannot wrap around the
+			 * int16 distance field.
+			 */
+			node->valnode->qoperator.distance =
+				Min(node->valnode->qoperator.distance + lradd + rladd,
+					MAXENTRYPOS);
 			/* Propagate up any unaccounted-for corrections */
 			*ladd = lladd;
 			*radd = rradd;
