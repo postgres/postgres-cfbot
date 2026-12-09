@@ -209,6 +209,8 @@ extern Selectivity booltestsel(PlannerInfo *root, BoolTestType booltesttype,
 extern Selectivity nulltestsel(PlannerInfo *root, NullTestType nulltesttype,
 							   Node *arg, int varRelid,
 							   JoinType jointype, SpecialJoinInfo *sjinfo);
+extern Selectivity distinctnullsel(PlannerInfo *root, List *args,
+								   SpecialJoinInfo *sjinfo);
 extern Selectivity scalararraysel(PlannerInfo *root,
 								  ScalarArrayOpExpr *clause,
 								  bool is_join_clause,
