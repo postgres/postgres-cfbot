@@ -18,6 +18,7 @@
 #include "catalog/pg_type_d.h"
 #include "funcapi.h"
 #include "mb/pg_wchar.h"
+#include "postmaster/bgworker.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
@@ -252,16 +253,17 @@ pg_get_backend_memory_contexts(PG_FUNCTION_ARGS)
 
 /*
  * pg_log_backend_memory_contexts
- *		Signal a backend or an auxiliary process to log its memory contexts.
+ *		Signal a backend, auxiliary process or background worker to log its
+ *		memory contexts.
  *
  * By default, only superusers are allowed to signal to log the memory
  * contexts because allowing any users to issue this request at an unbounded
  * rate would cause lots of log messages and which can lead to denial of
  * service. Additional roles can be permitted with GRANT.
  *
- * On receipt of this signal, a backend or an auxiliary process sets the flag
- * in the signal handler, which causes the next CHECK_FOR_INTERRUPTS()
- * or process-specific interrupt handler to log the memory contexts.
+ * On receipt of this signal, the target process sets the flag in the signal
+ * handler, which causes the next CHECK_FOR_INTERRUPTS() or process-specific
+ * interrupt handler to log the memory contexts.
  */
 Datum
 pg_log_backend_memory_contexts(PG_FUNCTION_ARGS)
@@ -269,24 +271,34 @@ pg_log_backend_memory_contexts(PG_FUNCTION_ARGS)
 	int			pid = PG_GETARG_INT32(0);
 	PGPROC	   *proc;
 	ProcNumber	procNumber = INVALID_PROC_NUMBER;
+	bool		found = false;
 
 	/*
-	 * See if the process with given pid is a backend or an auxiliary process.
+	 * See if the process with given pid is a backend, an auxiliary process or
+	 * a background worker. When a PGPROC is found, pass its procNumber to
+	 * SendProcSignal() for a direct lookup. Shared-memory-only workers have a
+	 * PGPROC but are not in ProcArray, so use a PID-based lookup for them.
 	 */
 	proc = BackendPidGetProc(pid);
 	if (proc == NULL)
 		proc = AuxiliaryPidGetProc(pid);
+	if (proc != NULL)
+	{
+		procNumber = GetNumberFromPGProc(proc);
+		found = true;
+	}
+	else if (GetBackgroundWorkerTypeByPid(pid) != NULL)
+		found = true;
 
 	/*
-	 * BackendPidGetProc() and AuxiliaryPidGetProc() return NULL if the pid
-	 * isn't valid; but by the time we reach kill(), a process for which we
-	 * get a valid proc here might have terminated on its own.  There's no way
-	 * to acquire a lock on an arbitrary process to prevent that. But since
-	 * this mechanism is usually used to debug a backend or an auxiliary
-	 * process running and consuming lots of memory, that it might end on its
-	 * own first and its memory contexts are not logged is not a problem.
+	 * By the time we reach kill(), a process which has been validated here
+	 * might have terminated on its own.  There's no way to acquire a lock on
+	 * an arbitrary process to prevent that. But since this mechanism is
+	 * usually used to debug a backend or an auxiliary process running and
+	 * consuming lots of memory, that it might end on its own first and its
+	 * memory contexts are not logged is not a problem.
 	 */
-	if (proc == NULL)
+	if (!found)
 	{
 		/*
 		 * This is just a warning so a loop-through-resultset will not abort
@@ -297,7 +309,6 @@ pg_log_backend_memory_contexts(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(false);
 	}
 
-	procNumber = GetNumberFromPGProc(proc);
 	if (SendProcSignal(pid, PROCSIG_LOG_MEMORY_CONTEXT, procNumber) < 0)
 	{
 		/* Again, just a warning to allow loops */
