@@ -558,13 +558,15 @@ ExecHashTableCreate(HashState *state)
 	 * Create temporary memory contexts in which to keep the hashtable working
 	 * storage.  See notes in executor/hashjoin.h.
 	 */
-	hashtable->hashCxt = AllocSetContextCreate(CurrentMemoryContext,
-											   "HashTableContext",
-											   ALLOCSET_DEFAULT_SIZES);
+	hashtable->hashCxt = AllocSetContextCreateExtended(CurrentMemoryContext,
+													   "HashTableContext",
+													   ALLOCSET_2MB_HUGEPAGES_SIZES,
+													   MCXT_2MB_HUGEPAGES_TRY);
 
-	hashtable->batchCxt = AllocSetContextCreate(hashtable->hashCxt,
-												"HashBatchContext",
-												ALLOCSET_DEFAULT_SIZES);
+	hashtable->batchCxt = AllocSetContextCreateExtended(hashtable->hashCxt,
+														"HashBatchContext",
+														ALLOCSET_2MB_HUGEPAGES_SIZES,
+														MCXT_2MB_HUGEPAGES_TRY);
 
 	hashtable->spillCxt = AllocSetContextCreate(hashtable->hashCxt,
 												"HashSpillContext",
