@@ -174,6 +174,9 @@ ProcSignalInit(const uint8 *cancel_key, int cancel_key_len)
 	uint64		barrier_generation;
 	uint32		old_pss_pid;
 
+	/* Make sure that this process hasn't already grabbed a ProcSignal slot */
+	Assert(MyProcSignalSlot == NULL);
+
 	Assert(cancel_key_len >= 0 && cancel_key_len <= MAX_CANCEL_KEY_LENGTH);
 	if (MyProcNumber < 0)
 		elog(ERROR, "MyProcNumber not set");
