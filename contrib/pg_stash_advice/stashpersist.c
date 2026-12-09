@@ -160,6 +160,8 @@ pg_stash_advice_worker_main(Datum main_arg)
 	/* Periodically write to disk until terminated. */
 	while (!ShutdownRequestPending)
 	{
+		CHECK_FOR_INTERRUPTS();
+
 		/* In case of a SIGHUP, just reload the configuration. */
 		if (ConfigReloadPending)
 		{
