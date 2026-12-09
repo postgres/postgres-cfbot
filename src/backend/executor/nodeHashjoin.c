@@ -1406,6 +1406,8 @@ ExecHashJoinNewBatch(HashJoinState *hjstate)
 			ExecHashTableInsert(hashtable, slot, hashvalue);
 		}
 
+		ExecHashFinishLinks(hashtable);
+
 		/*
 		 * after we build the hash table, the inner batch file is no longer
 		 * needed
