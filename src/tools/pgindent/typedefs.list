@@ -3410,10 +3410,14 @@ WaitEvent
 WaitEventActivity
 WaitEventBuffer
 WaitEventClient
+WaitEventConsumer
 WaitEventCustomEntryByInfo
 WaitEventCustomEntryByName
 WaitEventIO
 WaitEventIPC
+WaitEventLocalBuffer
+WaitEventRecord
+WaitEventReportState
 WaitEventSet
 WaitEventTimeout
 WaitLSNProcInfo
@@ -4433,6 +4437,7 @@ varlena
 vartag_external
 vbits
 verifier_context
+wait_event_drain_callback
 walrcv_alter_slot_fn
 walrcv_check_conninfo_fn
 walrcv_connect_fn

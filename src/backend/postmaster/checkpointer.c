@@ -297,7 +297,7 @@ CheckpointerMain(const void *startup_data, size_t startup_data_len)
 		 */
 		LWLockReleaseAll();
 		ConditionVariableCancelSleep();
-		pgstat_report_wait_end();
+		pgstat_report_wait_end_abort();
 		pgaio_error_cleanup();
 		UnlockBuffers();
 		ReleaseAuxProcessResources(false);
@@ -684,6 +684,13 @@ ProcessCheckpointerInterrupts(void)
 	/* Perform logging of memory contexts of this process */
 	if (LogMemoryContextPending)
 		ProcessLogMemoryContextInterrupt();
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  Done
+	 * last, so that a consumer error cannot cause other pending interrupts to
+	 * be missed.
+	 */
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*

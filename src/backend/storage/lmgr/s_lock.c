@@ -62,11 +62,23 @@
 
 #ifdef S_LOCK_TEST
 /*
- * These are needed by pgstat_report_wait_start in the standalone compile of
- * s_lock_test.
+ * These are needed by pgstat_report_wait_start()/pgstat_report_wait_end() in
+ * the standalone compile of s_lock_test.  Timing is never enabled there, so
+ * the wait-timing slow paths are empty stubs; they exist only to satisfy the
+ * linker.
  */
 static uint32 local_my_wait_event_info;
-uint32	   *my_wait_event_info = &local_my_wait_event_info;
+WaitEventReportState wait_event_report_state = {&local_my_wait_event_info, NULL};
+
+void
+pgstat_wait_timing_begin_slow(uint32 wait_event_info)
+{
+}
+
+void
+pgstat_wait_timing_end_slow(void)
+{
+}
 #endif
 
 static int	spins_per_delay = DEFAULT_SPINS_PER_DELAY;
