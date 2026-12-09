@@ -536,6 +536,12 @@ typedef struct PgStatShared_Subscription
 	PgStat_StatSubEntry stats;
 } PgStatShared_Subscription;
 
+typedef struct PgStatShared_Tablespace
+{
+	PgStatShared_Common header;
+	PgStat_StatTablespaceEntry stats;
+} PgStatShared_Tablespace;
+
 typedef struct PgStatShared_ReplSlot
 {
 	PgStatShared_Common header;
@@ -855,6 +861,8 @@ extern void pgstat_reset_matching_entries(bool (*do_reset) (PgStatShared_HashEnt
 										  TimestampTz ts);
 
 extern void pgstat_request_entry_refs_gc(void);
+extern bool pgstat_need_entry_refs_gc(void);
+extern void pgstat_gc_entry_refs(void);
 extern dsa_pointer pgstat_alloc_entry_body(PgStat_Kind kind);
 extern PgStatShared_Common *pgstat_init_entry(PgStat_Kind kind,
 											  PgStatShared_HashEntry *shhashent,
@@ -888,6 +896,17 @@ extern void pgstat_wal_snapshot_cb(void);
 
 extern bool pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref, bool nowait);
 extern void pgstat_subscription_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
+
+
+/*
+ * Functions in pgstat_tablespace.c
+ */
+
+extern void pgstat_create_all_tablespaces(void);
+extern PgStat_PendingIO *pgstat_tablespace_pending_io(Oid spcoid);
+extern void pgstat_tablespace_collect_io(PgStat_PendingIO *pending_io);
+extern bool pgstat_tablespace_flush_cb(bool nowait);
+extern void pgstat_tablespace_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 
 
 /*
