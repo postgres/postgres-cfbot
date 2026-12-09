@@ -230,6 +230,8 @@ autoprewarm_main(Datum main_arg)
 	/* Periodically dump buffers until terminated. */
 	while (!ShutdownRequestPending)
 	{
+		CHECK_FOR_INTERRUPTS();
+
 		/* In case of a SIGHUP, just reload the configuration. */
 		if (ConfigReloadPending)
 		{

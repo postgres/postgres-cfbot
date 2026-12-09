@@ -249,7 +249,8 @@ typedef struct BackgroundWorker
    that are processed later by <function>CHECK_FOR_INTERRUPTS()</function>.
    <function>CHECK_FOR_INTERRUPTS()</function> should be called in any
    long-running loop to ensure that the background worker doesn't prevent the
-   system from shutting down in a timely fashion.
+   system from shutting down in a timely fashion or block completion of
+   ProcSignal barriers.
   </para>
 
   <para>
