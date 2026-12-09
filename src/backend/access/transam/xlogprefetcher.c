@@ -716,11 +716,7 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 			prefetcher->recent_idx =
 				(prefetcher->recent_idx + 1) % XLOGPREFETCHER_SEQ_WINDOW_SIZE;
 
-			/*
-			 * We could try to have a fast path for repeated references to the
-			 * same relation (with some scheme to handle invalidations
-			 * safely), but for now we'll call smgropen() every time.
-			 */
+			/* We have some basic same-relation caching fast path inside smgropen() */
 			reln = smgropen(block->rlocator, INVALID_PROC_NUMBER);
 
 			/*
