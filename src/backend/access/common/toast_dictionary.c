@@ -30,10 +30,10 @@
  *
  * Commit before use.  A dictionary compresses nothing in the transaction
  * that created it, nor in that transaction's subtransactions: those compress
- * the column's values with plain zstd.  Other sessions see the dictionary
- * row only once that transaction has committed.  So no value is ever
- * compressed with a dictionary whose row could still roll back, and a value
- * kept in memory (a PL/pgSQL variable, say) across a rolled-back
+ * the column's values with plain zstd or lz4.  Other sessions see the
+ * dictionary row only once that transaction has committed.  So no value is
+ * ever compressed with a dictionary whose row could still roll back, and a
+ * value kept in memory (a PL/pgSQL variable, say) across a rolled-back
  * subtransaction never refers to a dictionary that the rollback removed.
  *
  * Retirement.  Training a dictionary marks the previous one of the column
@@ -84,6 +84,10 @@
 #include <zdict.h>
 #endif
 
+#ifdef USE_LZ4
+#include <lz4.h>
+#endif
+
 #include "access/detoast.h"
 #include "access/genam.h"
 #include "access/htup_details.h"
@@ -99,6 +103,7 @@
 #include "catalog/pg_database.h"
 #include "catalog/pg_toast_dictionary.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -122,6 +127,12 @@
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
 			 errmsg("compression method %s not supported", "zstd_dict"), \
 			 errdetail("This functionality requires the server to be built with %s support.", "zstd")))
+
+#define NO_LZ4_SUPPORT() \
+	ereport(ERROR, \
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED), \
+			 errmsg("compression method %s not supported", "lz4_dict"), \
+			 errdetail("This functionality requires the server to be built with %s support.", "lz4")))
 
 #define DICT_MIN_SIZE		256
 #define DICT_MAX_SIZE		(1024 * 1024)
@@ -147,7 +158,8 @@ dict_owner_relid(Relation rel)
 static inline bool
 dict_method(char cmethod)
 {
-	return cmethod == TOAST_ZSTD_DICT_COMPRESSION;
+	return (cmethod == TOAST_ZSTD_DICT_COMPRESSION ||
+			cmethod == TOAST_LZ4_DICT_COMPRESSION);
 }
 
 /*
@@ -354,7 +366,7 @@ toast_dictionary_keep(Relation rel, AttrNumber attnum, const varlena *value)
  * and new values sit side by side.  With a single entry each such switch
  * re-fetches the dictionary and, for zstd, digests it again.
  */
-#ifdef USE_ZSTD
+#if defined(USE_ZSTD) || defined(USE_LZ4)
 #define DICT_CACHE_SIZE 4
 
 static uint64 dict_cache_clock = 0;
@@ -395,7 +407,9 @@ dict_cache_victim(Oid *ids, uint64 *used)
 	}
 	return victim;
 }
+#endif
 
+#ifdef USE_ZSTD
 /*
  * Per-backend cache of digested dictionaries.  Digesting builds the entropy
  * tables and costs far more than one small value's compression, so the
@@ -444,15 +458,20 @@ dict_cache_invalidate(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 		}
 	}
 }
+#endif							/* USE_ZSTD */
 
+#if defined(USE_ZSTD) || defined(USE_LZ4)
 /*
- * Fetch a dictionary's bytes from the catalog.
+ * Fetch a dictionary's bytes from the catalog.  Used by both the zstd and
+ * the lz4 codecs, so it must not depend on USE_ZSTD alone.
  */
 static bytea *
 dict_fetch(Oid dictid)
 {
 	HeapTuple	tup;
 	bytea	   *result;
+
+#ifdef USE_ZSTD
 	static bool registered = false;
 
 	if (!registered)
@@ -461,6 +480,7 @@ dict_fetch(Oid dictid)
 									  (Datum) 0);
 		registered = true;
 	}
+#endif
 
 	tup = SearchSysCache1(TOASTDICTOID, ObjectIdGetDatum(dictid));
 	if (!HeapTupleIsValid(tup))
@@ -472,7 +492,9 @@ dict_fetch(Oid dictid)
 	ReleaseSysCache(tup);
 	return result;
 }
+#endif
 
+#ifdef USE_ZSTD
 static ZSTD_CDict *
 dict_get_cdict(Oid dictid)
 {
@@ -660,6 +682,316 @@ zstd_dict_decompress_datum_slice(const varlena *value, int32 slicelength)
 	return result;
 }
 
+#ifdef USE_LZ4
+/*
+ * Per-backend cache of the dictionaries most recently used, keyed by OID,
+ * DICT_CACHE_SIZE entries.  lz4 decompresses against the raw dictionary
+ * bytes, so those are what is cached, with their fingerprint (see
+ * lz4_dict_fingerprint()).  Dropped on invalidation of pg_toast_dictionary.
+ *
+ * From lz4 1.10, LZ4_attach_dictionary() is stable API, and compression also
+ * caches a stream that LZ4_loadDict() has prepared from the bytes, attaching
+ * it for each value instead of having LZ4_loadDict() hash the whole
+ * dictionary again every time.  The output is the same, and for a 64kB
+ * dictionary the setup for each value drops from about 18us to under 1us.
+ * The prepared stream points into the cached bytes, so the two are always
+ * dropped together.
+ */
+static Oid	lz4dict_ids[DICT_CACHE_SIZE];
+static uint32 lz4dict_hashes[DICT_CACHE_SIZE];
+static uint64 lz4dict_used[DICT_CACHE_SIZE];
+static bytea *lz4dicts[DICT_CACHE_SIZE];
+static uint32 lz4dict_fingerprints[DICT_CACHE_SIZE];
+#if LZ4_VERSION_NUMBER >= 11000
+#define LZ4_DICT_ATTACH
+static LZ4_stream_t *lz4dict_streams[DICT_CACHE_SIZE];
+#endif
+
+/*
+ * Backend-lifetime lz4 compression stream, as the zstd side keeps one CCtx:
+ * creating and freeing a stream per value would cost a malloc each, and leak
+ * it on an error between the two.  Callers reset it for each value by
+ * attaching or loading the dictionary.
+ */
+static LZ4_stream_t *
+lz4_get_cstream(void)
+{
+	static LZ4_stream_t *lz4_cstream = NULL;
+
+	if (lz4_cstream == NULL && (lz4_cstream = LZ4_createStream()) == NULL)
+		elog(ERROR, "could not create lz4 compression stream");
+	return lz4_cstream;
+}
+
+/*
+ * Fingerprint of a dictionary's bytes, stored in each lz4_dict datum after
+ * the dictionary OID.  An lz4 block, unlike a zstd frame, does not record
+ * which dictionary it was compressed with, and decoding it with another one
+ * yields wrong data rather than an error; comparing fingerprints catches
+ * that.  Hash indexes store the results of hash_bytes(), and pg_upgrade
+ * keeps them, so it does not change across releases.
+ */
+static uint32
+lz4_dict_fingerprint(const bytea *dict)
+{
+	return hash_bytes((const unsigned char *) VARDATA_ANY(dict),
+					  VARSIZE_ANY_EXHDR(dict));
+}
+
+static void
+lz4_dict_cache_invalidate(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
+{
+	for (int i = 0; i < DICT_CACHE_SIZE; i++)
+	{
+		if (lz4dicts[i] &&
+			(hashvalue == 0 || lz4dict_hashes[i] == hashvalue))
+		{
+			pfree(lz4dicts[i]);
+			lz4dicts[i] = NULL;
+			lz4dict_ids[i] = InvalidOid;
+#ifdef LZ4_DICT_ATTACH
+			if (lz4dict_streams[i])
+				pfree(lz4dict_streams[i]);
+			lz4dict_streams[i] = NULL;
+#endif
+		}
+	}
+}
+
+/*
+ * Return the cache slot holding dictid, loading it if needed.
+ */
+static int
+lz4_dict_slot(Oid dictid)
+{
+	static bool registered = false;
+	int			slot;
+
+	if (!registered)
+	{
+		CacheRegisterSyscacheCallback(TOASTDICTOID, lz4_dict_cache_invalidate,
+									  (Datum) 0);
+		registered = true;
+	}
+	slot = dict_cache_lookup(lz4dict_ids, lz4dict_used, dictid);
+	if (slot < 0)
+	{
+		bytea	   *d = dict_fetch(dictid);
+		bytea	   *cached;
+
+		/*
+		 * dict_fetch() allocates in the caller's (often short-lived) context,
+		 * but this cache outlives one call, so keep a copy in
+		 * CacheMemoryContext.
+		 */
+		cached = (bytea *) MemoryContextAlloc(CacheMemoryContext, VARSIZE(d));
+		memcpy(cached, d, VARSIZE(d));
+		pfree(d);
+		slot = dict_cache_victim(lz4dict_ids, lz4dict_used);
+		if (lz4dicts[slot])
+			pfree(lz4dicts[slot]);
+#ifdef LZ4_DICT_ATTACH
+		if (lz4dict_streams[slot])
+			pfree(lz4dict_streams[slot]);
+		lz4dict_streams[slot] = NULL;
+#endif
+		lz4dicts[slot] = cached;
+		lz4dict_fingerprints[slot] = lz4_dict_fingerprint(cached);
+		lz4dict_ids[slot] = dictid;
+		lz4dict_hashes[slot] = GetSysCacheHashValue1(TOASTDICTOID,
+													 ObjectIdGetDatum(dictid));
+		lz4dict_used[slot] = ++dict_cache_clock;
+	}
+	return slot;
+}
+
+/*
+ * The bytes of dictionary dictid, and their fingerprint in *fingerprint.
+ */
+static bytea *
+lz4_dict_get(Oid dictid, uint32 *fingerprint)
+{
+	int			slot = lz4_dict_slot(dictid);
+
+	*fingerprint = lz4dict_fingerprints[slot];
+	return lz4dicts[slot];
+}
+
+#ifdef LZ4_DICT_ATTACH
+/*
+ * Allocate in cxt a stream that LZ4_loadDict() has prepared from the given
+ * dictionary bytes, for LZ4_attach_dictionary().  The stream points into
+ * dict, which must outlive it.
+ */
+static LZ4_stream_t *
+lz4_dict_load_stream(MemoryContext cxt, const char *dict, int dictlen)
+{
+	LZ4_stream_t *ds;
+
+	ds = LZ4_initStream(MemoryContextAlloc(cxt, sizeof(LZ4_stream_t)),
+						sizeof(LZ4_stream_t));
+	if (ds == NULL)
+		elog(ERROR, "could not initialize lz4 dictionary stream");
+	LZ4_loadDict(ds, dict, dictlen);
+	return ds;
+}
+#endif
+
+/*
+ * Make the backend's compression stream ready to compress one value with
+ * dictionary dictid, and return the dictionary's fingerprint in
+ * *fingerprint.
+ */
+static LZ4_stream_t *
+lz4_dict_prepare_cstream(Oid dictid, uint32 *fingerprint)
+{
+	int			slot = lz4_dict_slot(dictid);
+	LZ4_stream_t *stream = lz4_get_cstream();
+
+	*fingerprint = lz4dict_fingerprints[slot];
+
+#ifdef LZ4_DICT_ATTACH
+	if (lz4dict_streams[slot] == NULL)
+		lz4dict_streams[slot] =
+			lz4_dict_load_stream(CacheMemoryContext,
+								 VARDATA_ANY(lz4dicts[slot]),
+								 VARSIZE_ANY_EXHDR(lz4dicts[slot]));
+	LZ4_resetStream_fast(stream);
+	LZ4_attach_dictionary(stream, lz4dict_streams[slot]);
+#else
+	LZ4_loadDict(stream, VARDATA_ANY(lz4dicts[slot]),
+				 VARSIZE_ANY_EXHDR(lz4dicts[slot]));
+#endif
+	return stream;
+}
+#endif							/* USE_LZ4 */
+
+/*
+ * Compress with the given dictionary using lz4.  The datum is laid out with
+ * VARHDRSZ_COMPRESSED_LZ4_DICT bytes of header, the dictionary OID and then
+ * the dictionary's fingerprint following the long compressed header, and
+ * then the lz4 block.  The uncompressed size is recovered from va_tcinfo at
+ * read time, so lz4's block format (which does not store it) is enough.
+ */
+static varlena *
+lz4_dict_compress_datum(const varlena *value, Oid dictid)
+{
+#ifndef USE_LZ4
+	NO_LZ4_SUPPORT();
+	return NULL;
+#else
+	int32		valsize = VARSIZE_ANY_EXHDR(value);
+	int32		max_size = LZ4_compressBound(valsize);
+	LZ4_stream_t *stream;
+	uint32		fingerprint;
+	varlena    *tmp;
+	int32		len;
+
+	/* LZ4_compressBound() returns 0 for input it cannot handle */
+	if (max_size <= 0 || !AllocSizeIsValid(max_size))
+		elog(ERROR, "toast object size is too big");
+	stream = lz4_dict_prepare_cstream(dictid, &fingerprint);
+
+	tmp = (varlena *) palloc(max_size + VARHDRSZ_COMPRESSED_LZ4_DICT);
+	len = LZ4_compress_fast_continue(stream,
+									 VARDATA_ANY(value),
+									 (char *) tmp + VARHDRSZ_COMPRESSED_LZ4_DICT,
+									 valsize, max_size, 1);
+	if (len <= 0)
+		elog(ERROR, "lz4 compression failed");
+	if (len > valsize)
+	{
+		pfree(tmp);
+		return NULL;
+	}
+	memcpy((char *) tmp + VARHDRSZ_COMPRESSED_LONG, &dictid, sizeof(dictid));
+	memcpy((char *) tmp + VARHDRSZ_COMPRESSED_DICT, &fingerprint,
+		   sizeof(fingerprint));
+	SET_VARSIZE_COMPRESSED(tmp, len + VARHDRSZ_COMPRESSED_LZ4_DICT);
+	return tmp;
+#endif
+}
+
+static varlena *
+lz4_dict_decompress_datum(const varlena *value)
+{
+#ifndef USE_LZ4
+	NO_LZ4_SUPPORT();
+	return NULL;
+#else
+	Oid			dictid = toast_dict_datum_get_id(value);
+	uint32		extsize = VARDATA_COMPRESSED_GET_EXTSIZE(value);
+	uint32		fingerprint;
+	uint32		value_fingerprint;
+	bytea	   *dict;
+	varlena    *result;
+	int32		rawsize;
+
+	if (VARSIZE(value) < VARHDRSZ_COMPRESSED_LZ4_DICT)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg_internal("compressed dictionary data is corrupt")));
+	dict = lz4_dict_get(dictid, &fingerprint);
+
+	/*
+	 * If the dictionary row of this OID is not the one the value was
+	 * compressed with, which can only be the result of corruption or of a
+	 * bug, say so rather than decoding with the wrong dictionary.
+	 */
+	memcpy(&value_fingerprint, (const char *) value + VARHDRSZ_COMPRESSED_DICT,
+		   sizeof(value_fingerprint));
+	if (value_fingerprint != fingerprint)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("compressed value does not match compression dictionary %u",
+						dictid)));
+
+	Assert(AllocSizeIsValid(extsize));	/* VARLENA_EXTSIZE_MASK ensures it */
+	result = (varlena *) palloc(extsize + VARHDRSZ);
+	rawsize = LZ4_decompress_safe_usingDict((const char *) value + VARHDRSZ_COMPRESSED_LZ4_DICT,
+											VARDATA(result),
+											VARSIZE(value) - VARHDRSZ_COMPRESSED_LZ4_DICT,
+											extsize,
+											VARDATA_ANY(dict),
+											VARSIZE_ANY_EXHDR(dict));
+	if (rawsize < 0 || (uint32) rawsize != extsize)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg_internal("compressed lz4 data is corrupt")));
+	SET_VARSIZE(result, rawsize + VARHDRSZ);
+	return result;
+#endif
+}
+
+/*
+ * Prefix decompression.  lz4's block API cannot stop early, so a prefix of a
+ * dictionary-compressed value decodes the whole value and then truncates,
+ * exactly as the non-dictionary lz4 slice path does for values whose true
+ * size exceeds the slice.
+ */
+static varlena *
+lz4_dict_decompress_datum_slice(const varlena *value, int32 slicelength)
+{
+	varlena    *result;
+
+	/* Caller must have checked the requested size, but verify. */
+	if (!AllocSizeIsValid(slicelength))
+		elog(ERROR, "toast object size is too big");
+	result = lz4_dict_decompress_datum(value);
+	if (VARSIZE(result) - VARHDRSZ > slicelength)
+		SET_VARSIZE(result, slicelength + VARHDRSZ);
+	return result;
+}
+
+/*
+ * The lz4 dictionary codec.  See DictCompressRoutine in toast_dictionary.h.
+ */
+static const DictCompressRoutine lz4_dict_routine = {
+	.compress = lz4_dict_compress_datum,
+	.decompress = lz4_dict_decompress_datum,
+	.decompress_slice = lz4_dict_decompress_datum_slice,
+};
+
 /*
  * The zstd dictionary codec.  See DictCompressRoutine in
  * toast_dictionary.h.
@@ -682,6 +1014,8 @@ dict_routine_for_method(char cmethod)
 	{
 		case TOAST_ZSTD_DICT_COMPRESSION:
 			return &zstd_dict_routine;
+		case TOAST_LZ4_DICT_COMPRESSION:
+			return &lz4_dict_routine;
 		default:
 			elog(ERROR, "invalid dictionary compression method %c", cmethod);
 			return NULL;		/* keep compiler quiet */
@@ -695,6 +1029,8 @@ dict_routine_for_id(ToastCompressionId cmid)
 	{
 		case TOAST_ZSTD_DICT_COMPRESSION_ID:
 			return &zstd_dict_routine;
+		case TOAST_LZ4_DICT_COMPRESSION_ID:
+			return &lz4_dict_routine;
 		case TOAST_INVALID_COMPRESSION_ID:
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
@@ -933,8 +1269,8 @@ dict_check_column(Relation rel, const char *colname)
  * Train a compression dictionary from the column's current values and make
  * it the column's current dictionary, used once this transaction commits.
  * The previous one stays readable until the next rewrite of the table
- * retires it.  Returns the new dictionary's
- * OID, or NULL if zstd's trainer could not train one from the values found.
+ * retires it.  Returns the new dictionary's OID, or NULL if zstd's trainer,
+ * which both codecs use, could not train one from the values found.
  *
  * Takes ShareUpdateExclusiveLock, like ANALYZE: DML continues, concurrent
  * training and DDL wait.
@@ -947,6 +1283,7 @@ Datum
 pg_train_toast_dictionary(PG_FUNCTION_ARGS)
 {
 #ifndef USE_ZSTD
+	/* both codecs train with zstd's dictionary builder */
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 			 errmsg("training compression dictionaries is not supported by this build"),

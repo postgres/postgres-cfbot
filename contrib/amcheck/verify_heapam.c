@@ -1674,11 +1674,12 @@ check_toast_tuple(HeapTuple toasttup, HeapCheckContext *ctx,
 	 * method must be the one the pointer names: readers take the method from
 	 * the header, not from the pointer.  The header's va_tcinfo is the first
 	 * 4 bytes of the data, followed in the long form by the method byte, and
-	 * for a dictionary method by the 4-byte dictionary OID.  A chunk 0 too
-	 * short to hold the header the method implies passes none of these tests,
-	 * yet detoasting it fails; report that truncation here, and otherwise
-	 * report a mismatched or invalid method as for the pointer: the method
-	 * byte if the header says it has one, otherwise the method bits.
+	 * for a dictionary method by the 4-byte dictionary OID (and for lz4_dict
+	 * a 4-byte dictionary fingerprint).  A chunk 0 too short to hold the
+	 * header the method implies passes none of these tests, yet detoasting it
+	 * fails; report that truncation here, and otherwise report a mismatched
+	 * or invalid method as for the pointer: the method byte if the header
+	 * says it has one, otherwise the method bits.
 	 */
 	if (chunk_seq == 0 && ta->cmid != TOAST_INVALID_COMPRESSION_ID)
 	{
@@ -1728,11 +1729,13 @@ check_toast_tuple(HeapTuple toasttup, HeapCheckContext *ctx,
 		/*
 		 * The method is the one the pointer names, but the header may still
 		 * be truncated short of the method byte or, for a dictionary method,
-		 * the dictionary OID that follows it.  detoasting fails in either
-		 * case.
+		 * the dictionary OID (and, for lz4_dict, the fingerprint) that
+		 * follows it.  detoasting fails in either case.
 		 */
 		if (cmid == TOAST_ZSTD_DICT_COMPRESSION_ID)
 			header_size = VARHDRSZ_COMPRESSED_DICT - VARHDRSZ;
+		else if (cmid == TOAST_LZ4_DICT_COMPRESSION_ID)
+			header_size = VARHDRSZ_COMPRESSED_LZ4_DICT - VARHDRSZ;
 		else if (method_bits == VARLENA_COMPRESS_METHOD_LONG)
 			header_size = VARHDRSZ_COMPRESSED_LONG - VARHDRSZ;
 		else

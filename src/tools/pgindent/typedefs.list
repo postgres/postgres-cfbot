@@ -1604,6 +1604,7 @@ LZ4F_decompressionContext_t
 LZ4F_errorCode_t
 LZ4F_preferences_t
 LZ4State
+LZ4_stream_t
 LabelProvider
 LagTracker
 LargeObjectDesc

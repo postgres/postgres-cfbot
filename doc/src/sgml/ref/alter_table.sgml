@@ -492,8 +492,8 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
       compression method of the target column.
       The supported compression
       methods are <literal>pglz</literal>, <literal>lz4</literal>,
-      <literal>zstd</literal>, and <literal>zstd_dict</literal> (described
-      below).
+      <literal>zstd</literal>, <literal>zstd_dict</literal>, and
+      <literal>lz4_dict</literal> (the last two are described below).
       (<literal>lz4</literal> and
       <literal>zstd</literal> are available only if
       <option>--with-lz4</option> or <option>--with-zstd</option>,
@@ -509,7 +509,8 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
       compression dictionary trained for the column by
       <function>pg_train_toast_dictionary</function>; until one is trained,
       and the transaction that trained it has committed, it behaves like
-      <literal>zstd</literal>.  Values compressed with a
+      <literal>zstd</literal>.  <literal>lz4_dict</literal> is the same
+      arrangement for <literal>lz4</literal>.  Values compressed with a
       dictionary are decompressed when copied to any other column or table.
       See <link linkend="catalog-pg-toast-dictionary"><structname>pg_toast_dictionary</structname></link>.
      </para>
