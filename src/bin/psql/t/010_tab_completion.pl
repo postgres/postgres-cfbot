@@ -422,6 +422,43 @@ check_completion(
 
 clear_line();
 
+# check that COPY FROM does not offer the json format, which is COPY TO only
+check_completion(
+	"COPY foo FROM stdin WITH ( FORMAT \t\t",
+	qr/binary +csv +text/i,
+	"COPY FROM with FORMAT completion");
+
+clear_line();
+
+check_completion(
+	"COPY foo TO stdout WITH ( FORMAT j\t",
+	qr/json /,
+	"COPY TO with FORMAT json completion");
+
+clear_line();
+
+# check that HEADER MATCH is only offered for COPY FROM
+check_completion(
+	"COPY foo FROM stdin WITH ( HEADER M\t",
+	qr/MATCH /,
+	"COPY FROM with HEADER MATCH completion");
+
+clear_line();
+
+check_completion(
+	"COPY foo TO stdout WITH ( HEADER \t\t",
+	qr/[\r\n]false +true/i,
+	"COPY TO with HEADER completion");
+
+clear_line();
+
+check_completion(
+	"COPY foo TO stdout WITH ( FORCE_ARRAY \t\t",
+	qr/false +true/i,
+	"COPY TO with FORCE_ARRAY completion");
+
+clear_line();
+
 # send psql an explicit \q to shut it down, else pty won't close properly
 $h->quit or die "psql returned $?";
 
