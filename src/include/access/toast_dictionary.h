@@ -23,17 +23,26 @@
  *	 va_header | va_tcinfo | va_cmid | dictid (4 bytes) | codec payload
  *
  * The method byte (va_cmid) says which codec's payload follows, so the same
- * layout serves any dictionary-aware codec.
+ * layout serves zstd, lz4, and any future dictionary-aware codec.
+ *
+ * A zstd frame records the ID of the dictionary it was compressed with, and
+ * decoding checks it.  An lz4 block records nothing of the kind, so lz4_dict
+ * puts a fingerprint of the dictionary's bytes in front of the block, and
+ * decoding checks that instead:
+ *
+ *	 va_header | va_tcinfo | va_cmid | dictid | fingerprint (4 bytes) | block
  */
 #define VARHDRSZ_COMPRESSED_DICT	(VARHDRSZ_COMPRESSED_LONG + sizeof(Oid))
+#define VARHDRSZ_COMPRESSED_LZ4_DICT	(VARHDRSZ_COMPRESSED_DICT + sizeof(uint32))
 
 /*
  * Per-codec dictionary routines.  The catalog, lifecycle, training, and the
  * datum layout above are codec-independent and live in toast_dictionary.c;
  * only these three calls differ per codec.  compress() lays out the header
- * and writes the codec payload after VARHDRSZ_COMPRESSED_DICT; it returns
- * NULL if the value did not get smaller.  decompress() and
- * decompress_slice() read a datum this codec produced.
+ * and writes the codec payload after it (after VARHDRSZ_COMPRESSED_DICT, or
+ * VARHDRSZ_COMPRESSED_LZ4_DICT for lz4); it returns NULL if the value did
+ * not get smaller.  decompress() and decompress_slice() read a datum this
+ * codec produced.
  */
 typedef struct DictCompressRoutine
 {

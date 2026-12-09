@@ -1613,13 +1613,15 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
        </para>
        <para>
         Trains a compression dictionary of at most
-        <parameter>dict_size</parameter> bytes (between 256 and 1048576) from
+        <parameter>dict_size</parameter> bytes (between 256 and 1048576;
+        <literal>lz4</literal> uses only the last 64kB of a dictionary) from
         the current values of column <parameter>col</parameter> of a table
         or materialized view, which must use the
-        <literal>zstd_dict</literal> compression method, and makes it the
-        dictionary used to compress new values of that column once the
-        current transaction commits; until then, the column's values are
-        compressed with plain <literal>zstd</literal>.  Returns the
+        <literal>zstd_dict</literal> or <literal>lz4_dict</literal>
+        compression method, and makes it the dictionary used to compress new
+        values of that column once the current transaction commits; until
+        then, the column's values are compressed with plain
+        <literal>zstd</literal> or <literal>lz4</literal>.  Returns the
         dictionary's OID, or <literal>NULL</literal> if no dictionary could
         be trained from the values found.  The column's previous dictionary,
         if any, remains in use for the values compressed with it until the
