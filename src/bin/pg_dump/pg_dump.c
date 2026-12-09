@@ -7284,6 +7284,7 @@ getTables(Archive *fout, int *numTables)
 	int			i_relacl;
 	int			i_acldefault;
 	int			i_ispartition;
+	int			i_detachpending;
 
 	/*
 	 * Find all the tables and table-like objects.
@@ -7362,8 +7363,20 @@ getTables(Archive *fout, int *numTables)
 	appendPQExpBufferStr(query,
 						 "(d.deptype = 'i') IS TRUE AS is_identity_sequence, ");
 
-	appendPQExpBufferStr(query,
-						 "c.relispartition AS ispartition ");
+	/*
+	 * A partition that is pending detach (an interrupted DETACH PARTITION
+	 * CONCURRENTLY) is already invisible to queries on its parent, so dump it
+	 * as a plain table rather than as an attached partition.
+	 */
+	if (fout->remoteVersion >= 140000)
+		appendPQExpBufferStr(query,
+							 "c.relispartition AS ispartition, "
+							 "EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i "
+							 "WHERE i.inhrelid = c.oid AND i.inhdetachpending) AS detachpending ");
+	else
+		appendPQExpBufferStr(query,
+							 "c.relispartition AS ispartition, "
+							 "false AS detachpending ");
 
 	/*
 	 * Left join to pg_depend to pick up dependency info linking sequences to
@@ -7474,6 +7487,7 @@ getTables(Archive *fout, int *numTables)
 	i_relacl = PQfnumber(res, "relacl");
 	i_acldefault = PQfnumber(res, "acldefault");
 	i_ispartition = PQfnumber(res, "ispartition");
+	i_detachpending = PQfnumber(res, "detachpending");
 
 	if (dopt->lockWaitTimeout)
 	{
@@ -7555,7 +7569,9 @@ getTables(Archive *fout, int *numTables)
 		else
 			tblinfo[i].amname = pg_strdup(PQgetvalue(res, i, i_amname));
 		tblinfo[i].is_identity_sequence = (strcmp(PQgetvalue(res, i, i_is_identity_sequence), "t") == 0);
-		tblinfo[i].ispartition = (strcmp(PQgetvalue(res, i, i_ispartition), "t") == 0);
+		tblinfo[i].detachpending = (strcmp(PQgetvalue(res, i, i_detachpending), "t") == 0);
+		tblinfo[i].ispartition = (strcmp(PQgetvalue(res, i, i_ispartition), "t") == 0) &&
+			!tblinfo[i].detachpending;
 
 		/* other fields were zeroed above */
 
@@ -7757,6 +7773,10 @@ getInherits(Archive *fout, int *numInherits)
 
 	/* find all the inheritance information */
 	appendPQExpBufferStr(query, "SELECT inhrelid, inhparent FROM pg_inherits");
+
+	/* Skip partitions pending detach; see getTables() */
+	if (fout->remoteVersion >= 140000)
+		appendPQExpBufferStr(query, " WHERE NOT inhdetachpending");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -8355,7 +8375,11 @@ getConstraints(Archive *fout, TableInfo tblinfo[], int numTables)
 					  "JOIN pg_catalog.pg_constraint c ON (src.tbloid = c.conrelid)\n"
 					  "WHERE contype = 'f' ",
 					  tbloids->data);
-	if (fout->remoteVersion >= 110000)
+	if (fout->remoteVersion >= 140000)
+		appendPQExpBufferStr(query,
+							 "AND (conparentid = 0 OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i "
+							 "WHERE i.inhrelid = c.conrelid AND i.inhdetachpending)) ");
+	else if (fout->remoteVersion >= 110000)
 		appendPQExpBufferStr(query,
 							 "AND conparentid = 0 ");
 	appendPQExpBufferStr(query,
@@ -9610,7 +9634,8 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 
 			tbinfo->attlen[j] = atoi(PQgetvalue(res, r, i_attlen));
 			tbinfo->attalign[j] = *(PQgetvalue(res, r, i_attalign));
-			tbinfo->attislocal[j] = (PQgetvalue(res, r, i_attislocal)[0] == 't');
+			tbinfo->attislocal[j] = (PQgetvalue(res, r, i_attislocal)[0] == 't') ||
+				tbinfo->detachpending;
 
 			/* Handle not-null constraint name and flags */
 			determineNotNullFlags(fout, res, r,
@@ -9864,7 +9889,8 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 				constrs[j].conindex = 0;
 				constrs[j].condeferrable = false;
 				constrs[j].condeferred = false;
-				constrs[j].conislocal = (PQgetvalue(res, j, i_conislocal)[0] == 't');
+				constrs[j].conislocal = (PQgetvalue(res, j, i_conislocal)[0] == 't') ||
+					tbinfo->detachpending;
 
 				/*
 				 * All invalid not-null constraints must be dumped separately,
@@ -9978,7 +10004,8 @@ getTableAttrs(Archive *fout, TableInfo *tblinfo, int numTables)
 				constrs[j].conindex = 0;
 				constrs[j].condeferrable = false;
 				constrs[j].condeferred = false;
-				constrs[j].conislocal = (PQgetvalue(res, j, i_conislocal)[0] == 't');
+				constrs[j].conislocal = (PQgetvalue(res, j, i_conislocal)[0] == 't') ||
+					tbinfo->detachpending;
 
 				/*
 				 * An unvalidated constraint needs to be dumped separately, so
@@ -10114,7 +10141,8 @@ determineNotNullFlags(Archive *fout, PGresult *res, int r,
 	 * though flagInhAttrs may change that one later.
 	 */
 	tbinfo->notnull_noinh[j] = PQgetvalue(res, r, i_notnull_noinherit)[0] == 't';
-	tbinfo->notnull_islocal[j] = PQgetvalue(res, r, i_notnull_islocal)[0] == 't';
+	tbinfo->notnull_islocal[j] = PQgetvalue(res, r, i_notnull_islocal)[0] == 't' ||
+		tbinfo->detachpending;
 	tbinfo->notnull_invalid[j] = false;
 
 	/*
