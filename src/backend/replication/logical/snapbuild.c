@@ -811,22 +811,33 @@ SnapBuildDistributeSnapshotAndInval(SnapBuild *builder, XLogRecPtr lsn, Transact
 			continue;
 
 		/*
-		 * We don't need to add snapshot or invalidations to prepared
-		 * transactions as they should not see the new catalog contents.
+		 * Prepared transactions should not see the new catalog contents.
+		 * However, if decoding at prepare time was skipped, the transaction
+		 * will still be replayed at COMMIT PREPARED under its pre-prepare
+		 * snapshot, so accumulate the distributed invalidations to clear
+		 * caches before and after that replay without queueing a new snapshot.
 		 */
 		if (rbtxn_is_prepared(txn))
-			continue;
+		{
+			if (!rbtxn_skip_prepared(txn))
+				continue;
 
-		elog(DEBUG2, "adding a new snapshot and invalidations to %u at %X/%08X",
-			 txn->xid, LSN_FORMAT_ARGS(lsn));
+			elog(DEBUG2, "adding distributed invalidations to prepared txn %u at %X/%08X",
+				 txn->xid, LSN_FORMAT_ARGS(lsn));
+		}
+		else
+		{
+			elog(DEBUG2, "adding a new snapshot and invalidations to %u at %X/%08X",
+				 txn->xid, LSN_FORMAT_ARGS(lsn));
 
-		/*
-		 * increase the snapshot's refcount for the transaction we are handing
-		 * it out to
-		 */
-		SnapBuildSnapIncRefcount(builder->snapshot);
-		ReorderBufferAddSnapshot(builder->reorder, txn->xid, lsn,
-								 builder->snapshot);
+			/*
+			 * increase the snapshot's refcount for the transaction we are
+			 * handing it out to
+			 */
+			SnapBuildSnapIncRefcount(builder->snapshot);
+			ReorderBufferAddSnapshot(builder->reorder, txn->xid, lsn,
+									 builder->snapshot);
+		}
 
 		/*
 		 * Add invalidation messages to the reorder buffer of in-progress
