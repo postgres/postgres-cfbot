@@ -46,6 +46,7 @@
 #include "nodes/tidbitmap.h"
 #include "storage/lwlock.h"
 #include "utils/dsa.h"
+#include "utils/memutils.h"
 
 /*
  * When we have to switch over to lossy storage, we use a data structure
@@ -279,7 +280,11 @@ tbm_create(Size maxbytes, dsa_area *dsa)
 	/* Create the TIDBitmap struct and zero all its fields */
 	tbm = makeNode(TIDBitmap);
 
-	tbm->mcxt = CurrentMemoryContext;
+	tbm->mcxt = dsa ? CurrentMemoryContext :
+		AllocSetContextCreateExtended(CurrentMemoryContext,
+									  "TIDBitmap",
+									  ALLOCSET_2MB_HUGEPAGES_SIZES,
+									  MCXT_2MB_HUGEPAGES_TRY);
 	tbm->status = TBM_EMPTY;
 
 	tbm->maxentries = tbm_calculate_entries(maxbytes);
@@ -336,6 +341,8 @@ tbm_free(TIDBitmap *tbm)
 		pfree(tbm->spages);
 	if (tbm->schunks)
 		pfree(tbm->schunks);
+	if (tbm->dsa == NULL)
+		MemoryContextDelete(tbm->mcxt);
 	pfree(tbm);
 }
 
