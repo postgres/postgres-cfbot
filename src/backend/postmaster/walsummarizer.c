@@ -427,6 +427,7 @@ WalSummarizerMain(const void *startup_data, size_t startup_data_len)
 			Assert(num_descendant_tlis > 0);
 			current_tli = descendant_tlis[0];
 			current_lsn = switch_lsn;
+			exact = true;
 
 			/* Switch point, if any, and future TLIs, not yet known. */
 			switch_lsn = InvalidXLogRecPtr;
@@ -602,6 +603,19 @@ GetOldestUnsummarizedLSN(TimeLineID *tli, bool *lsn_is_exact)
 									unsummarized_lsn);
 
 			unsummarized_tli = tle->tli;
+
+			/*
+			 * If the oldest segment starts at or before the point where this
+			 * timeline began, the first record on this timeline starts at
+			 * tle->begin, not at the start of the segment. Start exactly
+			 * there, so that we don't skip anything.
+			 */
+			if (XLogRecPtrIsValid(tle->begin) &&
+				unsummarized_lsn <= tle->begin)
+			{
+				unsummarized_lsn = tle->begin;
+				should_make_exact = true;
+			}
 			break;
 		}
 	}
@@ -617,7 +631,7 @@ GetOldestUnsummarizedLSN(TimeLineID *tli, bool *lsn_is_exact)
 	{
 		WalSummaryFile *ws = lfirst(lc);
 
-		if (ws->end_lsn > unsummarized_lsn)
+		if (ws->end_lsn >= unsummarized_lsn)
 		{
 			unsummarized_lsn = ws->end_lsn;
 			should_make_exact = true;
@@ -1007,6 +1021,7 @@ SummarizeWAL(TimeLineID tli, XLogRecPtr start_lsn, bool exact,
 	WalSummaryIO io;
 	BlockRefTable *brtab = CreateEmptyBlockRefTable();
 	bool		fast_forward = true;
+	bool		first_record = true;
 	char	   *errormsg;
 
 	/* Initialize private data for xlogreader. */
@@ -1207,7 +1222,13 @@ SummarizeWAL(TimeLineID tli, XLogRecPtr start_lsn, bool exact,
 			 */
 			if (SummarizeXlogRecord(xlogreader, &new_fast_forward))
 			{
-				if (xlogreader->ReadRecPtr > summary_start_lsn)
+				/*
+				 * Don't compare against summary_start_lsn here: when we start
+				 * exactly at a page boundary, for instance at a timeline
+				 * switch point at the start of a WAL segment, the first
+				 * record begins after the page header.
+				 */
+				if (!first_record)
 				{
 					summary_end_lsn = xlogreader->ReadRecPtr;
 					break;
@@ -1235,6 +1256,8 @@ SummarizeWAL(TimeLineID tli, XLogRecPtr start_lsn, bool exact,
 					break;
 			}
 		}
+
+		first_record = false;
 
 		/*
 		 * If we're in fast-forward mode, we don't really need to do anything.
