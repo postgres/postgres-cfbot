@@ -673,6 +673,7 @@ permutation
   s1_table_stats
   s1_table_ins_since_vacuum
   s1_trunc_ins_since_vacuum
+  s1_trunc_dead_tuples
 
 # S1 prepares, S1 aborts prepared
 permutation
@@ -704,13 +705,14 @@ permutation
   s1_table_update_k1 # ditto
   s1_trunc_insert_five
   s1_savepoint_p2
-  s1_trunc_insert_five
+  s1_trunc_insert_three
   s1_rollback_to_p2
   s1_prepare_a
   s2_rollback_prepared_a
   s1_ff s2_ff
   s1_table_stats
   s1_trunc_ins_since_vacuum
+  s1_trunc_dead_tuples
 
 # A prepared truncate reset precedes later transactions
 permutation

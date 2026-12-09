@@ -53,6 +53,7 @@ typedef struct TwoPhasePgStatRecordV2
 	PgStat_Counter delta_dead_tuples;
 	PgStat_Counter ins_since_vacuum;
 	PgStat_Counter ins_since_vacuum_pre_truncdrop;
+	PgStat_Counter delta_dead_tuples_pre_truncdrop;
 } TwoPhasePgStatRecordV2;
 
 
@@ -941,6 +942,8 @@ AtPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 			record.ins_since_vacuum = relstat->tab.counts_xact.ins_since_vacuum;
 			record.ins_since_vacuum_pre_truncdrop =
 				trans->ins_since_vacuum_pre_truncdrop;
+			record.delta_dead_tuples_pre_truncdrop =
+				trans->delta_dead_tuples_pre_truncdrop;
 
 			RegisterTwoPhaseRecord(TWOPHASE_RM_PGSTAT_ID, 0,
 								   &record, sizeof(TwoPhasePgStatRecordV2));
@@ -952,10 +955,8 @@ AtPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 }
 
 /*
- * All we need do here is unlink the transaction stats state from the
- * nontransactional state.  The nontransactional action counts will be
- * reported to the stats system immediately, while the effects on live and
- * dead tuple counts are preserved in the 2PC state file.
+ * Unlink the transaction stats state after AtPrepare_PgStat_Relations()
+ * saved the transaction-dependent counts in the 2PC state file.
  *
  * HOT and new-page update counts are not saved in the 2PC state file, so
  * add them to this backend's pending entry, to be reported from there.
@@ -978,6 +979,10 @@ PostPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 			trans->tuples_newpage_updated;
 		if (trans->truncdropped)
 		{
+			/*
+			 * These counts describe a relfilenode involved in the prepared
+			 * transaction, so do not report them before it is resolved.
+			 */
 			relstat->tab.counts_xact.delta_live_tuples = 0;
 			relstat->tab.counts_xact.delta_dead_tuples = 0;
 			relstat->tab.counts_xact.ins_since_vacuum = 0;
@@ -1010,6 +1015,8 @@ pgstat_twophase_postcommit(FullTransactionId fxid, uint16 info,
 	if (rec->truncdropped)
 		apply_truncdrop_shared_counters(entry_ref,
 										rec->tuples_inserted - rec->tuples_deleted,
+										(has_v2_fields ?
+										 rec_v2->delta_dead_tuples : 0) +
 										rec->tuples_updated + rec->tuples_deleted,
 										(has_v2_fields ?
 										 rec_v2->ins_since_vacuum : 0) +
@@ -1021,7 +1028,7 @@ pgstat_twophase_postcommit(FullTransactionId fxid, uint16 info,
 	pgstat_info->tab.counts_xact.tuples_deleted += rec->tuples_deleted;
 	if (rec->truncdropped)
 	{
-		/* forget live/dead stats seen by backend thus far */
+		/* Do not report the physical tuple counts again */
 		pgstat_info->tab.counts_xact.delta_live_tuples = 0;
 		pgstat_info->tab.counts_xact.delta_dead_tuples = 0;
 		pgstat_info->tab.counts_xact.ins_since_vacuum = 0;
@@ -1052,6 +1059,7 @@ pgstat_twophase_postabort(FullTransactionId fxid, uint16 info,
 	TwoPhasePgStatRecord *rec = (TwoPhasePgStatRecord *) recdata;
 	TwoPhasePgStatRecordV2 *rec_v2 = (TwoPhasePgStatRecordV2 *) recdata;
 	PgStat_RelationStatus *pgstat_info;
+	PgStat_Counter dead_tuples;
 	PgStat_Counter ins_since_vacuum;
 	bool		has_v2_fields = len >= sizeof(TwoPhasePgStatRecordV2);
 
@@ -1074,17 +1082,18 @@ pgstat_twophase_postabort(FullTransactionId fxid, uint16 info,
 			ins_since_vacuum = rec_v2->ins_since_vacuum_pre_truncdrop;
 			pgstat_info->tab.counts_xact.delta_live_tuples +=
 				rec_v2->delta_live_tuples;
-			pgstat_info->tab.counts_xact.delta_dead_tuples +=
-				rec_v2->delta_dead_tuples;
 		}
 		else
 			ins_since_vacuum = rec->tuples_inserted;
 	}
+	if (rec->truncdropped && has_v2_fields)
+		dead_tuples = rec_v2->delta_dead_tuples_pre_truncdrop;
+	else
+		dead_tuples = rec->tuples_inserted + rec->tuples_updated;
 	pgstat_info->tab.counts_xact.tuples_inserted += rec->tuples_inserted;
 	pgstat_info->tab.counts_xact.tuples_updated += rec->tuples_updated;
 	pgstat_info->tab.counts_xact.tuples_deleted += rec->tuples_deleted;
-	pgstat_info->tab.counts_xact.delta_dead_tuples +=
-		rec->tuples_inserted + rec->tuples_updated;
+	pgstat_info->tab.counts_xact.delta_dead_tuples += dead_tuples;
 	pgstat_info->tab.counts_xact.ins_since_vacuum += ins_since_vacuum;
 }
 
