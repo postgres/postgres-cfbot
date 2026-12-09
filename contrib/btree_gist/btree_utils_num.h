@@ -28,6 +28,19 @@ typedef struct
 	GBT_NUMKEY *t;
 } Nsrt;
 
+/*
+ * Query-value storage for the integer opclasses' cross-type path.  The caller
+ * owns one of these and passes its address to the per-type cross-type helper,
+ * which stores the query value at its own width and points the query pointer
+ * at it.
+ */
+typedef union
+{
+	int16		i2;
+	int32		i4;
+	int64		i8;
+} gbt_intquery;
+
 
 /* type description */
 
@@ -193,6 +206,32 @@ float_penalty_num_impl(double olower, double oupper,
 
 /* This macro is not safe to use with actual float inputs, only integers */
 #define GET_FLOAT_DISTANCE(t, arg1, arg2)	fabs( ((float8) *((const t *) (arg1))) - ((float8) *((const t *) (arg2))) )
+
+/* Likewise, but the arguments may be of two different integer types */
+#define GET_FLOAT_DISTANCE2(t1, t2, arg1, arg2)	fabs( ((float8) *((const t1 *) (arg1))) - ((float8) *((const t2 *) (arg2))) )
+
+/*
+ * Generate the comparison/distance callbacks for a gbtree_ninfo whose key and
+ * query sides may be of different integer types.  gbt_num_consistent() and
+ * gbt_num_distance() always invoke the callbacks as f_xx(key, query), so the
+ * first argument has the indexed key type KT and the second has the query
+ * type QT (the operator's right-hand type).  Integer widening is
+ * value-preserving, so the comparisons need no explicit cast; the distance
+ * widens to float8 to avoid overflow in the subtraction.
+ */
+#define GBT_INT_CMP_FNS(prefix, KT, QT) \
+static bool prefix##gt(const void *a, const void *b, FmgrInfo *flinfo) \
+{ return *((const KT *) a) > *((const QT *) b); } \
+static bool prefix##ge(const void *a, const void *b, FmgrInfo *flinfo) \
+{ return *((const KT *) a) >= *((const QT *) b); } \
+static bool prefix##eq(const void *a, const void *b, FmgrInfo *flinfo) \
+{ return *((const KT *) a) == *((const QT *) b); } \
+static bool prefix##le(const void *a, const void *b, FmgrInfo *flinfo) \
+{ return *((const KT *) a) <= *((const QT *) b); } \
+static bool prefix##lt(const void *a, const void *b, FmgrInfo *flinfo) \
+{ return *((const KT *) a) < *((const QT *) b); } \
+static float8 prefix##dist(const void *a, const void *b, FmgrInfo *flinfo) \
+{ return GET_FLOAT_DISTANCE2(KT, QT, a, b); }
 
 
 extern Interval *abs_interval(Interval *a);
