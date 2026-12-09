@@ -358,7 +358,7 @@ fill_val(CompactAttribute *att,
 		Pointer		val = DatumGetPointer(datum);
 
 		*infomask |= HEAP_HASVARWIDTH;
-		if (VARATT_IS_EXTERNAL(val))
+		if (VARATT_IS_OUT_OF_LINE(val))
 		{
 			if (VARATT_IS_EXTERNAL_EXPANDED(val))
 			{

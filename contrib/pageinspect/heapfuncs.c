@@ -368,7 +368,7 @@ tuple_data_split_internal(Oid relid, char *tupdata,
 				 * detect the type of external storage in macros VARTAG_SIZE,
 				 * this check is repeated to have a nicer error handling.
 				 */
-				if (VARATT_IS_EXTERNAL(tupdata + off) &&
+				if (VARATT_IS_OUT_OF_LINE(tupdata + off) &&
 					!VARATT_IS_EXTERNAL_ONDISK(tupdata + off) &&
 					!VARATT_IS_EXTERNAL_INDIRECT(tupdata + off))
 					ereport(ERROR,

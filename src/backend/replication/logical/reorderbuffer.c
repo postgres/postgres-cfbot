@@ -5343,7 +5343,7 @@ ReorderBufferToastReplace(ReorderBuffer *rb, ReorderBufferTXN *txn,
 			chunk = DatumGetPointer(fastgetattr(ctup, 3, toast_desc, &cisnull));
 
 			Assert(!cisnull);
-			Assert(!VARATT_IS_EXTERNAL(chunk));
+			Assert(!VARATT_IS_OUT_OF_LINE(chunk));
 			Assert(!VARATT_IS_SHORT(chunk));
 
 			memcpy(VARDATA(reconstructed) + data_done,

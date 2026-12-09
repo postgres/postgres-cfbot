@@ -77,7 +77,7 @@ detoast_external_attr(varlena *attr)
 		Assert(!VARATT_IS_EXTERNAL_INDIRECT(attr));
 
 		/* recurse if value is still external in some other way */
-		if (VARATT_IS_EXTERNAL(attr))
+		if (VARATT_IS_OUT_OF_LINE(attr))
 			return detoast_external_attr(attr);
 
 		/*
@@ -299,7 +299,7 @@ detoast_attr_slice(varlena *attr,
 	else
 		preslice = attr;
 
-	Assert(!VARATT_IS_EXTERNAL(preslice));
+	Assert(!VARATT_IS_OUT_OF_LINE(preslice));
 
 	if (VARATT_IS_COMPRESSED(preslice))
 	{

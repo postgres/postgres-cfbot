@@ -8833,9 +8833,9 @@ exec_set_found(PLpgSQL_execstate *estate, bool state)
 
 	/*
 	 * Use pg_assume() to avoid a spurious warning with some compilers, by
-	 * telling the compiler that the VARATT_IS_EXTERNAL_NON_EXPANDED() branch
-	 * in assign_simple_var() will never be reached when called from here, due
-	 * to "found" being a boolean (i.e. a byvalue type), not a varlena.
+	 * telling the compiler that the detoasting branch in assign_simple_var()
+	 * will never be reached when called from here, due to "found" being a
+	 * boolean (i.e. a byvalue type), not a varlena.
 	 */
 	pg_assume(var->datatype->typlen != -1);
 
@@ -9027,7 +9027,8 @@ assign_simple_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
 	 * not a problem since all array entries are always detoasted.)
 	 */
 	if (!estate->atomic && !isnull && var->datatype->typlen == -1 &&
-		VARATT_IS_EXTERNAL_NON_EXPANDED(DatumGetPointer(newvalue)))
+		VARATT_HAS_EXTERNAL_REFS(DatumGetPointer(newvalue)) &&
+		!VARATT_IS_EXTERNAL_EXPANDED(DatumGetPointer(newvalue)))
 	{
 		MemoryContext oldcxt;
 		Datum		detoasted;
