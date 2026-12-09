@@ -53,6 +53,11 @@ static inline void ExecHashLinkTuple(HashJoinTable hashtable,
 static void ExecHashLinkChunks(HashJoinTable hashtable, bool all);
 static void ExecParallelHashIncreaseNumBatches(HashJoinTable hashtable);
 static void ExecParallelHashIncreaseNumBuckets(HashJoinTable hashtable);
+static inline void ExecParallelHashLinkTuple(HashJoinTable hashtable,
+											 HashJoinTuple tuple,
+											 dsa_pointer tuple_shared,
+											 int bucketno, Size size);
+static void ExecParallelHashLinkChunk(HashJoinTable hashtable);
 static void ExecHashBuildSkewHash(HashState *hashstate,
 								  HashJoinTable hashtable, Hash *node,
 								  int mcvsToUse);
@@ -347,6 +352,9 @@ MultiExecParallelHash(HashState *node)
 			 * to control the empty table optimization.
 			 */
 			ExecParallelHashMergeCounters(hashtable);
+
+			/* growth relinks every tuple, so do this before leaving it */
+			ExecParallelHashFinishLinks(hashtable);
 
 			BarrierDetach(&pstate->grow_buckets_barrier);
 			BarrierDetach(&pstate->grow_batches_barrier);
@@ -2014,8 +2022,8 @@ retry:
 		HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(hashTuple));
 
 		/* Push it onto the front of the bucket's list */
-		ExecParallelHashPushTuple(&hashtable->buckets.shared[bucketno],
-								  hashTuple, shared);
+		ExecParallelHashLinkTuple(hashtable, hashTuple, shared, bucketno,
+								  MAXALIGN(HJTUPLE_OVERHEAD + tuple->t_len));
 	}
 	else
 	{
@@ -2067,8 +2075,8 @@ ExecParallelHashTableInsertCurrentBatch(HashJoinTable hashtable,
 	hashTuple->hashvalue = hashvalue;
 	memcpy(HJTUPLE_MINTUPLE(hashTuple), tuple, tuple->t_len);
 	HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(hashTuple));
-	ExecParallelHashPushTuple(&hashtable->buckets.shared[bucketno],
-							  hashTuple, shared);
+	ExecParallelHashLinkTuple(hashtable, hashTuple, shared, bucketno,
+							  MAXALIGN(HJTUPLE_OVERHEAD + tuple->t_len));
 
 	if (shouldFree)
 		heap_free_minimal_tuple(tuple);
@@ -3186,6 +3194,11 @@ ExecParallelHashTupleAlloc(HashJoinTable hashtable, size_t size,
 		return result;
 	}
 
+	/* link our full chunk while cached; growth can't start without us */
+	if (hashtable->link_deferred && chunk != NULL &&
+		size <= HASH_CHUNK_THRESHOLD)
+		ExecParallelHashLinkChunk(hashtable);
+
 	/* Slow path: try to allocate a new chunk. */
 	LWLockAcquire(&pstate->lock, LW_EXCLUSIVE);
 
@@ -3285,6 +3298,7 @@ ExecParallelHashTupleAlloc(HashJoinTable hashtable, size_t size,
 		 */
 		hashtable->current_chunk = chunk;
 		hashtable->current_chunk_shared = chunk_shared;
+		hashtable->link_from_used = 0;
 	}
 	LWLockRelease(&pstate->lock);
 
@@ -3688,6 +3702,77 @@ ExecParallelHashTableSetCurrentBatch(HashJoinTable hashtable, int batchno)
 	hashtable->current_chunk = NULL;
 	hashtable->current_chunk_shared = InvalidDsaPointer;
 	hashtable->batches[batchno].at_least_one_chunk = false;
+	hashtable->link_deferred = false;
+	hashtable->link_switch_left = HJ_LINK_SWITCH_BUCKETS;
+}
+
+/*
+ * ExecParallelHashLinkTuple
+ *		like ExecHashLinkTuple(), for this backend's current chunk
+ */
+static pg_always_inline void
+ExecParallelHashLinkTuple(HashJoinTable hashtable, HashJoinTuple tuple,
+						  dsa_pointer tuple_shared, int bucketno, Size size)
+{
+	if (unlikely(hashtable->link_deferred))
+	{
+		/* a tuple with its own chunk is not in current_chunk */
+		if (size > HASH_CHUNK_THRESHOLD)
+			ExecParallelHashPushTuple(&hashtable->buckets.shared[bucketno],
+									  tuple, tuple_shared);
+		return;
+	}
+
+	ExecParallelHashPushTuple(&hashtable->buckets.shared[bucketno],
+							  tuple, tuple_shared);
+
+	if (unlikely(!DsaPointerIsValid(tuple->next.shared)) &&
+		--hashtable->link_switch_left <= 0)
+	{
+		hashtable->link_deferred = true;
+		hashtable->link_from_used =
+			hashtable->current_chunk ? hashtable->current_chunk->used : 0;
+	}
+}
+
+/*
+ * ExecParallelHashFinishLinks
+ *		link the tuples left in this backend's current chunk
+ *
+ * Must be called after loading and before leaving the growth or load barrier.
+ */
+void
+ExecParallelHashFinishLinks(HashJoinTable hashtable)
+{
+	if (hashtable->link_deferred && hashtable->current_chunk != NULL)
+		ExecParallelHashLinkChunk(hashtable);
+}
+
+/*
+ * ExecParallelHashLinkChunk
+ *		push the tuples of the current chunk from link_from_used on
+ */
+static void
+ExecParallelHashLinkChunk(HashJoinTable hashtable)
+{
+	dsa_pointer_atomic *buckets = hashtable->buckets.shared;
+	uint32		mask = hashtable->nbuckets - 1;
+	HashMemoryChunk chunk = hashtable->current_chunk;
+	dsa_pointer chunk_s = hashtable->current_chunk_shared;
+	size_t		idx = hashtable->link_from_used;
+
+	while (idx < chunk->used)
+	{
+		HashJoinTuple hashTuple = (HashJoinTuple) (HASH_CHUNK_DATA(chunk) + idx);
+
+		ExecParallelHashPushTuple(&buckets[hashTuple->hashvalue & mask],
+								  hashTuple,
+								  chunk_s + HASH_CHUNK_HEADER_SIZE + idx);
+
+		idx += MAXALIGN(HJTUPLE_OVERHEAD +
+						HJTUPLE_MINTUPLE(hashTuple)->t_len);
+	}
+	hashtable->link_from_used = chunk->used;
 }
 
 /*
