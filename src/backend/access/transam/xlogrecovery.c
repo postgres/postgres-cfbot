@@ -1815,12 +1815,17 @@ PerformWalRecovery(void)
 			ApplyWalRecord(xlogreader, record, &replayTLI);
 
 			/*
-			 * Wake up processes waiting for standby replay, write, or flush
-			 * LSN to reach current replay position.  Replay implies that the
-			 * WAL was already written and flushed to disk, so write and flush
-			 * waiters can be woken at the replay position too.
+			 * Wake up processes waiting for standby replay, write, or flush LSN to
+			 * reach current replay position.  Replay implies that the WAL was already
+			 * written and flushed to disk, so write and flush waiters can be woken at
+			 * the replay position too.  Optimize this out during plain crash recovery:
+			 * backends can connect and issue WAIT FOR LSN only after consistency point
+			 * has been reached and hot standby has opened.  Side effect of this
+			 * optimization is that potential bgworkers using WaitForLSN() might be not
+			 * not notified until hot standby is readable.  No such users are known.
 			 */
-			WaitLSNWakeupAllStandby(XLogRecoveryCtl->lastReplayedEndRecPtr);
+			if (LocalHotStandbyActive)
+				WaitLSNWakeupAllStandby(XLogRecoveryCtl->lastReplayedEndRecPtr);
 
 			/* Exit loop if we reached inclusive recovery target */
 			if (recoveryStopsAfter(xlogreader))

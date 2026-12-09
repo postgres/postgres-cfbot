@@ -461,6 +461,9 @@ WaitLSNTypeRequiresRecovery(WaitLSNType t)
  * Wait using MyLatch till the given LSN is reached, the replica gets
  * promoted, or the postmaster dies.
  *
+ * Standby LSN types are only notified in the case of fully operational hot
+ * standby.
+ *
  * Returns WAIT_LSN_RESULT_SUCCESS if target LSN was reached.
  * Returns WAIT_LSN_RESULT_NOT_IN_RECOVERY if run not in recovery,
  * or replica got promoted before the target LSN reached.
