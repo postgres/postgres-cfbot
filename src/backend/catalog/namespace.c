@@ -451,6 +451,8 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 
 	/* verify that flags do no conflict */
 	Assert(!((flags & RVR_NOWAIT) && (flags & RVR_SKIP_LOCKED)));
+	Assert(!((flags & RVR_LOW_PRIORITY) &&
+			 (flags & (RVR_NOWAIT | RVR_SKIP_LOCKED))));
 
 	/*
 	 * We check the catalog name and then ignore it.
@@ -590,7 +592,8 @@ RangeVarGetRelidExtended(const RangeVar *relation, LOCKMODE lockmode,
 		if (!OidIsValid(relId))
 			AcceptInvalidationMessages();
 		else if (!(flags & (RVR_NOWAIT | RVR_SKIP_LOCKED)))
-			LockRelationOid(relId, lockmode);
+			LockRelationOidExtended(relId, lockmode,
+									(flags & RVR_LOW_PRIORITY) != 0);
 		else if (!ConditionalLockRelationOid(relId, lockmode))
 		{
 			int			elevel = (flags & RVR_SKIP_LOCKED) ? DEBUG1 : ERROR;

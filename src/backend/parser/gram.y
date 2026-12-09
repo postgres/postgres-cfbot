@@ -761,7 +761,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 
 	LABEL LANGUAGE LARGE_P LAST_P LATERAL_P
 	LEADING LEAKPROOF LEAST LEFT LEVEL LIKE LIMIT LISTEN LOAD LOCAL
-	LOCALTIME LOCALTIMESTAMP LOCATION LOCK_P LOCKED LOGGED LSN_P
+	LOCALTIME LOCALTIMESTAMP LOCATION LOCK_P LOCKED LOGGED LOW LSN_P
 
 	MAPPING MATCH MATCHED MATERIALIZED MAXVALUE MERGE MERGE_ACTION METHOD
 	MINUTE_P MINVALUE MODE MONTH_P MOVE
@@ -778,7 +778,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 	PARALLEL PARAMETER PARSER PARTIAL PARTITION PASSING PASSWORD PATH
 	PERIOD PLACING PLAN PLANS POLICY
 	POSITION PRECEDING PRECISION PRESERVE PREPARE PREPARED PRIMARY
-	PRIOR PRIVILEGES PROCEDURAL PROCEDURE PROCEDURES PROGRAM PUBLICATION
+	PRIOR PRIORITY PRIVILEGES PROCEDURAL PROCEDURE PROCEDURES PROGRAM PUBLICATION
 
 	QUOTE QUOTES
 
@@ -12734,6 +12734,17 @@ LockStmt:	LOCK_P opt_table relation_expr_list opt_lock opt_nowait
 					n->relations = $3;
 					n->mode = $4;
 					n->nowait = $5;
+					n->lowpriority = false;
+					$$ = (Node *) n;
+				}
+			| LOCK_P opt_table relation_expr_list opt_lock LOW PRIORITY
+				{
+					LockStmt   *n = makeNode(LockStmt);
+
+					n->relations = $3;
+					n->mode = $4;
+					n->nowait = false;
+					n->lowpriority = true;
 					$$ = (Node *) n;
 				}
 		;
@@ -18222,6 +18233,7 @@ unreserved_keyword:
 			| LOCK_P
 			| LOCKED
 			| LOGGED
+			| LOW
 			| LSN_P
 			| MAPPING
 			| MATCH
@@ -18283,6 +18295,7 @@ unreserved_keyword:
 			| PREPARED
 			| PRESERVE
 			| PRIOR
+			| PRIORITY
 			| PRIVILEGES
 			| PROCEDURAL
 			| PROCEDURE
@@ -18841,6 +18854,7 @@ bare_label_keyword:
 			| LOCK_P
 			| LOCKED
 			| LOGGED
+			| LOW
 			| LSN_P
 			| MAPPING
 			| MATCH
@@ -18917,6 +18931,7 @@ bare_label_keyword:
 			| PRESERVE
 			| PRIMARY
 			| PRIOR
+			| PRIORITY
 			| PRIVILEGES
 			| PROCEDURAL
 			| PROCEDURE

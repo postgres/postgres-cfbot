@@ -367,6 +367,24 @@ instance of the same lock type (eg, there's no penalty to acquire a read
 lock twice).  Note that a process never conflicts with itself, eg one
 can obtain read lock when one already holds exclusive lock.
 
+A waiting request made with low priority (LOCK TABLE ... LOW PRIORITY)
+is disregarded here if the new request is itself normal priority and the
+requesting process either is not in a lock group or leads one with no
+other members.  Other members matter because one of them may already be
+queued behind the low-priority waiter, with its one deadlock check
+already done.  A request granted this way never runs the deadlock
+detector.  If the requester then waited for that member outside the lock
+manager, the resulting cycle could go unchecked.
+
+For the same reason, the membership test is made under the lock's
+partition lock, and that lock stays held until the request is granted,
+queued, or rejected.  A member that attaches after the test cannot
+complete a deadlock check before the request is handled, because the
+check needs every partition lock.  The test runs before the request is
+counted in the LOCK.  The test may release the partition lock to acquire
+the group's partition lock in ascending order, and a counted request
+that is neither granted nor queued must not be visible meanwhile.
+
 2. Otherwise the process joins the lock's wait queue.  Normally it will
 be added to the end of the queue, but there is an exception: if the
 process already holds locks on this same lockable object that conflict
@@ -380,11 +398,20 @@ process's request does not conflict with any existing lock nor any
 waiting request before its insertion point, then go ahead and grant the
 lock without waiting.
 
+Under the conditions of rule 1, low-priority waiting requests are
+disregarded in this test.  Under the same conditions, a request that
+would otherwise be added to the end of the queue is instead inserted
+ahead of the low-priority waiters at the end of the queue.  It is not
+inserted ahead of a low-priority waiter that, alone or together with its
+lock group, already holds a lock conflicting with the request.
+Otherwise the two could wait for each other until the deadlock detector
+reorders them.
+
 When a lock is released, the lock release routine (ProcLockWakeup) scans
 the lock object's wait queue.  Each waiter is awoken if (a) its request
 does not conflict with already-granted locks, and (b) its request does
 not conflict with the requests of prior un-wakable waiters.  Rule (b)
-ensures that conflicting requests are granted in order of arrival. There
+ensures that conflicting requests are granted in queue order. There
 are cases where a later waiter must be allowed to go in front of
 conflicting earlier waiters to avoid deadlock, but it is not
 ProcLockWakeup's responsibility to recognize these cases; instead, the
@@ -444,7 +471,7 @@ Checking for such possible rearrangements is the trickiest part of the
 algorithm.
 
 The workhorse of the deadlock detector is a routine FindLockCycle() which
-is given a starting point process (which must be a waiting process).
+is given a starting point process (a waiting process or a lock group member).
 It recursively scans outward across waits-for edges as discussed above.
 If it finds no cycle involving the start point, it returns "false".
 (As discussed above, we can ignore cycles not involving the start point.)
@@ -549,6 +576,19 @@ don't particularly care.  The only other possible creation of deadlocks is
 during deadlock resolution's rearrangement of wait queues, and we already
 saw that that algorithm will prove that it creates no new deadlocks before
 it attempts to actually execute any rearrangement.
+
+There are two more places where edges appear without their source process
+beginning to wait.  JoinWaitQueue can put a new waiter ahead of existing
+waiters, and the low-priority exceptions in rules 1 and 2 can grant a
+request that conflicts with low-priority waiters.  If the newcomer is still
+waiting when its deadlock timeout expires, its own deadlock check covers
+those edges.  If it gets the lock first, it can be part of a cycle only if
+it belongs to a lock group whose other members are waiting.  The
+low-priority exceptions are never made for a process with other lock group
+members.  When JoinWaitQueue puts a lock group member ahead of a waiter
+that thereby starts waiting for the group, the member runs the deadlock
+check itself right after getting the lock.  If the check finds a hard
+deadlock, the member releases the lock and fails.
 
 2. It is not certain that a deadlock will be resolved by aborting the
 last-to-wait process.  If earlier waiters in the cycle have not yet run

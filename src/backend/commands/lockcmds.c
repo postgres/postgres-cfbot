@@ -27,12 +27,13 @@
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 
-static void LockTableRecurse(Oid reloid, LOCKMODE lockmode, bool nowait);
+static void LockTableRecurse(Oid reloid, LOCKMODE lockmode, bool nowait,
+							 bool lowpriority);
 static AclResult LockTableAclCheck(Oid reloid, LOCKMODE lockmode, Oid userid);
 static void RangeVarCallbackForLockTable(const RangeVar *rv, Oid relid,
 										 Oid oldrelid, void *arg);
 static void LockViewRecurse(Oid reloid, LOCKMODE lockmode, bool nowait,
-							List *ancestor_views);
+							bool lowpriority, List *ancestor_views);
 
 /*
  * LOCK TABLE
@@ -41,6 +42,12 @@ void
 LockTableCommand(LockStmt *lockstmt)
 {
 	ListCell   *p;
+	uint32		flags = 0;
+
+	if (lockstmt->nowait)
+		flags |= RVR_NOWAIT;
+	if (lockstmt->lowpriority)
+		flags |= RVR_LOW_PRIORITY;
 
 	/*
 	 * Iterate over the list and process the named relations one at a time
@@ -51,15 +58,16 @@ LockTableCommand(LockStmt *lockstmt)
 		bool		recurse = rv->inh;
 		Oid			reloid;
 
-		reloid = RangeVarGetRelidExtended(rv, lockstmt->mode,
-										  lockstmt->nowait ? RVR_NOWAIT : 0,
+		reloid = RangeVarGetRelidExtended(rv, lockstmt->mode, flags,
 										  RangeVarCallbackForLockTable,
 										  &lockstmt->mode);
 
 		if (get_rel_relkind(reloid) == RELKIND_VIEW)
-			LockViewRecurse(reloid, lockstmt->mode, lockstmt->nowait, NIL);
+			LockViewRecurse(reloid, lockstmt->mode, lockstmt->nowait,
+							lockstmt->lowpriority, NIL);
 		else if (recurse)
-			LockTableRecurse(reloid, lockstmt->mode, lockstmt->nowait);
+			LockTableRecurse(reloid, lockstmt->mode, lockstmt->nowait,
+							 lockstmt->lowpriority);
 	}
 }
 
@@ -126,7 +134,7 @@ RangeVarCallbackForLockTable(const RangeVar *rv, Oid relid, Oid oldrelid,
  * parent which is enough.
  */
 static void
-LockTableRecurse(Oid reloid, LOCKMODE lockmode, bool nowait)
+LockTableRecurse(Oid reloid, LOCKMODE lockmode, bool nowait, bool lowpriority)
 {
 	List	   *children;
 	ListCell   *lc;
@@ -142,7 +150,7 @@ LockTableRecurse(Oid reloid, LOCKMODE lockmode, bool nowait)
 			continue;
 
 		if (!nowait)
-			LockRelationOid(childreloid, lockmode);
+			LockRelationOidExtended(childreloid, lockmode, lowpriority);
 		else if (!ConditionalLockRelationOid(childreloid, lockmode))
 		{
 			/* try to throw error by name; relation could be deleted... */
@@ -180,6 +188,7 @@ typedef struct
 {
 	LOCKMODE	lockmode;		/* lock mode to use */
 	bool		nowait;			/* no wait mode */
+	bool		lowpriority;
 	Oid			check_as_user;	/* user for checking the privilege */
 	Oid			viewoid;		/* OID of the view to be locked */
 	List	   *ancestor_views; /* OIDs of ancestor views */
@@ -238,7 +247,8 @@ LockViewRecurse_walker(Node *node, LockViewRecurse_context *context)
 
 			/* We have enough rights to lock the relation; do so. */
 			if (!context->nowait)
-				LockRelationOid(relid, context->lockmode);
+				LockRelationOidExtended(relid, context->lockmode,
+										context->lowpriority);
 			else if (!ConditionalLockRelationOid(relid, context->lockmode))
 				ereport(ERROR,
 						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
@@ -247,9 +257,10 @@ LockViewRecurse_walker(Node *node, LockViewRecurse_context *context)
 
 			if (relkind == RELKIND_VIEW)
 				LockViewRecurse(relid, context->lockmode, context->nowait,
-								context->ancestor_views);
+								context->lowpriority, context->ancestor_views);
 			else if (rte->inh)
-				LockTableRecurse(relid, context->lockmode, context->nowait);
+				LockTableRecurse(relid, context->lockmode, context->nowait,
+								 context->lowpriority);
 		}
 
 		return query_tree_walker(query,
@@ -264,7 +275,7 @@ LockViewRecurse_walker(Node *node, LockViewRecurse_context *context)
 }
 
 static void
-LockViewRecurse(Oid reloid, LOCKMODE lockmode, bool nowait,
+LockViewRecurse(Oid reloid, LOCKMODE lockmode, bool nowait, bool lowpriority,
 				List *ancestor_views)
 {
 	LockViewRecurse_context context;
@@ -281,6 +292,7 @@ LockViewRecurse(Oid reloid, LOCKMODE lockmode, bool nowait,
 	 */
 	context.lockmode = lockmode;
 	context.nowait = nowait;
+	context.lowpriority = lowpriority;
 	if (RelationHasSecurityInvoker(view))
 		context.check_as_user = GetUserId();
 	else

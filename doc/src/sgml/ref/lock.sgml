@@ -21,7 +21,7 @@ PostgreSQL documentation
 
  <refsynopsisdiv>
 <synopsis>
-LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] [, ...] [ IN <replaceable class="parameter">lockmode</replaceable> MODE ] [ NOWAIT ]
+LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] [, ...] [ IN <replaceable class="parameter">lockmode</replaceable> MODE ] [ NOWAIT | LOW PRIORITY ]
 
 <phrase>where <replaceable class="parameter">lockmode</replaceable> is one of:</phrase>
 
@@ -39,10 +39,12 @@ LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] 
    <literal>NOWAIT</literal> is specified, <command>LOCK
    TABLE</command> does not wait to acquire the desired lock: if it
    cannot be acquired immediately, the command is aborted and an
-   error is emitted.  Once obtained, the lock is held for the
-   remainder of the current transaction.  (There is no <command>UNLOCK
-   TABLE</command> command; locks are always released at transaction
-   end.)
+   error is emitted.  If <literal>LOW PRIORITY</literal> is specified,
+   <command>LOCK TABLE</command> waits as usual, but while it waits, later
+   lock requests from other sessions need not wait for it, except as noted
+   below.  Once obtained, the lock is held for the remainder of the current
+   transaction.  (There is no <command>UNLOCK TABLE</command> command; locks
+   are always released at transaction end.)
   </para>
 
   <para>
@@ -158,6 +160,89 @@ LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] 
      </para>
     </listitem>
    </varlistentry>
+
+   <varlistentry>
+    <term><literal>LOW PRIORITY</literal></term>
+    <listitem>
+     <para>
+      Specifies that <command>LOCK TABLE</command> should wait at low
+      priority.  While it waits, a later lock request from another session
+      that conflicts only with low-priority requests is granted
+      immediately.  A later request that has to wait is queued ahead of the
+      low-priority requests at the end of the queue.
+     </para>
+     <para>
+      A later request is not always served ahead of a low-priority request.
+      It can still end up behind it in these cases:
+     </para>
+     <itemizedlist>
+      <listitem>
+       <para>
+        The later request is itself low priority.
+       </para>
+      </listitem>
+
+      <listitem>
+       <para>
+        The later request comes from a session that is sharing its locks
+        with worker processes, as it does while running a parallel query.
+       </para>
+      </listitem>
+
+      <listitem>
+       <para>
+        The later request conflicts with a lock on the same table that the
+        low-priority request's transaction already holds.
+       </para>
+      </listitem>
+
+      <listitem>
+       <para>
+        A request that is not low priority is already queued behind the
+        low-priority request.
+       </para>
+      </listitem>
+
+      <listitem>
+       <para>
+        Either request is queued ahead of a waiter that needs a lock its
+        transaction already holds.
+       </para>
+      </listitem>
+
+      <listitem>
+       <para>
+        The server reorders the lock's wait queue to resolve a deadlock.
+       </para>
+      </listitem>
+     </itemizedlist>
+     <para>
+      A low-priority request can wait indefinitely if conflicting requests
+      keep arriving.  Use <xref linkend="guc-lock-timeout"/> to bound the
+      wait.
+     </para>
+     <para>
+      A low-priority request can still delay other sessions, because its
+      transaction keeps the locks it already holds while it waits.  These
+      include locks that the same command took earlier on other tables, on
+      a parent table before its children or partitions, or on a view before
+      the tables it references.
+     </para>
+     <para>
+      A session that is served ahead of a low-priority request can deadlock
+      with it.  This happens if the session receives a lock that conflicts
+      with the low-priority request and then, still holding that lock, waits
+      for a lock that conflicts with one the low-priority request's
+      transaction holds.  The server then aborts one of the two
+      transactions.
+     </para>
+     <para>
+      A request that the server queues behind a low-priority request for any
+      of the reasons above can wait as long as the low-priority request
+      does.  So can any request that must wait for that one.
+     </para>
+    </listitem>
+   </varlistentry>
   </variablelist>
  </refsect1>
 
@@ -266,6 +351,8 @@ COMMIT WORK;
    <productname>PostgreSQL</productname> lock modes and the
    <command>LOCK TABLE</command> syntax are compatible with those
    present in <productname>Oracle</productname>.
+   <literal>LOW PRIORITY</literal> is a
+   <productname>PostgreSQL</productname> extension.
   </para>
  </refsect1>
 </refentry>
