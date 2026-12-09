@@ -387,7 +387,8 @@ typedef struct HashJoinTableData
 	bool		link_deferred;	/* linking whole chunks now? */
 	int			link_switch_left;	/* buckets to fill before that */
 	HashMemoryChunk link_from_chunk;	/* oldest chunk with unlinked tuples */
-	size_t		link_from_used; /* offset of its first unlinked tuple */
+	size_t		link_from_used; /* offset of its (or current_chunk's) first
+								 * unlinked tuple */
 } HashJoinTableData;
 
 #endif							/* HASHJOIN_H */
