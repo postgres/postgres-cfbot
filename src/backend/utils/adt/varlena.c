@@ -717,7 +717,7 @@ text_substring(Datum str, int32 start, int32 length, bool length_not_specified)
 		 * copying step.
 		 */
 		if (VARATT_IS_COMPRESSED(DatumGetPointer(str)) ||
-			VARATT_IS_EXTERNAL(DatumGetPointer(str)))
+			VARATT_IS_OUT_OF_LINE(DatumGetPointer(str)))
 			slice = DatumGetTextPSlice(str, slice_start, slice_size);
 		else
 			slice = (text *) DatumGetPointer(str);

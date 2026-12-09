@@ -1826,7 +1826,7 @@ check_tuple_attribute(HeapCheckContext *ctx)
 	 * Check that VARTAG_SIZE won't hit an Assert on a corrupt va_tag before
 	 * risking a call into att_addlength_pointer
 	 */
-	if (VARATT_IS_EXTERNAL(tp + ctx->offset))
+	if (VARATT_IS_OUT_OF_LINE(tp + ctx->offset))
 	{
 		uint8		va_tag = VARTAG_EXTERNAL(tp + ctx->offset);
 
@@ -1869,7 +1869,7 @@ check_tuple_attribute(HeapCheckContext *ctx)
 	 */
 
 	/* Skip values that are not external */
-	if (!VARATT_IS_EXTERNAL(attr))
+	if (!VARATT_IS_OUT_OF_LINE(attr))
 		return true;
 
 	/* It is external, and we're looking at a page on disk */

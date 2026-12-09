@@ -159,7 +159,7 @@ tstoreReceiveSlot_detoast(TupleTableSlot *slot, DestReceiver *self)
 
 		if (!attr->attisdropped && attr->attlen == -1 && !slot->tts_isnull[i])
 		{
-			if (VARATT_IS_EXTERNAL(DatumGetPointer(val)))
+			if (VARATT_HAS_EXTERNAL_REFS(DatumGetPointer(val)))
 			{
 				val = PointerGetDatum(detoast_external_attr((varlena *)
 															DatumGetPointer(val)));

@@ -2980,7 +2980,7 @@ datum_write(char *ptr, Datum datum, bool typbyval, char typalign,
 		/* varlena */
 		Pointer		val = DatumGetPointer(datum);
 
-		if (VARATT_IS_EXTERNAL(val))
+		if (VARATT_IS_OUT_OF_LINE(val))
 		{
 			/*
 			 * Throw error, because we must never put a toast pointer inside a
