@@ -656,7 +656,7 @@ VARDATA_COMPRESSED_GET_COMPRESS_METHOD(const void *PTR)
  * with a compression dictionary kept in a catalog.  A bit per long-form
  * method ID (see toast_compression.h, which checks this against its list).
  */
-#define VARLENA_DICT_METHODS_MASK	(1U << 4)
+#define VARLENA_DICT_METHODS_MASK	((1U << 4) | (1U << 5))
 
 /*
  * Does the content of this varlena datum depend on storage or state outside

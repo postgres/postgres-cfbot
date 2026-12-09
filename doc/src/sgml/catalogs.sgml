@@ -1276,9 +1276,10 @@
        <literal>'l'</literal> selects <productname>LZ4</productname>
        compression, <literal>'z'</literal> selects
        <productname>Zstandard</productname> compression, and
-       <literal>'d'</literal> selects <productname>Zstandard</productname>
-       compression with a compression dictionary
-       (see <xref linkend="catalog-pg-toast-dictionary"/>).
+       <literal>'d'</literal> and <literal>'e'</literal> select
+       <productname>Zstandard</productname> and
+       <productname>LZ4</productname> compression with a compression
+       dictionary (see <xref linkend="catalog-pg-toast-dictionary"/>).
        However, this field is ignored
        whenever <structfield>attstorage</structfield> does not allow
        compression.
@@ -8549,8 +8550,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
 
   <para>
    The catalog <structname>pg_toast_dictionary</structname> stores the
-   compression dictionaries used by the <literal>zstd_dict</literal> TOAST
-   compression method.  Each dictionary
+   compression dictionaries used by the <literal>zstd_dict</literal> and
+   <literal>lz4_dict</literal> TOAST compression methods.  Each dictionary
    belongs to one column of one table; it is created by
    <function>pg_train_toast_dictionary</function>, and is used to compress
    values once the transaction that created it has committed.  A rewrite or
@@ -8642,7 +8643,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        <structfield>tddict</structfield> <type>bytea</type>
       </para>
       <para>
-       Dictionary content, in the format of the zstd library
+       Dictionary content, in the format of the zstd library (which is also
+       what an lz4 dictionary consists of)
       </para></entry>
      </row>
     </tbody>
