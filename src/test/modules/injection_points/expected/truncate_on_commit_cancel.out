@@ -1,0 +1,99 @@
+Parsed test spec with 2 sessions
+
+starting permutation: attach_heap insert1 commit1 cancel2 wakeup2 detach_heap read1
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step attach_heap: 
+	SELECT injection_points_attach('heap-truncate-after-heap', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step insert1: BEGIN; INSERT INTO kh SELECT g FROM generate_series(1, 300) g;
+step commit1: COMMIT; <waiting ...>
+step cancel2: 
+	SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+	  WHERE wait_event = 'heap-truncate-after-heap';
+
+pg_cancel_backend
+-----------------
+t                
+(1 row)
+
+step wakeup2: SELECT injection_points_wakeup('heap-truncate-after-heap');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step commit1: <... completed>
+step detach_heap: SELECT injection_points_detach('heap-truncate-after-heap');
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+step read1: 
+	SET enable_seqscan = off;
+	SET enable_bitmapscan = off;
+	SELECT count(*) FROM kh WHERE hash = 1;
+
+count
+-----
+    0
+(1 row)
+
+
+starting permutation: attach_index insert1 commit1 cancel2idx wakeup2idx detach_index read1
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step attach_index: 
+	SELECT injection_points_attach('heap-truncate-after-index-truncate', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step insert1: BEGIN; INSERT INTO kh SELECT g FROM generate_series(1, 300) g;
+step commit1: COMMIT; <waiting ...>
+step cancel2idx: 
+	SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+	  WHERE wait_event = 'heap-truncate-after-index-truncate';
+
+pg_cancel_backend
+-----------------
+t                
+(1 row)
+
+step wakeup2idx: SELECT injection_points_wakeup('heap-truncate-after-index-truncate');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step commit1: <... completed>
+step detach_index: SELECT injection_points_detach('heap-truncate-after-index-truncate');
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+step read1: 
+	SET enable_seqscan = off;
+	SET enable_bitmapscan = off;
+	SELECT count(*) FROM kh WHERE hash = 1;
+
+count
+-----
+    0
+(1 row)
+
