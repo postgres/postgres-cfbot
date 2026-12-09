@@ -356,6 +356,14 @@ pgarch_MainLoop(void)
 		{
 			int			rc;
 
+			/*
+			 * This sleep can last up to PGARCH_AUTOWAKE_INTERVAL seconds, and
+			 * ProcessPgArchInterrupts() only runs at the top of the loop,
+			 * after it.  Deliver any records buffered during the archive
+			 * cycle before sleeping.  This is a safe point.
+			 */
+			pgstat_drain_wait_events_if_pending();
+
 			rc = WaitLatch(MyLatch,
 						   WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
 						   PGARCH_AUTOWAKE_INTERVAL * 1000L,
@@ -568,7 +576,7 @@ pgarch_archiveXlog(char *xlog)
 		disable_all_timeouts(false);
 		LWLockReleaseAll();
 		ConditionVariableCancelSleep();
-		pgstat_report_wait_end();
+		pgstat_report_wait_end_abort();
 		pgaio_error_cleanup();
 		ReleaseAuxProcessResources(false);
 		AtEOXact_Files(false);
@@ -902,6 +910,14 @@ ProcessPgArchInterrupts(void)
 			proc_exit(0);
 		}
 	}
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  The
+	 * archiver has no CHECK_FOR_INTERRUPTS() in its loops, so this handler is
+	 * its only per-iteration safe point; without this the buffer would only be
+	 * drained at process exit.
+	 */
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*
