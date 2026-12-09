@@ -36,6 +36,7 @@ ISOLATION = basic \
 	    ri_fastpath_snapshot \
 	    slot_copy_drop \
 	    syscache-update-pruned \
+	    truncate_on_commit_cancel \
 	    $(WAIT_CLEANUP_TST) \
 	    heap_lock_update \
 	    on_conflict_probe_window \
