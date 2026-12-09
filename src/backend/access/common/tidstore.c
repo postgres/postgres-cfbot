@@ -227,7 +227,7 @@ TidStoreCreateShared(size_t max_bytes, int tranche_id)
 	if (dsa_init_size > dsa_max_size)
 		dsa_init_size = dsa_max_size;
 
-	area = dsa_create_ext(tranche_id, dsa_init_size, dsa_max_size);
+	area = dsa_create_ext(tranche_id, dsa_init_size, dsa_max_size, DSA_2MB_HUGEPAGES_TRY);
 	ts->tree.shared = shared_ts_create(area, tranche_id);
 	ts->area = area;
 

@@ -418,7 +418,8 @@ static void rebin_segment(dsa_area *area, dsa_segment_map *segment_map);
  * we require the caller to provide one.
  */
 dsa_area *
-dsa_create_ext(int tranche_id, size_t init_segment_size, size_t max_segment_size)
+dsa_create_ext(int tranche_id, size_t init_segment_size, size_t max_segment_size,
+			   int flags)
 {
 	dsm_segment *segment;
 	dsa_area   *area;
@@ -470,7 +471,8 @@ dsa_create_ext(int tranche_id, size_t init_segment_size, size_t max_segment_size
 dsa_area *
 dsa_create_in_place_ext(void *place, size_t size,
 						int tranche_id, dsm_segment *segment,
-						size_t init_segment_size, size_t max_segment_size)
+						size_t init_segment_size, size_t max_segment_size,
+						int flags)
 {
 	dsa_area   *area;
 
