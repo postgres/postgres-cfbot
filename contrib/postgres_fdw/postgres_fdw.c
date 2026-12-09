@@ -4095,14 +4095,8 @@ create_cursor(ForeignScanState *node)
 	 * the desired result.  This allows us to avoid assuming that the remote
 	 * server has the same OIDs we do for the parameters' types.
 	 */
-	if (!PQsendQueryParams(conn, buf.data, numParams,
-						   NULL, values, NULL, NULL, 0))
-		pgfdw_report_error(NULL, conn, buf.data);
-
-	/*
-	 * Get the result, and check for success.
-	 */
-	res = pgfdw_get_result(conn);
+	res = pgfdw_exec_params(fsstate->conn_state, buf.data, numParams,
+							values);
 	if (PQresultStatus(res) != PGRES_COMMAND_OK)
 		pgfdw_report_error(res, conn, fsstate->query);
 	PQclear(res);
@@ -4470,22 +4464,10 @@ execute_foreign_modify(EState *estate,
 	/* Convert parameters needed by prepared statement to text form */
 	p_values = convert_prep_stmt_params(fmstate, ctid, slots, *numSlots);
 
-	/*
-	 * Execute the prepared statement.
-	 */
-	if (!PQsendQueryPrepared(fmstate->conn,
-							 fmstate->p_name,
-							 fmstate->p_nums * (*numSlots),
-							 p_values,
-							 NULL,
-							 NULL,
-							 0))
-		pgfdw_report_error(NULL, fmstate->conn, fmstate->query);
-
-	/*
-	 * Get the result, and check for success.
-	 */
-	res = pgfdw_get_result(fmstate->conn);
+	/* Execute the prepared statement and check for success. */
+	res = pgfdw_exec_prepared(fmstate->conn_state, fmstate->p_name,
+							  fmstate->p_nums * (*numSlots), p_values,
+							  ctid != NULL, fmstate->query);
 	if (PQresultStatus(res) !=
 		(fmstate->has_returning ? PGRES_TUPLES_OK : PGRES_COMMAND_OK))
 		pgfdw_report_error(res, fmstate->conn, fmstate->query);
@@ -4867,14 +4849,8 @@ execute_dml_stmt(ForeignScanState *node)
 	 * the desired result.  This allows us to avoid assuming that the remote
 	 * server has the same OIDs we do for the parameters' types.
 	 */
-	if (!PQsendQueryParams(dmstate->conn, dmstate->query, numParams,
-						   NULL, values, NULL, NULL, 0))
-		pgfdw_report_error(NULL, dmstate->conn, dmstate->query);
-
-	/*
-	 * Get the result, and check for success.
-	 */
-	dmstate->result = pgfdw_get_result(dmstate->conn);
+	dmstate->result = pgfdw_exec_params(dmstate->conn_state, dmstate->query,
+										numParams, values);
 	if (PQresultStatus(dmstate->result) !=
 		(dmstate->has_returning ? PGRES_TUPLES_OK : PGRES_COMMAND_OK))
 		pgfdw_report_error(dmstate->result, dmstate->conn,

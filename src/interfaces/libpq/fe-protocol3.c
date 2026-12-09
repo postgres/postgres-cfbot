@@ -284,6 +284,26 @@ pqParseInput3(PGconn *conn)
 				case PqMsg_BindComplete:
 					/* Nothing to do for this message type */
 					break;
+				case PqMsg_ReleaseSnapshotsComplete:
+					if (msgLength != 0)
+						break;	/* report the length mismatch below */
+					conn->query_snapshot_release_acked = true;
+					if (conn->cmd_queue_head &&
+						conn->cmd_queue_head->queryclass == PGQUERY_RELEASE_SNAPSHOTS)
+					{
+						if (!pgHavePendingResult(conn))
+						{
+							conn->result = PQmakeEmptyPGresult(conn,
+															   PGRES_COMMAND_OK);
+							if (!conn->result)
+							{
+								libpq_append_conn_error(conn, "out of memory");
+								pqSaveErrorResult(conn);
+							}
+						}
+						conn->asyncStatus = PGASYNC_READY;
+					}
+					break;
 				case PqMsg_CloseComplete:
 					/* If we're doing PQsendClose, we're done; else ignore */
 					if (conn->cmd_queue_head &&
@@ -1511,10 +1531,7 @@ pqGetNegotiateProtocolVersion3(PGconn *conn)
 	/* the version is acceptable */
 	conn->pversion = their_version;
 
-	/*
-	 * We don't currently request any protocol extensions, so we don't expect
-	 * the server to reply with any either.
-	 */
+	/* Accept rejection only for options sent in this startup attempt. */
 	for (int i = 0; i < num; i++)
 	{
 		if (pqGets(&conn->workBuffer, conn))
@@ -1525,6 +1542,12 @@ pqGetNegotiateProtocolVersion3(PGconn *conn)
 		{
 			libpq_append_conn_error(conn, "received invalid protocol negotiation message: server reported unsupported parameter name without a \"%s\" prefix (\"%s\")", "_pq_.", conn->workBuffer.data);
 			goto failure;
+		}
+		if (strcmp(conn->workBuffer.data, PQ_PINNED_SNAPSHOTS_OPTION) == 0 &&
+			conn->pinned_snapshots_state == PGPINNED_SNAPSHOTS_REQUESTED)
+		{
+			conn->pinned_snapshots_state = PGPINNED_SNAPSHOTS_REJECTED;
+			continue;
 		}
 		libpq_append_conn_error(conn, "received invalid protocol negotiation message: server reported an unsupported parameter that was not requested (\"%s\")",
 								conn->workBuffer.data);
@@ -1565,6 +1588,22 @@ getParameterStatus(PGconn *conn)
 		termPQExpBuffer(&valueBuf);
 		return EOF;
 	}
+	if (strcmp(conn->workBuffer.data, PQ_PINNED_SNAPSHOTS_OPTION) == 0)
+	{
+		/* ReadyForQuery sets PGASYNC_IDLE before we leave CONNECTION_AUTH_OK. */
+		if (conn->status != CONNECTION_AUTH_OK ||
+			conn->asyncStatus != PGASYNC_BUSY ||
+			conn->pinned_snapshots_state != PGPINNED_SNAPSHOTS_REQUESTED ||
+			strcmp(valueBuf.data, "1") != 0)
+		{
+			libpq_append_conn_error(conn, "invalid pinned snapshot protocol confirmation");
+			handleFatalError(conn);
+			termPQExpBuffer(&valueBuf);
+			return EOF;
+		}
+		conn->pinned_snapshots_state = PGPINNED_SNAPSHOTS_SUPPORTED;
+	}
+
 	/* And save it */
 	if (!pqSaveParameterStatus(conn, conn->workBuffer.data, valueBuf.data))
 	{
@@ -2429,6 +2468,10 @@ pqBuildStartupPacket3(PGconn *conn, int *packetlen,
 	char	   *startpacket;
 	size_t		len;
 
+	if (conn->pinned_snapshots && strcmp(conn->pinned_snapshots, "on") == 0)
+		conn->pinned_snapshots_state = PGPINNED_SNAPSHOTS_REQUESTED;
+	else
+		conn->pinned_snapshots_state = PGPINNED_SNAPSHOTS_OFF;
 	len = build_startup_packet(conn, NULL, options);
 	if (len == 0 || len > INT_MAX)
 		return NULL;
@@ -2483,6 +2526,9 @@ build_startup_packet(const PGconn *conn, char *packet,
 		if (pg_add_size_overflow(packet_len, strlen(optval) + 1, &packet_len)) \
 			return 0; \
 	} while(0)
+
+	if (conn->pinned_snapshots_state == PGPINNED_SNAPSHOTS_REQUESTED)
+		ADD_STARTUP_OPTION(PQ_PINNED_SNAPSHOTS_OPTION, "1");
 
 	if (conn->pguser && conn->pguser[0])
 		ADD_STARTUP_OPTION("user", conn->pguser);

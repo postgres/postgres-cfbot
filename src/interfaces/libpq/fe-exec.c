@@ -28,6 +28,7 @@
 #include "libpq-fe.h"
 #include "libpq-int.h"
 #include "mb/pg_wchar.h"
+#include "port/pg_bswap.h"
 
 /* keep this in same order as ExecStatusType in libpq-fe.h */
 char	   *const pgresStatus[] = {
@@ -66,6 +67,14 @@ static bool pqAddTuple(PGresult *res, PGresAttValue *tup,
 					   const char **errmsgp);
 static int	PQsendQueryInternal(PGconn *conn, const char *query, bool newQuery);
 static bool PQsendQueryStart(PGconn *conn, bool newQuery);
+typedef struct SnapshotQueryOptions
+{
+	PGsnapshotMode mode;
+	uint64_t	id;
+	int			nrelease;
+	const uint64_t *release_ids;
+} SnapshotQueryOptions;
+
 static int	PQsendQueryGuts(PGconn *conn,
 							const char *command,
 							const char *stmtName,
@@ -74,7 +83,8 @@ static int	PQsendQueryGuts(PGconn *conn,
 							const char *const *paramValues,
 							const int *paramLengths,
 							const int *paramFormats,
-							int resultFormat);
+							int resultFormat,
+							const SnapshotQueryOptions *snapshot_options);
 static void parseInput(PGconn *conn);
 static PGresult *getCopyResult(PGconn *conn, ExecStatusType copytype);
 static bool PQexecStart(PGconn *conn);
@@ -1539,7 +1549,7 @@ PQsendQueryParams(PGconn *conn,
 						   paramValues,
 						   paramLengths,
 						   paramFormats,
-						   resultFormat);
+						   resultFormat, NULL);
 }
 
 /*
@@ -1679,7 +1689,7 @@ PQsendQueryPrepared(PGconn *conn,
 						   paramValues,
 						   paramLengths,
 						   paramFormats,
-						   resultFormat);
+						   resultFormat, NULL);
 }
 
 /*
@@ -1763,6 +1773,149 @@ PQsendQueryStart(PGconn *conn, bool newQuery)
 	return true;
 }
 
+int
+PQsupportsPinnedSnapshots(const PGconn *conn)
+{
+	return conn != NULL && conn->status == CONNECTION_OK &&
+		conn->pinned_snapshots_state == PGPINNED_SNAPSHOTS_SUPPORTED;
+}
+
+int
+PQsnapshotReleaseAcknowledged(const PGconn *conn)
+{
+	return conn != NULL && conn->query_snapshot_release_acked;
+}
+
+static bool
+pqStartSnapshotExchange(PGconn *conn, int nReleaseIds,
+						const uint64_t *releaseIds)
+{
+	if (!PQsendQueryStart(conn, true))
+		return false;
+
+	conn->query_snapshot_release_acked = false;
+	if (!PQsupportsPinnedSnapshots(conn))
+	{
+		libpq_append_conn_error(conn, "pinned snapshot protocol was not negotiated");
+		return false;
+	}
+	if (conn->pipelineStatus != PQ_PIPELINE_OFF)
+	{
+		libpq_append_conn_error(conn, "pinned snapshot protocol is not allowed in pipeline mode");
+		return false;
+	}
+	if (nReleaseIds < 0 || nReleaseIds > PQ_QUERY_SNAPSHOTS_MAX_IDS ||
+		(nReleaseIds > 0 && releaseIds == NULL))
+	{
+		libpq_append_conn_error(conn, "invalid pinned snapshot release batch");
+		return false;
+	}
+	for (int i = 0; i < nReleaseIds; i++)
+	{
+		if (releaseIds[i] == 0)
+		{
+			libpq_append_conn_error(conn, "invalid pinned snapshot identifier");
+			return false;
+		}
+	}
+	return true;
+}
+
+static int
+pqPutReleaseSnapshots(PGconn *conn, int count, const uint64_t *ids)
+{
+	if (pqPutMsgStart(PqMsg_ReleaseSnapshots, conn) < 0 ||
+		pqPutInt(count, 4, conn) < 0)
+		return -1;
+	for (int i = 0; i < count; i++)
+	{
+		uint64		network_id = pg_hton64(ids[i]);
+
+		if (pqPutnchar((const char *) &network_id, sizeof(network_id), conn) < 0)
+			return -1;
+	}
+	return pqPutMsgEnd(conn);
+}
+
+static int
+pqSendQueryWithSnapshot(PGconn *conn, const char *command, const char *stmtName,
+						int nParams, const Oid *paramTypes,
+						const char *const *paramValues,
+						const int *paramLengths, const int *paramFormats,
+						int resultFormat, const SnapshotQueryOptions *options)
+{
+	if (!pqStartSnapshotExchange(conn, options->nrelease, options->release_ids))
+		return 0;
+	if (!stmtName || nParams < 0 || nParams > PQ_QUERY_PARAM_MAX_LIMIT)
+	{
+		libpq_append_conn_error(conn, "invalid pinned snapshot command arguments");
+		return 0;
+	}
+	if (options->mode < PGSNAP_FRESH || options->mode > PGSNAP_USE ||
+		((options->mode == PGSNAP_FRESH) != (options->id == 0)))
+	{
+		libpq_append_conn_error(conn, "invalid pinned snapshot mode or identifier");
+		return 0;
+	}
+
+	return PQsendQueryGuts(conn, command, stmtName, nParams, paramTypes,
+						   paramValues, paramLengths, paramFormats,
+						   resultFormat, options);
+}
+
+int
+PQsendQueryParamsWithSnapshot(PGconn *conn, const char *command, int nParams,
+							  const Oid *paramTypes, const char *const *paramValues,
+							  const int *paramLengths, const int *paramFormats,
+							  int resultFormat, PGsnapshotMode snapMode,
+							  uint64_t snapId, int nReleaseIds, const uint64_t *releaseIds)
+{
+	SnapshotQueryOptions options = {snapMode, snapId, nReleaseIds, releaseIds};
+
+	return pqSendQueryWithSnapshot(conn, command, command ? "" : NULL,
+								   nParams, paramTypes, paramValues, paramLengths,
+								   paramFormats, resultFormat, &options);
+}
+
+int
+PQsendQueryPreparedWithSnapshot(PGconn *conn, const char *stmtName, int nParams,
+								const char *const *paramValues,
+								const int *paramLengths, const int *paramFormats,
+								int resultFormat, PGsnapshotMode snapMode,
+								uint64_t snapId, int nReleaseIds, const uint64_t *releaseIds)
+{
+	SnapshotQueryOptions options = {snapMode, snapId, nReleaseIds, releaseIds};
+
+	return pqSendQueryWithSnapshot(conn, NULL, stmtName, nParams, NULL,
+								   paramValues, paramLengths, paramFormats,
+								   resultFormat, &options);
+}
+
+int
+PQsendReleaseSnapshots(PGconn *conn, int nReleaseIds, const uint64_t *releaseIds)
+{
+	PGcmdQueueEntry *entry;
+
+	if (!pqStartSnapshotExchange(conn, nReleaseIds, releaseIds))
+		return 0;
+
+	entry = pqAllocCmdQueueEntry(conn);
+	if (!entry)
+		return 0;
+	entry->queryclass = PGQUERY_RELEASE_SNAPSHOTS;
+
+	if (pqPutReleaseSnapshots(conn, nReleaseIds, releaseIds) < 0 ||
+		pqPutMsgStart(PqMsg_Sync, conn) < 0 ||
+		pqPutMsgEnd(conn) < 0 ||
+		pqFlush(conn) < 0)
+	{
+		pqRecycleCmdQueueEntry(conn, entry);
+		return 0;
+	}
+	pqAppendCmdQueueEntry(conn, entry);
+	return 1;
+}
+
 /*
  * PQsendQueryGuts
  *		Common code for sending a query with extended query protocol
@@ -1779,20 +1932,39 @@ PQsendQueryGuts(PGconn *conn,
 				const char *const *paramValues,
 				const int *paramLengths,
 				const int *paramFormats,
-				int resultFormat)
+				int resultFormat,
+				const SnapshotQueryOptions *snapshot_options)
 {
 	int			i;
 	PGcmdQueueEntry *entry;
+
+	/* Validate binary parameters before constructing any messages. */
+	if (paramValues && paramFormats && !paramLengths)
+	{
+		for (i = 0; i < nParams; i++)
+		{
+			if (paramValues[i] && paramFormats[i] != 0)
+			{
+				libpq_append_conn_error(conn, "length must be given for binary parameter");
+				return 0;
+			}
+		}
+	}
 
 	entry = pqAllocCmdQueueEntry(conn);
 	if (entry == NULL)
 		return 0;				/* error msg already set */
 
 	/*
-	 * We will send Parse (if needed), Bind, Describe Portal, Execute, Sync
-	 * (if not in pipeline mode), using specified statement name and the
-	 * unnamed portal.
+	 * Use the specified statement name and the unnamed portal.  A snapshot
+	 * query can send ReleaseSnapshots first, uses BindWithSnapshot, and
+	 * closes the portal after Execute.
 	 */
+
+	if (snapshot_options && snapshot_options->nrelease > 0 &&
+		pqPutReleaseSnapshots(conn, snapshot_options->nrelease,
+							  snapshot_options->release_ids) < 0)
+		goto sendFailed;
 
 	if (command)
 	{
@@ -1821,8 +1993,18 @@ PQsendQueryGuts(PGconn *conn,
 	}
 
 	/* Construct the Bind message */
-	if (pqPutMsgStart(PqMsg_Bind, conn) < 0 ||
-		pqPuts("", conn) < 0 ||
+	if (pqPutMsgStart(snapshot_options ? PqMsg_BindWithSnapshot : PqMsg_Bind,
+					  conn) < 0)
+		goto sendFailed;
+	if (snapshot_options)
+	{
+		uint64		network_id = pg_hton64(snapshot_options->id);
+
+		if (pqPutc(snapshot_options->mode, conn) < 0 ||
+			pqPutnchar((const char *) &network_id, sizeof(network_id), conn) < 0)
+			goto sendFailed;
+	}
+	if (pqPuts("", conn) < 0 ||
 		pqPuts(stmtName, conn) < 0)
 		goto sendFailed;
 
@@ -1856,13 +2038,7 @@ PQsendQueryGuts(PGconn *conn,
 			if (paramFormats && paramFormats[i] != 0)
 			{
 				/* binary parameter */
-				if (paramLengths)
-					nbytes = paramLengths[i];
-				else
-				{
-					libpq_append_conn_error(conn, "length must be given for binary parameter");
-					goto sendFailed;
-				}
+				nbytes = paramLengths[i];
 			}
 			else
 			{
@@ -1900,6 +2076,14 @@ PQsendQueryGuts(PGconn *conn,
 		pqPutMsgEnd(conn) < 0)
 		goto sendFailed;
 
+	/* Closing the unnamed portal releases its holdSnapshot before Sync. */
+	if (snapshot_options &&
+		(pqPutMsgStart(PqMsg_Close, conn) < 0 ||
+		 pqPutc('P', conn) < 0 ||
+		 pqPuts("", conn) < 0 ||
+		 pqPutMsgEnd(conn) < 0))
+		goto sendFailed;
+
 	/* construct the Sync message if not in pipeline mode */
 	if (conn->pipelineStatus == PQ_PIPELINE_OFF)
 	{
@@ -1922,7 +2106,10 @@ PQsendQueryGuts(PGconn *conn,
 	 * it all; PQgetResult() will do any additional flushing needed.
 	 */
 	if (pqPipelineFlush(conn) < 0)
-		goto sendFailed;
+	{
+		pqRecycleCmdQueueEntry(conn, entry);
+		return 0;
+	}
 
 	/* OK, it's launched! */
 	pqAppendCmdQueueEntry(conn, entry);

@@ -578,7 +578,12 @@ PortalStart(Portal portal, ParamListInfo params,
 			case PORTAL_ONE_SELECT:
 
 				/* Must set snapshot before starting executor. */
-				if (snapshot)
+				if (portal->boundSnapshot != NULL)
+				{
+					PushCopiedSnapshot(portal->boundSnapshot);
+					UpdateActiveSnapshotCommandId();
+				}
+				else if (snapshot)
 					PushActiveSnapshot(snapshot);
 				else
 					PushActiveSnapshot(GetTransactionSnapshot());
@@ -1231,7 +1236,8 @@ PortalRunUtility(Portal portal, PlannedStmt *pstmt,
 	 */
 	if (PlannedStmtRequiresSnapshot(pstmt))
 	{
-		Snapshot	snapshot = GetTransactionSnapshot();
+		Snapshot	snapshot = portal->boundSnapshot != NULL ?
+			portal->boundSnapshot : GetTransactionSnapshot();
 
 		/* If told to, register the snapshot we're using and save in portal */
 		if (setHoldSnapshot)
@@ -1246,7 +1252,13 @@ PortalRunUtility(Portal portal, PlannedStmt *pstmt,
 		 * snapmgr.c that the snapshot belongs to the portal's transaction
 		 * level, else we risk portalSnapshot becoming a dangling pointer.
 		 */
-		PushActiveSnapshotWithLevel(snapshot, portal->createLevel);
+		if (portal->boundSnapshot != NULL)
+		{
+			PushCopiedSnapshotWithLevel(snapshot, portal->createLevel);
+			UpdateActiveSnapshotCommandId();
+		}
+		else
+			PushActiveSnapshotWithLevel(snapshot, portal->createLevel);
 		/* PushActiveSnapshotWithLevel might have copied the snapshot */
 		portal->portalSnapshot = GetActiveSnapshot();
 	}
@@ -1340,7 +1352,8 @@ PortalRunMulti(Portal portal,
 			 */
 			if (!active_snapshot_set)
 			{
-				Snapshot	snapshot = GetTransactionSnapshot();
+				Snapshot	snapshot = portal->boundSnapshot != NULL ?
+					portal->boundSnapshot : GetTransactionSnapshot();
 
 				/* If told to, register the snapshot and save in portal */
 				if (setHoldSnapshot)
@@ -1359,6 +1372,8 @@ PortalRunMulti(Portal portal,
 				 * from what holdSnapshot has.)
 				 */
 				PushCopiedSnapshot(snapshot);
+				if (portal->boundSnapshot != NULL)
+					UpdateActiveSnapshotCommandId();
 
 				/*
 				 * As for PORTAL_ONE_SELECT portals, it does not seem
@@ -1818,12 +1833,19 @@ DoPortalRewind(Portal portal)
 bool
 PlannedStmtRequiresSnapshot(PlannedStmt *pstmt)
 {
-	Node	   *utilityStmt = pstmt->utilityStmt;
-
 	/* If it's not a utility statement, it definitely needs a snapshot */
-	if (utilityStmt == NULL)
+	if (pstmt->utilityStmt == NULL)
 		return true;
 
+	return StmtRequiresSnapshot(pstmt->utilityStmt);
+}
+
+/*
+ * StmtRequiresSnapshot - check a raw or utility statement node
+ */
+bool
+StmtRequiresSnapshot(Node *stmt)
+{
 	/*
 	 * Most utility statements need a snapshot, and the default presumption
 	 * about new ones should be that they do too.  Hence, enumerate those that
@@ -1837,18 +1859,18 @@ PlannedStmtRequiresSnapshot(PlannedStmt *pstmt)
 	 * say, it has to update an index with expressions that invoke
 	 * user-defined functions, then it had better have a snapshot.
 	 */
-	if (IsA(utilityStmt, TransactionStmt) ||
-		IsA(utilityStmt, LockStmt) ||
-		IsA(utilityStmt, VariableSetStmt) ||
-		IsA(utilityStmt, VariableShowStmt) ||
-		IsA(utilityStmt, ConstraintsSetStmt) ||
+	if (IsA(stmt, TransactionStmt) ||
+		IsA(stmt, LockStmt) ||
+		IsA(stmt, VariableSetStmt) ||
+		IsA(stmt, VariableShowStmt) ||
+		IsA(stmt, ConstraintsSetStmt) ||
 	/* efficiency hacks from here down */
-		IsA(utilityStmt, FetchStmt) ||
-		IsA(utilityStmt, ListenStmt) ||
-		IsA(utilityStmt, NotifyStmt) ||
-		IsA(utilityStmt, UnlistenStmt) ||
-		IsA(utilityStmt, CheckPointStmt) ||
-		IsA(utilityStmt, WaitStmt))
+		IsA(stmt, FetchStmt) ||
+		IsA(stmt, ListenStmt) ||
+		IsA(stmt, NotifyStmt) ||
+		IsA(stmt, UnlistenStmt) ||
+		IsA(stmt, CheckPointStmt) ||
+		IsA(stmt, WaitStmt))
 		return false;
 
 	return true;

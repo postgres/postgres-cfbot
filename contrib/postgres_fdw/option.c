@@ -121,6 +121,7 @@ postgres_fdw_validator(PG_FUNCTION_ARGS)
 			strcmp(def->defname, "parallel_commit") == 0 ||
 			strcmp(def->defname, "parallel_abort") == 0 ||
 			strcmp(def->defname, "keep_connections") == 0 ||
+			strcmp(def->defname, "use_read_committed") == 0 ||
 			strcmp(def->defname, "import_stats") == 0 ||
 			strcmp(def->defname, "use_scram_passthrough") == 0)
 		{
@@ -272,6 +273,7 @@ InitPgFdwOptions(void)
 		{"parallel_commit", ForeignServerRelationId, false},
 		{"parallel_abort", ForeignServerRelationId, false},
 		{"keep_connections", ForeignServerRelationId, false},
+		{"use_read_committed", ForeignServerRelationId, false},
 		{"password_required", UserMappingRelationId, false},
 
 		/* sampling is available on both server and table */
@@ -339,7 +341,8 @@ InitPgFdwOptions(void)
 		/* Hide debug options, as well as settings we override internally. */
 		if (strchr(lopt->dispchar, 'D') ||
 			strcmp(lopt->keyword, "fallback_application_name") == 0 ||
-			strcmp(lopt->keyword, "client_encoding") == 0)
+			strcmp(lopt->keyword, "client_encoding") == 0 ||
+			strcmp(lopt->keyword, "pinned_snapshots") == 0)
 			continue;
 
 		/*

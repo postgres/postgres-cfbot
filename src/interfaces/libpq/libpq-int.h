@@ -324,8 +324,20 @@ typedef enum
 	PGQUERY_PREPARE,			/* Parse only (PQprepare) */
 	PGQUERY_DESCRIBE,			/* Describe Statement or Portal */
 	PGQUERY_SYNC,				/* Sync (at end of a pipeline) */
-	PGQUERY_CLOSE				/* Close Statement or Portal */
+	PGQUERY_CLOSE,				/* Close Statement or Portal */
+	PGQUERY_RELEASE_SNAPSHOTS,	/* ReleaseSnapshots and Sync */
 } PGQueryClass;
+
+/*
+ * Pinned snapshot protocol negotiation state for the current startup attempt.
+ */
+typedef enum
+{
+	PGPINNED_SNAPSHOTS_OFF,
+	PGPINNED_SNAPSHOTS_REQUESTED,
+	PGPINNED_SNAPSHOTS_REJECTED,
+	PGPINNED_SNAPSHOTS_SUPPORTED,
+} PGPinnedSnapshotsState;
 
 
 /*
@@ -421,6 +433,7 @@ struct pg_conn
 								 * "sspi") */
 	char	   *gssdelegation;	/* Try to delegate GSS credentials? (0 or 1) */
 	char	   *min_protocol_version;	/* minimum used protocol version */
+	char	   *pinned_snapshots;	/* request pinned snapshot protocol */
 	char	   *max_protocol_version;	/* maximum used protocol version */
 	char	   *ssl_min_protocol_version;	/* minimum TLS protocol version */
 	char	   *ssl_max_protocol_version;	/* maximum TLS protocol version */
@@ -503,6 +516,8 @@ struct pg_conn
 	SockAddr	raddr;			/* Remote address */
 	ProtocolVersion pversion;	/* FE/BE protocol version in use */
 	int			sversion;		/* server version, e.g. 70401 for 7.4.1 */
+	PGPinnedSnapshotsState pinned_snapshots_state;
+	bool		query_snapshot_release_acked;
 	bool		pversion_negotiated;	/* true if NegotiateProtocolVersion
 										 * was received */
 	bool		auth_req_received;	/* true if any type of auth req received */

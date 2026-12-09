@@ -32,6 +32,7 @@
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
 
@@ -67,6 +68,8 @@ typedef struct ConnCacheEntry
 	bool		parallel_commit;	/* do we commit (sub)xacts in parallel? */
 	bool		parallel_abort; /* do we abort (sub)xacts in parallel? */
 	bool		invalidated;	/* true if reconnect is pending */
+	bool		use_read_committed;	/* server option */
+	int			xact_iso_level;	/* current remote isolation level */
 	bool		keep_connections;	/* setting value of keep_connections
 									 * server option */
 	Oid			serverid;		/* foreign server OID used to get server name */
@@ -74,6 +77,9 @@ typedef struct ConnCacheEntry
 	uint32		mapping_hashvalue;	/* hash value of user mapping OID */
 	PgFdwConnState state;		/* extra per-connection state */
 } ConnCacheEntry;
+
+#define ConnCacheEntryFromState(conn_state) \
+	((ConnCacheEntry *) ((char *) (conn_state) - offsetof(ConnCacheEntry, state)))
 
 /*
  * Connection cache (initialized on first use)
@@ -166,6 +172,10 @@ static void do_sql_command_begin(PGconn *conn, const char *sql);
 static void do_sql_command_end(PGconn *conn, const char *sql,
 							   bool consume_input);
 static void begin_remote_xact(ConnCacheEntry *entry);
+static bool pgfdw_get_query_snapshot(ConnCacheEntry *entry,
+									 bool fresh_snapshot,
+									 PGsnapshotMode *mode,
+									 uint64_t *snapshot_id);
 static void pgfdw_report_internal(int elevel, PGresult *res, PGconn *conn,
 								  const char *sql);
 static void pgfdw_xact_callback(XactEvent event, void *arg);
@@ -429,6 +439,8 @@ make_new_connection(ConnCacheEntry *entry, UserMapping *user)
 	 * re-made later.
 	 */
 	entry->keep_connections = true;
+	entry->use_read_committed = false;
+	entry->xact_iso_level = 0;
 	entry->parallel_commit = false;
 	entry->parallel_abort = false;
 	foreach(lc, server->options)
@@ -437,6 +449,8 @@ make_new_connection(ConnCacheEntry *entry, UserMapping *user)
 
 		if (strcmp(def->defname, "keep_connections") == 0)
 			entry->keep_connections = defGetBoolean(def);
+		else if (strcmp(def->defname, "use_read_committed") == 0)
+			entry->use_read_committed = defGetBoolean(def);
 		else if (strcmp(def->defname, "parallel_commit") == 0)
 			entry->parallel_commit = defGetBoolean(def);
 		else if (strcmp(def->defname, "parallel_abort") == 0)
@@ -516,11 +530,11 @@ construct_connection_params(ForeignServer *server, UserMapping *user,
 	int			n;
 
 	/*
-	 * Add 4 extra slots for application_name, fallback_application_name,
-	 * client_encoding, end marker, and 3 extra slots for scram keys and
-	 * required scram pass-through options.
+	 * Add 5 extra slots for application_name, fallback_application_name,
+	 * client_encoding, pinned_snapshots, end marker, and 3 extra slots for
+	 * scram keys and required scram pass-through options.
 	 */
-	n = list_length(server->options) + list_length(user->options) + 4 + 3;
+	n = list_length(server->options) + list_length(user->options) + 5 + 3;
 	keywords = palloc_array(const char *, n);
 	values = palloc_array(const char *, n);
 
@@ -656,8 +670,31 @@ connect_pg_server(ForeignServer *server, UserMapping *user)
 		const char **values;
 		char	   *appname;
 		PGconn	   *start_conn;
+		ListCell   *lc;
+		bool		use_read_committed = false;
+
+		foreach(lc, server->options)
+		{
+			DefElem    *def = (DefElem *) lfirst(lc);
+
+			if (strcmp(def->defname, "use_read_committed") == 0)
+			{
+				use_read_committed = defGetBoolean(def);
+				break;
+			}
+		}
 
 		construct_connection_params(server, user, &keywords, &values, &appname);
+		if (use_read_committed)
+		{
+			int			n = 0;
+
+			while (keywords[n] != NULL)
+				n++;
+			keywords[n] = "pinned_snapshots";
+			values[n++] = "on";
+			keywords[n] = values[n] = NULL;
+		}
 
 		/*
 		 * Final security check on proxied keywords. Note that expand_dbname
@@ -694,6 +731,12 @@ connect_pg_server(ForeignServer *server, UserMapping *user)
 
 		/* Perform post-connection security checks. */
 		pgfdw_security_check(keywords, values, user, conn);
+
+		if (use_read_committed && !PQsupportsPinnedSnapshots(conn))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("server \"%s\" does not support the pinned snapshot protocol",
+							server->servername)));
 
 		/* Prepare new session for use */
 		configure_remote_session(conn);
@@ -911,12 +954,11 @@ do_sql_command_end(PGconn *conn, const char *sql, bool consume_input)
 /*
  * Start remote transaction or subtransaction, if needed.
  *
- * Note that we always use at least REPEATABLE READ in the remote session.
- * This is so that, if a query initiates multiple scans of the same or
- * different foreign tables, we will get snapshot-consistent results from
- * those scans.  A disadvantage is that we can't provide sane emulation of
- * READ COMMITTED behavior --- it would be nice if we had some other way to
- * control which remote queries share a snapshot.
+ * By default we use at least REPEATABLE READ in the remote session so that
+ * multiple scans in one query see a consistent snapshot.  When the foreign
+ * server enables use_read_committed and the local transaction runs at
+ * READ COMMITTED isolation level, we instead open a remote READ COMMITTED
+ * transaction and pin per-query snapshots via the pinned snapshot protocol.
  *
  * Note also that we always start the remote transaction with the same
  * read/write and deferrable properties as the local transaction, and start
@@ -956,16 +998,31 @@ begin_remote_xact(ConnCacheEntry *entry)
 		 */
 		StringInfoData sql;
 		bool		ro = (read_only_level == 1);
+		int			xact_iso_level;
+		const char *isolation_level;
 
 		elog(DEBUG3, "starting remote transaction on connection %p",
 			 entry->conn);
 
-		initStringInfo(&sql);
-		appendStringInfoString(&sql, "START TRANSACTION ISOLATION LEVEL ");
 		if (IsolationIsSerializable())
-			appendStringInfoString(&sql, "SERIALIZABLE");
+		{
+			xact_iso_level = XACT_SERIALIZABLE;
+			isolation_level = "SERIALIZABLE";
+		}
+		else if (entry->use_read_committed && !IsolationUsesXactSnapshot())
+		{
+			xact_iso_level = XACT_READ_COMMITTED;
+			isolation_level = "READ COMMITTED";
+		}
 		else
-			appendStringInfoString(&sql, "REPEATABLE READ");
+		{
+			xact_iso_level = XACT_REPEATABLE_READ;
+			isolation_level = "REPEATABLE READ";
+		}
+
+		initStringInfo(&sql);
+		appendStringInfo(&sql, "START TRANSACTION ISOLATION LEVEL %s",
+						 isolation_level);
 		if (ro)
 			appendStringInfoString(&sql, " READ ONLY");
 		if (XactDeferrable && PQserverVersion(entry->conn) >= 90100)
@@ -973,6 +1030,7 @@ begin_remote_xact(ConnCacheEntry *entry)
 		entry->changing_xact_state = true;
 		do_sql_command(entry->conn, sql.data);
 		entry->xact_depth = 1;
+		entry->xact_iso_level = xact_iso_level;
 		if (ro)
 		{
 			Assert(!entry->xact_read_only);
@@ -1086,6 +1144,99 @@ unsigned int
 GetPrepStmtNumber(PGconn *conn)
 {
 	return ++prep_stmt_number;
+}
+
+/*
+ * Determine whether a remote command on this connection should carry a query
+ * snapshot, and if so populate its protocol mode and snapshot ID.
+ */
+static bool
+pgfdw_get_query_snapshot(ConnCacheEntry *entry, bool fresh_snapshot,
+						 PGsnapshotMode *mode, uint64_t *snapshot_id)
+{
+	Snapshot	snapshot;
+
+	if (entry->xact_iso_level != XACT_READ_COMMITTED ||
+		PQstatus(entry->conn) != CONNECTION_OK)
+		return false;
+
+	/*
+	 * Use the local MVCC snapshot's ID directly.  The remote backend pins one
+	 * snapshot per ID and releases the pins at transaction end through the
+	 * normal COMMIT or ROLLBACK path.
+	 */
+	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
+	if (!fresh_snapshot && snapshot != NULL && IsMVCCSnapshot(snapshot))
+	{
+		Assert(snapshot->snapshot_id != 0);
+		*mode = PGSNAP_PIN_OR_USE;
+		*snapshot_id = snapshot->snapshot_id;
+	}
+	else
+	{
+		*mode = PGSNAP_FRESH;
+		*snapshot_id = 0;
+	}
+	return true;
+}
+
+/*
+ * Execute a parameterized remote SQL statement and wait for its result.
+ */
+PGresult *
+pgfdw_exec_params(PgFdwConnState *state, const char *sql, int nparams,
+				  const char *const *values)
+{
+	ConnCacheEntry *entry = ConnCacheEntryFromState(state);
+	PGconn	   *conn = entry->conn;
+	PGsnapshotMode mode;
+	uint64_t	snapshot_id;
+	int			sent;
+
+	/* First, process a pending asynchronous request, if any. */
+	if (state->pendingAreq)
+		process_pending_request(state->pendingAreq);
+
+	if (pgfdw_get_query_snapshot(entry, false, &mode, &snapshot_id))
+		sent = PQsendQueryParamsWithSnapshot(conn, sql, nparams, NULL,
+											 values, NULL, NULL, 0, mode,
+											 snapshot_id, 0, NULL);
+	else
+		sent = PQsendQueryParams(conn, sql, nparams, NULL, values, NULL, NULL, 0);
+
+	if (!sent)
+		pgfdw_report_error(NULL, conn, sql);
+	return pgfdw_get_result(conn);
+}
+
+/*
+ * Execute a remote prepared statement and wait for its result.
+ */
+PGresult *
+pgfdw_exec_prepared(PgFdwConnState *state, const char *stmt_name, int nparams,
+					const char *const *values, bool fresh_snapshot,
+					const char *sql_for_error)
+{
+	ConnCacheEntry *entry = ConnCacheEntryFromState(state);
+	PGconn	   *conn = entry->conn;
+	PGsnapshotMode mode;
+	uint64_t	snapshot_id;
+	int			sent;
+
+	/* First, process a pending asynchronous request, if any. */
+	if (state->pendingAreq)
+		process_pending_request(state->pendingAreq);
+
+	if (pgfdw_get_query_snapshot(entry, fresh_snapshot, &mode, &snapshot_id))
+		sent = PQsendQueryPreparedWithSnapshot(conn, stmt_name, nparams,
+											   values, NULL, NULL, 0, mode,
+											   snapshot_id, 0, NULL);
+	else
+		sent = PQsendQueryPrepared(conn, stmt_name, nparams, values, NULL, NULL, 0);
+
+	if (!sent)
+		pgfdw_report_error(NULL, conn, sql_for_error);
+	return pgfdw_get_result(conn);
 }
 
 /*
@@ -1578,6 +1729,7 @@ pgfdw_reset_xact_state(ConnCacheEntry *entry, bool toplevel)
 
 		/* Reset xact r/o state */
 		entry->xact_read_only = false;
+		entry->xact_iso_level = 0;
 
 		/*
 		 * If the connection isn't in a good idle state, it is marked as
