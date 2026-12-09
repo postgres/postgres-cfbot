@@ -462,9 +462,34 @@ VARATT_IS_COMPRESSED(const void *PTR)
 	return VARATT_IS_4B_C(PTR);
 }
 
-/* Is varlena datum a "TOAST pointer" datum? */
+/*
+ * Is varlena datum a "TOAST pointer" datum, that is, stored in the
+ * out-of-line form?  This says only what form the datum has: a pointer to
+ * on-disk data in a TOAST table, an indirect pointer, or a pointer to an
+ * expanded object.  Code that must not let a value depend on anything
+ * outside itself, because the value may outlive its source, should ask
+ * VARATT_HAS_EXTERNAL_REFS() instead.
+ */
 static inline bool
-VARATT_IS_EXTERNAL(const void *PTR)
+VARATT_IS_OUT_OF_LINE(const void *PTR)
+{
+	return VARATT_IS_1B_E(PTR);
+}
+
+/*
+ * Does the content of this varlena datum depend on storage or state outside
+ * the datum itself?  If so, it must be made self-contained, with
+ * detoast_external_attr(), before it can outlive its source: before it is
+ * stored into a composite, a tuplestore, an index tuple, or a variable that
+ * may live longer than the tuple it came from.
+ *
+ * Every TOAST pointer depends on outside state, so this is true whenever
+ * VARATT_IS_OUT_OF_LINE() is.  It may be true for other datums too: callers
+ * asking "may I keep this value as is?" must use this test, and callers
+ * asking "is this datum a pointer?" must use VARATT_IS_OUT_OF_LINE().
+ */
+static inline bool
+VARATT_HAS_EXTERNAL_REFS(const void *PTR)
 {
 	return VARATT_IS_1B_E(PTR);
 }
@@ -475,7 +500,7 @@ VARATT_IS_EXTERNAL_ONDISK(const void *PTR)
 {
 	vartag_external tag;
 
-	if (!VARATT_IS_EXTERNAL(PTR))
+	if (!VARATT_IS_OUT_OF_LINE(PTR))
 		return false;
 	tag = VARTAG_EXTERNAL(PTR);
 	return (tag == VARTAG_ONDISK_OID || tag == VARTAG_ONDISK_OID8 ||
@@ -486,35 +511,35 @@ VARATT_IS_EXTERNAL_ONDISK(const void *PTR)
 static inline bool
 VARATT_IS_EXTERNAL_INDIRECT(const void *PTR)
 {
-	return VARATT_IS_EXTERNAL(PTR) && VARTAG_EXTERNAL(PTR) == VARTAG_INDIRECT;
+	return VARATT_IS_OUT_OF_LINE(PTR) && VARTAG_EXTERNAL(PTR) == VARTAG_INDIRECT;
 }
 
 /* Is varlena datum a read-only pointer to an expanded object? */
 static inline bool
 VARATT_IS_EXTERNAL_EXPANDED_RO(const void *PTR)
 {
-	return VARATT_IS_EXTERNAL(PTR) && VARTAG_EXTERNAL(PTR) == VARTAG_EXPANDED_RO;
+	return VARATT_IS_OUT_OF_LINE(PTR) && VARTAG_EXTERNAL(PTR) == VARTAG_EXPANDED_RO;
 }
 
 /* Is varlena datum a read-write pointer to an expanded object? */
 static inline bool
 VARATT_IS_EXTERNAL_EXPANDED_RW(const void *PTR)
 {
-	return VARATT_IS_EXTERNAL(PTR) && VARTAG_EXTERNAL(PTR) == VARTAG_EXPANDED_RW;
+	return VARATT_IS_OUT_OF_LINE(PTR) && VARTAG_EXTERNAL(PTR) == VARTAG_EXPANDED_RW;
 }
 
 /* Is varlena datum either type of pointer to an expanded object? */
 static inline bool
 VARATT_IS_EXTERNAL_EXPANDED(const void *PTR)
 {
-	return VARATT_IS_EXTERNAL(PTR) && VARTAG_IS_EXPANDED(VARTAG_EXTERNAL(PTR));
+	return VARATT_IS_OUT_OF_LINE(PTR) && VARTAG_IS_EXPANDED(VARTAG_EXTERNAL(PTR));
 }
 
 /* Is varlena datum a "TOAST pointer", but not for an expanded object? */
 static inline bool
 VARATT_IS_EXTERNAL_NON_EXPANDED(const void *PTR)
 {
-	return VARATT_IS_EXTERNAL(PTR) && !VARTAG_IS_EXPANDED(VARTAG_EXTERNAL(PTR));
+	return VARATT_IS_OUT_OF_LINE(PTR) && !VARTAG_IS_EXPANDED(VARTAG_EXTERNAL(PTR));
 }
 
 /* Is varlena datum a short-header datum? */

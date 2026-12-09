@@ -1829,7 +1829,7 @@ pg_detoast_datum_slice(varlena *datum, int32 first, int32 count)
 varlena *
 pg_detoast_datum_packed(varlena *datum)
 {
-	if (VARATT_IS_COMPRESSED(datum) || VARATT_IS_EXTERNAL(datum))
+	if (VARATT_IS_COMPRESSED(datum) || VARATT_IS_OUT_OF_LINE(datum))
 		return detoast_attr(datum);
 	else
 		return datum;

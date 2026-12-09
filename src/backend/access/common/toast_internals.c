@@ -86,7 +86,7 @@ toast_compress_datum(Datum value, char cmethod)
 	int32		valsize;
 	ToastCompressionId cmid = TOAST_INVALID_COMPRESSION_ID;
 
-	Assert(!VARATT_IS_EXTERNAL(DatumGetPointer(value)));
+	Assert(!VARATT_IS_OUT_OF_LINE(DatumGetPointer(value)));
 	Assert(!VARATT_IS_COMPRESSED(DatumGetPointer(value)));
 
 	valsize = VARSIZE_ANY_EXHDR(DatumGetPointer(value));
@@ -238,7 +238,7 @@ toast_save_datum(Relation rel, Datum value,
 	ToastCompressionId cmid = TOAST_INVALID_COMPRESSION_ID;
 	bool		pointer_long = false;
 
-	Assert(!VARATT_IS_EXTERNAL(dval));
+	Assert(!VARATT_IS_OUT_OF_LINE(dval));
 
 	/*
 	 * Open the toast relation and its indexes.  We can use the index to check
