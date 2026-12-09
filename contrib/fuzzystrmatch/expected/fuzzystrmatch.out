@@ -49,6 +49,10 @@ SELECT levenshtein('GUMBO', 'GAMBOL', 1, 1, 2000000000);
 
 SELECT levenshtein('GUMBO', 'GAMBOL', 2000000000, 2000000000, 2000000000);
 ERROR:  levenshtein distance out of range
+SELECT levenshtein('GUMBO', 'GAMBOL', -1, 1, 1);
+ERROR:  levenshtein costs must not be negative
+SELECT levenshtein('', 'GAMBOL', -1, 1, 1);
+ERROR:  levenshtein costs must not be negative
 SELECT levenshtein_less_equal('extensive', 'exhaustive', 2);
  levenshtein_less_equal 
 ------------------------
@@ -67,6 +71,8 @@ SELECT levenshtein_less_equal('aaa', 'aaaaa', 1073741824, 0, 1073741824, 10);
                      11
 (1 row)
 
+SELECT levenshtein_less_equal('aaa', 'aaaaa', -1, 0, 1, 10);
+ERROR:  levenshtein costs must not be negative
 SELECT metaphone('GUMBO', 4);
  metaphone 
 -----------
