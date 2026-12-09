@@ -1611,3 +1611,30 @@ select * from (select a, b from phv_boolpart) t
   group by grouping sets (a, b);
 
 drop table phv_boolpart;
+
+-- Startup pruning keeps only the source partition.  The routed tuple's
+-- RETURNING projection must use the destination partition's column order.
+create table prune_move (pkey int, payload int) partition by list (pkey);
+create table prune_move_1 partition of prune_move for values in (1);
+create table prune_move_2 partition of prune_move for values in (2);
+create table prune_move_3 (payload int, pkey int);
+alter table prune_move attach partition prune_move_3 for values in (3);
+insert into prune_move values (2, 20);
+
+prepare prune_move_update(int) as
+  update prune_move set pkey = 3 where pkey = $1
+  returning pkey, payload;
+execute prune_move_update(2);
+
+deallocate prune_move_update;
+
+-- MERGE can also route an unmatched source row into a pruned partition.
+prepare prune_move_merge(int, int) as
+  merge into prune_move t using (values (30)) s(payload)
+  on t.pkey = $1 and t.payload = s.payload
+  when not matched then insert values ($2, s.payload)
+  returning t.pkey, t.payload;
+execute prune_move_merge(2, 3);
+
+deallocate prune_move_merge;
+drop table prune_move;
