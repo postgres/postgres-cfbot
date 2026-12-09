@@ -174,7 +174,7 @@
        <para>
         Requests to log the memory contexts of the backend with the
         specified process ID.  This function can send the request to
-        backends and auxiliary processes except logger.  These memory contexts
+        backends, auxiliary processes except logger, and background workers.  These memory contexts
         will be logged at
         <literal>LOG</literal> message level. They will appear in
         the server log based on the log configuration set

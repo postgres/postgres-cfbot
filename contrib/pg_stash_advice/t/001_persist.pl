@@ -42,6 +42,20 @@ my $result = $node->safe_psql("postgres",
 );
 is($result, "stash_a|3\nstash_b|1", 'stashes present before restart');
 
+# Test that the stash advice worker responds to ProcSignal for memory context
+# logging.
+my $worker_pid = $node->safe_psql('postgres',
+	"SELECT pid FROM pg_stat_activity WHERE backend_type = 'pg_stash_advice worker'"
+);
+my $log_offset = -s $node->logfile;
+is( $node->safe_psql(
+		'postgres', "SELECT pg_log_backend_memory_contexts($worker_pid)"),
+	't',
+	'requested memory contexts from the persistence worker'
+) or die 'could not signal persistence worker';
+$node->wait_for_log(qr/\[$worker_pid\].*Grand total:/, $log_offset);
+pass('idle persistence worker logged its memory contexts');
+
 # Restart and verify the data survived.
 $node->restart;
 $node->poll_query_until("postgres",
