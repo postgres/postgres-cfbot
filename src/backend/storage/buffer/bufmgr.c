@@ -2145,20 +2145,31 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	pgaio_io_set_flag(ioh, ioh_flags);
 
 	/* ---
-	 * Even though we're trying to issue IO asynchronously, track the time
-	 * in smgrstartreadv():
+	 * Even though we're trying to issue IO asynchronously, the IO might get
+	 * performed synchronously by smgrstartreadv():
 	 * - if io_method == IOMETHOD_SYNC, we will always perform the IO
 	 *   immediately
 	 * - the io method might not support the IO (e.g. worker IO for a temp
-	 *   table)
+	 *   table), or might fall back on synchronous IO (e.g. worker IO with a
+	 *   full submission queue)
+	 * - our caller might have requested synchronous IO
+	 *
+	 * Track the time in smgrstartreadv() in that case only, which shows as
+	 * io_return already having a result.  Staging or submitting an
+	 * asynchronous IO doesn't count as read time, whether or not batch mode
+	 * is in use.  WaitReadBuffers() tracks time spent waiting for the IO.
 	 * ---
 	 */
 	io_start = pgstat_prepare_io_time(track_io_timing);
 	smgrstartreadv(ioh, operation->smgr, forknum,
 				   blocknum,
 				   io_pages, io_buffers_len);
-	pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
-							io_start, 1, io_buffers_len * BLCKSZ);
+	if (operation->io_return.result.status != PGAIO_RS_UNKNOWN)
+		pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
+								io_start, 1, io_buffers_len * BLCKSZ);
+	else
+		pgstat_count_io_op(io_object, io_context, IOOP_READ,
+						   1, io_buffers_len * BLCKSZ);
 
 	if (persistence == RELPERSISTENCE_TEMP)
 		pgBufferUsage.local_blks_read += io_buffers_len;
