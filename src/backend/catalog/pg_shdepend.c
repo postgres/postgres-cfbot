@@ -1452,6 +1452,24 @@ shdepDropOwned(List *roleids, DropBehavior behavior)
 					if (sdepForm->classid != AuthMemRelationId)
 					{
 						/*
+						 * A default ACL already queued for deletion because an
+						 * earlier role in the list owns it must not have this
+						 * role removed from it: that can delete the
+						 * pg_default_acl row now, and the queued deletion
+						 * would then fail to find it.
+						 */
+						if (sdepForm->classid == DefaultAclRelationId)
+						{
+							ObjectAddress defobj;
+
+							defobj.classId = sdepForm->classid;
+							defobj.objectId = sdepForm->objid;
+							defobj.objectSubId = sdepForm->objsubid;
+							if (object_address_present(&defobj, deleteobjs))
+								break;
+						}
+
+						/*
 						 * Lock tablespaces before updating their catalog
 						 * tuple.
 						 */
