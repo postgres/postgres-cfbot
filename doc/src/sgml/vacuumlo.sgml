@@ -227,6 +227,19 @@
    has row security enabled, unless the user bypasses row security for that
    table.
   </para>
+
+  <caution>
+   <para>
+    A large object whose OID is stored in a column of any other type,
+    such as <type>text</type> or <type>bigint</type>, or only in a
+    temporary table, is considered orphaned and will be removed, resulting
+    in data loss.  Store large object OIDs in an <type>oid</type> or
+    <type>lo</type> column.  The <type>lo</type> type comes from the
+    <xref linkend="lo"/> module, which also provides the
+    <function>lo_manage</function> trigger to unlink a large object when
+    the row referencing it is deleted or updated.
+   </para>
+  </caution>
  </refsect1>
 
  <refsect1>
