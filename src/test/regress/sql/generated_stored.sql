@@ -880,5 +880,20 @@ UPDATE gtest_rule SET a = 100;
 SELECT * FROM gtest_rule;
 DROP TABLE gtest_rule;
 
+-- UPDATE not touching the inputs of any stored generated column must not
+-- accumulate per-row memory in the executor
+CREATE TEMP TABLE gtest_mem (id int, a text,
+  g1 text GENERATED ALWAYS AS (lower(a)) STORED,
+  g2 text GENERATED ALWAYS AS (upper(a)) STORED,
+  g3 text GENERATED ALWAYS AS (lower(a) || 'x') STORED,
+  g4 text GENERATED ALWAYS AS (upper(a) || 'x') STORED);
+INSERT INTO gtest_mem SELECT i, 'A' || i FROM generate_series(1, 10000) i;
+WITH u AS (UPDATE gtest_mem SET id = -id RETURNING 1)
+SELECT count(*) AS updated,
+       (SELECT total_bytes < 4000000 FROM pg_backend_memory_contexts
+         WHERE name = 'ExecutorState') AS executor_memory_small
+FROM u;
+DROP TABLE gtest_mem;
+
 -- sanity check of system catalog
 SELECT attrelid, attname, attgenerated FROM pg_attribute WHERE attgenerated NOT IN ('', 's', 'v');
