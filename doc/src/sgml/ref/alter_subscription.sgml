@@ -28,6 +28,7 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> ADD PUBLICA
 ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> DROP PUBLICATION <replaceable class="parameter">publication_name</replaceable> [, ...] [ WITH ( <replaceable class="parameter">publication_option</replaceable> [= <replaceable class="parameter">value</replaceable>] [, ... ] ) ]
 ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> REFRESH PUBLICATION [ WITH ( <replaceable class="parameter">refresh_option</replaceable> [= <replaceable class="parameter">value</replaceable>] [, ... ] ) ]
 ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> REFRESH SEQUENCES
+ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> REFRESH TABLE <replaceable class="parameter">table_name</replaceable> [, ...]
 ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> ENABLE
 ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> DISABLE
 ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> SET ( <replaceable class="parameter">subscription_parameter</replaceable> [= <replaceable class="parameter">value</replaceable>] [, ... ] )
@@ -69,6 +70,7 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
 
   <para>
    Commands <command>ALTER SUBSCRIPTION ... REFRESH PUBLICATION</command>,
+   <command>ALTER SUBSCRIPTION ... REFRESH TABLE</command>,
    <command>ALTER SUBSCRIPTION ... {SET|ADD|DROP} PUBLICATION ...</command>
    with <literal>refresh</literal> option as <literal>true</literal>,
    <command>ALTER SUBSCRIPTION ... SET (failover = true|false)</command> and
@@ -263,6 +265,57 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
     </listitem>
    </varlistentry>
 
+   <varlistentry id="sql-altersubscription-params-refresh-table">
+    <term><literal>REFRESH TABLE <replaceable class="parameter">table_name</replaceable></literal></term>
+    <listitem>
+     <para>
+      Re-synchronize the named tables with the publisher, to repair tables
+      whose contents have diverged from it.  Each table is truncated on the
+      subscriber and marked for initial synchronization again, so that a
+      table synchronization worker copies it afresh once the subscription is
+      enabled.  Unlike
+      <link linkend="sql-altersubscription-params-refresh-publication">
+      <command>ALTER SUBSCRIPTION ... REFRESH PUBLICATION</command></link>,
+      which only starts copying tables that are new to the subscription, this
+      re-copies tables that are already subscribed.  Which tables are
+      subscribed is not changed; run <literal>REFRESH PUBLICATION</literal>
+      first if the publication's set of tables has changed.
+     </para>
+     <para>
+      The subscription must be disabled, with its apply worker stopped, and
+      must not have
+      <link linkend="sql-createsubscription-params-with-two-phase"><literal>two_phase</literal></link>
+      commit enabled.  The user must have the <literal>TRUNCATE</literal>
+      privilege on each named table.  Before truncating, the command connects
+      to the publisher and checks that each named table still exists there
+      and is published by at least one of the subscription's publications.
+      If any table cannot be refreshed, the command fails without changing
+      anything.
+     </para>
+     <para>
+      See <xref linkend="sql-altersubscription-notes"/> for more details.
+     </para>
+     <warning>
+      <para>
+       This command discards the local copy of the named tables.  Any data
+       present only on the subscriber, and any changes not yet replicated back
+       to the publisher, are lost.
+      </para>
+     </warning>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="sql-altersubscription-params-table-name">
+    <term><replaceable class="parameter">table_name</replaceable></term>
+    <listitem>
+     <para>
+      The name (optionally schema-qualified) of a table to re-synchronize.
+      It must be part of the subscription, as listed in
+      <link linkend="catalog-pg-subscription-rel"><structname>pg_subscription_rel</structname></link>.
+     </para>
+    </listitem>
+   </varlistentry>
+
    <varlistentry id="sql-altersubscription-params-enable">
     <term><literal>ENABLE</literal></term>
     <listitem>
@@ -452,6 +505,59 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
    <literal>=</literal> <replaceable class="parameter">value</replaceable>
    part can be omitted, which is equivalent to
    specifying <literal>TRUE</literal>.
+  </para>
+ </refsect1>
+
+ <refsect1 id="sql-altersubscription-notes" xreflabel="Notes">
+  <title>Notes</title>
+
+  <para>
+   <command>ALTER SUBSCRIPTION ... REFRESH TABLE</command> truncates all of
+   the named tables in a single command, so a set of tables connected by
+   foreign keys can be re-seeded together.  Re-synchronizing a partitioned
+   table truncates every one of its partitions, as replicating a
+   <command>TRUNCATE</command> of that table does, including a partition
+   that exists only on the subscriber.  Inheritance children, unlike
+   partitions, are not truncated along with their parent; name them as well
+   to refresh them.  The truncate fires the tables'
+   <literal>TRUNCATE</literal> triggers as a <command>TRUNCATE</command> run
+   in the same session would, while the rows copied back are inserted by a
+   table synchronization worker, which runs with
+   <xref linkend="guc-session-replication-role"/> set to
+   <literal>replica</literal>.
+  </para>
+
+  <para>
+   Which tables can be named depends on what the subscription tracks.  For a
+   partitioned table published with
+   <link linkend="sql-createpublication-params-with-publish-via-partition-root"><literal>publish_via_partition_root</literal></link>,
+   the partitioned table itself is tracked and refreshing it re-copies the
+   whole hierarchy; otherwise its partitions are tracked and are refreshed
+   individually.  A table that another subscription also populates cannot be
+   refreshed.
+  </para>
+
+  <para>
+   The truncate is attributed to the subscription's own replication origin,
+   as a <command>TRUNCATE</command> arriving from the publisher would be, so
+   a node subscribed to this one receives it only if it also accepts the
+   rows that the re-copy brings in; one using
+   <link linkend="sql-createsubscription-params-with-origin"><literal>origin = none</literal></link>
+   receives neither.  Other differences on such a node are not repaired, and
+   it may need a <command>REFRESH TABLE</command> of its own.  For a
+   subscription using <literal>origin = none</literal>, the command reports
+   the same warning as <command>CREATE SUBSCRIPTION</command> for the tables
+   it re-copies; see <xref linkend="sql-createsubscription-notes"/>.
+  </para>
+
+  <para>
+   The check made with the publisher does not prevent later changes there.
+   If the table synchronization fails, for example because the table has
+   since been removed from the publication, the table remains empty until a
+   synchronization succeeds.  If <command>REFRESH TABLE</command> itself
+   fails after it has started removing the synchronization slot and origin
+   of a table that was still synchronizing, which cannot be undone, run it
+   again to complete it.
   </para>
  </refsect1>
 
