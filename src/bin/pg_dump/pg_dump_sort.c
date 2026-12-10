@@ -157,6 +157,7 @@ static const int dbObjectTypePriority[] =
 StaticAssertDecl(lengthof(dbObjectTypePriority) == NUM_DUMPABLE_OBJECT_TYPES,
 				 "array length mismatch");
 
+static DumpId preDataBoundId;
 static DumpId postDataBoundId;
 
 
@@ -568,6 +569,7 @@ sortDumpableObjects(DumpableObject **objs, int numObjs,
 	 * Saving the boundary IDs in static variables is a bit grotty, but seems
 	 * better than adding them to parameter lists of subsidiary functions.
 	 */
+	preDataBoundId = preBoundaryId;
 	postDataBoundId = postBoundaryId;
 
 	ordering = pg_malloc_array(DumpableObject *, numObjs);
@@ -789,6 +791,24 @@ findDependencyLoops(DumpableObject **objs, int nObjs, int totObjs)
 	searchFailed = pg_malloc0_array(DumpId, (getMaxDumpId() + 1));
 	workspace = pg_malloc_array(DumpableObject *, totObjs);
 	fixedloop = false;
+
+	/*
+	 * Search from the pre-data boundary first, if it's in the list.  Every
+	 * data-section object, including each table's statistics, depends on it,
+	 * so once it has been processed, the searches from those objects stop
+	 * there instead of each walking all the pre-data objects.
+	 */
+	for (i = 0; i < nObjs; i++)
+	{
+		if (objs[i]->dumpId == preDataBoundId)
+		{
+			DumpableObject *tmp = objs[0];
+
+			objs[0] = objs[i];
+			objs[i] = tmp;
+			break;
+		}
+	}
 
 	for (i = 0; i < nObjs; i++)
 	{
