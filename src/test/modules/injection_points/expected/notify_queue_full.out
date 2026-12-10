@@ -1,0 +1,40 @@
+Parsed test spec with 2 sessions
+
+starting permutation: l_listen l_begin n_fill n_notify l_unlisten n_notify n_usage
+step l_listen: LISTEN ch_fill;
+step l_begin: BEGIN;
+step n_fill: 
+	DO $$
+	BEGIN
+		FOR i IN 1..1000 LOOP
+			PERFORM pg_notify('ch_fill', repeat('x', 7000));
+			COMMIT;
+		END LOOP;
+	END
+	$$;
+
+ERROR:  too many notifications in the NOTIFY queue
+step n_notify: NOTIFY ch_other, 'after';
+ERROR:  too many notifications in the NOTIFY queue
+step l_unlisten: UNLISTEN *; COMMIT;
+step n_notify: NOTIFY ch_other, 'after';
+step n_usage: SELECT pg_notification_queue_usage() < 0.1 AS mostly_empty;
+mostly_empty
+------------
+t           
+(1 row)
+
+
+starting permutation: n_big n_notify n_usage
+step n_big: 
+	SELECT count(pg_notify('ch_big', lpad(g::text, 7000, 'x')))
+	  FROM generate_series(1, 66) g;
+
+ERROR:  too many notifications in the NOTIFY queue
+step n_notify: NOTIFY ch_other, 'after';
+step n_usage: SELECT pg_notification_queue_usage() < 0.1 AS mostly_empty;
+mostly_empty
+------------
+t           
+(1 row)
+
