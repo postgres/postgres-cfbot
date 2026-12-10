@@ -22,6 +22,7 @@
 #endif
 
 #include "catalog/pg_class_d.h"
+#include "catalog/pg_type_d.h"
 #include "common/connect.h"
 #include "common/logging.h"
 #include "common/string.h"
@@ -182,7 +183,8 @@ vacuumlo(const char *database, const struct _param *param)
 	PQclear(res);
 
 	/*
-	 * Now find any candidate tables that have columns of type oid.
+	 * Now find any candidate tables that have columns of type oid, or of a
+	 * domain over it (recursively), such as lo.
 	 *
 	 * NOTE: we ignore system tables and temp tables by the expedient of
 	 * rejecting tables in schemas named 'pg_*'.  In particular, the temp
@@ -191,13 +193,17 @@ vacuumlo(const char *database, const struct _param *param)
 	 * delete...
 	 */
 	buf[0] = '\0';
+	strcat(buf, "WITH RECURSIVE oid_types(typid) AS (");
+	strcat(buf, "  SELECT t.oid FROM pg_type t WHERE t.oid = " CppAsString2(OIDOID) " ");
+	strcat(buf, "  UNION ");
+	strcat(buf, "  SELECT t.oid FROM pg_type t, oid_types o ");
+	strcat(buf, "  WHERE t.typtype = 'd' AND t.typbasetype = o.typid) ");
 	strcat(buf, "SELECT s.nspname, c.relname, a.attname ");
-	strcat(buf, "FROM pg_class c, pg_attribute a, pg_namespace s, pg_type t ");
+	strcat(buf, "FROM pg_class c, pg_attribute a, pg_namespace s ");
 	strcat(buf, "WHERE a.attnum > 0 AND NOT a.attisdropped ");
 	strcat(buf, "      AND a.attrelid = c.oid ");
-	strcat(buf, "      AND a.atttypid = t.oid ");
+	strcat(buf, "      AND a.atttypid IN (SELECT typid FROM oid_types) ");
 	strcat(buf, "      AND c.relnamespace = s.oid ");
-	strcat(buf, "      AND t.typname in ('oid', 'lo') ");
 	strcat(buf, "      AND c.relkind in (" CppAsString2(RELKIND_RELATION) ", " CppAsString2(RELKIND_MATVIEW) ")");
 	strcat(buf, "      AND s.nspname !~ '^pg_'");
 	res = PQexec(conn, buf);
