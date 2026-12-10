@@ -603,6 +603,34 @@ CREATE DOMAIN d_int_not_null AS integer NOT NULL CHECK (value > 0);
 CREATE DOMAIN d_int_positive_maybe_null AS integer CHECK (value > 0);
 CREATE TABLE t_on_error_null (a d_int_not_null, b d_int_positive_maybe_null, c integer);
 
+-- Even with ON_ERROR IGNORE, a valid input row must satisfy the omitted domain.
+COPY t_on_error_null(c) FROM STDIN WITH (on_error ignore);
+1
+\.
+
+BEGIN;
+ALTER TABLE t_on_error_null ADD COLUMN id serial,
+    ADD COLUMN overridden d_int_not_null DEFAULT 11;
+-- Empty input and discarded rows need no implicit domain value.
+COPY t_on_error_null(c) FROM STDIN;
+\.
+COPY t_on_error_null(c) FROM STDIN WITH (on_error ignore);
+bad_integer
+\.
+-- The discarded row consumed a sequence value.  The next row gets the
+-- domain default for a, NULL for b, and the column default for overridden.
+ALTER DOMAIN d_int_not_null SET DEFAULT 7;
+COPY t_on_error_null(c) FROM STDIN;
+42
+\.
+COPY t_on_error_null TO STDOUT;
+ROLLBACK;
+
+-- A DEFAULT marker requires a declared default, even for a nullable domain.
+COPY t_on_error_null(a, b) FROM STDIN WITH (DEFAULT '\D');
+1	\D
+\.
+
 \pset null NULL
 COPY t_on_error_null FROM STDIN WITH (on_error set_null); -- fail
 \N	11	13

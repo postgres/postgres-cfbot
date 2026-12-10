@@ -135,6 +135,75 @@ $result = $node_subscriber->safe_psql('postgres',
 is($result, qq(2|1|2),
 	'check column trigger applied even on update for other column');
 
+# Only the subscriber has domain constraints and the extra column.
+$node_publisher->safe_psql(
+	'postgres', q{
+	CREATE TABLE tab_domain (id int PRIMARY KEY, qty int, payload text);
+	ALTER TABLE tab_domain ALTER payload SET STORAGE EXTERNAL;
+	INSERT INTO tab_domain VALUES (1, 10, repeat('x', 10000));
+});
+$node_subscriber->safe_psql(
+	'postgres', q{
+	CREATE DOMAIN required_text AS text NOT NULL;
+	CREATE DOMAIN checked_int AS int CONSTRAINT qty_nonnull CHECK (VALUE IS NOT NULL);
+	CREATE TABLE tab_domain (id int PRIMARY KEY, qty checked_int,
+		payload required_text, extra required_text);
+});
+
+# Initial COPY must reject the implicit NULL in extra.  A valid default
+# lets the existing subscription retry and finish the copy.
+my $null_error = qr/domain public\.required_text does not allow null values/;
+my $offset = -s $node_subscriber->logfile;
+$node_subscriber->safe_psql('postgres',
+	'ALTER SUBSCRIPTION tap_sub REFRESH PUBLICATION');
+$node_subscriber->wait_for_log($null_error, $offset);
+my $set_default = q{ALTER TABLE tab_domain ALTER extra SET DEFAULT 'local'};
+$node_subscriber->safe_psql('postgres', $set_default);
+$node_subscriber->wait_for_subscription_sync($node_publisher, 'tap_sub');
+is($node_subscriber->safe_psql('postgres', 'SELECT extra FROM tab_domain'),
+	'local', 'initial copy uses the subscriber column default');
+
+# The apply worker must check the same omitted column on INSERT.
+$node_subscriber->safe_psql('postgres',
+	'ALTER TABLE tab_domain ALTER extra DROP DEFAULT');
+$offset = -s $node_subscriber->logfile;
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO tab_domain VALUES (2, 20, 'two')");
+$node_subscriber->wait_for_log($null_error, $offset);
+$node_subscriber->safe_psql('postgres', $set_default);
+$node_publisher->wait_for_catchup('tap_sub');
+
+# Explicit NULL on INSERT must go through the supplied column's domain CHECK.
+# Relax the column type after the error so the same INSERT can be replayed.
+$offset = -s $node_subscriber->logfile;
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO tab_domain VALUES (3, NULL, 'three')");
+$node_subscriber->wait_for_log(qr/violates check constraint "qty_nonnull"/,
+	$offset);
+$node_subscriber->safe_psql('postgres',
+	'ALTER TABLE tab_domain ALTER qty TYPE int');
+$node_publisher->wait_for_catchup('tap_sub');
+
+# Old keys contain NULL placeholders.  A key update must also preserve an
+# unchanged TOAST value, while an explicit NULL on UPDATE must be rejected.
+$node_subscriber->safe_psql('postgres',
+	'ALTER SUBSCRIPTION tap_sub SET (binary = true)');
+$node_publisher->safe_psql(
+	'postgres', q{
+	UPDATE tab_domain SET id = 11 WHERE id = 1;
+	DELETE FROM tab_domain WHERE id = 3;
+});
+$node_publisher->wait_for_catchup('tap_sub');
+$offset = -s $node_subscriber->logfile;
+$node_publisher->safe_psql('postgres',
+	'UPDATE tab_domain SET payload = NULL WHERE id = 11');
+$node_subscriber->wait_for_log($null_error, $offset);
+is( $node_subscriber->safe_psql(
+		'postgres',
+		'SELECT id, qty, length(payload), extra FROM tab_domain ORDER BY id'),
+	"2|20|3|local\n11|10|10000|local",
+	'key change, delete and rejected UPDATE leave the expected rows');
+
 $node_subscriber->stop('fast');
 $node_publisher->stop('fast');
 

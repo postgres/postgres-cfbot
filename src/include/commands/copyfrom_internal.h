@@ -111,6 +111,12 @@ typedef struct CopyFromStateData
 	bool		simd_enabled;	/* use SIMD to scan for special chars? */
 
 	/*
+	 * Zero-based attribute indexes of implicit domain NULLs for ON_ERROR
+	 * IGNORE.
+	 */
+	Bitmapset  *implicit_domain_nulls;
+
+	/*
 	 * True if the corresponding attribute's is a constrained domain. This
 	 * will be populated only when ON_ERROR is SET_NULL, otherwise NULL.
 	 */
