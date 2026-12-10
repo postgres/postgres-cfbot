@@ -412,6 +412,25 @@ contain_mutable_functions_checker(Oid func_id, void *context)
 	return (func_volatile(func_id) != PROVOLATILE_IMMUTABLE);
 }
 
+/*
+ * Is a JsonExpr's jsonpath (its path_spec, or a JSON_TRANSFORM target path or
+ * PATH source) mutable?  A non-constant path must be treated as mutable.
+ */
+static bool
+json_path_is_mutable(Node *path_spec, JsonExpr *jexpr)
+{
+	Const	   *cnst;
+
+	if (!IsA(path_spec, Const))
+		return true;
+
+	cnst = castNode(Const, path_spec);
+	Assert(cnst->consttype == JSONPATHOID);
+	return !cnst->constisnull &&
+		jspIsMutable(DatumGetJsonPathP(cnst->constvalue),
+					 jexpr->passing_names, jexpr->passing_values);
+}
+
 static bool
 contain_mutable_functions_walker(Node *node, void *context)
 {
@@ -452,17 +471,19 @@ contain_mutable_functions_walker(Node *node, void *context)
 	if (IsA(node, JsonExpr))
 	{
 		JsonExpr   *jexpr = (JsonExpr *) node;
-		Const	   *cnst;
 
-		/* If non-constant path_spec, must treat as mutable */
-		if (!IsA(jexpr->path_spec, Const))
+		/* JSON_TRANSFORM carries its target path in action->pathspec */
+		if (json_path_is_mutable(jexpr->action ? jexpr->action->pathspec :
+								 jexpr->path_spec, jexpr))
 			return true;
 
-		cnst = (Const *) jexpr->path_spec;
-		Assert(cnst->consttype == JSONPATHOID);
-		if (!cnst->constisnull &&
-			jspIsMutable(DatumGetJsonPathP(cnst->constvalue),
-						 jexpr->passing_names, jexpr->passing_values))
+		/*
+		 * A JSON_TRANSFORM INSERT/REPLACE "= PATH <jsonpath>" source is
+		 * evaluated at run time against the input document, so it must be
+		 * checked too.
+		 */
+		if (jexpr->action && jexpr->action->source_pathspec &&
+			json_path_is_mutable(jexpr->action->source_pathspec, jexpr))
 			return true;
 
 		/* Fall through to check subnodes */
@@ -4554,6 +4575,37 @@ eval_const_expressions_mutator(Node *node,
 				if (arg != NULL && IsA(arg, Const))
 					return ece_evaluate_expr((Node *) newcre);
 				return (Node *) newcre;
+			}
+		case T_JsonExpr:
+			{
+				JsonExpr   *jexpr;
+				Const	   *pathconst;
+
+				/* const-simplify the subexpressions first */
+				jexpr = (JsonExpr *) ece_generic_processing(node);
+
+				/*
+				 * A JSON_TRANSFORM target path that was not a constant during
+				 * parse analysis (say, '$[0]'::text) may have just been
+				 * folded into one.  Check it against the standard's
+				 * restrictions now, as parse analysis does for a literal
+				 * path.  Otherwise CREATE INDEX, which plans an index
+				 * expression only to test its mutability, would accept a path
+				 * that can never be evaluated, and every later insertion
+				 * would fail.
+				 */
+				if (jexpr->action && IsA(jexpr->action->pathspec, Const))
+				{
+					pathconst = castNode(Const, jexpr->action->pathspec);
+					if (!pathconst->constisnull)
+					{
+						int			nsteps;
+
+						pfree(JsonPathToTransformSteps(DatumGetJsonPathP(pathconst->constvalue),
+													   jexpr->action->op, &nsteps));
+					}
+				}
+				return (Node *) jexpr;
 			}
 		default:
 			break;
