@@ -4155,6 +4155,26 @@ reindex_relation(const ReindexStmt *stmt, Oid relid, int flags,
 	else
 		persistence = rel->rd_rel->relpersistence;
 
+	{
+		const int	progress_index[] = {
+			PROGRESS_REINDEXTBL_COMMAND,
+			PROGRESS_REINDEXTBL_PHASE,
+			PROGRESS_REINDEXTBL_INDEXES_TOTAL
+		};
+		int64	progress_vals[3];
+
+		pgstat_progress_start_command(PROGRESS_COMMAND_REINDEX_TABLE, relid);
+		progress_vals[0] = PROGRESS_REINDEXTBL_COMMAND_REINDEX;
+		/*
+		 * BUILD seems the most appropriate phase for non-concurrent
+		 * reindexing, as it usually takes most time then creations, and as
+		 * there is no separate validation.
+		 */
+		progress_vals[1] = PROGRESS_REINDEXTBL_PHASE_BUILD;
+		progress_vals[2] = list_length(indexIds);
+		pgstat_progress_update_multi_param(3, progress_index, progress_vals);
+	}
+
 	/* Reindex all the indexes. */
 	i = 1;
 	foreach(indexId, indexIds)
@@ -4189,6 +4209,19 @@ reindex_relation(const ReindexStmt *stmt, Oid relid, int flags,
 		reindex_index(stmt, indexOid, !(flags & REINDEX_REL_CHECK_CONSTRAINTS),
 					  persistence, params);
 
+		{
+			const int	progress_index[] = {
+				PROGRESS_REINDEXTBL_INDEXES_CREATED,
+				PROGRESS_REINDEXTBL_INDEXES_BUILT,
+				PROGRESS_REINDEXTBL_INDEXES_VALIDATED
+			};
+			int64	progress_vals[3];
+
+			progress_vals[0] = progress_vals[1] = progress_vals[2] = i;
+			pgstat_progress_update_multi_param(3, progress_index, progress_vals);
+		}
+
+
 		CommandCounterIncrement();
 
 		/* Index should no longer be in the pending list */
@@ -4205,6 +4238,8 @@ reindex_relation(const ReindexStmt *stmt, Oid relid, int flags,
 										 i);
 		i++;
 	}
+
+	pgstat_progress_end_command(false);
 
 	/*
 	 * Close rel, but continue to hold the lock.

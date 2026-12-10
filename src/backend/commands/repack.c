@@ -3699,6 +3699,8 @@ build_new_indexes(Relation NewHeap, List *OldIndexes)
 
 		/* index_create_copy() already got lock */
 		newind = index_open(newindex, NoLock);
+		pgstat_progress_update_param(PROGRESS_CREATEIDX_PHASE,
+									 PROGRESS_CREATEIDX_PHASE_BUILD);
 		index_build(NewHeap, newind, BuildIndexInfo(newind), false, true);
 		pgstat_progress_end_command(false);
 		index_close(newind, NoLock);

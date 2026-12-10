@@ -398,6 +398,14 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
      </row>
 
      <row>
+      <entry><structname>pg_stat_progress_reindex_table</structname><indexterm><primary>pg_stat_progress_reindex_table</primary></indexterm></entry>
+      <entry>One row for each backend running <command>REINDEX TABLE</command>, showing
+      current progress.
+      See <xref linkend="reindex-table-progress-reporting"/>.
+     </entry>
+     </row>
+
+     <row>
       <entry><structname>pg_stat_progress_vacuum</structname><indexterm><primary>pg_stat_progress_vacuum</primary></indexterm></entry>
       <entry>One row for each backend (including autovacuum worker processes) running
        <command>VACUUM</command>, showing current progress.
@@ -7330,7 +7338,7 @@ FROM pg_stat_get_backend_idset() AS backendid;
        phase is expected to be very brief.
       </entry>
      </row>
-     <row>
+     <row id="create-index-phases-wait-1">
       <entry><literal>waiting for writers before build</literal></entry>
       <entry>
        <command>CREATE INDEX CONCURRENTLY</command> or <command>REINDEX CONCURRENTLY</command> is waiting for transactions
@@ -7352,7 +7360,7 @@ FROM pg_stat_get_backend_idset() AS backendid;
        <structname>tuples_total</structname> and <structname>tuples_done</structname>.
       </entry>
      </row>
-     <row>
+     <row id="create-index-phases-wait-2">
       <entry><literal>waiting for writers before validation</literal></entry>
       <entry>
        <command>CREATE INDEX CONCURRENTLY</command> or <command>REINDEX CONCURRENTLY</command> is waiting for transactions
@@ -7401,7 +7409,7 @@ FROM pg_stat_get_backend_idset() AS backendid;
        information for this phase.
       </entry>
      </row>
-     <row>
+     <row id="create-index-phases-wait-4">
       <entry><literal>waiting for readers before marking dead</literal></entry>
       <entry>
        <command>REINDEX CONCURRENTLY</command> is waiting for transactions
@@ -7412,7 +7420,7 @@ FROM pg_stat_get_backend_idset() AS backendid;
        information for this phase.
       </entry>
      </row>
-     <row>
+     <row id="create-index-phases-wait-5">
       <entry><literal>waiting for readers before dropping</literal></entry>
       <entry>
        <command>REINDEX CONCURRENTLY</command> is waiting for transactions
@@ -7421,6 +7429,256 @@ FROM pg_stat_get_backend_idset() AS backendid;
        Columns <structname>lockers_total</structname>, <structname>lockers_done</structname>
        and <structname>current_locker_pid</structname> contain the progress
        information for this phase.
+      </entry>
+     </row>
+    </tbody>
+   </tgroup>
+  </table>
+
+ </sect2>
+
+ <sect2 id="reindex-table-progress-reporting">
+  <title>REINDEX TABLE Progress Reporting</title>
+
+  <indexterm>
+   <primary>pg_stat_progress_reindex_table</primary>
+  </indexterm>
+
+  <para>
+   Whenever <command>REINDEX TABLE</command> is running, the
+   <structname>pg_stat_progress_reindex_table</structname> view will contain
+   one row for each backend that is currently reindexing a table.  The tables
+   below describe the information that will be reported and provide information
+   about how to interpret it.
+  </para>
+
+  <table id="pg-stat-progress-reindex-table-view" xreflabel="pg_stat_progress_reindex_table">
+   <title><structname>pg_stat_progress_reindex_table</structname> View</title>
+   <tgroup cols="1">
+    <thead>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       Column Type
+      </para>
+      <para>
+       Description
+      </para></entry>
+     </row>
+    </thead>
+
+    <tbody>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>pid</structfield> <type>integer</type>
+      </para>
+      <para>
+       Process ID of the backend reindexing table.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>datid</structfield> <type>oid</type>
+      </para>
+      <para>
+       OID of the database to which this backend is connected.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>datname</structfield> <type>name</type>
+      </para>
+      <para>
+       Name of the database to which this backend is connected.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>relid</structfield> <type>oid</type>
+      </para>
+      <para>
+       OID of the table which is being reindexed.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>command</structfield> <type>text</type>
+      </para>
+      <para>
+       Specific command type: <literal>REINDEX TABLE</literal> or
+       or <literal>REINDEX TABLE CONCURRENTLY</literal>.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>phase</structfield> <type>text</type>
+      </para>
+      <para>
+       Current processing phase of index creation.  See <xref linkend="reindex-table-phases"/>.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>lockers_total</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Total number of lockers to wait for, when applicable.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>lockers_done</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of lockers already waited for.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>current_locker_pid</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Process ID of the locker currently being waited for.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>indexes_total</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Total number of indexes to be processed.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>indexes_created</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of indexes already created.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>indexes_built</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of indexes already built.
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>indexes_validated</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of indexes already validated.
+      </para></entry>
+     </row>
+    </tbody>
+   </tgroup>
+  </table>
+
+  <table id="reindex-table-phases">
+   <title>REINDEX TABLE Phases</title>
+   <tgroup cols="2">
+    <colspec colname="col1" colwidth="1*"/>
+    <colspec colname="col2" colwidth="2*"/>
+    <thead>
+     <row>
+      <entry>Phase</entry>
+      <entry>Description</entry>
+     </row>
+    </thead>
+    <tbody>
+     <row>
+      <entry><literal>initializing</literal></entry>
+      <entry>
+       <command>REINDEX TABLE</command> is preparing to reindex the
+       table. This phase is expected to be very brief.
+      </entry>
+     </row>
+     <row>
+      <entry><literal>creating indexes</literal></entry>
+      <entry>
+       Empty indexes are being created. This phase is only used in concurrent
+       mode.
+      </entry>
+     </row>
+     <row>
+      <entry><literal>waiting for writers before build</literal></entry>
+      <entry>
+       <command>REINDEX TABLE CONCURRENTLY</command> is waiting for
+       transactions with write locks that can potentially see the table to
+       finish.  This phase is skipped when not in concurrent mode. It's a
+       counterpart of
+       the <link linkend="create-index-phases-wait-1"><literal>waiting for
+       writers before build</literal> phase of <command>CREATE INDEX
+       CONCURRENTLY</command></link>, but it waits on behalf of all indexes of
+       the table.
+      </entry>
+     </row>
+     <row>
+      <entry><literal>building indexes</literal></entry>
+      <entry>
+       Indexes are being built. Details on the current build are visible in
+       <xref linkend="pg-stat-progress-create-index-view"/>.
+      </entry>
+     </row>
+     <row>
+      <entry><literal>waiting for writers before validation</literal></entry>
+      <entry>
+       <command>REINDEX TABLE CONCURRENTLY</command> is waiting for
+       transactions with write locks that can potentially write into the table
+       to finish.  This phase is skipped when not in concurrent mode. It's a
+       counterpart of
+       the <link linkend="create-index-phases-wait-2"><literal>waiting for
+       writers before validation</literal> phase of <command>CREATE INDEX
+       CONCURRENTLY</command></link>, but it waits on behalf of all indexes of
+       the table.
+      </entry>
+     </row>
+     <row>
+      <entry><literal>validating indexes</literal></entry>
+      <entry>
+       Indexes are being validated. Details on the current validation are
+       visible in <xref linkend="pg-stat-progress-create-index-view"/>. This
+       phase is only used in concurrent mode.
+      </entry>
+     </row>
+     <row>
+      <entry><literal>waiting for readers before marking dead</literal></entry>
+      <entry>
+       <command>REINDEX CONCURRENTLY</command> is waiting for transactions
+       with read locks on the table to finish, before marking the old indexes
+       dead.  This phase is skipped when not in concurrent mode. It's a
+       counterpart of
+       the <link linkend="create-index-phases-wait-4"><literal>waiting for
+       writers before marking dead</literal> phase of <command>CREATE INDEX
+       CONCURRENTLY</command></link>, but it waits on behalf of all indexes of
+       the table.
+      </entry>
+     </row>
+     <row>
+      <entry><literal>waiting for readers before dropping</literal></entry>
+      <entry>
+       <command>REINDEX CONCURRENTLY</command> is waiting for transactions
+       with read locks on the table to finish, before dropping the old
+       indexes.  This phase is skipped when not in concurrent mode. It's a
+       counterpart of
+       the <link linkend="create-index-phases-wait-5"><literal>waiting for
+       writers before dropping</literal> phase of <command>CREATE INDEX
+       CONCURRENTLY</command></link>, but it waits on behalf of all indexes of
+       the table.
       </entry>
      </row>
     </tbody>
