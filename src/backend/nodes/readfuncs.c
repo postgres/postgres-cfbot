@@ -28,6 +28,10 @@
 
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "nodes/extensible.h"
+#include "nodes/nodemetadata.h"
+#include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
 #include "nodes/readfuncs.h"
 
 
@@ -251,7 +255,193 @@ readBitmapset(ReadNodeContext *ctx)
 	return _readBitmapset(ctx);
 }
 
-#include "readfuncs.funcs.c"
+/*
+ * Read a scalar array described by fi into dst (an inline array), or into
+ * a palloc'd array whose address is stored in *dst.  The format is that of
+ * READ_SCALAR_ARRAY's functions.
+ */
+static void
+readScalarArray(ReadNodeContext *ctx, void *dst, int len,
+				const NodeFieldInfo *fi)
+{
+	char	   *vals;
+
+	READ_TEMP_LOCALS();
+
+	token = pg_strtok(ctx, &length);
+	if (token == NULL)
+		elog(ERROR, "incomplete scalar array");
+	if (length == 0)
+	{
+		/* it was "<>", so leave a NULL pointer */
+		if (fi->flags & NODEFIELD_INLINE_ARRAY)
+			elog(ERROR, "unexpected NULL array");
+		return;
+	}
+	if (length != 1 || token[0] != '(')
+		elog(ERROR, "unrecognized token: \"%.*s\"", length, token);
+
+	if (fi->flags & NODEFIELD_INLINE_ARRAY)
+	{
+		if ((Size) len * fi->elem_size > fi->size)
+			elog(ERROR, "too many array elements");
+		vals = dst;
+	}
+	else
+	{
+		vals = palloc((Size) len * fi->elem_size);
+		*(char **) dst = vals;
+	}
+
+	for (int i = 0; i < len; i++)
+	{
+		char	   *p = vals + (Size) i * fi->elem_size;
+
+		token = pg_strtok(ctx, &length);
+		if (token == NULL || token[0] == ')')
+			elog(ERROR, "incomplete scalar array");
+		switch (fi->typeid)
+		{
+			case NFT_INT:
+				NodeFieldSetInt(p, fi->elem_size, atoi(token));
+				break;
+			case NFT_UINT:
+				NodeFieldSetInt(p, fi->elem_size, atoui(token));
+				break;
+			case NFT_OID:
+				NodeFieldSetInt(p, fi->elem_size, atooid(token));
+				break;
+			case NFT_BOOL:
+				*(bool *) p = strtobool(token);
+				break;
+			default:
+				elog(ERROR, "unsupported array element type %d", fi->typeid);
+		}
+	}
+
+	token = pg_strtok(ctx, &length);
+	if (token == NULL || length != 1 || token[0] != ')')
+		elog(ERROR, "incomplete scalar array");
+}
+
+/*
+ * readNodeGeneric
+ *	  Read a node using the field metadata from gen_node_support.pl.
+ *
+ * parseNodeString() has already consumed the type name and found ti.  We
+ * allocate a zeroed node, then walk the type's NodeFieldInfo entries in the
+ * same order outNodeGeneric() wrote them, reading each field marked
+ * NODEFIELD_READ.  For most fields that means skipping the ":fieldname"
+ * token and converting the value token according to the field's typeid.
+ * Array lengths come from fields that precede the array, which
+ * gen_node_support.pl guarantees have been read already.
+ *
+ * Node types with custom_read_write never get here; parseNodeString() sends
+ * those to their hand-written functions.
+ */
+static Node *
+readNodeGeneric(ReadNodeContext *ctx, const NodeTypeInfo *ti)
+{
+	Node	   *node = newNode(ti->size, ti->tag);
+
+	READ_TEMP_LOCALS();
+
+	for (int i = 0; i < ti->num_fields; i++)
+	{
+		const NodeFieldInfo *fi = &NodeFieldInfos[ti->first_field + i];
+		void	   *p = NodeFieldPtr(node, fi);
+
+		if (!(fi->flags & NODEFIELD_READ))
+			continue;
+
+		if (fi->typeid == NFT_QUALCOST)
+		{
+			token = pg_strtok(ctx, &length);	/* skip :fldname.startup */
+			token = pg_strtok(ctx, &length);
+			((QualCost *) p)->startup = atof(token);
+			token = pg_strtok(ctx, &length);	/* skip :fldname.per_tuple */
+			token = pg_strtok(ctx, &length);
+			((QualCost *) p)->per_tuple = atof(token);
+			continue;
+		}
+
+		token = pg_strtok(ctx, &length);	/* skip :fldname */
+
+		if (fi->flags & (NODEFIELD_ARRAY | NODEFIELD_INLINE_ARRAY))
+		{
+			if (fi->typeid > 0)
+				elog(ERROR, "cannot read node array field \"%s\"",
+					 NodeFieldInfoName(fi));
+			readScalarArray(ctx, p, NodeFieldArrayLength(node, ti, fi), fi);
+		}
+		else if (fi->typeid > 0)
+			*(void **) p = nodeRead(ctx, NULL, 0);
+		else if (fi->typeid == NFT_BITMAPSET)
+			*(Bitmapset **) p = _readBitmapset(ctx);
+		else
+		{
+			token = pg_strtok(ctx, &length);	/* get field value */
+			switch (fi->typeid)
+			{
+				case NFT_INT:
+				case NFT_ENUM:
+					NodeFieldSetInt(p, fi->size, atoi(token));
+					break;
+				case NFT_UINT:
+					NodeFieldSetInt(p, fi->size, atoui(token));
+					break;
+				case NFT_OID:
+					NodeFieldSetInt(p, fi->size, atooid(token));
+					break;
+				case NFT_INT64:
+					*(int64 *) p = strtoi64(token, NULL, 10);
+					break;
+				case NFT_UINT64:
+					*(uint64 *) p = strtou64(token, NULL, 10);
+					break;
+				case NFT_LONG:
+					*(long *) p = atol(token);
+					break;
+				case NFT_CHAR:
+					/* avoid overhead of calling debackslash() for one char */
+					*(char *) p = (length == 0) ? '\0' :
+						(token[0] == '\\' ? token[1] : token[0]);
+					break;
+				case NFT_BOOL:
+					*(bool *) p = strtobool(token);
+					break;
+				case NFT_DOUBLE:
+					*(double *) p = atof(token);
+					break;
+				case NFT_LOCATION:
+#ifdef DEBUG_NODE_TESTS_ENABLED
+					*(ParseLoc *) p = ctx->restore_location_fields ? atoi(token) : -1;
+#else
+					*(ParseLoc *) p = -1;	/* set field to "unknown" */
+#endif
+					break;
+				case NFT_STRING:
+					*(char **) p = nullable_string(token, length);
+					break;
+				case NFT_CUSTOM_SCAN_METHODS:
+					/* Lookup CustomScanMethods by CustomName */
+					*(const CustomScanMethods **) p =
+						GetCustomScanMethods(nullable_string(token, length),
+											 false);
+					break;
+				default:
+					elog(ERROR, "cannot read field \"%s\" of node type %d",
+						 NodeFieldInfoName(fi), (int) ti->tag);
+			}
+		}
+
+		/* read_as(0): discard the value that was written */
+		if (fi->flags & NODEFIELD_READ_AS_ZERO)
+			memset(p, 0, fi->size);
+	}
+
+	return node;
+}
 
 
 /*
@@ -568,6 +758,8 @@ _readExtensibleNode(ReadNodeContext *ctx)
 Node *
 parseNodeString(ReadNodeContext *ctx)
 {
+	const NodeTypeInfo *ti;
+
 	READ_TEMP_LOCALS();
 
 	/* Guard against stack overflow due to overly complex expressions */
@@ -575,10 +767,19 @@ parseNodeString(ReadNodeContext *ctx)
 
 	token = pg_strtok(ctx, &length);
 
-#define MATCH(tokname, namelen) \
-	(length == namelen && memcmp(token, tokname, namelen) == 0)
+	ti = token ? GetNodeTypeInfoByName(token, length) : NULL;
+	if (ti != NULL && (ti->flags & NODETYPE_READ))
+	{
+		if (!(ti->flags & NODETYPE_CUSTOM_READ_WRITE))
+			return readNodeGeneric(ctx, ti);
 
+		switch (ti->tag)
+		{
 #include "readfuncs.switch.c"
+			default:
+				break;
+		}
+	}
 
 	elog(ERROR, "badly formatted node string \"%.32s\"...", token);
 	return NULL;				/* keep compiler quiet */
