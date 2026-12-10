@@ -586,6 +586,11 @@ SELECT max(stats_reset) AS slru_reset_ts FROM pg_stat_slru \gset
 SELECT pg_stat_reset_shared('slru');
 SELECT max(stats_reset) > :'slru_reset_ts'::timestamptz FROM pg_stat_slru;
 
+-- Test that reset_shared with toast_dictionary specified as the stats type works
+SELECT stats_reset AS toast_dictionary_reset_ts FROM pg_stat_toast_dictionary \gset
+SELECT pg_stat_reset_shared('toast_dictionary');
+SELECT stats_reset > :'toast_dictionary_reset_ts'::timestamptz FROM pg_stat_toast_dictionary;
+
 -- Test that reset_shared with wal specified as the stats type works
 SELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \gset
 SELECT pg_stat_reset_shared('wal');

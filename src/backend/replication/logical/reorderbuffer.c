@@ -5343,7 +5343,7 @@ ReorderBufferToastReplace(ReorderBuffer *rb, ReorderBufferTXN *txn,
 			chunk = DatumGetPointer(fastgetattr(ctup, 3, toast_desc, &cisnull));
 
 			Assert(!cisnull);
-			Assert(!VARATT_IS_EXTERNAL(chunk));
+			Assert(!VARATT_IS_OUT_OF_LINE(chunk));
 			Assert(!VARATT_IS_SHORT(chunk));
 
 			memcpy(VARDATA(reconstructed) + data_done,
@@ -5351,10 +5351,10 @@ ReorderBufferToastReplace(ReorderBuffer *rb, ReorderBufferTXN *txn,
 				   VARSIZE(chunk) - VARHDRSZ);
 			data_done += VARSIZE(chunk) - VARHDRSZ;
 		}
-		Assert(data_done == VARATT_EXTINFO_GET_EXTSIZE(toast_ext_data.extinfo));
+		Assert(data_done == toast_ext_data.extsize);
 
 		/* make sure its marked as compressed or not */
-		if (VARATT_EXTINFO_IS_COMPRESSED(toast_ext_data.extinfo, toast_ext_data.rawsize))
+		if (toast_ext_data.is_compressed)
 			SET_VARSIZE_COMPRESSED(reconstructed, data_done + VARHDRSZ);
 		else
 			SET_VARSIZE(reconstructed, data_done + VARHDRSZ);

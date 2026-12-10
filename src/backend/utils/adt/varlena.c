@@ -717,7 +717,7 @@ text_substring(Datum str, int32 start, int32 length, bool length_not_specified)
 		 * copying step.
 		 */
 		if (VARATT_IS_COMPRESSED(DatumGetPointer(str)) ||
-			VARATT_IS_EXTERNAL(DatumGetPointer(str)))
+			VARATT_IS_OUT_OF_LINE(DatumGetPointer(str)))
 			slice = DatumGetTextPSlice(str, slice_start, slice_size);
 		else
 			slice = (text *) DatumGetPointer(str);
@@ -4243,11 +4243,57 @@ pg_column_compression(PG_FUNCTION_ARGS)
 		case TOAST_LZ4_COMPRESSION_ID:
 			result = "lz4";
 			break;
+		case TOAST_ZSTD_COMPRESSION_ID:
+			result = "zstd";
+			break;
+		case TOAST_ZSTD_DICT_COMPRESSION_ID:
+			result = "zstd_dict";
+			break;
+		case TOAST_LZ4_DICT_COMPRESSION_ID:
+			result = "lz4_dict";
+			break;
 		default:
 			elog(ERROR, "invalid compression method id %d", cmid);
 	}
 
 	PG_RETURN_TEXT_P(cstring_to_text(result));
+}
+
+/*
+ * Return the OID of the compression dictionary used to compress the value.
+ * Return NULL if the value is not compressed with a dictionary.
+ */
+Datum
+pg_column_dictionary(PG_FUNCTION_ARGS)
+{
+	int			typlen;
+	Oid			dictid;
+
+	/* On first call, get the input type's typlen, and save at *fn_extra */
+	if (fcinfo->flinfo->fn_extra == NULL)
+	{
+		/* Lookup the datatype of the supplied argument */
+		Oid			argtypeid = get_fn_expr_argtype(fcinfo->flinfo, 0);
+
+		typlen = get_typlen(argtypeid);
+		if (typlen == 0)		/* should not happen */
+			elog(ERROR, "cache lookup failed for type %u", argtypeid);
+
+		fcinfo->flinfo->fn_extra = MemoryContextAlloc(fcinfo->flinfo->fn_mcxt,
+													  sizeof(int));
+		*((int *) fcinfo->flinfo->fn_extra) = typlen;
+	}
+	else
+		typlen = *((int *) fcinfo->flinfo->fn_extra);
+
+	if (typlen != -1)
+		PG_RETURN_NULL();
+
+	dictid = toast_get_dictionary_id((varlena *)
+									 DatumGetPointer(PG_GETARG_DATUM(0)));
+	if (!OidIsValid(dictid))
+		PG_RETURN_NULL();
+	PG_RETURN_OID(dictid);
 }
 
 /*
