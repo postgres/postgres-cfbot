@@ -114,3 +114,15 @@ DROP USER regress_dep_user2;
 DROP OWNED BY regress_dep_user2, regress_dep_user0;
 DROP USER regress_dep_user2;
 DROP USER regress_dep_user0;
+
+-- DROP OWNED with a role that owns a default ACL and a later role that is
+-- only a grantee in it
+CREATE USER regress_dep_user4;
+CREATE USER regress_dep_user5;
+ALTER DEFAULT PRIVILEGES FOR ROLE regress_dep_user4
+  GRANT SELECT ON TABLES TO regress_dep_user5;
+DROP OWNED BY regress_dep_user4, regress_dep_user5;
+SELECT count(*) FROM pg_default_acl
+  WHERE defaclrole = 'regress_dep_user4'::regrole;
+DROP USER regress_dep_user4;
+DROP USER regress_dep_user5;
