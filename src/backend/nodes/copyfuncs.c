@@ -16,6 +16,9 @@
 #include "postgres.h"
 
 #include "miscadmin.h"
+#include "nodes/extensible.h"
+#include "nodes/nodemetadata.h"
+#include "nodes/parsenodes.h"
 #include "utils/datum.h"
 
 
@@ -62,7 +65,75 @@
 	(newnode->fldname = from->fldname)
 
 
-#include "copyfuncs.funcs.c"
+/*
+ * copyNodeGeneric
+ *	  Copy a node using the field metadata from gen_node_support.pl.
+ *
+ * We look up the node's NodeTypeInfo by its tag, allocate a zeroed node of
+ * the recorded size, and then walk the type's run of NodeFieldInfo entries,
+ * copying each field marked NODEFIELD_COPY according to its typeid.  Fields
+ * that aren't copied (e.g. copy_as(NIL)) are left zeroed by newNode().
+ *
+ * Node types with custom_copy_equal never get here; copyObjectImpl() sends
+ * those to their hand-written functions.
+ */
+static void *
+copyNodeGeneric(const void *from)
+{
+	const NodeTypeInfo *ti = GetNodeTypeInfo(nodeTag(from));
+	void	   *newnode;
+
+	if (ti == NULL || !(ti->flags & NODETYPE_COPY))
+		elog(ERROR, "unrecognized node type: %d", (int) nodeTag(from));
+
+	newnode = newNode(ti->size, nodeTag(from));
+
+	for (int i = 0; i < ti->num_fields; i++)
+	{
+		const NodeFieldInfo *fi = &NodeFieldInfos[ti->first_field + i];
+		const void *src = NodeFieldConstPtr(from, fi);
+		void	   *dst = NodeFieldPtr(newnode, fi);
+
+		if (!(fi->flags & NODEFIELD_COPY))
+			continue;
+
+		if (fi->flags & NODEFIELD_ARRAY)
+		{
+			Size		size;
+
+			/* palloc'd array; its length is held in another field */
+			size = (Size) NodeFieldArrayLength(from, ti, fi) * fi->elem_size;
+			if (size > 0)
+			{
+				void	   *arr = palloc(size);
+
+				memcpy(arr, *(void *const *) src, size);
+				*(void **) dst = arr;
+			}
+		}
+		else if (fi->flags & (NODEFIELD_COPY_AS_SCALAR | NODEFIELD_INLINE_ARRAY))
+			memcpy(dst, src, fi->size);
+		/* pointers to nodes (including a few Path fields) are deep-copied */
+		else if (fi->typeid > 0 ||
+				 fi->typeid == NFT_PARENT_RELIDS ||
+				 fi->typeid == NFT_NONDEFAULT_PATHTARGET ||
+				 fi->typeid == NFT_REQ_OUTER)
+			*(void **) dst = copyObjectImpl(*(void *const *) src);
+		else if (fi->typeid == NFT_STRING)
+		{
+			const char *s = *(const char *const *) src;
+
+			*(char **) dst = s ? pstrdup(s) : NULL;
+		}
+		else if (fi->typeid == NFT_BITMAPSET)
+			*(Bitmapset **) dst = bms_copy(*(const Bitmapset *const *) src);
+		else
+			/* everything else is a scalar of the recorded size */
+			memcpy(dst, src, fi->size);
+	}
+
+	return newnode;
+}
 
 
 /*
@@ -203,8 +274,7 @@ copyObjectImpl(const void *from)
 			break;
 
 		default:
-			elog(ERROR, "unrecognized node type: %d", (int) nodeTag(from));
-			retval = NULL;		/* keep compiler quiet */
+			retval = copyNodeGeneric(from);
 			break;
 	}
 
