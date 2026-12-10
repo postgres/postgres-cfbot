@@ -740,8 +740,8 @@ END;
 $$;
 DROP TABLE rta_parent, rta_child;
 
--- Storing a datum formed before the ALTER, only reading the datum after the
--- INSERT
+-- Storing a datum formed before the ALTER is refused, rather than leaving a
+-- row that can only be found to be unreadable after the INSERT
 CREATE TYPE rta_type AS (b bytea);
 DO $$
 DECLARE

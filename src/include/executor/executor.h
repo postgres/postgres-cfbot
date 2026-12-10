@@ -260,6 +260,11 @@ extern void InitResultRelInfo(ResultRelInfo *resultRelInfo,
 extern ResultRelInfo *ExecGetTriggerResultRel(EState *estate, Oid relid,
 											  ResultRelInfo *rootRelInfo);
 extern List *ExecGetAncestorResultRels(EState *estate, ResultRelInfo *resultRelInfo);
+extern Bitmapset *ExecGetCompositeAttrs(TupleDesc tupdesc);
+extern void ExecCheckCompositeDatums(TupleTableSlot *slot, Bitmapset *attrs);
+extern void ExecCheckCompositeValue(Datum value, Oid typid);
+extern void ExecCheckResultRelCompositeDatums(ResultRelInfo *resultRelInfo,
+											  TupleTableSlot *slot, EState *estate);
 extern void ExecConstraints(ResultRelInfo *resultRelInfo,
 							TupleTableSlot *slot, EState *estate);
 extern AttrNumber ExecRelGenVirtualNotNull(ResultRelInfo *resultRelInfo,

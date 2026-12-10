@@ -58,6 +58,7 @@ typedef struct
 	CommandId	output_cid;		/* cmin to insert in output tuples */
 	uint32		ti_options;		/* table_tuple_insert performance options */
 	BulkInsertState bistate;	/* bulk insert state */
+	Bitmapset  *composite_attrs;	/* see ExecGetCompositeAttrs() */
 } DR_intorel;
 
 /* utility functions for CTAS definition creation */
@@ -559,6 +560,8 @@ intorel_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
 	myState->reladdr = intoRelationAddr;
 	myState->output_cid = GetCurrentCommandId(true);
 	myState->ti_options = TABLE_INSERT_SKIP_FSM;
+	myState->composite_attrs =
+		ExecGetCompositeAttrs(RelationGetDescr(intoRelationDesc));
 
 	/*
 	 * If WITH NO DATA is specified, there is no need to set up the state for
@@ -595,6 +598,7 @@ intorel_receive(TupleTableSlot *slot, DestReceiver *self)
 		 * would not be cheap either. This also doesn't allow accessing per-AM
 		 * data (say a tuple's xmin), but since we don't do that here...
 		 */
+		ExecCheckCompositeDatums(slot, myState->composite_attrs);
 		table_tuple_insert(myState->rel,
 						   slot,
 						   myState->output_cid,

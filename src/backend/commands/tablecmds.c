@@ -6222,6 +6222,8 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap)
 	BulkInsertState bistate;
 	uint32		ti_options;
 	ExprState  *partqualstate = NULL;
+	Bitmapset  *newval_attrs = NULL;
+	Bitmapset  *composite_attrs;
 
 	/*
 	 * Open the relation(s).  We have surely already locked the existing
@@ -6297,7 +6299,17 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap)
 
 		/* expr already planned */
 		ex->exprstate = ExecInitExpr(ex->expr, NULL);
+		newval_attrs = bms_add_member(newval_attrs, ex->attnum - 1);
 	}
+
+	/*
+	 * Of the columns that get new values, those that can hold a composite
+	 * value need to be checked for outdated ones, see
+	 * ExecCheckCompositeDatums().  Values copied from the old tuples are left
+	 * alone.
+	 */
+	composite_attrs = bms_int_members(ExecGetCompositeAttrs(newTupDesc),
+									  newval_attrs);
 
 	notnull_attrs = notnull_virtual_attrs = NIL;
 	if (newrel || tab->verify_new_notnull)
@@ -6515,6 +6527,8 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap)
 									   econtext,
 									   &newslot->tts_isnull[ex->attnum - 1]);
 				}
+
+				ExecCheckCompositeDatums(newslot, composite_attrs);
 
 				insertslot = newslot;
 			}
@@ -8179,6 +8193,7 @@ ATExecAddColumn(List **wqueue, AlteredTableInfo *tab, Relation rel,
 				/* If it turns out NULL, nothing to do; else store it */
 				if (!missingIsNull)
 				{
+					ExecCheckCompositeValue(missingval, attribute->atttypid);
 					StoreAttrMissingVal(rel, attribute->attnum, missingval);
 					/* Make the additional catalog change visible */
 					CommandCounterIncrement();

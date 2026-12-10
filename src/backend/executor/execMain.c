@@ -37,6 +37,7 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/sysattr.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -59,11 +60,16 @@
 #include "rewrite/rewriteHandler.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/backend_status.h"
+#include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
+#include "utils/multirangetypes.h"
 #include "utils/partcache.h"
+#include "utils/rangetypes.h"
 #include "utils/rls.h"
 #include "utils/snapmgr.h"
+#include "utils/typcache.h"
 
 
 /* Hooks for plugins to get control in ExecutorStart/Run/Finish/End */
@@ -2022,6 +2028,257 @@ ExecPartitionCheckEmitError(ResultRelInfo *resultRelInfo,
 					RelationGetRelationName(resultRelInfo->ri_RelationDesc)),
 			 val_desc ? errdetail("Failing row contains %s.", val_desc) : 0,
 			 errtable(resultRelInfo->ri_RelationDesc)));
+}
+
+/*
+ * Look up the type cache entry of a type, looking through domains.
+ */
+static TypeCacheEntry *
+lookup_base_type_cache(Oid typid)
+{
+	TypeCacheEntry *typentry;
+
+	typentry = lookup_type_cache(typid, TYPECACHE_DOMAIN_BASE_INFO);
+	if (typentry->typtype == TYPTYPE_DOMAIN)
+		typentry = lookup_type_cache(typentry->domainBaseType, 0);
+	if (typentry->typtype == TYPTYPE_RANGE)
+		typentry = lookup_type_cache(typentry->type_id, TYPECACHE_RANGE_INFO);
+	else if (typentry->typtype == TYPTYPE_MULTIRANGE)
+		typentry = lookup_type_cache(typentry->type_id,
+									 TYPECACHE_MULTIRANGE_INFO);
+
+	return typentry;
+}
+
+/*
+ * Can a value of this type contain a composite datum, either being one or
+ * as an element of an array, a range or a multirange?
+ */
+static bool
+type_may_contain_composite(Oid typid)
+{
+	TypeCacheEntry *typentry = lookup_base_type_cache(typid);
+
+	if (typentry->typtype == TYPTYPE_COMPOSITE)
+		return true;
+	if (OidIsValid(typentry->typelem) &&
+		typentry->typsubscript == F_ARRAY_SUBSCRIPT_HANDLER)
+		return type_may_contain_composite(typentry->typelem);
+	if (typentry->typtype == TYPTYPE_RANGE)
+		return type_may_contain_composite(typentry->rngelemtype->type_id);
+	if (typentry->typtype == TYPTYPE_MULTIRANGE)
+		return type_may_contain_composite(typentry->rngtype->rngelemtype->type_id);
+
+	return false;
+}
+
+static void check_composite_value(Datum value, Oid typid);
+
+/*
+ * Check the bounds of a range value whose type cache entry is 'typentry'.
+ */
+static void
+check_composite_range(RangeType *range, TypeCacheEntry *typentry)
+{
+	Oid			elemtype = typentry->rngelemtype->type_id;
+	RangeBound	lower;
+	RangeBound	upper;
+	bool		empty;
+
+	range_deserialize(typentry, range, &lower, &upper, &empty);
+	if (empty)
+		return;
+	if (!lower.infinite)
+		check_composite_value(lower.val, elemtype);
+	if (!upper.infinite)
+		check_composite_value(upper.val, elemtype);
+}
+
+/*
+ * Check a value of type 'typid', and any composite datum nested in it,
+ * against the current version of its row type.
+ */
+static void
+check_composite_value(Datum value, Oid typid)
+{
+	TypeCacheEntry *typentry;
+
+	check_stack_depth();
+
+	typentry = lookup_base_type_cache(typid);
+
+	if (typentry->typtype == TYPTYPE_COMPOSITE)
+	{
+		HeapTupleHeader td;
+		TupleDesc	tupdesc;
+
+		/* this also flattens an expanded record */
+		td = (HeapTupleHeader) PG_DETOAST_DATUM(value);
+		tupdesc = lookup_rowtype_tupdesc(HeapTupleHeaderGetTypeId(td),
+										 HeapTupleHeaderGetTypMod(td));
+
+		if (HeapTupleHeaderIsVersionedDatum(td))
+			heap_datum_check(td, tupdesc);
+
+		/* The datum is safe to deform now, so check its fields too */
+		for (int i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+			HeapTupleData tmptup;
+			Datum		field;
+			bool		isnull;
+
+			if (att->attisdropped || att->attlen != -1 ||
+				!type_may_contain_composite(att->atttypid))
+				continue;
+
+			tmptup.t_len = HeapTupleHeaderGetDatumLength(td);
+			ItemPointerSetInvalid(&tmptup.t_self);
+			tmptup.t_tableOid = InvalidOid;
+			tmptup.t_data = td;
+
+			field = heap_getattr(&tmptup, i + 1, tupdesc, &isnull);
+			if (!isnull)
+				check_composite_value(field, att->atttypid);
+		}
+
+		ReleaseTupleDesc(tupdesc);
+		if ((Pointer) td != DatumGetPointer(value))
+			pfree(td);
+	}
+	else if (OidIsValid(typentry->typelem) &&
+			 typentry->typsubscript == F_ARRAY_SUBSCRIPT_HANDLER)
+	{
+		ArrayType  *arr = DatumGetArrayTypeP(value);
+		Oid			elemtype = ARR_ELEMTYPE(arr);
+		ArrayIterator it;
+		Datum		elem;
+		bool		isnull;
+
+		it = array_create_iterator(arr, 0, NULL);
+		while (array_iterate(it, &elem, &isnull))
+		{
+			if (!isnull)
+				check_composite_value(elem, elemtype);
+		}
+		array_free_iterator(it);
+
+		if ((Pointer) arr != DatumGetPointer(value))
+			pfree(arr);
+	}
+	else if (typentry->typtype == TYPTYPE_RANGE)
+	{
+		RangeType  *range = DatumGetRangeTypeP(value);
+
+		check_composite_range(range, typentry);
+
+		if ((Pointer) range != DatumGetPointer(value))
+			pfree(range);
+	}
+	else if (typentry->typtype == TYPTYPE_MULTIRANGE)
+	{
+		MultirangeType *mr = DatumGetMultirangeTypeP(value);
+		int32		count;
+		RangeType **ranges;
+
+		multirange_deserialize(typentry->rngtype, mr, &count, &ranges);
+		for (int i = 0; i < count; i++)
+			check_composite_range(ranges[i], typentry->rngtype);
+	}
+}
+
+/*
+ * ExecGetCompositeAttrs - find the columns that can store composite values
+ *
+ * Returns the zero-based offsets of the stored columns of 'tupdesc' whose
+ * type can contain a composite datum (see type_may_contain_composite()), for
+ * ExecCheckCompositeDatums().  Returns NULL if there are none.
+ */
+Bitmapset *
+ExecGetCompositeAttrs(TupleDesc tupdesc)
+{
+	Bitmapset  *attrs = NULL;
+
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+		if (!att->attisdropped &&
+			att->attgenerated != ATTRIBUTE_GENERATED_VIRTUAL &&
+			type_may_contain_composite(att->atttypid))
+			attrs = bms_add_member(attrs, i);
+	}
+
+	return attrs;
+}
+
+/*
+ * ExecCheckCompositeDatums - refuse to store outdated composite values
+ *
+ * A composite datum is stamped with the version of the row type that formed
+ * it, and can outlive an ALTER TYPE that changes the type's layout, e.g. in a
+ * PL/pgSQL variable or a holdable cursor.  If such a datum were stored, the
+ * row could not be read back, nor decoded for logical replication.  Check
+ * the composite datums in columns 'attrs' (see ExecGetCompositeAttrs()) of
+ * the tuple in 'slot', including those nested in arrays, ranges and other
+ * composites, against the current version of their row type, so the error is
+ * raised before the value is stored.
+ */
+void
+ExecCheckCompositeDatums(TupleTableSlot *slot, Bitmapset *attrs)
+{
+	TupleDesc	slotdesc = slot->tts_tupleDescriptor;
+	int			attoff = -1;
+
+	if (attrs == NULL)
+		return;
+
+	slot_getsomeattrs(slot, bms_prev_member(attrs, -1) + 1);
+
+	while ((attoff = bms_next_member(attrs, attoff)) >= 0)
+	{
+		if (slot->tts_isnull[attoff])
+			continue;
+
+		check_composite_value(slot->tts_values[attoff],
+							  TupleDescAttr(slotdesc, attoff)->atttypid);
+	}
+}
+
+/*
+ * ExecCheckCompositeValue - refuse to store an outdated composite value
+ *
+ * Like ExecCheckCompositeDatums(), for a single value of type 'typid'.
+ */
+void
+ExecCheckCompositeValue(Datum value, Oid typid)
+{
+	if (type_may_contain_composite(typid))
+		check_composite_value(value, typid);
+}
+
+/*
+ * ExecCheckResultRelCompositeDatums
+ *
+ * Refuse composite values formed with an outdated version of their row type,
+ * see ExecCheckCompositeDatums().  The result relation's composite columns
+ * are looked up on first use.
+ */
+void
+ExecCheckResultRelCompositeDatums(ResultRelInfo *resultRelInfo,
+								  TupleTableSlot *slot, EState *estate)
+{
+	if (!resultRelInfo->ri_CompositeAttrs_valid)
+	{
+		MemoryContext oldcxt = MemoryContextSwitchTo(estate->es_query_cxt);
+
+		resultRelInfo->ri_CompositeAttrs =
+			ExecGetCompositeAttrs(RelationGetDescr(resultRelInfo->ri_RelationDesc));
+		resultRelInfo->ri_CompositeAttrs_valid = true;
+		MemoryContextSwitchTo(oldcxt);
+	}
+
+	ExecCheckCompositeDatums(slot, resultRelInfo->ri_CompositeAttrs);
 }
 
 /*
