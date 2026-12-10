@@ -1314,6 +1314,7 @@ IndexDeleteCounts
 IndexDeletePrefetchState
 IndexDoCheckCallback
 IndexElem
+IndexExprsNotNull
 IndexInfo
 IndexList
 IndexOnlyScan
@@ -3764,6 +3765,7 @@ exec_thread_arg
 execution_state
 exit_function
 explain_get_index_name_hook_type
+expr_is_nonnullable_context
 explain_per_node_hook_type
 explain_per_plan_hook_type
 explain_validate_options_hook_type

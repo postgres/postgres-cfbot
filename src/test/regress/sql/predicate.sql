@@ -443,4 +443,8 @@ EXPLAIN (COSTS OFF)
 SELECT id FROM bool_tab WHERE flag_null IS UNKNOWN;
 SELECT id FROM bool_tab WHERE flag_null IS UNKNOWN;
 
+-- Ensure that the predicate folds to flag_null IS NOT NULL
+EXPLAIN (COSTS OFF)
+SELECT id FROM bool_tab WHERE (flag_null IS NULL) IS FALSE;
+
 DROP TABLE bool_tab;

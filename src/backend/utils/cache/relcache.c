@@ -273,6 +273,17 @@ typedef struct opclasscacheent
 	RegProcedure *supportProcs; /* OIDs of support procedures */
 } OpClassCacheEnt;
 
+/*
+ * An index's expressions and predicate as the planner needs them, simplified
+ * knowing that the table columns in notnullattnums are NOT NULL.
+ */
+typedef struct IndexExprsNotNull
+{
+	Bitmapset  *notnullattnums;
+	List	   *indexprs;
+	List	   *indpred;		/* in implicit-AND format */
+} IndexExprsNotNull;
+
 static HTAB *OpClassCache = NULL;
 
 
@@ -315,6 +326,10 @@ static int	AttrDefaultCmp(const void *a, const void *b);
 static void CheckNNConstraintFetch(Relation relation);
 static int	CheckConstraintCmp(const void *a, const void *b);
 static void InitIndexAmRoutine(Relation relation);
+static List *build_index_expressions(Relation relation,
+									 Bitmapset *notnullattnums);
+static List *build_index_predicate(Relation relation,
+								   Bitmapset *notnullattnums);
 static void IndexSupportInitialize(oidvector *indclass,
 								   RegProcedure *indexSupport,
 								   Oid *opFamily,
@@ -1628,6 +1643,7 @@ RelationInitIndexAccessInfo(Relation relation)
 	 */
 	relation->rd_indexprs = NIL;
 	relation->rd_indpred = NIL;
+	relation->rd_indexprs_nn = NULL;
 	relation->rd_exclops = NULL;
 	relation->rd_exclprocs = NULL;
 	relation->rd_exclstrats = NULL;
@@ -5167,6 +5183,96 @@ RelationGetToastChunkIdType(Relation relation)
 }
 
 /*
+ * build_index_expressions -- build the index expressions from pg_index
+ *
+ * The expressions are const-simplified knowing that the table columns in
+ * notnullattnums are NOT NULL.  The result is built in the caller's memory
+ * context, and is NIL if the index has no expressional columns.
+ */
+static List *
+build_index_expressions(Relation relation, Bitmapset *notnullattnums)
+{
+	List	   *result;
+	Datum		exprsDatum;
+	bool		isnull;
+	char	   *exprsString;
+
+	exprsDatum = heap_getattr(relation->rd_indextuple,
+							  Anum_pg_index_indexprs,
+							  GetPgIndexDescriptor(),
+							  &isnull);
+	if (isnull)
+		return NIL;
+	exprsString = TextDatumGetCString(exprsDatum);
+	result = (List *) stringToNode(exprsString);
+	pfree(exprsString);
+
+	/*
+	 * Run the expressions through eval_const_expressions. This is not just an
+	 * optimization, but is necessary, because the planner will be comparing
+	 * them to similarly-processed qual clauses, and may fail to detect valid
+	 * matches without this.  We must not use canonicalize_qual, however,
+	 * since these aren't qual expressions.
+	 */
+	result = (List *)
+		eval_const_expressions_notnull((Node *) result, notnullattnums);
+
+	/* May as well fix opfuncids too */
+	fix_opfuncids((Node *) result);
+
+	return result;
+}
+
+/*
+ * build_index_predicate -- build the index predicate from pg_index
+ *
+ * The predicate is const-simplified knowing that the table columns in
+ * notnullattnums are NOT NULL, and is converted to implicit-AND format.  The
+ * result is built in the caller's memory context, and is NIL if the index
+ * has no predicate.
+ */
+static List *
+build_index_predicate(Relation relation, Bitmapset *notnullattnums)
+{
+	List	   *result;
+	Datum		predDatum;
+	bool		isnull;
+	char	   *predString;
+
+	predDatum = heap_getattr(relation->rd_indextuple,
+							 Anum_pg_index_indpred,
+							 GetPgIndexDescriptor(),
+							 &isnull);
+	if (isnull)
+		return NIL;
+	predString = TextDatumGetCString(predDatum);
+	result = (List *) stringToNode(predString);
+	pfree(predString);
+
+	/*
+	 * Run the expression through const-simplification and canonicalization.
+	 * This is not just an optimization, but is necessary, because the planner
+	 * will be comparing it to similarly-processed qual clauses, and may fail
+	 * to detect valid matches without this.  This must match the processing
+	 * done to qual clauses in preprocess_expression()!  (We can skip the
+	 * stuff involving subqueries, however, since we don't allow any in index
+	 * predicates.)
+	 */
+	result = (List *)
+		eval_const_expressions_notnull((Node *) result, notnullattnums);
+
+	result = (List *) canonicalize_qual((Expr *) result, false);
+
+	/* Also convert to implicit-AND format */
+	result = make_ands_implicit((Expr *) result);
+
+	/* May as well fix opfuncids too */
+	fix_opfuncids((Node *) result);
+
+	return result;
+}
+
+/*
  * RelationGetIndexExpressions -- get the index expressions for an index
  *
  * We cache the result of transforming pg_index.indexprs into a node tree.
@@ -5179,9 +5285,6 @@ List *
 RelationGetIndexExpressions(Relation relation)
 {
 	List	   *result;
-	Datum		exprsDatum;
-	bool		isnull;
-	char	   *exprsString;
 	MemoryContext oldcxt;
 
 	/* Quick exit if we already computed the result. */
@@ -5198,26 +5301,7 @@ RelationGetIndexExpressions(Relation relation)
 	 * successfully completing the work, we copy it into the relcache entry.
 	 * This avoids problems if we get some sort of error partway through.
 	 */
-	exprsDatum = heap_getattr(relation->rd_indextuple,
-							  Anum_pg_index_indexprs,
-							  GetPgIndexDescriptor(),
-							  &isnull);
-	Assert(!isnull);
-	exprsString = TextDatumGetCString(exprsDatum);
-	result = (List *) stringToNode(exprsString);
-	pfree(exprsString);
-
-	/*
-	 * Run the expressions through eval_const_expressions. This is not just an
-	 * optimization, but is necessary, because the planner will be comparing
-	 * them to similarly-processed qual clauses, and may fail to detect valid
-	 * matches without this.  We must not use canonicalize_qual, however,
-	 * since these aren't qual expressions.
-	 */
-	result = (List *) eval_const_expressions(NULL, (Node *) result);
-
-	/* May as well fix opfuncids too */
-	fix_opfuncids((Node *) result);
+	result = build_index_expressions(relation, NULL);
 
 	/* Now save a copy of the completed tree in the relcache entry. */
 	oldcxt = MemoryContextSwitchTo(relation->rd_indexcxt);
@@ -5292,9 +5376,6 @@ List *
 RelationGetIndexPredicate(Relation relation)
 {
 	List	   *result;
-	Datum		predDatum;
-	bool		isnull;
-	char	   *predString;
 	MemoryContext oldcxt;
 
 	/* Quick exit if we already computed the result. */
@@ -5311,33 +5392,7 @@ RelationGetIndexPredicate(Relation relation)
 	 * successfully completing the work, we copy it into the relcache entry.
 	 * This avoids problems if we get some sort of error partway through.
 	 */
-	predDatum = heap_getattr(relation->rd_indextuple,
-							 Anum_pg_index_indpred,
-							 GetPgIndexDescriptor(),
-							 &isnull);
-	Assert(!isnull);
-	predString = TextDatumGetCString(predDatum);
-	result = (List *) stringToNode(predString);
-	pfree(predString);
-
-	/*
-	 * Run the expression through const-simplification and canonicalization.
-	 * This is not just an optimization, but is necessary, because the planner
-	 * will be comparing it to similarly-processed qual clauses, and may fail
-	 * to detect valid matches without this.  This must match the processing
-	 * done to qual clauses in preprocess_expression()!  (We can skip the
-	 * stuff involving subqueries, however, since we don't allow any in index
-	 * predicates.)
-	 */
-	result = (List *) eval_const_expressions(NULL, (Node *) result);
-
-	result = (List *) canonicalize_qual((Expr *) result, false);
-
-	/* Also convert to implicit-AND format */
-	result = make_ands_implicit((Expr *) result);
-
-	/* May as well fix opfuncids too */
-	fix_opfuncids((Node *) result);
+	result = build_index_predicate(relation, NULL);
 
 	/* Now save a copy of the completed tree in the relcache entry. */
 	oldcxt = MemoryContextSwitchTo(relation->rd_indexcxt);
@@ -5345,6 +5400,72 @@ RelationGetIndexPredicate(Relation relation)
 	MemoryContextSwitchTo(oldcxt);
 
 	return result;
+}
+
+/*
+ * RelationGetIndexExprsNotNull -- get an index's expressions and predicate,
+ * simplified for the given NOT NULL columns of its table
+ *
+ * The planner must use this, because it compares these trees to qual clauses
+ * that were const-simplified knowing which columns are NOT NULL.  We simplify
+ * the trees from their catalog form in a single pass, the same way as is done
+ * for qual clauses in preprocess_expression().
+ *
+ * The result is cached along with the attnums it was built for.  A change of
+ * the table's NOT NULL constraints does not rebuild the index's relcache
+ * entry, so we compare the attnums on each call.
+ *
+ * The predicate is returned in implicit-AND format.  The returned trees are
+ * copied into the caller's memory context.
+ */
+void
+RelationGetIndexExprsNotNull(Relation relation, Bitmapset *notnullattnums,
+							 List **indexprs, List **indpred)
+{
+	IndexExprsNotNull *indexprs_nn = relation->rd_indexprs_nn;
+	List	   *exprsList;
+	List	   *predList;
+	MemoryContext oldcxt;
+
+	*indexprs = NIL;
+	*indpred = NIL;
+
+	/* Quick exit if we already computed the result. */
+	if (indexprs_nn &&
+		bms_equal(indexprs_nn->notnullattnums, notnullattnums))
+	{
+		*indexprs = copyObject(indexprs_nn->indexprs);
+		*indpred = copyObject(indexprs_nn->indpred);
+		return;
+	}
+
+	/* Quick exit if there is nothing to do. */
+	if (relation->rd_indextuple == NULL ||
+		(heap_attisnull(relation->rd_indextuple, Anum_pg_index_indexprs, NULL) &&
+		 heap_attisnull(relation->rd_indextuple, Anum_pg_index_indpred, NULL)))
+		return;
+
+	/*
+	 * We build the trees in the caller's context.  After successfully
+	 * completing the work, we copy them into the relcache entry.
+	 */
+	exprsList = build_index_expressions(relation, notnullattnums);
+	predList = build_index_predicate(relation, notnullattnums);
+
+	/*
+	 * Trees built for a previous set of attnums are leaked in rd_indexcxt.
+	 * That is tolerable, since the set changes only with DDL on the table.
+	 */
+	oldcxt = MemoryContextSwitchTo(relation->rd_indexcxt);
+	indexprs_nn = palloc_object(IndexExprsNotNull);
+	indexprs_nn->notnullattnums = bms_copy(notnullattnums);
+	indexprs_nn->indexprs = copyObject(exprsList);
+	indexprs_nn->indpred = copyObject(predList);
+	MemoryContextSwitchTo(oldcxt);
+	relation->rd_indexprs_nn = indexprs_nn;
+
+	*indexprs = exprsList;
+	*indpred = predList;
 }
 
 /*
@@ -6580,6 +6701,7 @@ load_relcache_init_file(bool shared)
 		rel->rd_partcheckcxt = NULL;
 		rel->rd_indexprs = NIL;
 		rel->rd_indpred = NIL;
+		rel->rd_indexprs_nn = NULL;
 		rel->rd_exclops = NULL;
 		rel->rd_exclprocs = NULL;
 		rel->rd_exclstrats = NULL;
