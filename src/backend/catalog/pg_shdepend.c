@@ -61,6 +61,7 @@
 #include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "utils/fmgroids.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
@@ -104,6 +105,8 @@ static void storeObjectDescription(StringInfo descs,
 								   ObjectAddress *object,
 								   SharedDependencyType deptype,
 								   int count);
+static bool shdepReassignOwned_NeedsOwnerCheck(Oid classid);
+static bool shdepReassignOwned_IsOwner(Oid classid, Oid objid, Oid roleid);
 static void shdepReassignOwned_Owner(Form_pg_shdepend sdepForm,
 									 Oid oldrole, Oid newrole);
 static void shdepReassignOwned_InitAcl(Form_pg_shdepend sdepForm,
@@ -1684,6 +1687,37 @@ shdepReassignOwned(List *roleids, Oid newrole)
 							break;
 						}
 					}
+					else if (shdepReassignOwned_NeedsOwnerCheck(sdepForm->classid))
+					{
+						Oid			relid = InvalidOid;
+
+						/*
+						 * Lock relations, including that of a standalone
+						 * composite type, before checking their owner, as
+						 * changing it needs that lock anyway.  Other objects
+						 * are not locked, as there may be too many of them.
+						 */
+						if (sdepForm->classid == RelationRelationId)
+							relid = sdepForm->objid;
+						else if (sdepForm->classid == TypeRelationId)
+							relid = get_typ_typrelid(sdepForm->objid);
+
+						if (OidIsValid(relid))
+							LockRelationOid(relid, AccessExclusiveLock);
+
+						/*
+						 * Skip the object if it was dropped or given to
+						 * another owner since the scan found it.
+						 */
+						if (!shdepReassignOwned_IsOwner(sdepForm->classid,
+														sdepForm->objid,
+														roleid))
+						{
+							if (OidIsValid(relid))
+								UnlockRelationOid(relid, AccessExclusiveLock);
+							break;
+						}
+					}
 					shdepReassignOwned_Owner(sdepForm, roleid, newrole);
 					break;
 				case SHARED_DEPENDENCY_INITACL:
@@ -1715,6 +1749,64 @@ shdepReassignOwned(List *roleids, Oid newrole)
 }
 
 /*
+ * shdepReassignOwned_NeedsOwnerCheck
+ *
+ * Return true if shdepReassignOwned must check the current owner of an
+ * object of this class before changing it.  That is the case for the classes
+ * that shdepReassignOwned_Owner does not pass to AlterObjectOwner_extended.
+ */
+static bool
+shdepReassignOwned_NeedsOwnerCheck(Oid classid)
+{
+	switch (classid)
+	{
+		case RelationRelationId:
+		case TypeRelationId:
+		case NamespaceRelationId:
+		case ForeignServerRelationId:
+		case ForeignDataWrapperRelationId:
+		case EventTriggerRelationId:
+		case PublicationRelationId:
+		case SubscriptionRelationId:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/*
+ * shdepReassignOwned_IsOwner
+ *
+ * Return true if the object still exists and is owned by roleid.
+ */
+static bool
+shdepReassignOwned_IsOwner(Oid classid, Oid objid, Oid roleid)
+{
+	Relation	rel;
+	HeapTuple	tuple;
+	bool		result = false;
+
+	/* Process invalidations, as locking does, to see changes committed by now */
+	AcceptInvalidationMessages();
+
+	rel = table_open(classid, AccessShareLock);
+	tuple = get_catalog_object_by_oid(rel, get_object_attnum_oid(classid),
+									  objid);
+	if (HeapTupleIsValid(tuple))
+	{
+		Datum		datum;
+		bool		isnull;
+
+		datum = heap_getattr(tuple, get_object_attnum_owner(classid),
+							 RelationGetDescr(rel), &isnull);
+		result = !isnull && DatumGetObjectId(datum) == roleid;
+	}
+	table_close(rel, AccessShareLock);
+
+	return result;
+}
+
+/*
  * shdepReassignOwned_Owner
  *
  * shdepReassignOwned's processing of SHARED_DEPENDENCY_OWNER entries
@@ -1729,7 +1821,11 @@ shdepReassignOwned_Owner(Form_pg_shdepend sdepForm, Oid oldrole, Oid newrole)
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("permission denied to change owner of database")));
 
-	/* Issue the appropriate ALTER OWNER call */
+	/*
+	 * Issue the appropriate ALTER OWNER call.  Classes not handled by the
+	 * generic path below must be listed in
+	 * shdepReassignOwned_NeedsOwnerCheck().
+	 */
 	switch (sdepForm->classid)
 	{
 		case TypeRelationId:
