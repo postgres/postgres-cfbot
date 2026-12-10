@@ -118,6 +118,15 @@
  */
 #define MAX_SEND_SIZE (XLOG_BLCKSZ * 16)
 
+/*
+ * Flush buffered logical decoding output once this many bytes have
+ * accumulated, or this many milliseconds after the last flush.  The latter
+ * keeps a slowly decoded record reaching the subscriber, which disconnects
+ * after wal_receiver_timeout without data.
+ */
+#define WALSENDER_FLUSH_THRESHOLD	(64 * 1024)
+#define WALSENDER_FLUSH_DELAY_MS	1
+
 /* Array of WalSnds in shared memory */
 WalSndCtlData *WalSndCtl = NULL;
 
@@ -189,6 +198,10 @@ static XLogRecPtr sendTimeLineValidUpto = InvalidXLogRecPtr;
  * MyWalSnd->sentPtr.  (Actually, this is the next WAL location to send.)
  */
 static XLogRecPtr sentPtr = InvalidXLogRecPtr;
+
+/* Output queued by WalSndWriteData() since its last flush, and its time. */
+static size_t logical_send_pending_bytes = 0;
+static TimestampTz logical_last_flush = 0;
 
 /* Buffers for constructing outgoing messages and processing reply messages. */
 static StringInfoData output_message;
@@ -1654,15 +1667,15 @@ WalSndPrepareWrite(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xi
 /*
  * LogicalDecodingContext 'write' callback.
  *
- * Actually write out data previously prepared by WalSndPrepareWrite out to
- * the network. Take as long as needed, but process replies from the other
- * side and check timeouts during that.
+ * Buffer the prepared message instead of sending every change on its own.
+ * WalSndLoop() flushes the remainder when the record ends.
  */
 static void
 WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 				bool last_write)
 {
 	TimestampTz now;
+	bool		near_timeout;
 
 	/*
 	 * Fill the send timestamp last, so that it is taken as late as possible.
@@ -1677,23 +1690,38 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 
 	/* output previously gathered data in a CopyData packet */
 	pq_putmessage_noblock(PqMsg_CopyData, ctx->out->data, ctx->out->len);
+	logical_send_pending_bytes += ctx->out->len + 1 + sizeof(uint32);
 
 	CHECK_FOR_INTERRUPTS();
 
-	/* Try to flush pending output to the client */
-	if (pq_flush_if_writable() != 0)
-		WalSndShutdown();
+	near_timeout = (wal_sender_timeout > 0 &&
+					now >= TimestampTzPlusMilliseconds(last_reply_timestamp,
+													   wal_sender_timeout / 2));
 
-	/* Try taking fast path unless we get too close to walsender timeout. */
-	if (now < TimestampTzPlusMilliseconds(last_reply_timestamp,
-										  wal_sender_timeout / 2) &&
-		!pq_is_send_pending())
+	/*
+	 * Flush at the end of a transaction too: COMMIT and PREPARE are written
+	 * before the transaction is cleaned up, and that can take a while.
+	 */
+	if (ctx->end_xact ||
+		logical_send_pending_bytes >= WALSENDER_FLUSH_THRESHOLD ||
+		near_timeout ||
+		TimestampDifferenceExceeds(logical_last_flush, now,
+								   WALSENDER_FLUSH_DELAY_MS))
 	{
-		return;
-	}
+		/* Try to flush pending output to the client */
+		if (pq_flush_if_writable() != 0)
+			WalSndShutdown();
 
-	/* If we have pending write here, go to slow path */
-	ProcessPendingWrites();
+		logical_send_pending_bytes = 0;
+		logical_last_flush = now;
+
+		/*
+		 * If output remains, apply backpressure.  Near the timeout, also run
+		 * the slow path to process replies and check timeouts.
+		 */
+		if (pq_is_send_pending() || near_timeout)
+			ProcessPendingWrites();
+	}
 }
 
 /*
