@@ -58,6 +58,7 @@ enum dbObjectTypePriorities
 	PRIO_COLLATION,
 	PRIO_TRANSFORM,
 	PRIO_EXTENSION,
+	PRIO_EXTENSION_DATA,		/* ext config data: used for binary upgrade */
 	PRIO_TYPE,					/* used for DO_TYPE and DO_SHELL_TYPE */
 	PRIO_CAST,
 	PRIO_FUNC,
@@ -106,6 +107,7 @@ static const int dbObjectTypePriority[] =
 {
 	[DO_NAMESPACE] = PRIO_NAMESPACE,
 	[DO_EXTENSION] = PRIO_EXTENSION,
+	[DO_EXTENSION_DATA] = PRIO_EXTENSION_DATA,
 	[DO_TYPE] = PRIO_TYPE,
 	[DO_SHELL_TYPE] = PRIO_TYPE,
 	[DO_FUNC] = PRIO_FUNC,
@@ -1459,13 +1461,15 @@ repairDependencyLoop(DumpableObject **loop,
 	}
 
 	/*
-	 * If all the objects are TABLE_DATA items, what we must have is a
+	 * If all the objects are TABLE_DATA (or EXTENSION_DATA) items, what we
+	 * must have is a
 	 * circular set of foreign key constraints (or a single self-referential
 	 * table).  Print an appropriate complaint and break the loop arbitrarily.
 	 */
 	for (i = 0; i < nLoop; i++)
 	{
-		if (loop[i]->objType != DO_TABLE_DATA)
+		if (loop[i]->objType != DO_TABLE_DATA &&
+			loop[i]->objType != DO_EXTENSION_DATA)
 			break;
 	}
 	if (i >= nLoop)
@@ -1521,6 +1525,11 @@ describeDumpableObject(DumpableObject *obj, char *buf, int bufsize)
 		case DO_EXTENSION:
 			snprintf(buf, bufsize,
 					 "EXTENSION %s  (ID %d OID %u)",
+					 obj->name, obj->dumpId, obj->catId.oid);
+			return;
+		case DO_EXTENSION_DATA:
+			snprintf(buf, bufsize,
+					 "EXTENSION DATA %s  (ID %d OID %u)",
 					 obj->name, obj->dumpId, obj->catId.oid);
 			return;
 		case DO_TYPE:
