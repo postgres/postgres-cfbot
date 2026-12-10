@@ -578,7 +578,12 @@ ExecComputeStoredGenerated(ResultRelInfo *resultRelInfo,
 	 */
 	if (cmdtype == CMD_UPDATE)
 	{
-		if (resultRelInfo->ri_GeneratedExprsU == NULL)
+		/*
+		 * ri_GeneratedExprsU stays NULL when no generated column needs
+		 * recomputation, so test the "valid" flag to avoid rebuilding the
+		 * expressions for every row.
+		 */
+		if (!resultRelInfo->ri_extraUpdatedCols_valid)
 			ExecInitGenerated(resultRelInfo, estate, cmdtype);
 		if (resultRelInfo->ri_NumGeneratedNeededU == 0)
 			return;
