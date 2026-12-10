@@ -657,6 +657,32 @@ select distinct q1 from
    select distinct * from int8_tbl i82) ss
 where -q1 = q2;
 
+-- Test that the sort order of a sub-select is recognized when the input type
+-- of the sort opclass is polymorphic or only binary-compatible
+create temp table union_opc (a int[], v varchar(10));
+insert into union_opc select array[g], g from generate_series(1, 10) g;
+create index on union_opc (a);
+create index on union_opc (v);
+analyze union_opc;
+
+begin;
+set local enable_hashagg = off;
+set local enable_seqscan = off;
+set local enable_sort = off;
+set local enable_bitmapscan = off;
+
+explain (costs off)
+select a from union_opc union select a from union_opc;
+
+explain (costs off)
+select a from union_opc except select a from union_opc where a > array[5];
+
+explain (costs off)
+select v from union_opc union select v from union_opc;
+
+rollback;
+drop table union_opc;
+
 -- Test proper handling of parameterized appendrel paths when the
 -- potential join qual is expensive
 create function expensivefunc(int) returns int

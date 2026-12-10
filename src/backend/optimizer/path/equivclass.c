@@ -3213,15 +3213,23 @@ add_setop_child_rel_equivalences(PlannerInfo *root, RelOptInfo *child_rel,
 		 * likewise, the JoinDomain can be that of the initial member of the
 		 * Pathkey's EquivalenceClass.  We pass -1 for ec_index since we
 		 * maintain the eclass_indexes for the child_rel after the loop.
+		 *
+		 * The child member must look like the ones get_eclass_for_sort_expr
+		 * makes, since convert_subquery_pathkeys looks for it that way.  So
+		 * use its parent's em_datatype, which is the input type of the sort
+		 * opclass, for example anyarray for an int[] column or text for a
+		 * varchar column, and relabel the expression to match.
 		 */
 		add_child_eq_member(root,
 							pk->pk_eclass,
 							-1,
-							tle->expr,
+							canonicalize_ec_expression(tle->expr,
+													   parent_em->em_datatype,
+													   pk->pk_eclass->ec_collation),
 							child_rel->relids,
 							parent_em->em_jdomain,
 							parent_em,
-							exprType((Node *) tle->expr),
+							parent_em->em_datatype,
 							child_rel->relid);
 
 		lc2 = lnext(setop_pathkeys, lc2);
