@@ -592,6 +592,113 @@ ALTER TABLE gtest_parent ALTER COLUMN f3 SET EXPRESSION AS (f2 * 2);
 SELECT tableoid::regclass, * FROM gtest_parent ORDER BY 1, 2, 3;
 -- we leave these tables around for purposes of testing dump/reload/upgrade
 
+-- SET EXPRESSION on partitions and inheritance children must preserve
+-- inherited CHECK and NOT NULL constraints and revalidate existing rows
+CREATE TABLE gtest_pt_chk (
+    a int,
+    b int GENERATED ALWAYS AS (a * 2) VIRTUAL NOT NULL,
+    c int GENERATED ALWAYS AS (a * 3) VIRTUAL,
+    CONSTRAINT cc1 CHECK (b < 20),
+    CONSTRAINT cc_bc CHECK (b + c < 50)
+) PARTITION BY RANGE (a);
+CREATE TABLE gtest_pt_chk_1 PARTITION OF gtest_pt_chk FOR VALUES FROM (0) TO (50);
+CREATE TABLE gtest_pt_chk_2 PARTITION OF gtest_pt_chk FOR VALUES FROM (50) TO (100) PARTITION BY RANGE (a);
+CREATE TABLE gtest_pt_chk_2_1 PARTITION OF gtest_pt_chk_2 FOR VALUES FROM (50) TO (100);
+-- partition with a dropped column (shifted attnum)
+CREATE TABLE gtest_pt_chk_3 (
+    dropme text,
+    a int,
+    b int GENERATED ALWAYS AS (a * 2) VIRTUAL NOT NULL,
+    c int GENERATED ALWAYS AS (a * 3) VIRTUAL,
+    CONSTRAINT cc1 CHECK (b < 20),
+    CONSTRAINT cc_bc CHECK (b + c < 50)
+);
+ALTER TABLE gtest_pt_chk_3 DROP COLUMN dropme;
+ALTER TABLE gtest_pt_chk ATTACH PARTITION gtest_pt_chk_3 FOR VALUES FROM (100) TO (150);
+
+INSERT INTO gtest_pt_chk VALUES (5); -- b = 10, c = 15
+ALTER TABLE gtest_pt_chk ADD CONSTRAINT cc_nv CHECK (b < 5) NOT VALID;
+ALTER TABLE gtest_pt_chk ADD CONSTRAINT cc_ne CHECK (b < 5) NOT ENFORCED;
+ALTER TABLE gtest_pt_chk_1 ADD CONSTRAINT cc_local CHECK (b > 0);
+
+-- existing row violates inherited CHECK / NOT NULL / local CHECK / multi-column CHECK
+ALTER TABLE gtest_pt_chk_1 ALTER COLUMN b SET EXPRESSION AS (a * 10); -- error (cc1)
+ALTER TABLE gtest_pt_chk_1 ALTER COLUMN b SET EXPRESSION AS (nullif(a, 5)); -- error (NOT NULL)
+ALTER TABLE gtest_pt_chk_1 ALTER COLUMN b SET EXPRESSION AS (a * -1); -- error (cc_local)
+ALTER TABLE gtest_pt_chk_1
+    ALTER COLUMN b SET EXPRESSION AS (a * 3),
+    ALTER COLUMN c SET EXPRESSION AS (a * 8); -- error (cc_bc: 15 + 40 = 55)
+
+-- valid expression change on leaf, subpartition, ONLY parent, and shifted-attnum partition
+ALTER TABLE gtest_pt_chk_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);
+ALTER TABLE gtest_pt_chk_2 ALTER COLUMN b SET EXPRESSION AS (a * 4);
+ALTER TABLE ONLY gtest_pt_chk ALTER COLUMN b SET EXPRESSION AS (a * 5);
+ALTER TABLE gtest_pt_chk_3 ALTER COLUMN b SET EXPRESSION AS (a * 6);
+
+-- verify all constraints and inheritance counts remain intact
+SELECT conrelid::regclass, conname, contype, conislocal, coninhcount, convalidated, conenforced
+  FROM pg_constraint
+  WHERE conrelid IN ('gtest_pt_chk'::regclass, 'gtest_pt_chk_1'::regclass,
+                     'gtest_pt_chk_2'::regclass, 'gtest_pt_chk_2_1'::regclass,
+                     'gtest_pt_chk_3'::regclass)
+  ORDER BY conrelid::regclass::text, conname;
+
+-- inherited CHECK constraint is still enforced on partitions
+INSERT INTO gtest_pt_chk VALUES (10); -- error (b = 30 >= 20 in gtest_pt_chk_1)
+INSERT INTO gtest_pt_chk VALUES (60); -- error (b = 240 >= 20 in gtest_pt_chk_2_1)
+INSERT INTO gtest_pt_chk VALUES (110); -- error (b = 660 >= 20 in gtest_pt_chk_3)
+
+-- dropping NOT NULL on parent still finds the child constraints cleanly
+ALTER TABLE gtest_pt_chk ALTER COLUMN b DROP NOT NULL;
+DROP TABLE gtest_pt_chk;
+
+-- legacy inheritance: purely inherited, merged (local + inherited), and ONLY parent
+CREATE TABLE gtest_inh_chk_p (
+    a int,
+    b int GENERATED ALWAYS AS (a * 2) VIRTUAL NOT NULL,
+    CONSTRAINT cc_inh CHECK (b < 20)
+);
+CREATE TABLE gtest_inh_chk_c (
+    CONSTRAINT cc_merged CHECK (b > 0)
+) INHERITS (gtest_inh_chk_p);
+ALTER TABLE gtest_inh_chk_p ADD CONSTRAINT cc_merged CHECK (b > 0);
+INSERT INTO gtest_inh_chk_c VALUES (5);
+
+ALTER TABLE ONLY gtest_inh_chk_p ALTER COLUMN b SET EXPRESSION AS (a * 4); -- ok
+SELECT conrelid::regclass, conname, contype, conislocal, coninhcount
+  FROM pg_constraint
+  WHERE conrelid IN ('gtest_inh_chk_p'::regclass, 'gtest_inh_chk_c'::regclass)
+  ORDER BY conrelid::regclass::text, conname;
+
+ALTER TABLE gtest_inh_chk_c ALTER COLUMN b SET EXPRESSION AS (a * 10); -- error
+ALTER TABLE gtest_inh_chk_c ALTER COLUMN b SET EXPRESSION AS (a * 3); -- ok
+
+SELECT conrelid::regclass, conname, contype, conislocal, coninhcount
+  FROM pg_constraint
+  WHERE conrelid IN ('gtest_inh_chk_p'::regclass, 'gtest_inh_chk_c'::regclass)
+  ORDER BY conrelid::regclass::text, conname;
+
+INSERT INTO gtest_inh_chk_c VALUES (10); -- error (cc_inh still enforced)
+ALTER TABLE gtest_inh_chk_p DROP CONSTRAINT cc_inh;
+ALTER TABLE gtest_inh_chk_p DROP CONSTRAINT cc_merged;
+DROP TABLE gtest_inh_chk_p CASCADE;
+
+-- combining ALTER COLUMN TYPE and SET EXPRESSION in one ALTER TABLE
+CREATE TABLE gtest_type_expr (
+    a int,
+    b int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (b < 20)
+);
+INSERT INTO gtest_type_expr VALUES (4);
+ALTER TABLE gtest_type_expr
+    ALTER COLUMN b TYPE bigint,
+    ALTER COLUMN b SET EXPRESSION AS (a * 10); -- error (violates check)
+ALTER TABLE gtest_type_expr
+    ALTER COLUMN b TYPE bigint,
+    ALTER COLUMN b SET EXPRESSION AS (a * 4); -- ok
+\d gtest_type_expr
+SELECT * FROM gtest_type_expr;
+DROP TABLE gtest_type_expr;
+
 -- generated columns in partition key (not allowed)
 CREATE TABLE gtest_part_key (f1 date NOT NULL, f2 bigint, f3 bigint GENERATED ALWAYS AS (f2 * 2) VIRTUAL) PARTITION BY RANGE (f3);
 CREATE TABLE gtest_part_key (f1 date NOT NULL, f2 bigint, f3 bigint GENERATED ALWAYS AS (f2 * 2) VIRTUAL) PARTITION BY RANGE ((f3));
