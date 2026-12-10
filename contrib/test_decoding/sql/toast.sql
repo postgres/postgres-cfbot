@@ -309,6 +309,42 @@ DROP TABLE toasted_several;
 SELECT regexp_replace(data, '^(.{100}).*(.{100})$', '\1..\2') FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1')
 WHERE data NOT LIKE '%INSERT: %';
 
+-- With REPLICA IDENTITY FULL, decode DELETEs from both sides of a DROP.
+CREATE TABLE toast_dropped(id int, gone_external text, gone_inline text, kept text);
+ALTER TABLE toast_dropped REPLICA IDENTITY FULL,
+    ALTER gone_external SET STORAGE EXTERNAL, ALTER gone_inline SET STORAGE PLAIN;
+-- Use half a page for each value so one goes out of line at any block size.
+SELECT current_setting('block_size')::int / 2 AS value_size \gset
+INSERT INTO toast_dropped VALUES
+    (1, repeat('e', 100000), NULL, 'keep'),
+    (2, repeat('e', :value_size), repeat('i', :value_size), 'keep');
+-- Verify that the values are stored as expected before checking WAL size below.
+SELECT id, pg_column_toast_chunk_id(gone_external) IS NOT NULL AS ext_toasted,
+       pg_column_toast_chunk_id(gone_inline) IS NOT NULL AS inl_toasted
+FROM toast_dropped ORDER BY id;
+DELETE FROM toast_dropped WHERE id = 1;
+ALTER TABLE toast_dropped DROP COLUMN gone_external, DROP COLUMN gone_inline;
+-- Logging either dropped value would add at least half a page of WAL.
+DO $$
+DECLARE
+    plan json;
+    wal_bytes bigint;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, WAL, FORMAT JSON) DELETE FROM toast_dropped WHERE id = 2'
+        INTO plan;
+    plan := plan->0->'Plan';
+    wal_bytes := (plan->>'WAL Bytes')::bigint - (plan->>'WAL FPI Bytes')::bigint;
+    IF wal_bytes >= current_setting('block_size')::int / 2 THEN
+        RAISE EXCEPTION 'DELETE wrote % bytes of WAL excluding full-page images', wal_bytes;
+    END IF;
+END
+$$;
+
+SELECT replace(data, repeat('e', 100000), '<external value>') AS decoded
+FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0')
+WHERE data LIKE 'table public.toast_dropped: DELETE:%';
+DROP TABLE toast_dropped;
+
 /*
  * Test decoding relation rewrite with toast. The insert into tbl2 within the
  * same transaction is there to check that there is no remaining toast_hash not
