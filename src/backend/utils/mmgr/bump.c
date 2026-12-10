@@ -231,6 +231,12 @@ BumpContextCreate(MemoryContext parent, const char *name, Size minContextSize,
 		   (Size) ((Size) (maxBlockSize - Bump_BLOCKHDRSZ) / Bump_CHUNK_FRACTION))
 		set->allocChunkLimit >>= 1;
 
+	/*
+	 * Ensure allocChunkLimit is MAXALIGNed so BumpAlloc() can compare the
+	 * unaligned request size against it before calling MAXALIGN().
+	 */
+	set->allocChunkLimit = (uint32) MAXALIGN_DOWN(set->allocChunkLimit);
+
 	/* Finally, do the type-independent part of context creation */
 	MemoryContextCreate((MemoryContext) set, T_BumpContext, MCTX_BUMP_ID,
 						parent, name);
@@ -523,6 +529,21 @@ BumpAlloc(MemoryContext context, Size size, int flags)
 
 	Assert(BumpIsValid(set));
 
+	/*
+	 * If requested size exceeds maximum for chunks we hand the request off to
+	 * BumpAllocLarge().  We must check 'size' before calling MAXALIGN() so
+	 * that values near SIZE_MAX cannot wrap around and bypass the size check
+	 * in BumpAllocLarge().  Since allocChunkLimit is MAXALIGNed, checking
+	 * size >= allocChunkLimit (with sentinel byte) or size > allocChunkLimit
+	 * (without) is equivalent to checking chunk_size > allocChunkLimit.
+	 */
+#ifdef MEMORY_CONTEXT_CHECKING
+	if (size >= set->allocChunkLimit)
+#else
+	if (size > set->allocChunkLimit)
+#endif
+		return BumpAllocLarge(context, size, flags);
+
 #ifdef MEMORY_CONTEXT_CHECKING
 	/* ensure there's always space for the sentinel byte */
 	chunk_size = MAXALIGN(size + 1);
@@ -530,12 +551,7 @@ BumpAlloc(MemoryContext context, Size size, int flags)
 	chunk_size = MAXALIGN(size);
 #endif
 
-	/*
-	 * If requested size exceeds maximum for chunks we hand the request off to
-	 * BumpAllocLarge().
-	 */
-	if (chunk_size > set->allocChunkLimit)
-		return BumpAllocLarge(context, size, flags);
+	Assert(chunk_size <= set->allocChunkLimit);
 
 	required_size = chunk_size + Bump_CHUNKHDRSZ;
 
