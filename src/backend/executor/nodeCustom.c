@@ -217,6 +217,93 @@ ExecCustomScanInitializeWorker(CustomScanState *node,
 	}
 }
 
+/* ----------------------------------------------------------------
+ *		Parallel instrumentation support
+ *
+ *		Unlike the parallel-aware callbacks above, these are invoked for
+ *		any CustomScan node that runs in parallel workers, so that the
+ *		provider can report per-worker statistics in EXPLAIN ANALYZE.  The
+ *		core executor owns the shm_toc chunk; the provider only estimates
+ *		its size and fills it in.
+ * ----------------------------------------------------------------
+ */
+void
+ExecCustomScanEstimateInstrumentation(CustomScanState *node,
+									  ParallelContext *pcxt)
+{
+	const CustomExecMethods *methods = node->methods;
+
+	/* don't need this if not instrumenting or no workers */
+	if (!node->ss.ps.instrument || pcxt->nworkers == 0)
+		return;
+
+	if (!methods->EstimateDSMInstrumentationCustomScan)
+		return;
+
+	node->pinstrument_len =
+		methods->EstimateDSMInstrumentationCustomScan(node, pcxt);
+	if (node->pinstrument_len > 0)
+	{
+		shm_toc_estimate_chunk(&pcxt->estimator, node->pinstrument_len);
+		shm_toc_estimate_keys(&pcxt->estimator, 1);
+	}
+}
+
+void
+ExecCustomScanInitializeDSMInstrumentation(CustomScanState *node,
+										   ParallelContext *pcxt)
+{
+	const CustomExecMethods *methods = node->methods;
+	void	   *coordinate;
+
+	/* don't need this if not instrumenting, no workers, or nothing estimated */
+	if (!node->ss.ps.instrument || pcxt->nworkers == 0 ||
+		node->pinstrument_len == 0)
+		return;
+
+	if (!methods->InitializeDSMInstrumentationCustomScan)
+		return;
+
+	coordinate = shm_toc_allocate(pcxt->toc, node->pinstrument_len);
+	methods->InitializeDSMInstrumentationCustomScan(node, pcxt, coordinate);
+	shm_toc_insert(pcxt->toc,
+				   node->ss.ps.plan->plan_node_id +
+				   PARALLEL_KEY_SCAN_INSTRUMENT_OFFSET,
+				   coordinate);
+}
+
+void
+ExecCustomScanInitializeWorkerInstrumentation(CustomScanState *node,
+											  ParallelWorkerContext *pwcxt)
+{
+	const CustomExecMethods *methods = node->methods;
+	void	   *coordinate;
+
+	if (!node->ss.ps.instrument)
+		return;
+
+	if (!methods->InitializeWorkerInstrumentationCustomScan)
+		return;
+
+	/* noError: the leader may not have allocated anything (see above) */
+	coordinate = shm_toc_lookup(pwcxt->toc,
+								node->ss.ps.plan->plan_node_id +
+								PARALLEL_KEY_SCAN_INSTRUMENT_OFFSET,
+								true);
+	if (coordinate)
+		methods->InitializeWorkerInstrumentationCustomScan(node, pwcxt,
+														   coordinate);
+}
+
+void
+ExecCustomScanRetrieveInstrumentation(CustomScanState *node)
+{
+	const CustomExecMethods *methods = node->methods;
+
+	if (methods->RetrieveInstrumentationCustomScan)
+		methods->RetrieveInstrumentationCustomScan(node);
+}
+
 void
 ExecShutdownCustomScan(CustomScanState *node)
 {
