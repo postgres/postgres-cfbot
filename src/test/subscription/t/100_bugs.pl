@@ -673,6 +673,86 @@ $node_publisher->safe_psql('postgres', "DROP TABLE tab_upsert");
 
 $node_publisher->stop('fast');
 
+# A streamed transaction lost its replication origin when its first decoded
+# change was not a row change: the origin was copied from the first change of
+# the streamed block, and neither the command ID change queued for a catalog
+# update nor a transactional logical message carried one.  pgoutput sends the
+# Origin message only with the first streamed block, so it was never sent.
+# The large message case streams a block holding only that message, so it
+# also checks that message changes carry their origin.
+
+$node_publisher->rotate_logfile();
+$node_publisher->start();
+
+$node_publisher->safe_psql(
+	'postgres', qq(
+	CREATE TABLE tab_stream_origin (a int);
+	CREATE PUBLICATION pub_stream_origin FOR TABLE tab_stream_origin;
+	SELECT pg_replication_origin_create('regress_stream_origin');
+));
+
+my %stream_origin_first = (
+	'a row change' => 'INSERT INTO tab_stream_origin VALUES (0);',
+	'a transactional logical message' =>
+	  "SELECT pg_logical_emit_message(true, 'prefix', 'payload');",
+	'a large transactional logical message' =>
+	  "SELECT pg_logical_emit_message(true, 'prefix', repeat('x', 100000));",
+	'a catalog update' => 'TRUNCATE tab_stream_origin;');
+
+foreach my $first (sort keys %stream_origin_first)
+{
+	$node_publisher->safe_psql('postgres',
+		"SELECT pg_create_logical_replication_slot('stream_origin_slot', 'pgoutput')"
+	);
+	$node_publisher->safe_psql(
+		'postgres', qq(
+	SELECT pg_replication_origin_session_setup('regress_stream_origin');
+	BEGIN;
+	$stream_origin_first{$first}
+	INSERT INTO tab_stream_origin SELECT generate_series(1, 5000);
+	COMMIT;
+	SELECT pg_replication_origin_session_reset();
+));
+
+	# Count the Origin and Stream Start messages, and get the origin name
+	# from the Origin message (after the type byte and the commit LSN).  The
+	# transaction must be streamed in more than one block, and carry exactly
+	# one Origin message.
+	my $result = $node_publisher->safe_psql(
+		'postgres', qq(
+	SET logical_decoding_work_mem = '64kB';
+	CREATE TEMP TABLE stream_origin_msgs AS
+	SELECT chr(get_byte(data, 0)) AS type, data
+	FROM pg_logical_slot_get_binary_changes(
+		'stream_origin_slot', NULL, NULL,
+		'proto_version', '2',
+		'publication_names', 'pub_stream_origin',
+		'messages', 'true',
+		'streaming', 'on');
+	SELECT count(*) FILTER (WHERE type = 'O'),
+		   count(*) FILTER (WHERE type = 'S') > 1,
+		   string_agg(convert_from(substr(data, 10, length(data) - 10),
+								   'UTF8'), ',')
+			 FILTER (WHERE type = 'O')
+	FROM stream_origin_msgs;
+));
+	is($result, '1|t|regress_stream_origin',
+		"streamed transaction starting with $first sends its origin");
+
+	$node_publisher->safe_psql('postgres',
+		"SELECT pg_drop_replication_slot('stream_origin_slot')");
+}
+
+# Clean up
+$node_publisher->safe_psql(
+	'postgres', qq(
+	SELECT pg_replication_origin_drop('regress_stream_origin');
+	DROP PUBLICATION pub_stream_origin;
+	DROP TABLE tab_stream_origin;
+));
+
+$node_publisher->stop('fast');
+
 # Start clusters for tests with injection points. Rotate log files for making
 # debugging easier.
 $node_publisher->rotate_logfile();

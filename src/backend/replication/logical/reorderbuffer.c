@@ -101,6 +101,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "replication/logical.h"
+#include "replication/origin.h"
 #include "replication/reorderbuffer.h"
 #include "replication/slot.h"
 #include "replication/snapbuild.h"	/* just for SnapBuildSnapDecRefcount */
@@ -849,6 +850,28 @@ ReorderBufferQueueChange(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn,
 		toptxn->txn_flags |= RBTXN_HAS_STREAMABLE_CHANGE;
 	}
 
+	/*
+	 * Remember the transaction's replication origin, for streaming.  It is
+	 * taken from the first change that has one, not from whichever change
+	 * happens to be first when streaming starts: internal changes, such as
+	 * the command ID change queued ahead of a catalog update, never have an
+	 * origin.  Every streamable change comes from a WAL record that includes
+	 * the origin, and a transaction is streamed only once it has a streamable
+	 * change, so the origin is known before the first block is sent.
+	 *
+	 * This is a best effort: a session can change its origin in the middle of
+	 * a transaction.  The origin from the commit, prepare, commit prepared or
+	 * rollback prepared record is authoritative, and replaces this one before
+	 * the transaction is replayed or finished.
+	 */
+	if (change->origin_id != InvalidReplOriginId)
+	{
+		ReorderBufferTXN *toptxn = rbtxn_get_toptxn(txn);
+
+		if (toptxn->origin_id == InvalidReplOriginId)
+			toptxn->origin_id = change->origin_id;
+	}
+
 	change->lsn = lsn;
 	change->txn = txn;
 
@@ -871,10 +894,14 @@ ReorderBufferQueueChange(ReorderBuffer *rb, TransactionId xid, XLogRecPtr lsn,
 /*
  * A transactional message is queued to be processed upon commit and a
  * non-transactional message gets processed immediately.
+ *
+ * origin_id is the replication origin of the message's record.  It is used
+ * only for transactional messages, which keep it with the queued change.
  */
 void
 ReorderBufferQueueMessage(ReorderBuffer *rb, TransactionId xid,
 						  Snapshot snap, XLogRecPtr lsn,
+						  ReplOriginId origin_id,
 						  bool transactional, const char *prefix,
 						  Size message_size, const char *message)
 {
@@ -896,6 +923,7 @@ ReorderBufferQueueMessage(ReorderBuffer *rb, TransactionId xid,
 
 		change = ReorderBufferAllocChange(rb);
 		change->action = REORDER_BUFFER_CHANGE_MESSAGE;
+		change->origin_id = origin_id;
 		change->data.msg.prefix = pstrdup(prefix);
 		change->data.msg.message_size = message_size;
 		change->data.msg.message = palloc(message_size);
@@ -2286,7 +2314,6 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 			{
 				if (streaming)
 				{
-					txn->origin_id = change->origin_id;
 					rb->stream_start(rb, txn, change->lsn);
 					stream_started = true;
 				}
