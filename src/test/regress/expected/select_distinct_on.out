@@ -245,4 +245,73 @@ SELECT DISTINCT ON (y, x) x, y FROM (select * from distinct_on_tbl order by x, z
 (10 rows)
 
 RESET enable_hashagg;
+-- Keep the ORDER BY suffix after reordering the DISTINCT ON keys.
+DROP INDEX distinct_on_tbl_x_y_idx;
+CREATE INDEX distinct_on_tbl_x_y_z_idx ON distinct_on_tbl (x, y, z DESC);
+INSERT INTO distinct_on_tbl VALUES (0, 0, 21), (0, 0, 22);
+ANALYZE distinct_on_tbl;
+SET enable_seqscan TO OFF;
+-- The index provides the full ordering needed below Unique.
+SET enable_incremental_sort TO OFF;
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT ON (y, x) x, y, z FROM distinct_on_tbl ORDER BY y, x, z DESC;
+                                   QUERY PLAN                                   
+--------------------------------------------------------------------------------
+ Sort
+   Sort Key: y, x, z DESC
+   ->  Unique
+         ->  Index Only Scan using distinct_on_tbl_x_y_z_idx on distinct_on_tbl
+(4 rows)
+
+SELECT DISTINCT ON (y, x) x, y, z FROM distinct_on_tbl ORDER BY y, x, z DESC;
+ x | y | z  
+---+---+----
+ 0 | 0 | 22
+ 1 | 1 |  1
+ 2 | 2 |  2
+ 3 | 3 |  3
+ 4 | 4 |  4
+ 5 | 5 |  5
+ 6 | 6 |  6
+ 7 | 7 |  7
+ 8 | 8 |  8
+ 9 | 9 |  9
+(10 rows)
+
+RESET enable_incremental_sort;
+-- The index orders w before z, so the rows still need sorting below Unique.
+DROP INDEX distinct_on_tbl_x_y_z_idx;
+ALTER TABLE distinct_on_tbl ADD COLUMN w int DEFAULT 0;
+INSERT INTO distinct_on_tbl VALUES (0, 0, 23, 1), (0, 0, 1, 99);
+CREATE INDEX distinct_on_tbl_x_y_w_z_idx ON distinct_on_tbl (x, y, w DESC, z DESC);
+ANALYZE distinct_on_tbl;
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT ON (y, x) x, y, z, w FROM distinct_on_tbl ORDER BY y, x, z DESC, w DESC;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Sort
+   Sort Key: y, x, z DESC, w DESC
+   ->  Unique
+         ->  Incremental Sort
+               Sort Key: x, y, z DESC, w DESC
+               Presorted Key: x, y
+               ->  Index Only Scan using distinct_on_tbl_x_y_w_z_idx on distinct_on_tbl
+(7 rows)
+
+SELECT DISTINCT ON (y, x) x, y, z, w FROM distinct_on_tbl ORDER BY y, x, z DESC, w DESC;
+ x | y | z  | w 
+---+---+----+---
+ 0 | 0 | 23 | 1
+ 1 | 1 |  1 | 0
+ 2 | 2 |  2 | 0
+ 3 | 3 |  3 | 0
+ 4 | 4 |  4 | 0
+ 5 | 5 |  5 | 0
+ 6 | 6 |  6 | 0
+ 7 | 7 |  7 | 0
+ 8 | 8 |  8 | 0
+ 9 | 9 |  9 | 0
+(10 rows)
+
+RESET enable_seqscan;
 DROP TABLE distinct_on_tbl;
