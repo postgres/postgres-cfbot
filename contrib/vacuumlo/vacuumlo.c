@@ -147,6 +147,28 @@ vacuumlo(const char *database, const struct _param *param)
 	PQclear(res);
 
 	/*
+	 * Row-level security policies must not hide rows from the scans below. If
+	 * they did, large objects referenced only from hidden rows would look
+	 * orphaned and be removed.  With row_security off, scanning a table that
+	 * has row-level security enabled fails instead, unless the user bypasses
+	 * row security for that table.  Servers before 9.5 have no row-level
+	 * security, so there is nothing to do there.
+	 */
+	if (PQserverVersion(conn) >= 90500)
+	{
+		res = PQexec(conn, "SET row_security = off");
+		if (PQresultStatus(res) != PGRES_COMMAND_OK)
+		{
+			pg_log_error("failed to set \"row_security\": %s",
+						 PQerrorMessage(conn));
+			PQclear(res);
+			PQfinish(conn);
+			return -1;
+		}
+		PQclear(res);
+	}
+
+	/*
 	 * First we create and populate the LO temp table
 	 */
 	buf[0] = '\0';
