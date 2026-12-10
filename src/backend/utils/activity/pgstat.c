@@ -87,6 +87,7 @@
  * - pgstat_replslot.c
  * - pgstat_slru.c
  * - pgstat_subscription.c
+ * - pgstat_toast_dict.c
  * - pgstat_wal.c
  *
  * Whenever possible infrastructure files should not contain code related to
@@ -514,6 +515,23 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 		.init_shmem_cb = pgstat_wal_init_shmem_cb,
 		.reset_all_cb = pgstat_wal_reset_all_cb,
 		.snapshot_cb = pgstat_wal_snapshot_cb,
+	},
+
+	[PGSTAT_KIND_TOAST_DICT] = {
+		.name = "toast_dictionary",
+
+		.fixed_amount = true,
+		.write_to_file = true,
+
+		.snapshot_ctl_off = offsetof(PgStat_Snapshot, toast_dict),
+		.shared_ctl_off = offsetof(PgStat_ShmemControl, toast_dict),
+		.shared_data_off = offsetof(PgStatShared_ToastDict, stats),
+		.shared_data_len = sizeof(((PgStatShared_ToastDict *) 0)->stats),
+
+		.flush_static_cb = pgstat_toast_dict_flush_cb,
+		.init_shmem_cb = pgstat_toast_dict_init_shmem_cb,
+		.reset_all_cb = pgstat_toast_dict_reset_all_cb,
+		.snapshot_cb = pgstat_toast_dict_snapshot_cb,
 	},
 };
 

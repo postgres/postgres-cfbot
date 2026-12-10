@@ -1658,7 +1658,9 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
         compressed with it, with their total size uncompressed and as
         stored.  Dictionaries that no value uses are included.  This reads
         the whole table, but decompresses nothing.  The caller must have
-        the <literal>SELECT</literal> privilege on the table.
+        the <literal>SELECT</literal> privilege on the table.  The view
+        <link linkend="monitoring-pg-stat-toast-dictionary-view"><structname>pg_stat_toast_dictionary</structname></link>
+        shows how often dictionaries are used.
        </para></entry>
       </row>
 
