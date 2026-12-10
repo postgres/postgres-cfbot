@@ -18,7 +18,17 @@ CREATE TABLE regress_table_dumpable (
 	col1 int check (col1 > 0)
 );
 SELECT pg_catalog.pg_extension_config_dump('regress_table_dumpable', '');
+INSERT INTO regress_table_dumpable VALUES (27700);
 GRANT SELECT ON regress_table_dumpable TO public;
+
+-- config table with a filter condition: the row not matching the condition
+-- is expected to be dumped only in binary-upgrade mode
+CREATE TABLE regress_table_filtered (
+	col1 int
+);
+SELECT pg_catalog.pg_extension_config_dump('regress_table_filtered', 'WHERE col1 > 100');
+INSERT INTO regress_table_filtered VALUES (1), (200);
+GRANT SELECT ON regress_table_filtered TO public;
 
 CREATE SCHEMA regress_pg_dump_schema;
 

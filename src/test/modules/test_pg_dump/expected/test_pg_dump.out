@@ -132,10 +132,19 @@ FROM
  table regress_table_dumpable                       | postgres | postgres               | TRIGGER        | f
  table regress_table_dumpable                       | postgres | postgres               | MAINTAIN       | f
  table regress_table_dumpable                       | postgres | -                      | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres               | INSERT         | f
+ table regress_table_filtered                       | postgres | postgres               | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres               | UPDATE         | f
+ table regress_table_filtered                       | postgres | postgres               | DELETE         | f
+ table regress_table_filtered                       | postgres | postgres               | TRUNCATE       | f
+ table regress_table_filtered                       | postgres | postgres               | REFERENCES     | f
+ table regress_table_filtered                       | postgres | postgres               | TRIGGER        | f
+ table regress_table_filtered                       | postgres | postgres               | MAINTAIN       | f
+ table regress_table_filtered                       | postgres | -                      | SELECT         | f
  type regress_pg_dump_schema.test_type              | postgres | -                      | USAGE          | f
  type regress_pg_dump_schema.test_type              | postgres | postgres               | USAGE          | f
  type regress_pg_dump_schema.test_type              | postgres | regress_dump_test_role | USAGE          | f
-(58 rows)
+(67 rows)
 
 SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
   pg_describe_object(refclassid,refobjid,0) AS refobj,
@@ -263,9 +272,18 @@ FROM
  table regress_table_dumpable                       | postgres | postgres          | TRIGGER        | f
  table regress_table_dumpable                       | postgres | postgres          | MAINTAIN       | f
  table regress_table_dumpable                       | postgres | -                 | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres          | INSERT         | f
+ table regress_table_filtered                       | postgres | postgres          | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres          | UPDATE         | f
+ table regress_table_filtered                       | postgres | postgres          | DELETE         | f
+ table regress_table_filtered                       | postgres | postgres          | TRUNCATE       | f
+ table regress_table_filtered                       | postgres | postgres          | REFERENCES     | f
+ table regress_table_filtered                       | postgres | postgres          | TRIGGER        | f
+ table regress_table_filtered                       | postgres | postgres          | MAINTAIN       | f
+ table regress_table_filtered                       | postgres | -                 | SELECT         | f
  type regress_pg_dump_schema.test_type              | postgres | -                 | USAGE          | f
  type regress_pg_dump_schema.test_type              | postgres | postgres          | USAGE          | f
-(51 rows)
+(60 rows)
 
 SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
   pg_describe_object(refclassid,refobjid,0) AS refobj,
@@ -358,10 +376,19 @@ FROM
  table regress_table_dumpable                       | regress_dump_test_super | regress_dump_test_super | TRIGGER        | f
  table regress_table_dumpable                       | regress_dump_test_super | regress_dump_test_super | MAINTAIN       | f
  table regress_table_dumpable                       | regress_dump_test_super | -                       | SELECT         | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | INSERT         | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | SELECT         | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | UPDATE         | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | DELETE         | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | TRUNCATE       | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | REFERENCES     | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | TRIGGER        | f
+ table regress_table_filtered                       | regress_dump_test_super | regress_dump_test_super | MAINTAIN       | f
+ table regress_table_filtered                       | regress_dump_test_super | -                       | SELECT         | f
  type regress_pg_dump_schema.test_type              | regress_dump_test_super | -                       | USAGE          | f
  type regress_pg_dump_schema.test_type              | regress_dump_test_super | regress_dump_test_super | USAGE          | f
  type regress_pg_dump_schema.test_type              | regress_dump_test_super | regress_dump_test_role  | USAGE          | f
-(58 rows)
+(67 rows)
 
 SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
   pg_describe_object(refclassid,refobjid,0) AS refobj,
@@ -407,11 +434,13 @@ SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
  table regress_pg_dump_table                        | role regress_dump_test_super | o
  table regress_table_dumpable                       | role regress_dump_test_super | i
  table regress_table_dumpable                       | role regress_dump_test_super | o
+ table regress_table_filtered                       | role regress_dump_test_super | i
+ table regress_table_filtered                       | role regress_dump_test_super | o
  type regress_pg_dump_schema.test_type              | role regress_dump_test_role  | a
  type regress_pg_dump_schema.test_type              | role regress_dump_test_role  | i
  type regress_pg_dump_schema.test_type              | role regress_dump_test_super | i
  type regress_pg_dump_schema.test_type              | role regress_dump_test_super | o
-(40 rows)
+(42 rows)
 
 REASSIGN OWNED BY regress_dump_test_super TO CURRENT_ROLE;
 -- Substitute for current user's name to keep test output consistent
@@ -482,10 +511,19 @@ FROM
  table regress_table_dumpable                       | postgres | postgres               | TRIGGER        | f
  table regress_table_dumpable                       | postgres | postgres               | MAINTAIN       | f
  table regress_table_dumpable                       | postgres | -                      | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres               | INSERT         | f
+ table regress_table_filtered                       | postgres | postgres               | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres               | UPDATE         | f
+ table regress_table_filtered                       | postgres | postgres               | DELETE         | f
+ table regress_table_filtered                       | postgres | postgres               | TRUNCATE       | f
+ table regress_table_filtered                       | postgres | postgres               | REFERENCES     | f
+ table regress_table_filtered                       | postgres | postgres               | TRIGGER        | f
+ table regress_table_filtered                       | postgres | postgres               | MAINTAIN       | f
+ table regress_table_filtered                       | postgres | -                      | SELECT         | f
  type regress_pg_dump_schema.test_type              | postgres | -                      | USAGE          | f
  type regress_pg_dump_schema.test_type              | postgres | postgres               | USAGE          | f
  type regress_pg_dump_schema.test_type              | postgres | regress_dump_test_role | USAGE          | f
-(58 rows)
+(67 rows)
 
 SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
   pg_describe_object(refclassid,refobjid,0) AS refobj,
@@ -574,9 +612,18 @@ FROM
  table regress_table_dumpable                       | postgres | postgres          | TRIGGER        | f
  table regress_table_dumpable                       | postgres | postgres          | MAINTAIN       | f
  table regress_table_dumpable                       | postgres | -                 | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres          | INSERT         | f
+ table regress_table_filtered                       | postgres | postgres          | SELECT         | f
+ table regress_table_filtered                       | postgres | postgres          | UPDATE         | f
+ table regress_table_filtered                       | postgres | postgres          | DELETE         | f
+ table regress_table_filtered                       | postgres | postgres          | TRUNCATE       | f
+ table regress_table_filtered                       | postgres | postgres          | REFERENCES     | f
+ table regress_table_filtered                       | postgres | postgres          | TRIGGER        | f
+ table regress_table_filtered                       | postgres | postgres          | MAINTAIN       | f
+ table regress_table_filtered                       | postgres | -                 | SELECT         | f
  type regress_pg_dump_schema.test_type              | postgres | -                 | USAGE          | f
  type regress_pg_dump_schema.test_type              | postgres | postgres          | USAGE          | f
-(51 rows)
+(60 rows)
 
 SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
   pg_describe_object(refclassid,refobjid,0) AS refobj,

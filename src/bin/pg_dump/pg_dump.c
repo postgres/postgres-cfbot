@@ -2874,6 +2874,8 @@ dumpTableData(Archive *fout, const TableDataInfo *tdinfo)
 	char	   *tdDefn = NULL;
 	char	   *copyStmt;
 	const char *copyFrom;
+	const char *description = "TABLE DATA";
+	teSection	section = SECTION_DATA;
 
 	/* We had better have loaded per-column details about this table */
 	Assert(tbinfo->interesting);
@@ -2921,6 +2923,16 @@ dumpTableData(Archive *fout, const TableDataInfo *tdinfo)
 	}
 
 	/*
+	 * Extension config table data goes into SECTION_PRE_DATA so it is
+	 * available before user tables that may need it for validation.
+	 */
+	if (tdinfo->dobj.objType == DO_EXTENSION_DATA)
+	{
+		description = "EXTENSION DATA";
+		section = SECTION_PRE_DATA;
+	}
+
+	/*
 	 * Note: although the TableDataInfo is a full DumpableObject, we treat its
 	 * dependency on its table as "special" and pass it to ArchiveEntry now.
 	 * See comments for BuildArchiveDependencies.
@@ -2933,8 +2945,8 @@ dumpTableData(Archive *fout, const TableDataInfo *tdinfo)
 						  ARCHIVE_OPTS(.tag = tbinfo->dobj.name,
 									   .namespace = tbinfo->dobj.namespace->dobj.name,
 									   .owner = tbinfo->rolname,
-									   .description = "TABLE DATA",
-									   .section = SECTION_DATA,
+									   .description = description,
+									   .section = section,
 									   .createStmt = tdDefn,
 									   .copyStmt = copyStmt,
 									   .deps = &(tbinfo->dobj.dumpId),
@@ -11761,6 +11773,9 @@ dumpDumpableObject(Archive *fout, DumpableObject *dobj)
 		case DO_EXTENSION:
 			dumpExtension(fout, (const ExtensionInfo *) dobj);
 			break;
+		case DO_EXTENSION_DATA:
+			dumpTableData(fout, (const TableDataInfo *) dobj);
+			break;
 		case DO_TYPE:
 			dumpType(fout, (const TypeInfo *) dobj);
 			break;
@@ -20300,9 +20315,37 @@ processExtensionTables(Archive *fout, ExtensionInfo extinfo[],
 				if (dumpobj)
 				{
 					makeTableDataInfo(dopt, configtbl);
+
+					/*
+					 * In binary-upgrade mode, dump the contents of extension
+					 * config tables before any user objects, so that user
+					 * objects can safely depend on them: for example, a type
+					 * of the extension may validate typmods against rows in
+					 * one of its catalogs (PostGIS geometry SRIDs vs.
+					 * spatial_ref_sys).  Such a table's COPY is emitted in
+					 * the pre-data section, immediately after the table's
+					 * definition.
+					 */
+					if (dopt->binary_upgrade &&
+						configtbl->dataObj != NULL &&
+						configtbl->dataObj->dobj.objType == DO_TABLE_DATA)
+						configtbl->dataObj->dobj.objType = DO_EXTENSION_DATA;
+
 					if (configtbl->dataObj != NULL)
 					{
-						if (strlen(extconditionarray[j]) > 0)
+						/*
+						 * Normally only the rows matching the extension's
+						 * filter condition are dumped, as the others are
+						 * recreated by CREATE EXTENSION.  In binary-upgrade
+						 * mode, however, CREATE EXTENSION does not run the
+						 * install script, so those rows are absent from the
+						 * new cluster and we need to dump the table in full.
+						 * (The rows are only needed while restoring the
+						 * schema; the table's data files are replaced by the
+						 * old cluster's afterwards.)
+						 */
+						if (strlen(extconditionarray[j]) > 0 &&
+							!dopt->binary_upgrade)
 							configtbl->dataObj->filtercond = pg_strdup(extconditionarray[j]);
 					}
 				}
@@ -20573,6 +20616,7 @@ addBoundaryDependencies(DumpableObject **dobjs, int numObjs,
 		{
 			case DO_NAMESPACE:
 			case DO_EXTENSION:
+			case DO_EXTENSION_DATA:
 			case DO_TYPE:
 			case DO_SHELL_TYPE:
 			case DO_FUNC:
