@@ -20,6 +20,10 @@
 #include "postgres.h"
 
 #include "miscadmin.h"
+#include "nodes/extensible.h"
+#include "nodes/nodemetadata.h"
+#include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
 #include "utils/datum.h"
 
 
@@ -85,7 +89,105 @@
 	((void) 0)
 
 
-#include "equalfuncs.funcs.c"
+/*
+ * equalNodeGeneric
+ *	  Compare two nodes of the same type using the field metadata from
+ *	  gen_node_support.pl.
+ *
+ * The caller has already checked that the tags match.  We walk the type's
+ * NodeFieldInfo entries and compare each field marked NODEFIELD_EQUAL,
+ * returning false at the first difference.  Location and CoercionForm
+ * fields, and those marked equal_ignore, aren't marked, so are skipped.
+ *
+ * Node types with custom_copy_equal never get here; equal() sends those to
+ * their hand-written functions.
+ */
+static bool
+equalNodeGeneric(const void *a, const void *b)
+{
+	const NodeTypeInfo *ti = GetNodeTypeInfo(nodeTag(a));
+
+	if (ti == NULL || !(ti->flags & NODETYPE_EQUAL))
+		elog(ERROR, "unrecognized node type: %d", (int) nodeTag(a));
+
+	for (int i = 0; i < ti->num_fields; i++)
+	{
+		const NodeFieldInfo *fi = &NodeFieldInfos[ti->first_field + i];
+		const void *pa = NodeFieldConstPtr(a, fi);
+		const void *pb = NodeFieldConstPtr(b, fi);
+
+		if (!(fi->flags & NODEFIELD_EQUAL))
+			continue;
+
+		if (fi->flags & NODEFIELD_ARRAY)
+		{
+			Size		size;
+
+			size = (Size) NodeFieldArrayLength(a, ti, fi) * fi->elem_size;
+			if (size > 0 &&
+				memcmp(*(const void *const *) pa, *(const void *const *) pb,
+					   size) != 0)
+				return false;
+		}
+		else if (fi->flags & (NODEFIELD_EQUAL_AS_SCALAR | NODEFIELD_INLINE_ARRAY))
+		{
+			if (memcmp(pa, pb, fi->size) != 0)
+				return false;
+		}
+		else if (fi->typeid > 0 ||
+				 fi->typeid == NFT_PARENT_RELIDS ||
+				 fi->typeid == NFT_NONDEFAULT_PATHTARGET ||
+				 fi->typeid == NFT_REQ_OUTER)
+		{
+			if (!equal(*(const void *const *) pa, *(const void *const *) pb))
+				return false;
+		}
+		else
+		{
+			switch (fi->typeid)
+			{
+				case NFT_STRING:
+					if (!equalstr(*(const char *const *) pa,
+								  *(const char *const *) pb))
+						return false;
+					break;
+				case NFT_BITMAPSET:
+					if (!bms_equal(*(const Bitmapset *const *) pa,
+								   *(const Bitmapset *const *) pb))
+						return false;
+					break;
+					/* compare floats as floats, not bytes, so 0.0 == -0.0 */
+				case NFT_DOUBLE:
+					if (*(const double *) pa != *(const double *) pb)
+						return false;
+					break;
+				case NFT_QUALCOST:
+					if (((const QualCost *) pa)->startup !=
+						((const QualCost *) pb)->startup ||
+						((const QualCost *) pa)->per_tuple !=
+						((const QualCost *) pb)->per_tuple)
+						return false;
+					break;
+				case NFT_LOCATION:
+					/* never compared, per note above */
+					break;
+				default:
+					if (memcmp(pa, pb, fi->size) != 0)
+					{
+						/* equal_ignore_if_zero: either side zero matches */
+						if ((fi->flags & NODEFIELD_EQUAL_IGNORE_IF_ZERO) &&
+							(NodeFieldGetUInt(pa, fi->size) == 0 ||
+							 NodeFieldGetUInt(pb, fi->size) == 0))
+							break;
+						return false;
+					}
+					break;
+			}
+		}
+	}
+
+	return true;
+}
 
 
 /*
@@ -254,9 +356,7 @@ equal(const void *a, const void *b)
 			break;
 
 		default:
-			elog(ERROR, "unrecognized node type: %d",
-				 (int) nodeTag(a));
-			retval = false;		/* keep compiler quiet */
+			retval = equalNodeGeneric(a, b);
 			break;
 	}
 
