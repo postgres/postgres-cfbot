@@ -24,6 +24,7 @@
 #include "access/xact.h"
 #include "catalog/catalog.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "utils/fmgroids.h"
 #include "utils/injection_point.h"
 #include "utils/rel.h"
@@ -100,6 +101,7 @@ toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
 	varlena    *tmp = NULL;
 	int32		valsize;
 	ToastCompressionId cmid = TOAST_INVALID_COMPRESSION_ID;
+	bool		dict_skipped = false;
 
 	Assert(!VARATT_IS_OUT_OF_LINE(DatumGetPointer(value)));
 	Assert(!VARATT_IS_COMPRESSED(DatumGetPointer(value)));
@@ -152,6 +154,8 @@ toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
 					tmp = lz4_compress_datum((const varlena *) DatumGetPointer(value));
 					cmid = TOAST_LZ4_COMPRESSION_ID;
 				}
+				/* only a table column could have used a dictionary */
+				dict_skipped = (rel != NULL && !OidIsValid(dictid));
 			}
 			break;
 		default:
@@ -178,6 +182,11 @@ toast_compress_datum_rel(Datum value, char cmethod, Relation rel,
 		 * header in the form its method requires; fill it in accordingly.
 		 */
 		Assert(cmid != TOAST_INVALID_COMPRESSION_ID);
+		if (cmid == TOAST_ZSTD_DICT_COMPRESSION_ID ||
+			cmid == TOAST_LZ4_DICT_COMPRESSION_ID)
+			pgstat_count_toast_dict_compressed();
+		else if (dict_skipped)
+			pgstat_count_toast_dict_compress_skipped();
 		if (toast_compression_id_needs_cmid_byte(cmid))
 			VARDATA_COMPRESSED_SET_TCINFO_LONG(tmp, valsize, cmid);
 		else

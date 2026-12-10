@@ -110,6 +110,7 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "pgstat.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -500,9 +501,13 @@ dict_get_cdict(Oid dictid)
 {
 	int			slot = dict_cache_lookup(cdict_ids, cdict_used, dictid);
 
-	if (slot < 0)
+	if (slot >= 0)
+		pgstat_count_toast_dict_cache_hits();
+	else
 	{
 		bytea	   *d = dict_fetch(dictid);
+
+		pgstat_count_toast_dict_cache_misses();
 
 		slot = dict_cache_victim(cdict_ids, cdict_used);
 		if (cdicts[slot])
@@ -528,9 +533,13 @@ dict_get_ddict(Oid dictid)
 {
 	int			slot = dict_cache_lookup(ddict_ids, ddict_used, dictid);
 
-	if (slot < 0)
+	if (slot >= 0)
+		pgstat_count_toast_dict_cache_hits();
+	else
 	{
 		bytea	   *d = dict_fetch(dictid);
+
+		pgstat_count_toast_dict_cache_misses();
 
 		slot = dict_cache_victim(ddict_ids, ddict_used);
 		if (ddicts[slot])
@@ -774,10 +783,14 @@ lz4_dict_slot(Oid dictid)
 		registered = true;
 	}
 	slot = dict_cache_lookup(lz4dict_ids, lz4dict_used, dictid);
-	if (slot < 0)
+	if (slot >= 0)
+		pgstat_count_toast_dict_cache_hits();
+	else
 	{
 		bytea	   *d = dict_fetch(dictid);
 		bytea	   *cached;
+
+		pgstat_count_toast_dict_cache_misses();
 
 		/*
 		 * dict_fetch() allocates in the caller's (often short-lived) context,
@@ -1062,16 +1075,22 @@ varlena *
 toast_dict_decompress_datum(const varlena *value)
 {
 	ToastCompressionId cmid = toast_inline_compression_id(value);
+	varlena    *result;
 
-	return dict_routine_for_id(cmid)->decompress(value);
+	result = dict_routine_for_id(cmid)->decompress(value);
+	pgstat_count_toast_dict_decompressed();
+	return result;
 }
 
 varlena *
 toast_dict_decompress_datum_slice(const varlena *value, int32 slicelength)
 {
 	ToastCompressionId cmid = toast_inline_compression_id(value);
+	varlena    *result;
 
-	return dict_routine_for_id(cmid)->decompress_slice(value, slicelength);
+	result = dict_routine_for_id(cmid)->decompress_slice(value, slicelength);
+	pgstat_count_toast_dict_decompressed();
+	return result;
 }
 
 /*
@@ -1111,6 +1130,8 @@ toast_dictionary_retire(Oid relid)
 	Relation	drel;
 	SysScanDesc scan;
 	HeapTuple	tup;
+	int			nretired = 0;
+	int			ndeleted = 0;
 
 	drel = table_open(ToastDictionaryRelationId, RowExclusiveLock);
 	tup = dict_lookup(relid, 0, false, drel, &scan);
@@ -1121,7 +1142,11 @@ toast_dictionary_retire(Oid relid)
 		if (d->tdretired)
 		{
 			if (!dict_row_is_own(tup))
+			{
 				CatalogTupleDelete(drel, &tup->t_self);
+				pgstat_count_toast_dict_dicts_deleted();
+				ndeleted++;
+			}
 		}
 		else if (!d->tdcurrent || !dict_column_uses_dict(relid, d->tdattnum))
 		{
@@ -1133,10 +1158,17 @@ toast_dictionary_retire(Oid relid)
 			newd->tdretired = true;
 			CatalogTupleUpdate(drel, &newtup->t_self, newtup);
 			heap_freetuple(newtup);
+			pgstat_count_toast_dict_dicts_retired();
+			nretired++;
 		}
 	}
 	systable_endscan(scan);
 	table_close(drel, RowExclusiveLock);
+
+	if (nretired > 0 || ndeleted > 0)
+		ereport(DEBUG1,
+				errmsg_internal("retired %d and deleted %d compression dictionaries of relation %u",
+								nretired, ndeleted, relid));
 }
 
 /*
@@ -1427,6 +1459,7 @@ pg_train_toast_dictionary(PG_FUNCTION_ARGS)
 
 	dictid = dict_install(rel, attnum, InvalidOid, true, false, dictbuf,
 						  dictlen);
+	pgstat_count_toast_dict_dicts_trained();
 
 	MemoryContextSwitchTo(oldcxt);
 	MemoryContextDelete(workcxt);
