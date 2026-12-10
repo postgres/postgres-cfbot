@@ -30,5 +30,7 @@ extern Oid	AlterObjectNamespace_oid(Oid classId, Oid objid, Oid nspOid,
 extern ObjectAddress ExecAlterOwnerStmt(AlterOwnerStmt *stmt);
 extern void AlterObjectOwner_internal(Oid classId, Oid objectId,
 									  Oid new_ownerId);
+extern void AlterObjectOwner_extended(Oid classId, Oid objectId,
+									  Oid new_ownerId, Oid expected_ownerId);
 
 #endif							/* ALTER_H */

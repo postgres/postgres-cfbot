@@ -1797,9 +1797,12 @@ shdepReassignOwned_Owner(Form_pg_shdepend sdepForm, Oid oldrole, Oid newrole)
 		case DatabaseRelationId:
 		case TSConfigRelationId:
 		case TSDictionaryRelationId:
-			AlterObjectOwner_internal(sdepForm->classid,
+
+			/* Change the owner only if the object still belongs to oldrole */
+			AlterObjectOwner_extended(sdepForm->classid,
 									  sdepForm->objid,
-									  newrole);
+									  newrole,
+									  oldrole);
 			break;
 
 		default:
