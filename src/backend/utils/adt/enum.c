@@ -221,7 +221,7 @@ Datum
 enum_send(PG_FUNCTION_ARGS)
 {
 	Oid			enumval = PG_GETARG_OID(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	HeapTuple	tup;
 	Form_pg_enum en;
 
@@ -233,12 +233,12 @@ enum_send(PG_FUNCTION_ARGS)
 						enumval)));
 	en = (Form_pg_enum) GETSTRUCT(tup);
 
-	pq_begintypsend(&buf);
-	pq_sendtext(&buf, NameStr(en->enumlabel), strlen(NameStr(en->enumlabel)));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendtext(buf, NameStr(en->enumlabel), strlen(NameStr(en->enumlabel)));
 
 	ReleaseSysCache(tup);
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /* Comparison functions and related */

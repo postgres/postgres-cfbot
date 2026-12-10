@@ -681,12 +681,12 @@ Datum
 varbit_send(PG_FUNCTION_ARGS)
 {
 	VarBit	   *s = PG_GETARG_VARBIT_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendint32(&buf, VARBITLEN(s));
-	pq_sendbytes(&buf, VARBITS(s), VARBITBYTES(s));
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint32(buf, VARBITLEN(s));
+	pq_sendbytes(buf, VARBITS(s), VARBITBYTES(s));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*

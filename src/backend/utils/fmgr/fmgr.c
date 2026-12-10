@@ -22,6 +22,7 @@
 #include "catalog/pg_type.h"
 #include "executor/functions.h"
 #include "lib/stringinfo.h"
+#include "libpq/pqformat.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/miscnodes.h"
@@ -1745,6 +1746,53 @@ bytea *
 SendFunctionCall(FmgrInfo *flinfo, Datum val)
 {
 	return DatumGetByteaP(FunctionCall1(flinfo, val));
+}
+
+/*
+ * Call a previously-looked-up datatype binary-output function, appending the
+ * value to buf as a length word in network byte order followed by the data.
+ *
+ * A send function that uses pq_begintypsend_fcinfo() writes the value into
+ * buf directly.  The result of any other send function is copied there.
+ *
+ * Do not call this on NULL datums.
+ */
+void
+SendFunctionCallInto(FmgrInfo *flinfo, Datum val, StringInfo buf)
+{
+	LOCAL_FCINFO(fcinfo, 1);
+	SendBufferContext sendctx;
+	Datum		result;
+	bytea	   *outputbytes;
+
+	sendctx.type = T_SendBufferContext;
+	sendctx.buf = buf;
+	sendctx.lenpos = -1;
+	sendctx.done = false;
+
+	InitFunctionCallInfoData(*fcinfo, flinfo, 1, InvalidOid,
+							 (Node *) &sendctx, NULL);
+
+	fcinfo->args[0].value = val;
+	fcinfo->args[0].isnull = false;
+
+	result = FunctionCallInvoke(fcinfo);
+
+	if (sendctx.lenpos >= 0)
+	{
+		if (!sendctx.done)
+			elog(ERROR, "send function %u did not finish its output",
+				 flinfo->fn_oid);
+		return;
+	}
+
+	if (fcinfo->isnull)
+		elog(ERROR, "function %u returned NULL", flinfo->fn_oid);
+
+	outputbytes = DatumGetByteaP(result);
+	pq_sendint32(buf, VARSIZE(outputbytes) - VARHDRSZ);
+	pq_sendbytes(buf, VARDATA(outputbytes), VARSIZE(outputbytes) - VARHDRSZ);
+	pfree(outputbytes);
 }
 
 /*
