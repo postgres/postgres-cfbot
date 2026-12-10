@@ -1117,9 +1117,19 @@ ERROR:  invalid option "sslkeylogfile"
 ALTER USER MAPPING FOR public SERVER fdtest
 	OPTIONS (ADD sslkeylogfile './noexist/log');
 ERROR:  invalid option "sslkeylogfile"
+-- passfile is user-mapping-only (not a server option)
+ALTER SERVER fdtest OPTIONS (ADD passfile '/no/such/pgpass');
+ERROR:  invalid option "passfile"
+ALTER USER MAPPING FOR public SERVER fdtest
+	OPTIONS (ADD passfile '/no/such/pgpass');
 GRANT USAGE ON FOREIGN SERVER fdtest TO regress_dblink_user;
 GRANT EXECUTE ON FUNCTION dblink_connect_u(text, text) TO regress_dblink_user;
 SET SESSION AUTHORIZATION regress_dblink_user;
+-- unpriv user cannot set passfile on their own mapping
+CREATE USER MAPPING FOR CURRENT_USER SERVER fdtest
+	OPTIONS (user :'USER', passfile '/no/such/pgpass');
+ERROR:  passfile is superuser-only
+HINT:  User mappings with the passfile option set may only be created or modified by the superuser.
 -- should fail (needs a password)
 SELECT dblink_connect('myconn', 'fdtest');
 ERROR:  password or GSSAPI delegated credentials required
