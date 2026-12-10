@@ -1,0 +1,137 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s1_drop s2_reassign s1_commit s2_owners
+step s1_begin: BEGIN;
+step s1_drop: DROP TABLE reassign_target;
+step s2_reassign: REASSIGN OWNED BY regress_reassign_old TO regress_reassign_new; <waiting ...>
+step s1_commit: COMMIT;
+step s2_reassign: <... completed>
+step s2_owners: 
+	SELECT 'table ' || relname AS object, pg_get_userbyid(relowner) AS owner
+	FROM pg_class WHERE relname LIKE 'reassign_%'
+	UNION ALL
+	SELECT 'function', pg_get_userbyid(proowner)
+	FROM pg_proc WHERE proname = 'reassign_func'
+	UNION ALL
+	SELECT 'large object', pg_get_userbyid(lomowner)
+	FROM pg_largeobject_metadata WHERE oid = 424242
+	UNION ALL
+	SELECT 'schema', pg_get_userbyid(nspowner)
+	FROM pg_namespace WHERE nspname = 'reassign_schema'
+	ORDER BY 1;
+
+object             |owner               
+-------------------+--------------------
+function           |regress_reassign_new
+large object       |regress_reassign_new
+schema             |regress_reassign_new
+table reassign_keep|regress_reassign_new
+(4 rows)
+
+
+starting permutation: s1_begin s1_alter s2_reassign s1_commit s2_owners
+step s1_begin: BEGIN;
+step s1_alter: ALTER TABLE reassign_target OWNER TO regress_reassign_other;
+step s2_reassign: REASSIGN OWNED BY regress_reassign_old TO regress_reassign_new; <waiting ...>
+step s1_commit: COMMIT;
+step s2_reassign: <... completed>
+step s2_owners: 
+	SELECT 'table ' || relname AS object, pg_get_userbyid(relowner) AS owner
+	FROM pg_class WHERE relname LIKE 'reassign_%'
+	UNION ALL
+	SELECT 'function', pg_get_userbyid(proowner)
+	FROM pg_proc WHERE proname = 'reassign_func'
+	UNION ALL
+	SELECT 'large object', pg_get_userbyid(lomowner)
+	FROM pg_largeobject_metadata WHERE oid = 424242
+	UNION ALL
+	SELECT 'schema', pg_get_userbyid(nspowner)
+	FROM pg_namespace WHERE nspname = 'reassign_schema'
+	ORDER BY 1;
+
+object               |owner                 
+---------------------+----------------------
+function             |regress_reassign_new  
+large object         |regress_reassign_new  
+schema               |regress_reassign_new  
+table reassign_keep  |regress_reassign_new  
+table reassign_target|regress_reassign_other
+(5 rows)
+
+
+starting permutation: s1_begin s1_lock s2_reassign s3_change s1_commit s2_owners
+step s1_begin: BEGIN;
+step s1_lock: LOCK TABLE reassign_keep;
+step s2_reassign: REASSIGN OWNED BY regress_reassign_old TO regress_reassign_new; <waiting ...>
+step s3_change: 
+	ALTER FUNCTION reassign_func() OWNER TO regress_reassign_other;
+	SELECT lo_unlink(424242);
+	ALTER SCHEMA reassign_schema OWNER TO regress_reassign_other;
+
+lo_unlink
+---------
+        1
+(1 row)
+
+step s1_commit: COMMIT;
+step s2_reassign: <... completed>
+step s2_owners: 
+	SELECT 'table ' || relname AS object, pg_get_userbyid(relowner) AS owner
+	FROM pg_class WHERE relname LIKE 'reassign_%'
+	UNION ALL
+	SELECT 'function', pg_get_userbyid(proowner)
+	FROM pg_proc WHERE proname = 'reassign_func'
+	UNION ALL
+	SELECT 'large object', pg_get_userbyid(lomowner)
+	FROM pg_largeobject_metadata WHERE oid = 424242
+	UNION ALL
+	SELECT 'schema', pg_get_userbyid(nspowner)
+	FROM pg_namespace WHERE nspname = 'reassign_schema'
+	ORDER BY 1;
+
+object               |owner                 
+---------------------+----------------------
+function             |regress_reassign_other
+schema               |regress_reassign_other
+table reassign_keep  |regress_reassign_new  
+table reassign_target|regress_reassign_new  
+(4 rows)
+
+
+starting permutation: s1_begin s1_lock s2_reassign s3_give_away s3_give_back s1_commit s2_owners
+step s1_begin: BEGIN;
+step s1_lock: LOCK TABLE reassign_keep;
+step s2_reassign: REASSIGN OWNED BY regress_reassign_old TO regress_reassign_new; <waiting ...>
+step s3_give_away: 
+	ALTER TABLE reassign_target OWNER TO regress_reassign_other;
+	ALTER SCHEMA reassign_schema OWNER TO regress_reassign_other;
+
+step s3_give_back: 
+	ALTER TABLE reassign_target OWNER TO regress_reassign_old;
+	ALTER SCHEMA reassign_schema OWNER TO regress_reassign_old;
+
+step s1_commit: COMMIT;
+step s2_reassign: <... completed>
+step s2_owners: 
+	SELECT 'table ' || relname AS object, pg_get_userbyid(relowner) AS owner
+	FROM pg_class WHERE relname LIKE 'reassign_%'
+	UNION ALL
+	SELECT 'function', pg_get_userbyid(proowner)
+	FROM pg_proc WHERE proname = 'reassign_func'
+	UNION ALL
+	SELECT 'large object', pg_get_userbyid(lomowner)
+	FROM pg_largeobject_metadata WHERE oid = 424242
+	UNION ALL
+	SELECT 'schema', pg_get_userbyid(nspowner)
+	FROM pg_namespace WHERE nspname = 'reassign_schema'
+	ORDER BY 1;
+
+object               |owner               
+---------------------+--------------------
+function             |regress_reassign_new
+large object         |regress_reassign_new
+schema               |regress_reassign_new
+table reassign_keep  |regress_reassign_new
+table reassign_target|regress_reassign_new
+(5 rows)
+
