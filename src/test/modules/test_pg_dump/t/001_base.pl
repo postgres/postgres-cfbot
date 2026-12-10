@@ -515,12 +515,53 @@ my %tests = (
 			extension_schema => 1,
 		},
 		unlike => {
-			binary_upgrade => 1,
 			exclude_table => 1,
 			exclude_extension => 1,
 			exclude_extension_filter => 1,
 			without_extension => 1,
 		},
+	},
+
+	# Normal dumps emit only the rows matching the extension's filter condition.
+	'COPY public.regress_table_filtered (filtered rows)' => {
+		regexp => qr/^
+			\QCOPY public.regress_table_filtered (col1) FROM stdin;\E
+			\n200\n\\\.\n/xm,
+		like => {
+			%full_runs,
+			data_only => 1,
+			section_data => 1,
+			extension_schema => 1,
+		},
+		unlike => {
+			binary_upgrade => 1,
+			exclude_extension => 1,
+			exclude_extension_filter => 1,
+			without_extension => 1,
+		},
+	},
+
+	# In binary-upgrade mode CREATE EXTENSION does not run the install script,
+	# so the whole config table must be dumped, filter condition or not.
+	'COPY public.regress_table_filtered (all rows, binary upgrade)' => {
+		regexp => qr/^
+			\QCOPY public.regress_table_filtered (col1) FROM stdin;\E
+			\n1\n200\n\\\.\n/xm,
+		like => { binary_upgrade => 1, },
+	},
+
+	# In binary-upgrade mode, extension config table data must be restored
+	# before user tables are created.  The user table is named so that it would
+	# sort before the config table if there were no such ordering.
+	'EXTENSION DATA precedes user tables' => {
+		create_order => 10,
+		create_sql => 'CREATE TABLE public.aaa_user_table (col1 int);
+					   GRANT SELECT ON public.aaa_user_table TO PUBLIC;',
+		regexp => qr/^
+			\QCOPY public.regress_table_dumpable (col1) FROM stdin;\E\n
+			.*?^\\\.\n
+			.*?^\QCREATE TABLE public.aaa_user_table (\E/xms,
+		like => { binary_upgrade => 1, },
 	},
 
 	'REVOKE ALL ON FUNCTION wgo_then_no_access' => {
