@@ -2148,6 +2148,35 @@ pg_stat_progress_data_checksums| SELECT s.pid,
    FROM (pg_stat_get_progress_info('DATACHECKSUMS'::text) s(pid, datid, relid, param1, param2, param3, param4, param5, param6, param7, param8, param9, param10, param11, param12, param13, param14, param15, param16, param17, param18, param19, param20)
      LEFT JOIN pg_database d ON ((s.datid = d.oid)))
   ORDER BY s.datid;
+pg_stat_progress_reindex_table| SELECT s.pid,
+    s.datid,
+    d.datname,
+    s.relid,
+        CASE s.param1
+            WHEN 1 THEN 'REINDEX TABLE'::text
+            WHEN 2 THEN 'REINDEX TABLE CONCURRENTLY'::text
+            ELSE NULL::text
+        END AS command,
+        CASE s.param7
+            WHEN 0 THEN 'initializing'::text
+            WHEN 1 THEN 'waiting for writers before build'::text
+            WHEN 2 THEN 'creating indexes'::text
+            WHEN 3 THEN 'waiting for writers before validation'::text
+            WHEN 4 THEN 'building indexes'::text
+            WHEN 5 THEN 'validating indexes'::text
+            WHEN 8 THEN 'waiting for readers before marking dead'::text
+            WHEN 9 THEN 'waiting for readers before dropping'::text
+            ELSE NULL::text
+        END AS phase,
+    s.param4 AS lockers_total,
+    s.param5 AS lockers_done,
+    s.param6 AS current_locker_pid,
+    s.param8 AS indexes_total,
+    s.param9 AS indexes_created,
+    s.param10 AS indexes_built,
+    s.param11 AS indexes_validated
+   FROM (pg_stat_get_progress_info('REINDEX TABLE'::text) s(pid, datid, relid, param1, param2, param3, param4, param5, param6, param7, param8, param9, param10, param11, param12, param13, param14, param15, param16, param17, param18, param19, param20)
+     LEFT JOIN pg_database d ON ((s.datid = d.oid)));
 pg_stat_progress_repack| SELECT s.pid,
     s.datid,
     d.datname,

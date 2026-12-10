@@ -3838,15 +3838,8 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		PROGRESS_CREATEIDX_ACCESS_METHOD_OID
 	};
 	int64		progress_vals[4];
-	/*
-	 * These variables help to keep the existing behavior, which is weird
-	 * though: the WAIT phases which are not index specific are reported as if
-	 * they belonged to the last index in the list. The next patch in the
-	 * series fixes that and removes this hack.
-	 */
-	Oid			curIdx = InvalidOid;
-	Oid			curTbl = InvalidOid;
-	Oid			curAm = InvalidOid;
+	bool	multiple = false;
+	int		phase_param_index;
 
 	/*
 	 * Create a memory context that will survive forced transaction commits we
@@ -4126,6 +4119,38 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 
 	Assert(heapRelationIds != NIL);
 
+	/*
+	 * If there are multiple indexes to process (REINDEX TABLE), the
+	 * individual indexes are treated as subcommands from the perspective of
+	 * progress monitoring.
+	 */
+	if (list_length(indexIds) > 1)
+	{
+		const int	progress_index_tbl[] = {
+			PROGRESS_REINDEXTBL_COMMAND,
+			PROGRESS_REINDEXTBL_PHASE,
+			PROGRESS_REINDEXTBL_INDEXES_TOTAL
+		};
+		int64	progress_vals_tbl[3];
+
+		pgstat_progress_start_command(PROGRESS_COMMAND_REINDEX_TABLE,
+									  relationOid);
+		progress_vals_tbl[0] = PROGRESS_REINDEXTBL_COMMAND_REINDEX_CONCURRENTLY;
+		progress_vals_tbl[1] = PROGRESS_REINDEXTBL_PHASE_CREATE;
+		progress_vals_tbl[2] = list_length(indexIds);
+		pgstat_progress_update_multi_param(3, progress_index_tbl,
+										   progress_vals_tbl);
+
+		multiple = true;
+	}
+
+	/*
+	 * At some places below, the phase number depends on which command is
+	 * calling this function.
+	 */
+	phase_param_index = multiple ? PROGRESS_REINDEXTBL_PHASE :
+		PROGRESS_CREATEIDX_PHASE;
+
 	/*-----
 	 * Now we have all the indexes we want to process in indexIds.
 	 *
@@ -4192,7 +4217,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 			INJECTION_POINT("reindex-conc-index-not-safe", NULL);
 #endif
 
-		idx->tableId = curTbl = RelationGetRelid(heapRel);
+		idx->tableId = RelationGetRelid(heapRel);
 		idx->amId = indexRel->rd_rel->relam;
 
 		/* This function shouldn't be called for temporary relations. */
@@ -4202,8 +4227,8 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX, idx->tableId);
 		progress_vals[0] = PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY;
 		progress_vals[1] = 0;	/* initializing */
-		progress_vals[2] = curIdx = idx->indexId;
-		progress_vals[3] = curAm = idx->amId;
+		progress_vals[2] = idx->indexId;
+		progress_vals[3] = idx->amId;
 		pgstat_progress_update_multi_param(4, progress_index, progress_vals);
 
 		/* Choose a temporary relation name for the new index */
@@ -4227,7 +4252,15 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 									   idx->indexId,
 									   tablespaceid,
 									   concurrentName);
-		pgstat_progress_end_command(false);
+		/* Will start anew for the next index. */
+		if (multiple)
+		{
+			pgstat_progress_end_command(false);
+
+			/* PROGRESS_REINDEXTBL is active now. */
+			pgstat_progress_update_param(PROGRESS_REINDEXTBL_INDEXES_CREATED,
+										 foreach_current_index(lc) + 1);
+		}
 
 		/*
 		 * Now open the relation of the new index, a session-level lock is
@@ -4355,15 +4388,14 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 	 * DefineIndex() for more details.
 	 */
 
-	pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX, curTbl);
-	progress_vals[0] = PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY;
-	progress_vals[1] = PROGRESS_CREATEIDX_PHASE_WAIT_1;
-	progress_vals[2] = curIdx;
-	progress_vals[3] = curAm;
-	pgstat_progress_update_multi_param(4, progress_index, progress_vals);
+	pgstat_progress_update_param(phase_param_index,
+								 PROGRESS_CREATEIDX_PHASE_WAIT_1);
 	WaitForLockersMultiple(lockTags, ShareLock, true);
-	pgstat_progress_end_command(false);
 	CommitTransactionCommand();
+
+	if (multiple)
+		pgstat_progress_update_param(PROGRESS_REINDEXTBL_PHASE,
+									 PROGRESS_REINDEXTBL_PHASE_BUILD);
 
 	foreach(lc, newIndexIds)
 	{
@@ -4390,13 +4422,17 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		/*
 		 * Update progress for the index to build, with the correct parent
 		 * table involved.
+		 *
+		 * If there's only one index, progress monitoring shouldn't have been
+		 * ended above.
 		 */
-		curTbl = newidx->tableId;
-		pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX, newidx->tableId);
+		if (multiple)
+			pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX,
+										  newidx->tableId);
 		progress_vals[0] = PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY;
 		progress_vals[1] = PROGRESS_CREATEIDX_PHASE_BUILD;
-		progress_vals[2] = curIdx = newidx->indexId;
-		progress_vals[3] = curAm = newidx->amId;
+		progress_vals[2] = newidx->indexId;
+		progress_vals[3] = newidx->amId;
 		pgstat_progress_update_multi_param(4, progress_index, progress_vals);
 
 		/*
@@ -4407,7 +4443,15 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 
 		/* Perform concurrent build of new index */
 		index_concurrently_build(newidx->tableId, newidx->indexId);
-		pgstat_progress_end_command(false);
+		/* See above. */
+		if (multiple)
+		{
+			pgstat_progress_end_command(false);
+
+			/* PROGRESS_REINDEXTBL is active now. */
+			pgstat_progress_update_param(PROGRESS_REINDEXTBL_INDEXES_BUILT,
+										 foreach_current_index(lc) + 1);
+		}
 
 		ReindexUnpinRelations(pinnedRels);
 
@@ -4432,15 +4476,14 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 	 * for more details.
 	 */
 
-	pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX, curTbl);
-	progress_vals[0] = PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY;
-	progress_vals[1] = PROGRESS_CREATEIDX_PHASE_WAIT_2;
-	progress_vals[2] = curIdx;
-	progress_vals[3] = curAm;
-	pgstat_progress_update_multi_param(4, progress_index, progress_vals);
+	pgstat_progress_update_param(phase_param_index,
+								 PROGRESS_CREATEIDX_PHASE_WAIT_2);
 	WaitForLockersMultiple(lockTags, ShareLock, true);
-	pgstat_progress_end_command(false);
 	CommitTransactionCommand();
+
+	if (multiple)
+		pgstat_progress_update_param(PROGRESS_REINDEXTBL_PHASE,
+									 PROGRESS_REINDEXTBL_PHASE_VALIDATE);
 
 	foreach(lc, newIndexIds)
 	{
@@ -4473,12 +4516,13 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		 * Update progress for the index to build, with the correct parent
 		 * table involved.
 		 */
-		curTbl = newidx->tableId;
-		pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX, newidx->tableId);
+		if (multiple)
+			pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX,
+										  newidx->tableId);
 		progress_vals[0] = PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY;
 		progress_vals[1] = PROGRESS_CREATEIDX_PHASE_VALIDATE_IDXSCAN;
-		progress_vals[2] = curIdx = newidx->indexId;
-		progress_vals[3] = curAm = newidx->amId;
+		progress_vals[2] = newidx->indexId;
+		progress_vals[3] = newidx->amId;
 		pgstat_progress_update_multi_param(4, progress_index, progress_vals);
 
 		/*
@@ -4520,7 +4564,14 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		pgstat_progress_update_param(PROGRESS_CREATEIDX_PHASE,
 									 PROGRESS_CREATEIDX_PHASE_WAIT_3);
 		WaitForOlderSnapshots(limitXmin, true);
-		pgstat_progress_end_command(false);
+		if (multiple)
+		{
+			pgstat_progress_end_command(false);
+
+			/* PROGRESS_REINDEXTBL is active now. */
+			pgstat_progress_update_param(PROGRESS_REINDEXTBL_INDEXES_VALIDATED,
+										 foreach_current_index(lc) + 1);
+		}
 
 		CommitTransactionCommand();
 	}
@@ -4616,12 +4667,8 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 	 */
 
 	INJECTION_POINT("reindex-relation-concurrently-before-set-dead", NULL);
-	pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX, curTbl);
-	progress_vals[0] = PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY;
-	progress_vals[1] = PROGRESS_CREATEIDX_PHASE_WAIT_4;
-	progress_vals[2] = curIdx;
-	progress_vals[3] = curAm;
-	pgstat_progress_update_multi_param(4, progress_index, progress_vals);
+	pgstat_progress_update_param(phase_param_index,
+								 PROGRESS_CREATEIDX_PHASE_WAIT_4);
 	WaitForLockersMultiple(lockTags, AccessExclusiveLock, true);
 
 	foreach(lc, indexIds)
@@ -4663,9 +4710,14 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 	 */
 
 	INJECTION_POINT("reindex-relation-concurrently-before-drop", NULL);
-	pgstat_progress_update_param(PROGRESS_CREATEIDX_PHASE,
+	pgstat_progress_update_param(phase_param_index,
 								 PROGRESS_CREATEIDX_PHASE_WAIT_5);
 	WaitForLockersMultiple(lockTags, AccessExclusiveLock, true);
+
+	/*
+	 * If there was a single index, PROGRESS_COMMAND_CREATE_INDEX ends here,
+	 * otherwise the command is PROGRESS_COMMAND_REINDEX_TABLE.
+	 */
 	pgstat_progress_end_command(false);
 
 	PushActiveSnapshot(GetTransactionSnapshot());

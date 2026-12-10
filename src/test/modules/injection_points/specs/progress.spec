@@ -16,18 +16,19 @@ setup
 {
         SELECT injection_points_set_local();
 }
-# REPACK is suitable because it reports progress itself and it also runs
-# another progress reporting command (CREATE_INDEX).
-step repack_wait
+# REINDEX is suitable because it reports progress itself and it also runs
+# another progress reporting command (CREATE INDEX).
+step reindex_wait
 {
         SELECT injection_points_attach('progress-end-command-nested', 'wait');
-        REPACK progress_test;
+        REINDEX TABLE progress_test;
 }
 
 session s2
-step check_index
+step check
 {
         SELECT command FROM pg_stat_progress_create_index;
+        SELECT command FROM pg_stat_progress_reindex_table;
 }
 step wakeup
 {
@@ -39,28 +40,29 @@ setup
 {
         SELECT injection_points_set_local();
 }
-step repack_error
+step reindex_error
 {
         SELECT injection_points_attach('progress-update-param-nested', 'error');
-        REPACK progress_test;
+        REINDEX TABLE progress_test;
 }
 
 session s4
-step check_repack
+step check_error
 {
-        SELECT command FROM pg_stat_progress_repack;
+        SELECT command FROM pg_stat_progress_create_index;
+        SELECT command FROM pg_stat_progress_reindex_table;
 }
 
 
 # Wait just before ending the subcommand's progress reporting and check that
-# it's the index creation.
+# it's the index creation. Also check that the parent command is visible.
 permutation
-repack_wait
-check_index
+reindex_wait
+check
 wakeup
 
 # If a subcommand ends up with ERROR, the backend's progress reporting state
 # must be cleaned up properly.
 permutation
-repack_error
-check_repack
+reindex_error
+check_error
