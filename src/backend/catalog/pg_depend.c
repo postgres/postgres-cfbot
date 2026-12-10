@@ -1293,3 +1293,53 @@ get_index_ref_constraints(Oid indexId)
 
 	return result;
 }
+
+/*
+ * ToastGetRelation
+ *		Given the OID of a TOAST table, return the OID of its owning table,
+ *		or InvalidOid if there is none.
+ *
+ * Note that most objects created during initdb do not have pg_depend entries
+ * so this return InvalidOid for them (system catalogs).
+ */
+Oid
+ToastGetRelation(Oid toastrelid)
+{
+	Oid			relid = InvalidOid;
+	Relation	depRel;
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tup;
+
+	depRel = table_open(DependRelationId, AccessShareLock);
+
+	ScanKeyInit(&key[0],
+				Anum_pg_depend_classid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(RelationRelationId));
+	ScanKeyInit(&key[1],
+				Anum_pg_depend_objid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(toastrelid));
+
+	scan = systable_beginscan(depRel, DependDependerIndexId, true,
+							  NULL, 2, key);
+
+	while (HeapTupleIsValid((tup = systable_getnext(scan))))
+	{
+		Form_pg_depend depform = (Form_pg_depend) GETSTRUCT(tup);
+
+		if (depform->refclassid == RelationRelationId &&
+			depform->deptype == DEPENDENCY_INTERNAL)
+		{
+			relid = depform->refobjid;
+			break;				/* no need to keep scanning */
+		}
+	}
+
+	systable_endscan(scan);
+
+	table_close(depRel, AccessShareLock);
+
+	return relid;
+}
