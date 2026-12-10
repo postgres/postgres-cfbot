@@ -65,6 +65,7 @@
 #include "utils/builtins.h"
 #include "utils/conffiles.h"
 #include "utils/fmgroids.h"
+#include "utils/guc_hooks.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -195,8 +196,7 @@ static void ExecAlterExtensionContentsRecurse(AlterExtensionContentsStmt *stmt,
 											  ObjectAddress object);
 static char *read_whole_file(const char *filename, int *length);
 static ExtensionControlFile *new_ExtensionControlFile(const char *extname);
-
-char	   *find_in_paths(const char *basename, List *paths);
+static char *find_in_paths(const char *basename, List *paths);
 
 /*
  *  Return the extension location. If the current user doesn't have sufficient
@@ -509,13 +509,64 @@ is_extension_script_filename(const char *filename)
 	return (extension != NULL) && (strcmp(extension, ".sql") == 0);
 }
 
+#define EXTENSION_SYSTEM_MACRO  "$system"
+
+/* GUC check_hook for extension_control_path */
+bool
+check_extension_control_path(char **newval, void **extra, GucSource source)
+{
+	char	   *rawpath;
+	char	   *separator;
+	bool		result = true;
+
+	/* An entirely empty setting means $system. */
+	if (**newval == '\0')
+		return true;
+
+	rawpath = pstrdup(*newval);
+	for (char *piece = rawpath; piece != NULL;
+		 piece = separator ? separator + 1 : NULL)
+	{
+		separator = first_path_var_separator(piece);
+
+		if (separator)
+			*separator = '\0';
+
+		if (*piece == '\0')
+		{
+			GUC_check_errdetail("Path list contains an empty element.");
+			result = false;
+			break;
+		}
+
+		if (strcmp(piece, EXTENSION_SYSTEM_MACRO) != 0)
+		{
+			char	   *path = pstrdup(piece);
+
+			/* Use the same normalization as directory construction. */
+			canonicalize_path(path);
+			if (!is_absolute_path(path))
+			{
+				pfree(path);
+				GUC_check_errdetail("Path element \"%s\" is not absolute.", piece);
+				result = false;
+				break;
+			}
+			pfree(path);
+		}
+	}
+	pfree(rawpath);
+
+	return result;
+}
+
 /*
  * Return a list of directories declared in the extension_control_path GUC.
+ * All returned directory paths are absolute and canonicalized.
  */
 static List *
 get_extension_control_directories(void)
 {
-#define EXTENSION_SYSTEM_MACRO  "$system"
 	char		sharepath[MAXPGPATH];
 	char	   *system_dir;
 	char	   *ecp;
@@ -524,6 +575,7 @@ get_extension_control_directories(void)
 	get_share_path(my_exec_path, sharepath);
 
 	system_dir = psprintf("%s/extension", sharepath);
+	canonicalize_path(system_dir);
 
 	if (strlen(Extension_control_path) == 0)
 	{
@@ -542,14 +594,18 @@ get_extension_control_directories(void)
 		{
 			int			len;
 			char	   *mangled;
+			bool		is_system;
+			ExtensionLocation *location;
 			char	   *piece = first_path_var_separator(ecp);
-			ExtensionLocation *location = palloc_object(ExtensionLocation);
 
-			/* Get the length of the next path on ecp */
+			/* Get the length of the next path found on ecp */
 			if (piece == NULL)
 				len = strlen(ecp);
 			else
 				len = piece - ecp;
+
+			/* The check hook rejects empty elements. */
+			Assert(len > 0);
 
 			/* Copy the next path found on ecp */
 			piece = palloc(len + 1);
@@ -559,20 +615,18 @@ get_extension_control_directories(void)
 			 * Substitute the path macro if needed or append "extension"
 			 * suffix if it is a custom extension control path.
 			 */
-			if (strcmp(piece, EXTENSION_SYSTEM_MACRO) == 0)
-			{
-				location->macro = pstrdup(piece);
+			is_system = strcmp(piece, EXTENSION_SYSTEM_MACRO) == 0;
+			if (is_system)
 				mangled = substitute_path_macro(piece, EXTENSION_SYSTEM_MACRO, system_dir);
-			}
 			else
-			{
-				location->macro = NULL;
 				mangled = psprintf("%s/extension", piece);
-			}
 			pfree(piece);
 
 			/* Canonicalize the path based on the OS and add to the list */
 			canonicalize_path(mangled);
+			Assert(is_absolute_path(mangled));
+			location = palloc_object(ExtensionLocation);
+			location->macro = is_system ? pstrdup(EXTENSION_SYSTEM_MACRO) : NULL;
 			location->loc = mangled;
 			paths = lappend(paths, location);
 
@@ -585,8 +639,8 @@ get_extension_control_directories(void)
 	}
 
 	return paths;
-#undef EXTENSION_SYSTEM_MACRO
 }
+#undef EXTENSION_SYSTEM_MACRO
 
 /*
  * Find control file for extension with name in control->name, looking in
@@ -4223,12 +4277,10 @@ new_ExtensionControlFile(const char *extname)
 }
 
 /*
- * Search for the basename in the list of paths.
- *
- * Similar to find_in_path but for simplicity does not support custom error
- * messages and expects that paths already have all macros replaced.
+ * Search for the basename in the list of absolute, canonicalized paths
+ * returned by get_extension_control_directories().
  */
-char *
+static char *
 find_in_paths(const char *basename, List *paths)
 {
 	ListCell   *cell;
@@ -4236,26 +4288,17 @@ find_in_paths(const char *basename, List *paths)
 	foreach(cell, paths)
 	{
 		ExtensionLocation *location = lfirst(cell);
-		char	   *path = location->loc;
+		const char *path = location->loc;
 		char	   *full;
 
 		Assert(path != NULL);
-
-		path = pstrdup(path);
-		canonicalize_path(path);
-
-		/* only absolute paths */
-		if (!is_absolute_path(path))
-			ereport(ERROR,
-					errcode(ERRCODE_INVALID_NAME),
-					errmsg("component in parameter \"%s\" is not an absolute path", "extension_control_path"));
+		Assert(is_absolute_path(path));
 
 		full = psprintf("%s/%s", path, basename);
 
 		if (pg_file_exists(full))
 			return full;
 
-		pfree(path);
 		pfree(full);
 	}
 
