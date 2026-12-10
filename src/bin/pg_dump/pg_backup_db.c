@@ -84,7 +84,7 @@ ReconnectToServer(ArchiveHandle *AH, const char *dbname)
 
 	/*
 	 * Note: we want to establish the new connection, and in particular update
-	 * ArchiveHandle's connCancel, before closing old connection.  Otherwise
+	 * ArchiveHandle's cancelConn, before closing old connection.  Otherwise
 	 * an ill-timed SIGINT could try to access a dead connection.
 	 */
 	AH->connection = NULL;		/* dodge error check in ConnectDatabaseAhx */
@@ -164,12 +164,11 @@ void
 DisconnectDatabase(Archive *AHX)
 {
 	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-	char		errbuf[1];
 
 	if (!AH->connection)
 		return;
 
-	if (AH->connCancel)
+	if (AH->cancelConn)
 	{
 		/*
 		 * If we have an active query, send a cancel before closing, ignoring
@@ -177,7 +176,7 @@ DisconnectDatabase(Archive *AHX)
 		 * helpful during pg_fatal().
 		 */
 		if (PQtransactionStatus(AH->connection) == PQTRANS_ACTIVE)
-			(void) PQcancel(AH->connCancel, errbuf, sizeof(errbuf));
+			(void) PQcancelBlocking(AH->cancelConn);
 
 		/*
 		 * Prevent signal handler from sending a cancel after this.
@@ -207,12 +206,12 @@ notice_processor(void *arg, const char *message)
 static void
 die_on_query_failure(ArchiveHandle *AH, const char *query)
 {
-	if (!is_cancel_in_progress())
-	{
-		pg_log_error("query failed: %s",
-					 PQerrorMessage(AH->connection));
-		pg_log_error_detail("Query was: %s", query);
-	}
+	/* Stay quiet if this is a result of our own cancellation. */
+	ExitIfCancelRequested();
+
+	pg_log_error("query failed: %s",
+				 PQerrorMessage(AH->connection));
+	pg_log_error_detail("Query was: %s", query);
 
 	exit_nicely(1);
 }
@@ -223,6 +222,7 @@ ExecuteSqlStatement(Archive *AHX, const char *query)
 	ArchiveHandle *AH = (ArchiveHandle *) AHX;
 	PGresult   *res;
 
+	ExitIfCancelRequested();
 	res = PQexec(AH->connection, query);
 	if (PQresultStatus(res) != PGRES_COMMAND_OK)
 		die_on_query_failure(AH, query);
@@ -235,6 +235,7 @@ ExecuteSqlQuery(Archive *AHX, const char *query, ExecStatusType status)
 	ArchiveHandle *AH = (ArchiveHandle *) AHX;
 	PGresult   *res;
 
+	ExitIfCancelRequested();
 	res = PQexec(AH->connection, query);
 	if (PQresultStatus(res) != status)
 		die_on_query_failure(AH, query);
@@ -276,6 +277,7 @@ ExecuteSqlCommand(ArchiveHandle *AH, const char *qry, const char *desc)
 #ifdef NOT_USED
 	fprintf(stderr, "Executing: '%s'\n\n", qry);
 #endif
+	ExitIfCancelRequested();
 	res = PQexec(conn, qry);
 
 	switch (PQresultStatus(res))
@@ -402,9 +404,9 @@ ExecuteSqlCommandBuf(Archive *AHX, const char *buf, size_t bufLen)
 			PQputCopyData(AH->connection, buf, bufLen) <= 0)
 		{
 			/* Stay quiet if this is a result of our own cancellation. */
-			if (!is_cancel_in_progress())
-				pg_log_error("error returned by PQputCopyData: %s",
-							 PQerrorMessage(AH->connection));
+			ExitIfCancelRequested();
+			pg_log_error("error returned by PQputCopyData: %s",
+						 PQerrorMessage(AH->connection));
 			exit_nicely(1);
 		}
 	}
@@ -456,9 +458,9 @@ EndDBCopyMode(Archive *AHX, const char *tocEntryTag)
 		if (PQputCopyEnd(AH->connection, NULL) <= 0)
 		{
 			/* Stay quiet if this is a result of our own cancellation. */
-			if (!is_cancel_in_progress())
-				pg_log_error("error returned by PQputCopyEnd: %s",
-							 PQerrorMessage(AH->connection));
+			ExitIfCancelRequested();
+			pg_log_error("error returned by PQputCopyEnd: %s",
+						 PQerrorMessage(AH->connection));
 			exit_nicely(1);
 		}
 
