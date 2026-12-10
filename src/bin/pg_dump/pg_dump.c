@@ -347,6 +347,7 @@ static void findDumpableDependencies(ArchiveHandle *AH, const DumpableObject *do
 									 DumpId **dependencies, int *nDeps, int *allocDeps);
 
 static DumpableObject *createBoundaryObjects(void);
+static void removeUnreferencedObjects(DumpableObject **dobjs, int *numObjs);
 static void addBoundaryDependencies(DumpableObject **dobjs, int numObjs,
 									DumpableObject *boundaryObjs);
 
@@ -1182,6 +1183,13 @@ main(int argc, char **argv)
 
 	/* Get pointers to all the known DumpableObjects */
 	getDumpableObjects(&dobjs, &numObjs);
+
+	/*
+	 * Drop objects that can't affect a safe dump order, so they can't perturb
+	 * the sort either.  This must precede addBoundaryDependencies, which
+	 * would otherwise make the boundary objects depend on them.
+	 */
+	removeUnreferencedObjects(dobjs, &numObjs);
 
 	/*
 	 * Add dummy dependencies to enforce the dump section ordering.
@@ -20547,6 +20555,68 @@ createBoundaryObjects(void)
 	dobjs[1].name = pg_strdup("POST-DATA BOUNDARY");
 
 	return dobjs;
+}
+
+/*
+ * removeUnreferencedObjects - remove objects irrelevant to the dump order
+ *
+ * Undumped objects that dumped objects depend on, directly or through other
+ * undumped objects, must stay in the sort.  The rest can't matter for a safe
+ * order, but would still perturb it, making the dump vary with e.g. other
+ * sessions' temporary objects.  Remove them.
+ *
+ * Keep shell types regardless: repairTypeFuncLoop marks them to be dumped
+ * only while sorting.
+ */
+static void
+removeUnreferencedObjects(DumpableObject **dobjs, int *numObjs)
+{
+	bool	   *keep = pg_malloc0_array(bool, getMaxDumpId() + 1);
+	DumpableObject **stack = pg_malloc_array(DumpableObject *, *numObjs);
+	int			nstack = 0;
+	int			i,
+				j;
+
+	for (i = 0; i < *numObjs; i++)
+	{
+		DumpableObject *dobj = dobjs[i];
+
+		if (dobj->dump || dobj->objType == DO_SHELL_TYPE)
+		{
+			keep[dobj->dumpId] = true;
+			stack[nstack++] = dobj;
+		}
+	}
+
+	/* Keep everything the kept objects depend on, transitively */
+	while (nstack > 0)
+	{
+		DumpableObject *dobj = stack[--nstack];
+
+		for (j = 0; j < dobj->nDeps; j++)
+		{
+			DumpId		depid = dobj->dependencies[j];
+			DumpableObject *depobj;
+
+			if (keep[depid])
+				continue;
+			depobj = findObjectByDumpId(depid);
+			if (depobj == NULL)
+				continue;
+			keep[depid] = true;
+			stack[nstack++] = depobj;
+		}
+	}
+
+	for (i = j = 0; i < *numObjs; i++)
+	{
+		if (keep[dobjs[i]->dumpId])
+			dobjs[j++] = dobjs[i];
+	}
+	*numObjs = j;
+
+	pg_free(stack);
+	pg_free(keep);
 }
 
 /*
