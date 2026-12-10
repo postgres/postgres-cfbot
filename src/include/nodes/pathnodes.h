@@ -1437,15 +1437,18 @@ typedef struct IndexOptInfo
 	 * (IndexAmRoutine).  These fields are not set for partitioned indexes.
 	 */
 	bool		amcanorderbyop;
+	bool		amcanguardorderbyop;
 	bool		amoptionalkey;
 	bool		amsearcharray;
 	bool		amsearchnulls;
+	/* does AM have amgetbatch interface? */
+	bool		amhasgetbatch;
 	/* does AM have amgettuple interface? */
 	bool		amhasgettuple;
 	/* does AM have amgetbitmap interface? */
 	bool		amhasgetbitmap;
 	bool		amcanparallel;
-	/* does AM have ammarkpos interface? */
+	/* is AM prepared for us to restore a mark? */
 	bool		amcanmarkpos;
 	/* AM's cost estimator */
 	/* Rather than include amapi.h here, we declare amcostestimate like this */
