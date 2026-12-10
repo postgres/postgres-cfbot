@@ -1800,6 +1800,63 @@ pg_stat_get_wal(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Returns statistics of TOAST compression dictionary activity
+ */
+Datum
+pg_stat_get_toast_dictionary(PG_FUNCTION_ARGS)
+{
+#define PG_STAT_TOAST_DICT_COLS	10
+	TupleDesc	tupdesc;
+	Datum		values[PG_STAT_TOAST_DICT_COLS] = {0};
+	bool		nulls[PG_STAT_TOAST_DICT_COLS] = {0};
+	PgStat_ToastDictStats *stats;
+	PgStat_ToastDictCounters *c;
+
+	tupdesc = CreateTemplateTupleDesc(PG_STAT_TOAST_DICT_COLS);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "compressed",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "compress_skipped",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "decompressed",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 4, "contained",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 5, "cache_hits",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 6, "cache_misses",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 7, "dicts_trained",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 8, "dicts_retired",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 9, "dicts_deleted",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 10, "stats_reset",
+					   TIMESTAMPTZOID, -1, 0);
+	TupleDescFinalize(tupdesc);
+	BlessTupleDesc(tupdesc);
+
+	stats = pgstat_fetch_stat_toast_dict();
+	c = &stats->counters;
+
+	values[0] = Int64GetDatum(c->compressed);
+	values[1] = Int64GetDatum(c->compress_skipped);
+	values[2] = Int64GetDatum(c->decompressed);
+	values[3] = Int64GetDatum(c->contained);
+	values[4] = Int64GetDatum(c->cache_hits);
+	values[5] = Int64GetDatum(c->cache_misses);
+	values[6] = Int64GetDatum(c->dicts_trained);
+	values[7] = Int64GetDatum(c->dicts_retired);
+	values[8] = Int64GetDatum(c->dicts_deleted);
+	if (stats->stat_reset_timestamp != 0)
+		values[9] = TimestampTzGetDatum(stats->stat_reset_timestamp);
+	else
+		nulls[9] = true;
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
  * pg_stat_lock_build_tuples
  *
  * Helper routine for pg_stat_get_lock() and pg_stat_get_backend_lock(),
@@ -2098,6 +2155,7 @@ pg_stat_reset_shared(PG_FUNCTION_ARGS)
 		pgstat_reset_of_kind(PGSTAT_KIND_LOCK);
 		XLogPrefetchResetStats();
 		pgstat_reset_of_kind(PGSTAT_KIND_SLRU);
+		pgstat_reset_of_kind(PGSTAT_KIND_TOAST_DICT);
 		pgstat_reset_of_kind(PGSTAT_KIND_WAL);
 
 		PG_RETURN_VOID();
@@ -2119,13 +2177,15 @@ pg_stat_reset_shared(PG_FUNCTION_ARGS)
 		XLogPrefetchResetStats();
 	else if (strcmp(target, "slru") == 0)
 		pgstat_reset_of_kind(PGSTAT_KIND_SLRU);
+	else if (strcmp(target, "toast_dictionary") == 0)
+		pgstat_reset_of_kind(PGSTAT_KIND_TOAST_DICT);
 	else if (strcmp(target, "wal") == 0)
 		pgstat_reset_of_kind(PGSTAT_KIND_WAL);
 	else
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("unrecognized reset target: \"%s\"", target),
-				 errhint("Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"lock\", \"recovery_prefetch\", \"slru\", or \"wal\".")));
+				 errhint("Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"lock\", \"recovery_prefetch\", \"slru\", \"toast_dictionary\", or \"wal\".")));
 
 	PG_RETURN_VOID();
 }

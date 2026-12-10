@@ -476,6 +476,56 @@ SELECT bool_and(f1 = doc(id)) AS copies_ok FROM cmcopy WHERE id <= 400;
 SELECT bool_and(f1 = doc(id)) AS copies_ok FROM cmcopy2 WHERE id <= 400;
 SELECT bool_and((p).a = arr[1]) AS nested_ok FROM cmnest;
 
+----------------------------------------------------------------------
+-- Cumulative statistics in pg_stat_toast_dictionary
+----------------------------------------------------------------------
+
+-- No other test using dictionaries runs with this one, so the counters see
+-- only what is done here.  Flush what this session has counted so far, then
+-- reset them.
+SELECT pg_stat_force_next_flush();
+SELECT pg_stat_reset_shared('toast_dictionary');
+SELECT stats_reset IS NOT NULL AS was_reset,
+       compressed + compress_skipped + decompressed + contained + cache_hits +
+       cache_misses + dicts_trained + dicts_retired + dicts_deleted AS total
+  FROM pg_stat_toast_dictionary;
+
+-- 100 values compressed before the column has a dictionary, 100 with it,
+-- and those 100 read back; then all 200 copied to another table, which
+-- decompresses the 100 dictionary values and, having no dictionary,
+-- compresses them without one.  Each dictionary compression and
+-- decompression looks up the dictionary in the backend's cache once.
+-- Autovacuum is off so that no ANALYZE in another backend reads the values.
+CREATE TABLE cmstat (id int, f1 text COMPRESSION zstd_dict)
+  WITH (autovacuum_enabled = off);
+INSERT INTO cmstat SELECT g, doc(g) FROM generate_series(1, 100) g;
+SELECT pg_train_toast_dictionary('cmstat', 'f1', 4096) IS NOT NULL AS trained;
+INSERT INTO cmstat SELECT g, doc(g) FROM generate_series(101, 200) g;
+SELECT bool_and(f1 = doc(id)) AS all_equal FROM cmstat;
+CREATE TABLE cmstat2 (id int, f1 text COMPRESSION zstd_dict)
+  WITH (autovacuum_enabled = off);
+INSERT INTO cmstat2 SELECT * FROM cmstat;
+SELECT pg_stat_force_next_flush();
+SELECT compressed, compress_skipped, decompressed, contained,
+       cache_hits + cache_misses AS cache_lookups, cache_misses > 0 AS cache_missed,
+       dicts_trained, dicts_retired, dicts_deleted
+  FROM pg_stat_toast_dictionary;
+
+-- A second dictionary, then a rewrite: it decompresses the 100 values of
+-- the first one at the column boundary, recompresses them with the second,
+-- and retires the first.  The next rewrite, in a later transaction, deletes
+-- it.  Training reads values too, so check decompressed only through the
+-- cache lookups.
+SELECT pg_train_toast_dictionary('cmstat', 'f1', 4096) IS NOT NULL AS trained;
+REPACK cmstat;
+REPACK cmstat;
+SELECT pg_stat_force_next_flush();
+SELECT compressed, contained, dicts_trained, dicts_retired, dicts_deleted,
+       cache_hits + cache_misses = compressed + decompressed AS lookups_ok
+  FROM pg_stat_toast_dictionary;
+SELECT bool_and(f1 = doc(id)) AS all_equal FROM cmstat;
+DROP TABLE cmstat, cmstat2;
+
 -- Leave a table with a current, a non-current, and a retired dictionary
 -- behind, so that the pg_upgrade test carries dictionaries over.
 CREATE TABLE public.zstd_dict_upgrade (id int, f1 text COMPRESSION zstd_dict);

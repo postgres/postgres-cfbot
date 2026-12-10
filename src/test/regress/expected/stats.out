@@ -105,23 +105,24 @@ SELECT id, name, fixed_amount,
   FROM pg_stat_kind_info
   WHERE builtin
   ORDER BY id;
- id |     name     | fixed_amount | across_db | write_to_file 
-----+--------------+--------------+-----------+---------------
-  1 | database     | f            | t         | t
-  2 | relation     | f            | f         | t
-  3 | index        | f            | f         | t
-  4 | function     | f            | f         | t
-  5 | replslot     | f            | t         | t
-  6 | subscription | f            | t         | t
-  7 | backend      | f            | t         | f
-  8 | archiver     | t            | f         | t
-  9 | bgwriter     | t            | f         | t
- 10 | checkpointer | t            | f         | t
- 11 | io           | t            | f         | t
- 12 | lock         | t            | f         | t
- 13 | slru         | t            | f         | t
- 14 | wal          | t            | f         | t
-(14 rows)
+ id |       name       | fixed_amount | across_db | write_to_file 
+----+------------------+--------------+-----------+---------------
+  1 | database         | f            | t         | t
+  2 | relation         | f            | f         | t
+  3 | index            | f            | f         | t
+  4 | function         | f            | f         | t
+  5 | replslot         | f            | t         | t
+  6 | subscription     | f            | t         | t
+  7 | backend          | f            | t         | f
+  8 | archiver         | t            | f         | t
+  9 | bgwriter         | t            | f         | t
+ 10 | checkpointer     | t            | f         | t
+ 11 | io               | t            | f         | t
+ 12 | lock             | t            | f         | t
+ 13 | slru             | t            | f         | t
+ 14 | wal              | t            | f         | t
+ 15 | toast_dictionary | t            | f         | t
+(15 rows)
 
 -- ensure that both seqscan and indexscan plans are allowed
 SET enable_seqscan TO on;
@@ -1271,6 +1272,20 @@ SELECT max(stats_reset) > :'slru_reset_ts'::timestamptz FROM pg_stat_slru;
  t
 (1 row)
 
+-- Test that reset_shared with toast_dictionary specified as the stats type works
+SELECT stats_reset AS toast_dictionary_reset_ts FROM pg_stat_toast_dictionary \gset
+SELECT pg_stat_reset_shared('toast_dictionary');
+ pg_stat_reset_shared 
+----------------------
+ 
+(1 row)
+
+SELECT stats_reset > :'toast_dictionary_reset_ts'::timestamptz FROM pg_stat_toast_dictionary;
+ ?column? 
+----------
+ t
+(1 row)
+
 -- Test that reset_shared with wal specified as the stats type works
 SELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \gset
 SELECT pg_stat_reset_shared('wal');
@@ -1288,7 +1303,7 @@ SELECT stats_reset > :'wal_reset_ts'::timestamptz FROM pg_stat_wal;
 -- Test error case for reset_shared with unknown stats type
 SELECT pg_stat_reset_shared('unknown');
 ERROR:  unrecognized reset target: "unknown"
-HINT:  Target must be "archiver", "bgwriter", "checkpointer", "io", "lock", "recovery_prefetch", "slru", or "wal".
+HINT:  Target must be "archiver", "bgwriter", "checkpointer", "io", "lock", "recovery_prefetch", "slru", "toast_dictionary", or "wal".
 -- Test that reset works for pg_stat_database and pg_stat_database_conflicts
 -- Since pg_stat_database stats_reset starts out as NULL, reset it once first so that we
 -- have a baseline for comparison. The same for pg_stat_database_conflicts as it shares

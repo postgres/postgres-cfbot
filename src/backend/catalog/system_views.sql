@@ -1324,6 +1324,20 @@ CREATE VIEW pg_stat_wal AS
         w.stats_reset
     FROM pg_stat_get_wal() w;
 
+CREATE VIEW pg_stat_toast_dictionary AS
+    SELECT
+        t.compressed,
+        t.compress_skipped,
+        t.decompressed,
+        t.contained,
+        t.cache_hits,
+        t.cache_misses,
+        t.dicts_trained,
+        t.dicts_retired,
+        t.dicts_deleted,
+        t.stats_reset
+    FROM pg_stat_get_toast_dictionary() t;
+
 CREATE VIEW pg_stat_progress_analyze AS
     SELECT
         S.pid AS pid, S.datid AS datid, D.datname AS datname,

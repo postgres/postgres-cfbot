@@ -133,7 +133,12 @@ test: partition_join partition_prune reloptions hash_part indexing partition_agg
 # ----------
 # Another group of parallel tests (compression)
 # ----------
-test: compression compression_lz4 compression_pglz compression_zstd compression_zstd_dict compression_lz4_dict cluster
+test: compression compression_lz4 compression_pglz compression_zstd compression_zstd_dict cluster
+
+# compression_zstd_dict checks the cluster-wide counters of
+# pg_stat_toast_dictionary, so no other test using compression dictionaries
+# can run with it.
+test: compression_lz4_dict
 
 # event_trigger depends on create_am and cannot run concurrently with
 # any test that runs DDL

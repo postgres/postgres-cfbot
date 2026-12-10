@@ -2317,6 +2317,7 @@ PgStatShared_Relation
 PgStatShared_ReplSlot
 PgStatShared_SLRU
 PgStatShared_Subscription
+PgStatShared_ToastDict
 PgStatShared_Wal
 PgStat_ArchiverStats
 PgStat_Backend
@@ -2359,6 +2360,8 @@ PgStat_SubXactStatus
 PgStat_TableCounts
 PgStat_TableCountsXact
 PgStat_TableXactStatus
+PgStat_ToastDictCounters
+PgStat_ToastDictStats
 PgStat_WalCounters
 PgStat_WalStats
 PgXmlErrorContext
