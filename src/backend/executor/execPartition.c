@@ -511,14 +511,26 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 	ModifyTable *node = (ModifyTable *) mtstate->ps.plan;
 	Oid			partOid = dispatch->partdesc->oids[partidx];
 	Relation	partrel;
-	int			firstVarno = mtstate->resultRelInfo[0].ri_RangeTableIndex;
-	Relation	firstResultRel = mtstate->resultRelInfo[0].ri_RelationDesc;
+	Index		firstVarno = 0;
+	Relation	firstResultRel = NULL;
 	ResultRelInfo *leaf_part_rri;
 	MemoryContext oldcxt;
 	AttrMap    *part_attmap = NULL;
 	bool		found_whole_row;
 
 	oldcxt = MemoryContextSwitchTo(proute->memcxt);
+
+	/*
+	 * The per-target expression lists in the plan are indexed by
+	 * resultRelations.  Use the first relation in that list as the
+	 * reference even if startup pruning removed it from resultRelInfo.
+	 * COPY FROM has no plan and uses none of these expressions.
+	 */
+	if (node)
+	{
+		firstVarno = linitial_int(node->resultRelations);
+		firstResultRel = ExecGetRangeTableRelation(estate, firstVarno, true);
+	}
 
 	partrel = table_open(partOid, RowExclusiveLock);
 
@@ -581,10 +593,10 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 		 * Use the WCO list of the first plan as a reference to calculate
 		 * attno's for the WCO list of this partition.  In the INSERT case,
 		 * that refers to the root partitioned table, whereas in the UPDATE
-		 * tuple routing case, that refers to the first partition in the
-		 * mtstate->resultRelInfo array.  In any case, both that relation and
-		 * this partition should have the same columns, so we should be able
-		 * to map attributes successfully.
+		 * and MERGE tuple routing cases, that refers to the first partition
+		 * in the plan's resultRelations list.  In any case, both that
+		 * relation and this partition should have the same columns, so we
+		 * should be able to map attributes successfully.
 		 */
 		wcoList = linitial(node->withCheckOptionLists);
 
