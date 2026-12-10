@@ -23,6 +23,7 @@ OBJS = \
 	makefuncs.o \
 	multibitmapset.o \
 	nodeFuncs.o \
+	nodemetadata.o \
 	outfuncs.o \
 	params.o \
 	print.o \
@@ -88,11 +89,12 @@ $(top_builddir)/src/include/nodes/header-stamp: node-support-stamp
 	done
 	touch $@
 
-copyfuncs.o: copyfuncs.c copyfuncs.funcs.c copyfuncs.switch.c | node-support-stamp
-equalfuncs.o: equalfuncs.c equalfuncs.funcs.c equalfuncs.switch.c | node-support-stamp
-outfuncs.o: outfuncs.c outfuncs.funcs.c outfuncs.switch.c | node-support-stamp
+copyfuncs.o: copyfuncs.c copyfuncs.switch.c | node-support-stamp
+equalfuncs.o: equalfuncs.c equalfuncs.switch.c | node-support-stamp
+nodemetadata.o: nodemetadata.c nodemetadata.data.c | node-support-stamp
+outfuncs.o: outfuncs.c outfuncs.switch.c | node-support-stamp
 queryjumblefuncs.o: queryjumblefuncs.c queryjumblefuncs.funcs.c queryjumblefuncs.switch.c | node-support-stamp
-readfuncs.o:  readfuncs.c readfuncs.funcs.c readfuncs.switch.c | node-support-stamp
+readfuncs.o:  readfuncs.c readfuncs.switch.c | node-support-stamp
 
 clean:
-	rm -f node-support-stamp $(addsuffix funcs.funcs.c,copy equal out queryjumble read) $(addsuffix funcs.switch.c,copy equal out queryjumble read) nodetags.h
+	rm -f node-support-stamp queryjumblefuncs.funcs.c $(addsuffix funcs.switch.c,copy equal out queryjumble read) nodemetadata.data.c nodetags.h

@@ -21,7 +21,11 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "nodes/extensible.h"
+#include "nodes/nodemetadata.h"
 #include "nodes/nodes.h"
+#include "nodes/parsenodes.h"
+#include "nodes/pathnodes.h"
 #include "nodes/pg_list.h"
 #include "utils/datum.h"
 
@@ -123,21 +127,6 @@ static void outDouble(StringInfo str, double d);
 #define WRITE_OID_ARRAY(fldname, len) \
 	(appendStringInfoString(str, " :" CppAsString(fldname) " "), \
 	 writeOidCols(str, node->fldname, len))
-
-/* Write a variable-length array of Index */
-#define WRITE_INDEX_ARRAY(fldname, len) \
-	(appendStringInfoString(str, " :" CppAsString(fldname) " "), \
-	 writeIndexCols(str, node->fldname, len))
-
-/* Write a variable-length array of int */
-#define WRITE_INT_ARRAY(fldname, len) \
-	(appendStringInfoString(str, " :" CppAsString(fldname) " "), \
-	 writeIntCols(str, node->fldname, len))
-
-/* Write a variable-length array of bool */
-#define WRITE_BOOL_ARRAY(fldname, len) \
-	(appendStringInfoString(str, " :" CppAsString(fldname) " "), \
-	 writeBoolCols(str, node->fldname, len))
 
 #define booltostr(x)  ((x) ? "true" : "false")
 
@@ -247,9 +236,6 @@ fnname(StringInfo str, const datatype *arr, int len) \
 
 WRITE_SCALAR_ARRAY(writeAttrNumberCols, AttrNumber, " %d",)
 WRITE_SCALAR_ARRAY(writeOidCols, Oid, " %u",)
-WRITE_SCALAR_ARRAY(writeIndexCols, Index, " %u",)
-WRITE_SCALAR_ARRAY(writeIntCols, int, " %d",)
-WRITE_SCALAR_ARRAY(writeBoolCols, bool, " %s", booltostr)
 
 /*
  * Print an array (not a List) of Node pointers.
@@ -375,7 +361,232 @@ outDatum(StringInfo str, Datum value, int typlen, bool typbyval)
 }
 
 
-#include "outfuncs.funcs.c"
+/*
+ * Print an array of scalars described by fi, in the same format as
+ * WRITE_SCALAR_ARRAY's functions.
+ */
+static void
+writeScalarArray(StringInfo str, const char *arr, int len,
+				 const NodeFieldInfo *fi)
+{
+	if (arr == NULL)
+	{
+		appendStringInfoString(str, "<>");
+		return;
+	}
+
+	appendStringInfoChar(str, '(');
+
+	/*
+	 * Choose the element type once, outside the loop, rather than per
+	 * element.
+	 */
+	switch (fi->typeid)
+	{
+		case NFT_INT:
+			if (fi->elem_size == sizeof(int16))
+			{
+				const int16 *vals = (const int16 *) arr;
+
+				for (int i = 0; i < len; i++)
+					appendStringInfo(str, " %d", (int) vals[i]);
+			}
+			else if (fi->elem_size == sizeof(int32))
+			{
+				const int32 *vals = (const int32 *) arr;
+
+				for (int i = 0; i < len; i++)
+					appendStringInfo(str, " %d", (int) vals[i]);
+			}
+			else
+				elog(ERROR, "unexpected array element size %d",
+					 (int) fi->elem_size);
+			break;
+		case NFT_UINT:
+		case NFT_OID:
+			{
+				const uint32 *vals = (const uint32 *) arr;
+
+				if (fi->elem_size != sizeof(uint32))
+					elog(ERROR, "unexpected array element size %d",
+						 (int) fi->elem_size);
+				for (int i = 0; i < len; i++)
+					appendStringInfo(str, " %u", vals[i]);
+			}
+			break;
+		case NFT_BOOL:
+			{
+				const bool *vals = (const bool *) arr;
+
+				for (int i = 0; i < len; i++)
+					appendStringInfo(str, " %s", booltostr(vals[i]));
+			}
+			break;
+		default:
+			elog(ERROR, "unsupported array element type %d", fi->typeid);
+	}
+
+	appendStringInfoChar(str, ')');
+}
+
+/*
+ * outNodeGeneric
+ *	  Write a node using the field metadata from gen_node_support.pl.
+ *
+ * We print the upper-cased type name, then walk the type's NodeFieldInfo
+ * entries and print " :fieldname value" for each field marked
+ * NODEFIELD_WRITE, in struct order.  Fields inherited from a supertype carry
+ * dotted names such as "plan.targetlist".  The output is the same as that of
+ * the per-node functions that gen_node_support.pl used to generate, so
+ * stored node trees are unaffected.
+ *
+ * Node types with custom_read_write never get here; outNode() sends those to
+ * their hand-written functions.
+ */
+static void
+outNodeGeneric(StringInfo str, const void *node)
+{
+	const NodeTypeInfo *ti = GetNodeTypeInfo(nodeTag(node));
+	const char *name;
+
+	if (ti == NULL || !(ti->flags & NODETYPE_WRITE))
+	{
+		/*
+		 * This should be an ERROR, but it's too useful to be able to dump
+		 * structures that outNode only understands part of.
+		 */
+		elog(WARNING, "could not dump unrecognized node type: %d",
+			 (int) nodeTag(node));
+		return;
+	}
+
+	/* output format starts with upper case node type name */
+	for (name = NodeTypeInfoName(ti); *name; name++)
+		appendStringInfoChar(str, pg_ascii_toupper((unsigned char) *name));
+
+	for (int i = 0; i < ti->num_fields; i++)
+	{
+		const NodeFieldInfo *fi = &NodeFieldInfos[ti->first_field + i];
+		const void *p = NodeFieldConstPtr(node, fi);
+		const char *fname = NodeFieldInfoName(fi);
+
+		if (!(fi->flags & NODEFIELD_WRITE))
+			continue;
+
+		/* special treatments of several Path node fields */
+		if (fi->typeid == NFT_PARENT_RELIDS)
+		{
+			appendStringInfoString(str, " :parent_relids ");
+			outBitmapset(str, (*(RelOptInfo *const *) p)->relids);
+			continue;
+		}
+		if (fi->typeid == NFT_REQ_OUTER)
+		{
+			const ParamPathInfo *ppi = *(ParamPathInfo *const *) p;
+
+			appendStringInfoString(str, " :required_outer ");
+			outBitmapset(str, ppi ? ppi->ppi_req_outer : NULL);
+			continue;
+		}
+		if (fi->typeid == NFT_NONDEFAULT_PATHTARGET)
+		{
+			const NodeFieldInfo *pfi =
+				&NodeFieldInfos[ti->first_field + fi->array_size_field];
+			const RelOptInfo *parent =
+				*(RelOptInfo *const *) NodeFieldConstPtr(node, pfi);
+			const PathTarget *target = *(PathTarget *const *) p;
+
+			if (target == parent->reltarget)
+				continue;
+		}
+		if (fi->typeid == NFT_QUALCOST)
+		{
+			appendStringInfo(str, " :%s.startup ", fname);
+			outDouble(str, ((const QualCost *) p)->startup);
+			appendStringInfo(str, " :%s.per_tuple ", fname);
+			outDouble(str, ((const QualCost *) p)->per_tuple);
+			continue;
+		}
+
+		appendStringInfoString(str, " :");
+		appendStringInfoString(str, fname);
+		appendStringInfoChar(str, ' ');
+
+		if (fi->flags & (NODEFIELD_ARRAY | NODEFIELD_INLINE_ARRAY))
+		{
+			int			len = NodeFieldArrayLength(node, ti, fi);
+			const char *arr;
+
+			if (fi->flags & NODEFIELD_INLINE_ARRAY)
+				arr = p;
+			else
+				arr = *(const char *const *) p;
+
+			if (fi->typeid > 0)
+				writeNodeArray(str, (const Node *const *) arr, len);
+			else
+				writeScalarArray(str, arr, len, fi);
+			continue;
+		}
+
+		if (fi->typeid > 0 || fi->typeid == NFT_NONDEFAULT_PATHTARGET)
+		{
+			outNode(str, *(const void *const *) p);
+			continue;
+		}
+
+		switch (fi->typeid)
+		{
+			case NFT_INT:
+			case NFT_ENUM:
+				appendStringInfo(str, "%d", (int) NodeFieldGetInt(p, fi->size));
+				break;
+			case NFT_UINT:
+			case NFT_OID:
+				appendStringInfo(str, "%u",
+								 (unsigned int) NodeFieldGetUInt(p, fi->size));
+				break;
+			case NFT_INT64:
+				appendStringInfo(str, INT64_FORMAT, *(const int64 *) p);
+				break;
+			case NFT_UINT64:
+				appendStringInfo(str, UINT64_FORMAT, *(const uint64 *) p);
+				break;
+			case NFT_LONG:
+				appendStringInfo(str, "%ld", *(const long *) p);
+				break;
+			case NFT_CHAR:
+				outChar(str, *(const char *) p);
+				break;
+			case NFT_BOOL:
+				appendStringInfoString(str, booltostr(*(const bool *) p));
+				break;
+			case NFT_DOUBLE:
+				outDouble(str, *(const double *) p);
+				break;
+			case NFT_LOCATION:
+				appendStringInfo(str, "%d",
+								 write_location_fields ? *(const ParseLoc *) p : -1);
+				break;
+			case NFT_STRING:
+				outToken(str, *(const char *const *) p);
+				break;
+			case NFT_BITMAPSET:
+				outBitmapset(str, *(const Bitmapset *const *) p);
+				break;
+			case NFT_CUSTOM_SCAN_METHODS:
+				/* CustomName is a key to lookup CustomScanMethods */
+				outToken(str, (*(const CustomScanMethods *const *) p)->CustomName);
+				break;
+			case NFT_CUSTOM_PATH_METHODS:
+				outToken(str, (*(const CustomPathMethods * const *) p)->CustomName);
+				break;
+			default:
+				elog(ERROR, "cannot write field \"%s\" of node type %d",
+					 fname, (int) nodeTag(node));
+		}
+	}
+}
 
 
 /*
@@ -755,13 +966,7 @@ outNode(StringInfo str, const void *obj)
 #include "outfuncs.switch.c"
 
 			default:
-
-				/*
-				 * This should be an ERROR, but it's too useful to be able to
-				 * dump structures that outNode only understands part of.
-				 */
-				elog(WARNING, "could not dump unrecognized node type: %d",
-					 (int) nodeTag(obj));
+				outNodeGeneric(str, obj);
 				break;
 		}
 		appendStringInfoChar(str, '}');
