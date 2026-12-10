@@ -107,6 +107,30 @@ typedef struct pg_atomic_uint64
 
 #endif /* defined(HAVE_GCC__ATOMIC_INT64_CAS) || defined(HAVE_GCC__SYNC_INT64_CAS) */
 
+/* Optional native 128-bit atomics, with independently readable 64-bit halves. */
+#if !defined(PG_HAVE_ATOMIC_U128_SUPPORT) && defined(HAVE_INT128) && \
+	defined(HAVE_GCC__SYNC_INT128_CAS) && \
+	defined(PG_HAVE_ATOMIC_U64_SUPPORT) && !defined(PG_DISABLE_64_BIT_ATOMICS)
+#define PG_HAVE_ATOMIC_U128_SUPPORT
+typedef union pg_atomic_uint128
+{
+	alignas(16) volatile uint128 value;
+	struct
+	{
+#ifdef WORDS_BIGENDIAN
+		pg_atomic_uint64 high;
+		pg_atomic_uint64 low;
+#else
+		pg_atomic_uint64 low;
+		pg_atomic_uint64 high;
+#endif
+	}			parts;
+} pg_atomic_uint128;
+
+StaticAssertDecl(sizeof(pg_atomic_uint64) == sizeof(uint64),
+				 "native 64-bit atomics must fit in a 128-bit atomic");
+#endif
+
 #ifdef PG_HAVE_ATOMIC_FLAG_SUPPORT
 
 #if defined(HAVE_GCC__SYNC_CHAR_TAS) || defined(HAVE_GCC__SYNC_INT32_TAS)
@@ -324,3 +348,28 @@ pg_atomic_fetch_or_u64_impl(volatile pg_atomic_uint64 *ptr, uint64 or_)
 #endif
 
 #endif /* !defined(PG_DISABLE_64_BIT_ATOMICS) */
+
+#if !defined(PG_HAVE_ATOMIC_COMPARE_EXCHANGE_PAIR128) && \
+	defined(PG_HAVE_ATOMIC_U128_SUPPORT) && defined(HAVE_GCC__SYNC_INT128_CAS)
+#define PG_HAVE_ATOMIC_COMPARE_EXCHANGE_PAIR128
+static inline bool
+pg_atomic_compare_exchange_pair128_impl(volatile pg_atomic_uint128 *ptr,
+										uint64 *expected_low,
+										uint64 *expected_high,
+										uint64 new_low, uint64 new_high)
+{
+	uint128		expected;
+	uint128		newval;
+	uint128		current;
+	bool		ret;
+
+	expected = ((uint128) *expected_high << 64) | *expected_low;
+	newval = ((uint128) new_high << 64) | new_low;
+	current = __sync_val_compare_and_swap(&ptr->value, expected, newval);
+	ret = current == expected;
+
+	*expected_low = (uint64) current;
+	*expected_high = (uint64) (current >> 64);
+	return ret;
+}
+#endif
