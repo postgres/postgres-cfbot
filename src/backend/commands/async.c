@@ -1364,6 +1364,33 @@ PreCommit_Notify(void)
 				queueWritten = true;
 				firstIteration = false;
 			}
+			if (asyncQueueIsFull() &&
+				LWLockConditionalAcquire(NotifyQueueTailLock, LW_EXCLUSIVE))
+			{
+				/*
+				 * The global tail is only advanced every few pages of queue
+				 * writes (see asyncQueueAddEntries()), so it may lag behind.
+				 * Once the queue is full, nobody can write to it anymore, and
+				 * the lag would never be made up for: the queue would stay
+				 * full even after whatever held the tail back is gone.  So
+				 * advance the tail now, before giving up.  It won't move past
+				 * the entries of transactions that are still running, ours
+				 * included (see asyncQueueComputeTail()), so a transaction
+				 * that needs more room than the whole queue still fails.
+				 *
+				 * Changing the tail requires NotifyQueueTailLock, which is
+				 * normally acquired before NotifyQueueLock.  We can't wait
+				 * for it here, but if someone else holds it, they are either
+				 * advancing the tail themselves or need it to stay put for
+				 * now, and a later attempt will find the queue in better
+				 * shape.  We can't remove the pages the tail moves past while
+				 * holding NotifyQueueLock, so leave that to
+				 * asyncQueueAdvanceTail() at our commit.
+				 */
+				QUEUE_TAIL = asyncQueueComputeTail();
+				LWLockRelease(NotifyQueueTailLock);
+				tryAdvanceTail = true;
+			}
 			asyncQueueFillWarning();
 			if (asyncQueueIsFull())
 				ereport(ERROR,

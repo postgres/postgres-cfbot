@@ -1,0 +1,54 @@
+# The NOTIFY queue's global tail is only advanced every few pages of queue
+# writes, so it can lag behind.  Once the queue is full, nobody can write to
+# it anymore, so a transaction that finds the queue full must advance the tail
+# itself.  Otherwise the queue stays full even after the listener that held
+# the tail back has stopped listening.
+#
+# This relies on max_notify_queue_pages = 64, see extra.conf.  It doesn't use
+# injection points, but needs a small queue like notify_tail does.
+
+# A listener that stays inside a transaction can't read its notifications, so
+# it holds the tail back.  Its notifications are never printed: it stops
+# listening in the same transaction.
+session listener
+step l_listen	{ LISTEN ch_fill; }
+step l_begin	{ BEGIN; }
+step l_unlisten	{ UNLISTEN *; COMMIT; }
+teardown		{ UNLISTEN *; }
+
+session notifier
+setup
+{
+	-- suppress the queue fill warning, whose detail shows a PID
+	SET client_min_messages = error;
+}
+step n_fill
+{
+	DO $$
+	BEGIN
+		FOR i IN 1..1000 LOOP
+			PERFORM pg_notify('ch_fill', repeat('x', 7000));
+			COMMIT;
+		END LOOP;
+	END
+	$$;
+}
+# 66 notifications of 7000 bytes take 66 pages, more than the whole queue.
+step n_big
+{
+	SELECT count(pg_notify('ch_big', lpad(g::text, 7000, 'x')))
+	  FROM generate_series(1, 66) g;
+}
+step n_notify	{ NOTIFY ch_other, 'after'; }
+step n_usage	{ SELECT pg_notification_queue_usage() < 0.1 AS mostly_empty; }
+
+# The queue fills up while the listener holds the tail back, and stays full
+# for as long as it does.  After the listener stops listening, notifying
+# works again.
+permutation l_listen l_begin n_fill n_notify l_unlisten n_notify n_usage
+
+# A transaction that needs more room than the whole queue fails, even though
+# nobody listens.  Advancing the tail when the queue is full must not move it
+# past the transaction's own entries: a backend that starts listening before
+# the transaction commits has to read all of them.
+permutation n_big n_notify n_usage
