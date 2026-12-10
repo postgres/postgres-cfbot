@@ -559,6 +559,9 @@ CopyStmt
 CopyToRoutine
 CopyToState
 CopyToStateData
+CoroFunc
+CoroResult
+Coroutine
 Cost
 CostSelector
 Counters
@@ -1765,6 +1768,7 @@ MergeStmt
 MergeSupportFunc
 MergeWhenClause
 MetaCommand
+MetaCommandResult
 MinMaxAggInfo
 MinMaxAggPath
 MinMaxExpr
@@ -2720,6 +2724,7 @@ RuleInfo
 RuleLock
 RuleStmt
 RunMode
+RunState
 RunningTransactions
 RunningTransactionsData
 SASLStatus
@@ -4297,6 +4302,7 @@ slist_mutable_iter
 slist_node
 slock_t
 socket_set
+socket_wait_method
 socklen_t
 spgBulkDeleteState
 spgChooseIn

@@ -606,7 +606,9 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
       <term><option>--progress=</option><replaceable>sec</replaceable></term>
       <listitem>
        <para>
-        Show progress report every <replaceable>sec</replaceable> seconds.  The report
+        Show progress report every <replaceable>sec</replaceable> seconds.
+        The value may include a fractional part, for example 0.5 for a
+        half-second interval.  The report
         includes the time since the beginning of the run, the TPS since the
         last report, and the transaction latency average, standard deviation,
         and the number of failed transactions since the last report. Under
@@ -833,6 +835,19 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
       </listitem>
      </varlistentry>
 
+     <varlistentry id="pgbench-option-low-latency">
+      <term><option>--low-latency</option></term>
+      <listitem>
+       <para>
+        Run in low-latency mode: <application>pgbench</application> threads
+        check client sockets on every pass of the event loop, so a response
+        that arrived while the thread was busy with other clients is
+        dispatched immediately, rather than waiting for the next blocking
+        check.  This can slightly increase CPU usage.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="pgbench-option-max-tries">
       <term><option>--max-tries=<replaceable>number_of_tries</replaceable></option></term>
       <listitem>
@@ -924,6 +939,19 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
        <para>
         Show the actual code of builtin script <replaceable>scriptname</replaceable>
         on stderr, and exit immediately.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="pgbench-option-socket-wait">
+      <term><option>--socket-wait=</option><replaceable>method</replaceable></term>
+      <listitem>
+       <para>
+        Select the method that <application>pgbench</application> uses to
+        wait for client socket input: <literal>epoll</literal>,
+        <literal>ppoll</literal>, or <literal>select</literal>.  By default,
+        <literal>ppoll</literal> is used. It is an error to request a method
+        that is not supported on the current platform.
        </para>
       </listitem>
      </varlistentry>
@@ -1047,6 +1075,29 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
     <listitem>
      <para>
       Default connection parameters.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="pgbench-environment-pgbenchlowlatency">
+    <term><envar>PGBENCH_LOW_LATENCY</envar></term>
+    <listitem>
+     <para>
+      Behaves the same as the <option>--low-latency</option> option.  The
+      option takes precedence over the environment variable.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="pgbench-environment-pgbenchsocketwait">
+    <term><envar>PGBENCH_SOCKET_WAIT</envar></term>
+    <listitem>
+     <para>
+      Behaves the same as the <option>--socket-wait</option> option, in
+      that it selects the method used to wait for client socket input
+      (<literal>epoll</literal>, <literal>ppoll</literal>, or
+      <literal>select</literal>).  The option takes precedence over the
+      environment variable.
      </para>
     </listitem>
    </varlistentry>

@@ -3206,6 +3206,7 @@ func_checks = [
   # required. Just checking for dlsym() ought to suffice.
   ['dlsym', {'dependencies': [dl_dep], 'define': false}],
   ['elf_aux_info'],
+  ['epoll_pwait2'],
   ['explicit_bzero'],
   ['explicit_memset'],
   ['getauxval'],
