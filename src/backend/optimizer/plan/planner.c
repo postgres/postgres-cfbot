@@ -247,6 +247,7 @@ static void optimize_window_clauses(PlannerInfo *root,
 									WindowFuncLists *wflists);
 static List *select_active_windows(PlannerInfo *root, WindowFuncLists *wflists);
 static void name_active_windows(List *activeWindows);
+static bool add_define_inputs_walker(Node *node, PathTarget *input_target);
 static PathTarget *make_window_input_target(PlannerInfo *root,
 											PathTarget *final_target,
 											List *activeWindows);
@@ -1046,6 +1047,28 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 												EXPRKIND_LIMIT);
 		wc->endOffset = preprocess_expression(root, wc->endOffset,
 											  EXPRKIND_LIMIT);
+		foreach_node(TargetEntry, tle, wc->defineClause)
+		{
+			List	   *qual;
+
+			qual = (List *) preprocess_expression(root,
+												  (Node *) tle->expr,
+												  EXPRKIND_QUAL);
+
+			tle->expr = make_ands_explicit(qual);
+		}
+
+		/*
+		 * Reject volatile expressions in an RPR DEFINE clause.  This is done
+		 * here, not during parse analysis, to follow the convention of not
+		 * checking expression volatility while parsing.  A subquery the
+		 * planner discards before reaching this point is therefore not
+		 * checked, which is the same rule that lets a volatile fold away.
+		 */
+		if (contain_volatile_functions((Node *) wc->defineClause))
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("DEFINE clause cannot contain volatile functions"));
 	}
 
 	parse->limitOffset = preprocess_expression(root, parse->limitOffset,
@@ -1226,6 +1249,21 @@ subquery_planner(PlannerGlobal *glob, Query *parse, char *plan_name,
 			flatten_group_exprs(root, root->parse, (Node *) parse->targetList);
 		parse->havingQual =
 			flatten_group_exprs(root, root->parse, parse->havingQual);
+
+		/*
+		 * A row pattern DEFINE clause holds an expression tree of its own, so
+		 * parseCheckAggregates() put GROUP Vars into it as well.  Expand them
+		 * here too, and with the root, so that the varnullingrels a grouping
+		 * set attached survive onto the replacement -- setrefs.c matches the
+		 * DEFINE copy against the target list copy and insists they agree.
+		 */
+		foreach_node(WindowClause, wc, parse->windowClause)
+		{
+			if (wc->defineClause != NIL)
+				wc->defineClause = (List *)
+					flatten_group_exprs(root, root->parse,
+										(Node *) wc->defineClause);
+		}
 	}
 
 	/* Constant-folding might have removed all set-returning functions */
@@ -1915,6 +1953,36 @@ grouping_planner(PlannerInfo *root, double tuple_fraction,
 			}
 			else
 				parse->hasWindowFuncs = false;
+		}
+
+		/*
+		 * Empty the DEFINE clause of every window clause that will not be
+		 * executed.  Whoever settles that a window clause is not executed is
+		 * responsible for this: build_base_rel_tlists() marks what a DEFINE
+		 * clause reads as needed at relation 0, and a column needed by
+		 * nothing that runs keeps an outer join from being removed.  A
+		 * Query-wide rewriter cannot tell a dead window's Vars from a live
+		 * one's either: join removal deletes a relid from the whole parse
+		 * tree with ChangeVarNodes(..., INVALID_VAR, ...) once nothing needs
+		 * the relation, which requires that no ordinary Var of it be left
+		 * anywhere.  This runs for a subquery too, when the subquery is
+		 * planned, and so before its own query_planner() removes any join.
+		 *
+		 * Only defineClause is cleared, not the window clause itself: winref
+		 * is a one-based index into windowClause, so the list must keep its
+		 * length and its order.  rpPattern stays too.  It holds no Vars, a
+		 * pattern variable with no definition means TRUE, and it is what
+		 * marks the clause as a row pattern window.
+		 *
+		 * This covers a window clause no window function names, and equally a
+		 * query whose window functions were all folded away above, where
+		 * activeWindows stays empty.
+		 */
+		foreach_node(WindowClause, wc, parse->windowClause)
+		{
+			if (wc->defineClause != NIL &&
+				!list_member_ptr(activeWindows, wc))
+				wc->defineClause = NIL;
 		}
 
 		/*
@@ -5930,6 +5998,29 @@ make_group_input_target(PlannerInfo *root, PathTarget *final_target)
 	}
 	add_new_columns_to_pathtarget(input_target, non_group_vars);
 
+	/*
+	 * The WindowAgg above evaluates DEFINE, so bring up the columns it reads,
+	 * stopping at a grouping expression computed whole.  grouping_planner()
+	 * has emptied the DEFINE clauses of windows that are not planned.
+	 */
+	foreach_node(WindowClause, wc, parse->windowClause)
+	{
+		Node	   *define = (Node *) wc->defineClause;
+
+		if (define == NULL)
+			continue;
+
+		/* the target is logically below the grouping step, as above */
+		if (parse->hasGroupRTE && parse->groupingSets != NIL)
+		{
+			Assert(root->group_rtindex > 0);
+			define = remove_nulling_relids(define,
+										   bms_make_singleton(root->group_rtindex),
+										   NULL);
+		}
+		(void) add_define_inputs_walker(define, input_target);
+	}
+
 	/* clean up cruft */
 	list_free(non_group_vars);
 	list_free(non_group_cols);
@@ -6147,6 +6238,14 @@ optimize_window_clauses(PlannerInfo *root, WindowFuncLists *wflists)
 		if (wflists->windowFuncs[wc->winref] == NIL)
 			continue;
 
+		/*
+		 * Do not let support functions replace the frame of a row pattern
+		 * recognition window with a non-RPR-compatible one.  RPR windows
+		 * require ROWS BETWEEN CURRENT ROW AND ...
+		 */
+		if (wc->rpPattern != NULL)
+			continue;
+
 		foreach(lc2, wflists->windowFuncs[wc->winref])
 		{
 			SupportRequestOptimizeWindowClause req;
@@ -6224,13 +6323,19 @@ optimize_window_clauses(PlannerInfo *root, WindowFuncLists *wflists)
 
 				/*
 				 * Perform the same duplicate check that is done in
-				 * transformWindowFuncCall.
+				 * transformWindowFuncCall.  wc is never an RPR clause here
+				 * (those are skipped above), but a support function is free
+				 * to hand it the frame options an RPR clause uses, so the RPR
+				 * fields still have to be compared.
 				 */
 				if (equal(wc->partitionClause, existing_wc->partitionClause) &&
 					equal(wc->orderClause, existing_wc->orderClause) &&
 					wc->frameOptions == existing_wc->frameOptions &&
 					equal(wc->startOffset, existing_wc->startOffset) &&
-					equal(wc->endOffset, existing_wc->endOffset))
+					equal(wc->endOffset, existing_wc->endOffset) &&
+					wc->rpSkipTo == existing_wc->rpSkipTo &&
+					equal(wc->defineClause, existing_wc->defineClause) &&
+					equal(wc->rpPattern, existing_wc->rpPattern))
 				{
 					ListCell   *lc4;
 
@@ -6440,6 +6545,46 @@ common_prefix_cmp(const void *a, const void *b)
 }
 
 /*
+ * add_define_inputs_walker
+ *	  Add to a WindowAgg's input target whatever a DEFINE clause reads that
+ *	  the target does not offer yet.
+ *
+ * This is the window's counterpart of the HAVING handling a few functions up:
+ * build_base_rel_tlists() marks the columns needed so they reach the top of
+ * the join tree, and the node's own input target has to ask for them again
+ * because the upper planner projects through explicit targets rather than
+ * propagating attr_needed.  make_group_input_target() does the same for
+ * havingQual, and calls this walker directly for the DEFINE clause.
+ *
+ * The walk stops at any expression the target already computes whole, since
+ * setrefs.c resolves the DEFINE copy of it against that column.  Stopping
+ * matters rather than merely saving work: under GROUP BY the Vars underneath
+ * a grouping expression are not available on their own, so descending into
+ * one would ask the grouping step for a column it cannot produce.  Below
+ * the grouping step, where make_group_input_target() calls it, the same
+ * stop only keeps the columns under a grouped expression from being added
+ * on their own next to it.
+ */
+static bool
+add_define_inputs_walker(Node *node, PathTarget *input_target)
+{
+	if (node == NULL)
+		return false;
+
+	if (list_member(input_target->exprs, node))
+		return false;
+
+	if (IsA(node, Var) || IsA(node, PlaceHolderVar))
+	{
+		add_new_column_to_pathtarget(input_target, (Expr *) node);
+		return false;
+	}
+
+	return expression_tree_walker(node, add_define_inputs_walker,
+								  input_target);
+}
+
+/*
  * make_window_input_target
  *	  Generate appropriate PathTarget for initial input to WindowAgg nodes.
  *
@@ -6571,6 +6716,21 @@ make_window_input_target(PlannerInfo *root,
 									   PVC_RECURSE_WINDOWFUNCS |
 									   PVC_INCLUDE_PLACEHOLDERS);
 	add_new_columns_to_pathtarget(input_target, flattenable_vars);
+
+	/*
+	 * A row pattern DEFINE clause is evaluated by the WindowAgg itself, so
+	 * everything it reads has to reach this target too.  Nothing above has a
+	 * reason to put it here: DEFINE is not part of the query's final target
+	 * list, and the window's own PARTITION BY/ORDER BY entries are added
+	 * whole, which does not make the Vars inside them available separately.
+	 * Add what is missing now, once the clause has the shape it will be
+	 * executed with.
+	 */
+	foreach_node(WindowClause, wc, activeWindows)
+	{
+		if (wc->defineClause != NIL)
+			add_define_inputs_walker((Node *) wc->defineClause, input_target);
+	}
 
 	/* clean up cruft */
 	list_free(flattenable_vars);
