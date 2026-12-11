@@ -5174,6 +5174,11 @@ RelationGetToastChunkIdType(Relation relation)
  * Otherwise, the returned tree is copied into the caller's memory context.
  * (We don't want to return a pointer to the relcache copy, since it could
  * disappear due to relcache invalidation.)
+ *
+ * The returned tree is not const-simplified.  What simplification produces
+ * depends on what the caller knows, such as which columns are NOT NULL, and
+ * on the current definitions of any functions it inlines.  Callers that need
+ * a simplified tree must simplify it themselves.
  */
 List *
 RelationGetIndexExpressions(Relation relation)
@@ -5206,15 +5211,6 @@ RelationGetIndexExpressions(Relation relation)
 	exprsString = TextDatumGetCString(exprsDatum);
 	result = (List *) stringToNode(exprsString);
 	pfree(exprsString);
-
-	/*
-	 * Run the expressions through eval_const_expressions. This is not just an
-	 * optimization, but is necessary, because the planner will be comparing
-	 * them to similarly-processed qual clauses, and may fail to detect valid
-	 * matches without this.  We must not use canonicalize_qual, however,
-	 * since these aren't qual expressions.
-	 */
-	result = (List *) eval_const_expressions(NULL, (Node *) result);
 
 	/* May as well fix opfuncids too */
 	fix_opfuncids((Node *) result);
@@ -5282,11 +5278,14 @@ RelationGetDummyIndexExpressions(Relation relation)
  * RelationGetIndexPredicate -- get the index predicate for an index
  *
  * We cache the result of transforming pg_index.indpred into an implicit-AND
- * node tree (suitable for use in planning).
+ * node tree.
  * If the rel is not an index or has no predicate, we return NIL.
  * Otherwise, the returned tree is copied into the caller's memory context.
  * (We don't want to return a pointer to the relcache copy, since it could
  * disappear due to relcache invalidation.)
+ *
+ * As with RelationGetIndexExpressions, the returned tree is not
+ * const-simplified or canonicalized.
  */
 List *
 RelationGetIndexPredicate(Relation relation)
@@ -5319,19 +5318,6 @@ RelationGetIndexPredicate(Relation relation)
 	predString = TextDatumGetCString(predDatum);
 	result = (List *) stringToNode(predString);
 	pfree(predString);
-
-	/*
-	 * Run the expression through const-simplification and canonicalization.
-	 * This is not just an optimization, but is necessary, because the planner
-	 * will be comparing it to similarly-processed qual clauses, and may fail
-	 * to detect valid matches without this.  This must match the processing
-	 * done to qual clauses in preprocess_expression()!  (We can skip the
-	 * stuff involving subqueries, however, since we don't allow any in index
-	 * predicates.)
-	 */
-	result = (List *) eval_const_expressions(NULL, (Node *) result);
-
-	result = (List *) canonicalize_qual((Expr *) result, false);
 
 	/* Also convert to implicit-AND format */
 	result = make_ands_implicit((Expr *) result);
