@@ -589,6 +589,8 @@ CREATE SUBSCRIPTION <replaceable class="parameter">subscription_name</replaceabl
            the <structfield>xmin</structfield> of the
            <quote><literal>pg_conflict_detection</literal></quote> slot in
            <link linkend="view-pg-replication-slots">pg_replication_slots</link>.
+           Setting <xref linkend="guc-max-slot-xid-age"/> limits this
+           accumulation.
           </para>
 
           <para>
