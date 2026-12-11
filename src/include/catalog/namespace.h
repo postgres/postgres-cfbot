@@ -171,6 +171,10 @@ extern RangeVar *makeRangeVarFromNameList(const List *names);
 extern char *NameListToString(const List *names);
 extern char *NameListToQuotedString(const List *names);
 
+extern List *GetNamespaceRelations(Oid namespaceId, const char *relkinds);
+extern List *GetNamespaceFunctions(Oid namespaceId, bool functions,
+								   bool procedures);
+
 extern bool isTempNamespace(Oid namespaceId);
 extern bool isTempToastNamespace(Oid namespaceId);
 extern bool isTempOrTempToastNamespace(Oid namespaceId);

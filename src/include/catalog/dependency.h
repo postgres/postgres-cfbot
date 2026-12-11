@@ -200,6 +200,9 @@ extern Oid	getIdentitySequence(Relation rel, AttrNumber attnum, bool missing_ok)
 
 extern Oid	get_index_constraint(Oid indexId);
 
+extern List *getDependentObjectsOfClass(Oid classId, Oid refClassId,
+										Oid refObjectId);
+
 extern List *get_index_ref_constraints(Oid indexId);
 
 /* in pg_shdepend.c */
