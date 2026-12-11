@@ -109,3 +109,52 @@ step s1_drop_sub: DROP SUBSCRIPTION regress_sub_ddl;
 step s2_reassign_owner: REASSIGN OWNED BY regress_sub_ddl_user1 TO regress_sub_ddl_user2; <waiting ...>
 step s1_commit: COMMIT;
 step s2_reassign_owner: <... completed>
+
+starting permutation: s1_begin s1_alter_disable s2_alter_owner s1_drop_sub s1_commit
+step s1_begin: BEGIN;
+step s1_alter_disable: ALTER SUBSCRIPTION regress_sub_ddl DISABLE;
+step s2_alter_owner: ALTER SUBSCRIPTION regress_sub_ddl OWNER TO regress_sub_ddl_user2; <waiting ...>
+step s1_drop_sub: DROP SUBSCRIPTION regress_sub_ddl;
+step s1_commit: COMMIT;
+step s2_alter_owner: <... completed>
+ERROR:  subscription "regress_sub_ddl" does not exist
+
+starting permutation: s1_begin s1_alter_disable s2_reassign_owner s1_alter_log s1_commit s1_check_state
+step s1_begin: BEGIN;
+step s1_alter_disable: ALTER SUBSCRIPTION regress_sub_ddl DISABLE;
+step s2_reassign_owner: REASSIGN OWNED BY regress_sub_ddl_user1 TO regress_sub_ddl_user2; <waiting ...>
+step s1_alter_log: ALTER SUBSCRIPTION regress_sub_ddl SET (conflict_log_destination = 'log');
+step s1_commit: COMMIT;
+step s2_reassign_owner: <... completed>
+step s1_check_state: 
+	SELECT s.subname, s.subowner::regrole, s.subconflictlogdest,
+		   c.relowner::regrole AS clt_owner
+	FROM pg_subscription s
+	LEFT JOIN pg_class c ON c.oid = s.subconflictlogrelid
+	WHERE s.subname = 'regress_sub_ddl';
+
+subname        |subowner             |subconflictlogdest|clt_owner
+---------------+---------------------+------------------+---------
+regress_sub_ddl|regress_sub_ddl_user2|log               |         
+(1 row)
+
+
+starting permutation: s1_alter_log s1_begin s1_alter_table s2_alter_owner s1_commit s1_check_state
+step s1_alter_log: ALTER SUBSCRIPTION regress_sub_ddl SET (conflict_log_destination = 'log');
+step s1_begin: BEGIN;
+step s1_alter_table: ALTER SUBSCRIPTION regress_sub_ddl SET (conflict_log_destination = 'table');
+step s2_alter_owner: ALTER SUBSCRIPTION regress_sub_ddl OWNER TO regress_sub_ddl_user2; <waiting ...>
+step s1_commit: COMMIT;
+step s2_alter_owner: <... completed>
+step s1_check_state: 
+	SELECT s.subname, s.subowner::regrole, s.subconflictlogdest,
+		   c.relowner::regrole AS clt_owner
+	FROM pg_subscription s
+	LEFT JOIN pg_class c ON c.oid = s.subconflictlogrelid
+	WHERE s.subname = 'regress_sub_ddl';
+
+subname        |subowner             |subconflictlogdest|clt_owner            
+---------------+---------------------+------------------+---------------------
+regress_sub_ddl|regress_sub_ddl_user2|table             |regress_sub_ddl_user2
+(1 row)
+
