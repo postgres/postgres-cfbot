@@ -113,7 +113,8 @@ extern void DoCopy(ParseState *pstate, const CopyStmt *stmt,
 extern void ProcessCopyOptions(ParseState *pstate, CopyFormatOptions *opts_out, bool is_from, List *options);
 extern CopyFromState BeginCopyFrom(ParseState *pstate, Relation rel, Node *whereClause,
 								   const char *filename,
-								   bool is_program, copy_data_source_cb data_source_cb, List *attnamelist, List *options);
+								   bool is_program, copy_data_source_cb data_source_cb,
+								   List *attnamelist, List *options, bool progress);
 extern void EndCopyFrom(CopyFromState cstate);
 extern bool NextCopyFrom(CopyFromState cstate, ExprContext *econtext,
 						 Datum *values, bool *nulls);
