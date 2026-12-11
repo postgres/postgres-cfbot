@@ -1732,6 +1732,33 @@ booltestsel(PlannerInfo *root, BoolTestType booltesttype, Node *arg,
 			}
 		}
 	}
+	else if (is_notclause(arg))
+	{
+		/* NOT exchanges TRUE and FALSE, but leaves NULL unchanged. */
+		switch (booltesttype)
+		{
+			case IS_TRUE:
+				booltesttype = IS_FALSE;
+				break;
+			case IS_NOT_TRUE:
+				booltesttype = IS_NOT_FALSE;
+				break;
+			case IS_FALSE:
+				booltesttype = IS_TRUE;
+				break;
+			case IS_NOT_FALSE:
+				booltesttype = IS_NOT_TRUE;
+				break;
+			case IS_UNKNOWN:
+			case IS_NOT_UNKNOWN:
+				break;
+			default:
+				elog(ERROR, "unrecognized booltesttype: %d", (int) booltesttype);
+		}
+		selec = booltestsel(root, booltesttype,
+							(Node *) get_notclausearg((Expr *) arg),
+							varRelid, jointype, sjinfo);
+	}
 	else
 	{
 		/*
