@@ -5569,6 +5569,19 @@ point_inside(Point *p, int npts, Point *plist)
 
 	Assert(npts > 0);
 
+	/*
+	 * Comparisons with NaN are false, so lseg_crossing() can report crossings
+	 * that don't exist.  Report "outside" instead, like the GiST bounding-box
+	 * check.
+	 */
+	if (unlikely(isnan(p->x) || isnan(p->y)))
+		return 0;
+	for (i = 0; i < npts; i++)
+	{
+		if (unlikely(isnan(plist[i].x) || isnan(plist[i].y)))
+			return 0;
+	}
+
 	/* compute first polygon point relative to single point */
 	x0 = float8_mi(plist[0].x, p->x);
 	y0 = float8_mi(plist[0].y, p->y);
