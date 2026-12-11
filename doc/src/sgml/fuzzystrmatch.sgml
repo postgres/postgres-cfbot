@@ -269,8 +269,9 @@ levenshtein_less_equal(source text, target text, max_d int) returns int
    Both <literal>source</literal> and <literal>target</literal> can be any
    non-null string, with a maximum of 255 characters.  The cost parameters
    specify how much to charge for a character insertion, deletion, or
-   substitution, respectively.  You can omit the cost parameters, as in
-   the second version of the function; in that case they all default to 1.
+   substitution, respectively.  The cost parameters must not be negative.  You
+   can omit the cost parameters, as in the second version of the function; in
+   that case they all default to 1.
   </para>
 
   <para>
