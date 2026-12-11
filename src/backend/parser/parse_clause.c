@@ -2346,161 +2346,160 @@ flatten_grouping_sets(Node *expr, bool toplevel, bool *hasGroupingSets)
 }
 
 /*
- * Transform a single expression within a GROUP BY clause or grouping set.
+ * Working state for transforming a GROUP BY or PARTITION BY clause.
  *
- * The expression is added to the targetlist if not already present, and to the
- * flatresult list (which will become the groupClause) if not already present
- * there.  The sortClause is consulted for operator and sort order hints.
+ * The fields other than flatresult are fixed for the whole clause; they are
+ * kept here so that the recursive routines below don't each need a long list
+ * of pass-through arguments.
+ */
+typedef struct GroupClauseState
+{
+	ParseState *pstate;
+	List	  **targetlist;		/* reference to TargetEntry list */
+	List	   *sortClause;		/* ORDER BY clause (SortGroupClause nodes) */
+	ParseExprKind exprKind;		/* expression kind */
+	bool		useSQL99;		/* SQL99 rather than SQL92 syntax */
+	List	   *flatresult;		/* flat list of SortGroupClause nodes being
+								 * built; becomes the groupClause */
+} GroupClauseState;
+
+/*
+ * Find or create the targetlist entry for one grouping expression.
  *
- * Returns the ressortgroupref of the expression.
+ * This is the only step in which the SQL92 and SQL99 interpretations of a
+ * grouping item differ (SQL92 additionally allows output-column names and
+ * numbers).  If the expression is not already in the targetlist, it is added
+ * as a resjunk entry.
  *
- * flatresult	reference to flat list of SortGroupClause nodes
- * seen_local	bitmapset of sortgrouprefs already seen at the local level
- * pstate		ParseState
- * gexpr		node to transform
- * targetlist	reference to TargetEntry list
- * sortClause	ORDER BY clause (SortGroupClause nodes)
- * exprKind		expression kind
- * useSQL99		SQL99 rather than SQL92 syntax
- * toplevel		false if within any grouping set
+ * Items supplied by GROUP BY ALL are already targetlist entries (see
+ * groupByAllTargets), so they need no lookup.
+ */
+static TargetEntry *
+resolveGroupingExpr(GroupClauseState *gcs, Node *gexpr)
+{
+	if (IsA(gexpr, TargetEntry))
+		return (TargetEntry *) gexpr;
+
+	if (gcs->useSQL99)
+		return findTargetlistEntrySQL99(gcs->pstate, gexpr,
+										gcs->targetlist, gcs->exprKind);
+	else
+		return findTargetlistEntrySQL92(gcs->pstate, gexpr,
+										gcs->targetlist, gcs->exprKind);
+}
+
+/*
+ * Ensure that a targetlist entry is represented in the flat groupClause.
+ *
+ * If the entry is already in the flat list, nothing is added.  Otherwise a
+ * SortGroupClause is appended.  If the entry also appears in ORDER BY, the
+ * operator info is copied from the (first) matching ORDER BY item.  This means
+ * that if you write something like "GROUP BY foo ORDER BY foo USING <<<", the
+ * GROUP BY operation silently takes on the equality semantics implied by the
+ * ORDER BY.  There are two reasons to do this: it improves the odds that we
+ * can implement both GROUP BY and ORDER BY with a single sort step, and it
+ * allows the user to choose the equality semantics used by GROUP BY, should
+ * she be working with a datatype that has more than one equality operator.
+ * If there is no matching ORDER BY item, we fall back to addTargetToGroupList,
+ * which applies the datatype's default sort/group operators.
+ *
+ * If we're in a grouping set (toplevel is false), we force the requested
+ * ordering to be NULLS LAST, because if we have any hope of using a sorted agg
+ * for the job, we're going to be tacking on generated NULL values after the
+ * corresponding groups.  If the user demands nulls first, another sort step
+ * is going to be inevitable, but that's the planner's problem.
+ *
+ * This deliberately does not eliminate duplicates within a grouping list;
+ * that is the caller's business, since whether a duplicate can be dropped
+ * depends on where it appears.
+ *
+ * Returns the ressortgroupref of the entry, which is always nonzero.
  */
 static Index
-transformGroupClauseExpr(List **flatresult, Bitmapset *seen_local,
-						 ParseState *pstate, Node *gexpr,
-						 List **targetlist, List *sortClause,
-						 ParseExprKind exprKind, bool useSQL99, bool toplevel)
+addGroupingTarget(GroupClauseState *gcs, TargetEntry *tle,
+				  bool toplevel, int location)
 {
-	TargetEntry *tle;
-	bool		found = false;
-
-	if (useSQL99)
-		tle = findTargetlistEntrySQL99(pstate, gexpr,
-									   targetlist, exprKind);
-	else
-		tle = findTargetlistEntrySQL92(pstate, gexpr,
-									   targetlist, exprKind);
-
 	if (tle->ressortgroupref > 0)
 	{
-		ListCell   *sl;
-
-		/*
-		 * Eliminate duplicates (GROUP BY x, x) but only at local level.
-		 * (Duplicates in grouping sets can affect the number of returned
-		 * rows, so can't be dropped indiscriminately.)
-		 *
-		 * Since we don't care about anything except the sortgroupref, we can
-		 * use a bitmapset rather than scanning lists.
-		 */
-		if (bms_is_member(tle->ressortgroupref, seen_local))
-			return 0;
-
-		/*
-		 * If we're already in the flat clause list, we don't need to consider
-		 * adding ourselves again.
-		 */
-		found = targetIsInSortList(tle, InvalidOid, *flatresult);
-		if (found)
+		/* If we're already in the flat clause list, nothing to do */
+		if (targetIsInSortList(tle, InvalidOid, gcs->flatresult))
 			return tle->ressortgroupref;
 
-		/*
-		 * If the GROUP BY tlist entry also appears in ORDER BY, copy operator
-		 * info from the (first) matching ORDER BY item.  This means that if
-		 * you write something like "GROUP BY foo ORDER BY foo USING <<<", the
-		 * GROUP BY operation silently takes on the equality semantics implied
-		 * by the ORDER BY.  There are two reasons to do this: it improves the
-		 * odds that we can implement both GROUP BY and ORDER BY with a single
-		 * sort step, and it allows the user to choose the equality semantics
-		 * used by GROUP BY, should she be working with a datatype that has
-		 * more than one equality operator.
-		 *
-		 * If we're in a grouping set, though, we force our requested ordering
-		 * to be NULLS LAST, because if we have any hope of using a sorted agg
-		 * for the job, we're going to be tacking on generated NULL values
-		 * after the corresponding groups. If the user demands nulls first,
-		 * another sort step is going to be inevitable, but that's the
-		 * planner's problem.
-		 */
-
-		foreach(sl, sortClause)
+		foreach_node(SortGroupClause, sc, gcs->sortClause)
 		{
-			SortGroupClause *sc = (SortGroupClause *) lfirst(sl);
-
 			if (sc->tleSortGroupRef == tle->ressortgroupref)
 			{
 				SortGroupClause *grpc = copyObject(sc);
 
 				if (!toplevel)
 					grpc->nulls_first = false;
-				*flatresult = lappend(*flatresult, grpc);
-				found = true;
-				break;
+				gcs->flatresult = lappend(gcs->flatresult, grpc);
+				return tle->ressortgroupref;
 			}
 		}
 	}
 
-	/*
-	 * If no match in ORDER BY, just add it to the result using default
-	 * sort/group semantics.
-	 */
-	if (!found)
-		*flatresult = addTargetToGroupList(pstate, tle,
-										   *flatresult, *targetlist,
-										   exprLocation(gexpr));
+	/* No match in ORDER BY, so use default sort/group semantics */
+	gcs->flatresult = addTargetToGroupList(gcs->pstate, tle,
+										   gcs->flatresult, *gcs->targetlist,
+										   location);
 
-	/*
-	 * _something_ must have assigned us a sortgroupref by now...
-	 */
-
+	/* addTargetToGroupList must have assigned a sortgroupref */
+	Assert(tle->ressortgroupref > 0);
 	return tle->ressortgroupref;
 }
 
 /*
- * Transform a list of expressions within a GROUP BY clause or grouping set.
+ * Transform a single (non-grouping-set) item of a GROUP BY clause or grouping
+ * set: resolve it to a targetlist entry and add that to the flat groupClause.
+ *
+ * If seen_local is not NULL, the item belongs to a list within which
+ * duplicates (GROUP BY x, x) can be eliminated, and *seen_local tracks the
+ * sortgrouprefs already seen in that list.  Duplicates within grouping sets
+ * can affect the number of returned rows, so callers pass NULL when it is not
+ * safe to drop them.
+ *
+ * Returns the ressortgroupref of the item, or 0 if it was a duplicate that
+ * should be dropped from the enclosing list.
+ */
+static Index
+transformGroupingItem(GroupClauseState *gcs, Node *gexpr,
+					  Bitmapset **seen_local, bool toplevel)
+{
+	TargetEntry *tle = resolveGroupingExpr(gcs, gexpr);
+	Index		ref = addGroupingTarget(gcs, tle, toplevel,
+										exprLocation(gexpr));
+
+	if (seen_local)
+	{
+		if (bms_is_member(ref, *seen_local))
+			return 0;
+		*seen_local = bms_add_member(*seen_local, ref);
+	}
+
+	return ref;
+}
+
+/*
+ * Transform a list of expressions within a grouping set.
  *
  * The list of expressions belongs to a single clause within which duplicates
  * can be safely eliminated.
  *
  * Returns an integer list of ressortgroupref values.
- *
- * flatresult	reference to flat list of SortGroupClause nodes
- * pstate		ParseState
- * list			nodes to transform
- * targetlist	reference to TargetEntry list
- * sortClause	ORDER BY clause (SortGroupClause nodes)
- * exprKind		expression kind
- * useSQL99		SQL99 rather than SQL92 syntax
- * toplevel		false if within any grouping set
  */
 static List *
-transformGroupClauseList(List **flatresult,
-						 ParseState *pstate, List *list,
-						 List **targetlist, List *sortClause,
-						 ParseExprKind exprKind, bool useSQL99, bool toplevel)
+transformGroupClauseList(GroupClauseState *gcs, List *list)
 {
 	Bitmapset  *seen_local = NULL;
 	List	   *result = NIL;
-	ListCell   *gl;
 
-	foreach(gl, list)
+	foreach_ptr(Node, gexpr, list)
 	{
-		Node	   *gexpr = (Node *) lfirst(gl);
-
-		Index		ref = transformGroupClauseExpr(flatresult,
-												   seen_local,
-												   pstate,
-												   gexpr,
-												   targetlist,
-												   sortClause,
-												   exprKind,
-												   useSQL99,
-												   toplevel);
+		Index		ref = transformGroupingItem(gcs, gexpr, &seen_local, false);
 
 		if (ref > 0)
-		{
-			seen_local = bms_add_member(seen_local, ref);
 			result = lappend_int(result, ref);
-		}
 	}
 
 	return result;
@@ -2515,37 +2514,19 @@ transformGroupClauseList(List **flatresult,
  *
  * Returns the transformed node, which now contains SIMPLE nodes with lists
  * of ressortgrouprefs rather than expressions.
- *
- * flatresult	reference to flat list of SortGroupClause nodes
- * pstate		ParseState
- * gset			grouping set to transform
- * targetlist	reference to TargetEntry list
- * sortClause	ORDER BY clause (SortGroupClause nodes)
- * exprKind		expression kind
- * useSQL99		SQL99 rather than SQL92 syntax
- * toplevel		false if within any grouping set
  */
 static Node *
-transformGroupingSet(List **flatresult,
-					 ParseState *pstate, GroupingSet *gset,
-					 List **targetlist, List *sortClause,
-					 ParseExprKind exprKind, bool useSQL99, bool toplevel)
+transformGroupingSet(GroupClauseState *gcs, GroupingSet *gset, bool toplevel)
 {
-	ListCell   *gl;
 	List	   *content = NIL;
 
 	Assert(toplevel || gset->kind != GROUPING_SET_SETS);
 
-	foreach(gl, gset->content)
+	foreach_ptr(Node, n, gset->content)
 	{
-		Node	   *n = lfirst(gl);
-
 		if (IsA(n, List))
 		{
-			List	   *l = transformGroupClauseList(flatresult,
-													 pstate, (List *) n,
-													 targetlist, sortClause,
-													 exprKind, useSQL99, false);
+			List	   *l = transformGroupClauseList(gcs, (List *) n);
 
 			content = lappend(content, makeGroupingSet(GROUPING_SET_SIMPLE,
 													   l,
@@ -2553,24 +2534,13 @@ transformGroupingSet(List **flatresult,
 		}
 		else if (IsA(n, GroupingSet))
 		{
-			GroupingSet *gset2 = (GroupingSet *) lfirst(gl);
-
-			content = lappend(content, transformGroupingSet(flatresult,
-															pstate, gset2,
-															targetlist, sortClause,
-															exprKind, useSQL99, false));
+			content = lappend(content,
+							  transformGroupingSet(gcs, (GroupingSet *) n,
+												   false));
 		}
 		else
 		{
-			Index		ref = transformGroupClauseExpr(flatresult,
-													   NULL,
-													   pstate,
-													   n,
-													   targetlist,
-													   sortClause,
-													   exprKind,
-													   useSQL99,
-													   false);
+			Index		ref = transformGroupingItem(gcs, n, NULL, false);
 
 			content = lappend(content, makeGroupingSet(GROUPING_SET_SIMPLE,
 													   list_make1_int(ref),
@@ -2585,10 +2555,61 @@ transformGroupingSet(List **flatresult,
 			ereport(ERROR,
 					(errcode(ERRCODE_TOO_MANY_COLUMNS),
 					 errmsg("CUBE is limited to 12 elements"),
-					 parser_errposition(pstate, gset->location)));
+					 parser_errposition(gcs->pstate, gset->location)));
 	}
 
 	return (Node *) makeGroupingSet(gset->kind, content, gset->location);
+}
+
+/*
+ * Build the implicit grouping list for GROUP BY ALL.
+ *
+ * GROUP BY ALL groups by every non-junk targetlist entry that does not
+ * contain an aggregate of the current query level or a window function.
+ * The entries themselves are returned as the grouping items, so they go
+ * through exactly the same code path as an explicitly written GROUP BY list;
+ * in particular, an entry that also appears in ORDER BY inherits that item's
+ * equality and ordering semantics, just as it would if spelled out.
+ *
+ * If no entry qualifies, the SQL standard says to treat the clause as
+ * "GROUP BY ()", so return an empty grouping set in that case.  This means
+ * one row is returned even if the input is empty.
+ */
+static List *
+groupByAllTargets(ParseState *pstate, List *targetlist)
+{
+	List	   *result = NIL;
+
+	foreach_node(TargetEntry, tle, targetlist)
+	{
+		/* Ignore junk TLEs */
+		if (tle->resjunk)
+			continue;
+
+		/*
+		 * TLEs containing aggregates are not okay to add to GROUP BY (compare
+		 * checkTargetlistEntrySQL92).  But the SQL standard directs us to
+		 * skip them, so it's fine.
+		 */
+		if (pstate->p_hasAggs &&
+			contain_aggs_of_level((Node *) tle->expr, 0))
+			continue;
+
+		/*
+		 * Likewise, TLEs containing window functions are not okay to add to
+		 * GROUP BY, and the SQL standard directs us to skip them.
+		 */
+		if (pstate->p_hasWindowFuncs &&
+			contain_windowfuncs((Node *) tle->expr))
+			continue;
+
+		result = lappend(result, tle);
+	}
+
+	if (result == NIL)
+		result = list_make1(makeGroupingSet(GROUPING_SET_EMPTY, NIL, -1));
+
+	return result;
 }
 
 
@@ -2602,16 +2623,24 @@ transformGroupingSet(List **flatresult,
  * This is also used for window PARTITION BY clauses (which act almost the
  * same, but are always interpreted per SQL99 rules).
  *
- * Grouping sets make this a lot more complex than it was. Our goal here is
- * twofold: we make a flat list of SortGroupClause nodes referencing each
- * distinct expression used for grouping, with those expressions added to the
- * targetlist if needed. At the same time, we build the groupingSets tree,
- * which stores only ressortgrouprefs as integer lists inside GroupingSet nodes
- * (possibly nested, but limited in depth: a GROUPING_SET_SETS node can contain
- * nested SIMPLE, CUBE or ROLLUP nodes, but not more sets - we flatten that
- * out; while CUBE and ROLLUP can contain only SIMPLE nodes).
+ * Our goal here is twofold: we make a flat list of SortGroupClause nodes
+ * referencing each distinct expression used for grouping, with those
+ * expressions added to the targetlist if needed.  At the same time, if there
+ * are grouping sets, we build the groupingSets tree, which stores only
+ * ressortgrouprefs as integer lists inside GroupingSet nodes (possibly nested,
+ * but limited in depth: a GROUPING_SET_SETS node can contain nested SIMPLE,
+ * CUBE or ROLLUP nodes, but not more sets - we flatten that out; while CUBE
+ * and ROLLUP can contain only SIMPLE nodes).
  *
- * We skip much of the hard work if there are no grouping sets.
+ * The work is layered as follows:
+ *
+ * 1. flatten_grouping_sets() normalizes the syntactic structure.
+ * 2. Each grouping item is resolved to a targetlist entry by
+ *	  resolveGroupingExpr(); only this step depends on SQL92 vs SQL99 rules.
+ * 3. Each resolved entry is added to the flat groupClause by
+ *	  addGroupingTarget(), which is where ORDER BY semantics are inherited.
+ * 4. transformGroupingItem() and its callers handle duplicate elimination
+ *	  and build the groupingSets tree from the resulting sortgrouprefs.
  *
  * One subtlety is that the groupClause list can end up empty while the
  * groupingSets list is not; this happens if there are only empty grouping
@@ -2619,10 +2648,14 @@ transformGroupingSet(List **flatresult,
  * aggregates or a HAVING clause with no GROUP BY; the output is one row per
  * grouping set even if the input is empty.
  *
+ * If GROUP BY ALL is specified, the grouping list is inferred from the
+ * targetlist by groupByAllTargets() and then processed like any other.
+ *
  * Returns the transformed (flat) groupClause.
  *
  * pstate		ParseState
  * grouplist	clause to transform
+ * groupByAll	is this a GROUP BY ALL statement?
  * groupingSets reference to list to contain the grouping set tree
  * targetlist	reference to TargetEntry list
  * sortClause	ORDER BY clause (SortGroupClause nodes)
@@ -2630,16 +2663,30 @@ transformGroupingSet(List **flatresult,
  * useSQL99		SQL99 rather than SQL92 syntax
  */
 List *
-transformGroupClause(ParseState *pstate, List *grouplist, List **groupingSets,
+transformGroupClause(ParseState *pstate, List *grouplist, bool groupByAll,
+					 List **groupingSets,
 					 List **targetlist, List *sortClause,
 					 ParseExprKind exprKind, bool useSQL99)
 {
-	List	   *result = NIL;
+	GroupClauseState gcs;
 	List	   *flat_grouplist;
 	List	   *gsets = NIL;
-	ListCell   *gl;
 	bool		hasGroupingSets = false;
 	Bitmapset  *seen_local = NULL;
+
+	gcs.pstate = pstate;
+	gcs.targetlist = targetlist;
+	gcs.sortClause = sortClause;
+	gcs.exprKind = exprKind;
+	gcs.useSQL99 = useSQL99;
+	gcs.flatresult = NIL;
+
+	if (groupByAll)
+	{
+		/* There cannot have been any explicit grouplist items */
+		Assert(grouplist == NIL);
+		grouplist = groupByAllTargets(pstate, *targetlist);
+	}
 
 	/*
 	 * Recursively flatten implicit RowExprs. (Technically this is only needed
@@ -2655,7 +2702,6 @@ transformGroupClause(ParseState *pstate, List *grouplist, List **groupingSets,
 	 * elided redundant empty grouping sets. Restore a single empty grouping
 	 * set to leave a canonical form: GROUP BY ()
 	 */
-
 	if (flat_grouplist == NIL && hasGroupingSets)
 	{
 		flat_grouplist = list_make1(makeGroupingSet(GROUPING_SET_EMPTY,
@@ -2663,10 +2709,8 @@ transformGroupClause(ParseState *pstate, List *grouplist, List **groupingSets,
 													exprLocation((Node *) grouplist)));
 	}
 
-	foreach(gl, flat_grouplist)
+	foreach_ptr(Node, gexpr, flat_grouplist)
 	{
-		Node	   *gexpr = (Node *) lfirst(gl);
-
 		if (IsA(gexpr, GroupingSet))
 		{
 			GroupingSet *gset = (GroupingSet *) gexpr;
@@ -2684,29 +2728,21 @@ transformGroupClause(ParseState *pstate, List *grouplist, List **groupingSets,
 				case GROUPING_SET_CUBE:
 				case GROUPING_SET_ROLLUP:
 					gsets = lappend(gsets,
-									transformGroupingSet(&result,
-														 pstate, gset,
-														 targetlist, sortClause,
-														 exprKind, useSQL99, true));
+									transformGroupingSet(&gcs, gset, true));
 					break;
 			}
 		}
 		else
 		{
-			Index		ref = transformGroupClauseExpr(&result, seen_local,
-													   pstate, gexpr,
-													   targetlist, sortClause,
-													   exprKind, useSQL99, true);
+			/* Plain top-level item; local duplicates can be dropped */
+			Index		ref = transformGroupingItem(&gcs, gexpr,
+													&seen_local, true);
 
-			if (ref > 0)
-			{
-				seen_local = bms_add_member(seen_local, ref);
-				if (hasGroupingSets)
-					gsets = lappend(gsets,
-									makeGroupingSet(GROUPING_SET_SIMPLE,
-													list_make1_int(ref),
-													exprLocation(gexpr)));
-			}
+			if (ref > 0 && hasGroupingSets)
+				gsets = lappend(gsets,
+								makeGroupingSet(GROUPING_SET_SIMPLE,
+												list_make1_int(ref),
+												exprLocation(gexpr)));
 		}
 	}
 
@@ -2716,7 +2752,7 @@ transformGroupClause(ParseState *pstate, List *grouplist, List **groupingSets,
 	if (groupingSets)
 		*groupingSets = gsets;
 
-	return result;
+	return gcs.flatresult;
 }
 
 /*
@@ -2819,6 +2855,7 @@ transformWindowDefinitions(ParseState *pstate,
 										  true /* force SQL99 rules */ );
 		partitionClause = transformGroupClause(pstate,
 											   windef->partitionClause,
+											   false /* not GROUP BY ALL */ ,
 											   NULL,
 											   targetlist,
 											   orderClause,
