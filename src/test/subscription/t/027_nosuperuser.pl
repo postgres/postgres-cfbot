@@ -305,6 +305,67 @@ GRANT SELECT ON alice.unpartitioned TO regress_alice;
 expect_replication("alice.unpartitioned", 3, 17, 21,
 	"restoring SELECT permission permits replication to continue");
 
+# Verify that a worker starting concurrently with an ownership change restarts
+# rather than continuing to run with the old owner's privileges. Use ALTER
+# SUBSCRIPTION ... SET to hold AccessExclusiveLock on the subscription while
+# the uncommitted ownership change is pending.
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	ALTER SYSTEM SET wal_retrieve_retry_interval = '100ms';
+	SELECT pg_reload_conf();
+	CREATE ROLE regress_unpriv LOGIN;
+));
+
+my $bg_psql = $node_subscriber->background_psql('postgres');
+$bg_psql->query_safe(
+	qq(
+	BEGIN;
+	ALTER SUBSCRIPTION admin_sub SET (synchronous_commit = off);
+	ALTER SUBSCRIPTION admin_sub OWNER TO regress_unpriv;
+));
+
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	SELECT pg_terminate_backend(pid) FROM pg_stat_subscription
+	WHERE subname = 'admin_sub' AND relid IS NULL;
+));
+$node_subscriber->poll_query_until(
+	'postgres', qq(
+	SELECT count(*) = 1 FROM pg_locks l
+	JOIN pg_stat_subscription s USING (pid)
+	WHERE s.subname = 'admin_sub' AND NOT l.granted;
+)) or die "Timed out while waiting for apply worker";
+
+$offset = -s $node_subscriber->logfile;
+$bg_psql->query_safe("COMMIT;");
+$bg_psql->quit;
+
+$offset = $node_subscriber->wait_for_log(
+	qr/LOG: ( [A-Z0-9]+:)? logical replication worker for subscription "admin_sub" will restart because the subscription owner changed during startup/,
+	$offset);
+
+publish_insert("alice.unpartitioned", 23);
+expect_failure(
+	"alice.unpartitioned",
+	3,
+	17,
+	21,
+	qr/ERROR: ( [A-Z0-9]+:)? permission denied for schema alice/msi,
+	"worker restarted as unprivileged new owner fails to replicate");
+
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	ALTER SUBSCRIPTION admin_sub OWNER TO regress_admin;
+	DROP ROLE regress_unpriv;
+));
+expect_replication("alice.unpartitioned", 4, 17, 23,
+	"restoring owner to regress_admin permits replication to continue");
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	ALTER SYSTEM RESET wal_retrieve_retry_interval;
+	SELECT pg_reload_conf();
+));
+
 # The apply worker should get restarted after the superuser privileges are
 # revoked for subscription owner alice.
 grant_superuser("regress_alice");

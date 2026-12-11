@@ -5983,6 +5983,22 @@ InitializeLogRepWorker(void)
 	}
 
 	/*
+	 * Restart the worker if the subscription owner changed after
+	 * BackgroundWorkerInitializeConnectionByOid() authenticated as the old
+	 * owner. Otherwise the worker would continue running as the old owner,
+	 * and maybe_reread_subscription() would not notice because MySubscription
+	 * already has the new owner.
+	 */
+	if (MySubscription->owner != MyLogicalRepWorker->userid)
+	{
+		ereport(LOG,
+				errmsg("logical replication worker for subscription \"%s\" will restart because the subscription owner changed during startup",
+					   MySubscription->name));
+
+		apply_worker_exit();
+	}
+
+	/*
 	 * May raise error for server-based subscriptions, so build conninfo after
 	 * checking that the subscription is enabled. Build in transaction context
 	 * and copy to ApplyContext.
