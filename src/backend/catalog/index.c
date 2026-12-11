@@ -1329,8 +1329,6 @@ index_create_copy(Relation heapRelation, uint16 flags,
 	NullableDatum *stattargets;
 	bool		isnull;
 	List	   *indexColNames = NIL;
-	List	   *indexExprs = NIL;
-	List	   *indexPreds = NIL;
 	Form_pg_index indexForm;
 
 	indexRelation = index_open(oldIndexId, RowExclusiveLock);
@@ -1374,44 +1372,13 @@ index_create_copy(Relation heapRelation, uint16 flags,
 									  Anum_pg_class_reloptions, &isnull);
 
 	/*
-	 * Fetch the list of expressions and predicates directly from the
-	 * catalogs.  This cannot rely on the information from IndexInfo of the
-	 * old index as these have been flattened for the planner.
-	 */
-	if (oldInfo->ii_Expressions != NIL)
-	{
-		Datum		exprDatum;
-		char	   *exprString;
-
-		exprDatum = SysCacheGetAttrNotNull(INDEXRELID, indexTuple,
-										   Anum_pg_index_indexprs);
-		exprString = TextDatumGetCString(exprDatum);
-		indexExprs = (List *) stringToNode(exprString);
-		pfree(exprString);
-	}
-	if (oldInfo->ii_Predicate != NIL)
-	{
-		Datum		predDatum;
-		char	   *predString;
-
-		predDatum = SysCacheGetAttrNotNull(INDEXRELID, indexTuple,
-										   Anum_pg_index_indpred);
-		predString = TextDatumGetCString(predDatum);
-		indexPreds = (List *) stringToNode(predString);
-
-		/* Also convert to implicit-AND format */
-		indexPreds = make_ands_implicit((Expr *) indexPreds);
-		pfree(predString);
-	}
-
-	/*
 	 * Build the index information for the new index.
 	 */
 	newInfo = makeIndexInfo(oldInfo->ii_NumIndexAttrs,
 							oldInfo->ii_NumIndexKeyAttrs,
 							oldInfo->ii_Am,
-							indexExprs,
-							indexPreds,
+							oldInfo->ii_Expressions,
+							oldInfo->ii_Predicate,
 							oldInfo->ii_Unique,
 							oldInfo->ii_NullsNotDistinct,
 							!concurrently,	/* isready */
@@ -2565,6 +2532,9 @@ BuildDummyIndexInfo(Relation index)
  * them to IndexInfo may result in better coding here and elsewhere.
  *
  * Use build_attrmap_by_name(index2, index1) to build the attmap.
+ *
+ * Index expressions and predicates are compared after const-simplification,
+ * so that ones written differently but simplifying to the same tree match.
  */
 bool
 CompareIndexInfo(const IndexInfo *info1, const IndexInfo *info2,
@@ -2573,6 +2543,8 @@ CompareIndexInfo(const IndexInfo *info1, const IndexInfo *info2,
 				 const AttrMap *attmap)
 {
 	int			i;
+	List	   *pred1;
+	List	   *pred2 = NIL;
 
 	if (info1->ii_Unique != info2->ii_Unique)
 		return false;
@@ -2651,21 +2623,22 @@ CompareIndexInfo(const IndexInfo *info1, const IndexInfo *info2,
 			return false;
 		}
 
-		if (!equal(info1->ii_Expressions, mapped))
+		if (!equal(eval_const_expressions(NULL, (Node *) info1->ii_Expressions),
+				   eval_const_expressions(NULL, mapped)))
 			return false;
 	}
 
-	/* Partial index predicates must be identical, if they exist */
-	if ((info1->ii_Predicate == NULL) != (info2->ii_Predicate == NULL))
-		return false;
-	if (info1->ii_Predicate != NULL)
+	/*
+	 * Partial index predicates must be identical, if they exist.  A predicate
+	 * that simplifies to true counts as no predicate.
+	 */
+	if (info2->ii_Predicate != NIL)
 	{
 		bool		found_whole_row;
-		Node	   *mapped;
 
-		mapped = map_variable_attnos((Node *) info2->ii_Predicate,
-									 1, 0, attmap,
-									 InvalidOid, &found_whole_row);
+		pred2 = (List *) map_variable_attnos((Node *) info2->ii_Predicate,
+											 1, 0, attmap,
+											 InvalidOid, &found_whole_row);
 		if (found_whole_row)
 		{
 			/*
@@ -2674,9 +2647,11 @@ CompareIndexInfo(const IndexInfo *info1, const IndexInfo *info2,
 			 */
 			return false;
 		}
-		if (!equal(info1->ii_Predicate, mapped))
-			return false;
 	}
+	pred1 = simplify_index_predicate(NULL, info1->ii_Predicate);
+	pred2 = simplify_index_predicate(NULL, pred2);
+	if (!equal(pred1, pred2))
+		return false;
 
 	/* If they're exclusion indexes, their properties must be identical */
 	if ((info1->ii_ExclusionOps == NULL) != (info2->ii_ExclusionOps == NULL))

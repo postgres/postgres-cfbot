@@ -433,6 +433,14 @@ select relname as child, inhparent::regclass as parent, pg_get_indexdef as child
   where relkind in ('i', 'I') and relname like 'idxpart%' order by relname;
 drop table idxpart;
 
+-- index definitions that simplify to the same tree can be attached
+create table idxpart (a int, b int) partition by range (a);
+create table idxpart1 partition of idxpart for values from (0) to (10);
+create index idxpart_expr_idx on only idxpart ((b + 2));
+create index idxpart1_expr_idx on idxpart1 ((b + (1 + 1)));
+alter index idxpart_expr_idx attach partition idxpart1_expr_idx;
+drop table idxpart;
+
 -- Make sure the partition columns are mapped correctly
 create table idxpart (a int, b int, c text) partition by range (a);
 create index idxparti on idxpart (a);
