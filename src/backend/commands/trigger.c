@@ -5487,10 +5487,23 @@ AfterTriggerEndSubXact(bool isCommit)
 	if (isCommit)
 	{
 		Assert(my_level < afterTriggers.maxtransdepth);
-		/* If we saved a prior state, we don't need it anymore */
+		/*
+		 * If we saved a prior state, pass it up to the parent
+		 * subtransaction if that one has not saved its own yet, so that a
+		 * later rollback of the parent still undoes SET CONSTRAINTS done
+		 * here.  The state saved here is the one in effect when the parent
+		 * started, since nothing changed it in between.  Otherwise we don't
+		 * need it anymore.
+		 */
 		state = afterTriggers.trans_stack[my_level].state;
 		if (state != NULL)
-			pfree(state);
+		{
+			if (my_level > 2 &&
+				afterTriggers.trans_stack[my_level - 1].state == NULL)
+				afterTriggers.trans_stack[my_level - 1].state = state;
+			else
+				pfree(state);
+		}
 		/* this avoids double pfree if error later: */
 		afterTriggers.trans_stack[my_level].state = NULL;
 		Assert(afterTriggers.query_depth ==
