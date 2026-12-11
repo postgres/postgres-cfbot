@@ -13,6 +13,7 @@
 #ifndef SHMEM_INTERNAL_H
 #define SHMEM_INTERNAL_H
 
+#include "nodes/pg_list.h"
 #include "storage/shmem.h"
 #include "utils/hsearch.h"
 
@@ -36,7 +37,7 @@ extern void ResetShmemAllocator(void);
 
 extern void ShmemRequestInternal(ShmemStructOpts *options, ShmemRequestKind kind);
 
-extern size_t ShmemGetRequestedSize(void);
+extern List *ShmemPlanRequestedLayout(void);
 extern void ShmemInitRequested(void);
 #ifdef EXEC_BACKEND
 extern void ShmemAttachRequested(void);

@@ -18,6 +18,8 @@
 #ifndef IPC_H
 #define IPC_H
 
+#include "nodes/pg_list.h"
+
 typedef void (*pg_on_exit_callback) (int code, Datum arg);
 typedef void (*shmem_startup_hook_type) (void);
 
@@ -78,11 +80,11 @@ extern void check_on_shmem_exit_lists_are_empty(void);
 extern PGDLLIMPORT shmem_startup_hook_type shmem_startup_hook;
 
 extern void RegisterBuiltinShmemCallbacks(void);
-extern Size CalculateShmemSize(void);
-extern void CreateSharedMemoryAndSemaphores(void);
+extern List *PlanShmemLayout(void);
+extern void CreateSharedMemoryAndSemaphores(List *subsegments);
 #ifdef EXEC_BACKEND
 extern void AttachSharedMemoryStructs(void);
 #endif
-extern void InitializeShmemGUCs(void);
+extern void InitializeShmemGUCs(List *subsegments);
 
 #endif							/* IPC_H */
