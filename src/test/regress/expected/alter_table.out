@@ -4481,6 +4481,49 @@ ALTER TABLE fail_part ADD CONSTRAINT check_a CHECK (a >= 0);
 ALTER TABLE list_parted ATTACH PARTITION fail_part FOR VALUES IN (1);
 ERROR:  child table "fail_part" has different definition for check constraint "check_a"
 DROP TABLE fail_part;
+-- CHECK constraints are compared as expression trees, after translating the
+-- child's column numbers to the parent's: a cast spelled as a function call
+-- or with :: is the same constraint, even with columns in another order or
+-- dropped.  Leave these tables in place, so that pg_upgrade and pg_dump have
+-- a child whose constraint is spelled differently from its parent's.
+CREATE TABLE check_cast_parted (a int, b int,
+	CONSTRAINT check_cast CHECK (int8(a) > 0)) PARTITION BY LIST (b);
+CREATE TABLE check_cast_part (b int, x int, a int,
+	CONSTRAINT check_cast CHECK (a::int8 > 0));
+ALTER TABLE check_cast_part DROP COLUMN x;
+ALTER TABLE check_cast_parted ATTACH PARTITION check_cast_part FOR VALUES IN (1);
+CREATE TABLE check_cast_parent (a int, CONSTRAINT check_cast CHECK (a::int8 > 0));
+CREATE TABLE check_cast_child (x int, a int,
+	CONSTRAINT check_cast CHECK (int8(a) > 0));
+ALTER TABLE check_cast_child DROP COLUMN x;
+ALTER TABLE check_cast_child INHERIT check_cast_parent;
+SELECT conrelid::regclass, conislocal, coninhcount, pg_get_constraintdef(oid)
+FROM pg_constraint WHERE conname = 'check_cast'
+ORDER BY conrelid::regclass::text COLLATE "C";
+     conrelid      | conislocal | coninhcount |   pg_get_constraintdef    
+-------------------+------------+-------------+---------------------------
+ check_cast_child  | t          |           1 | CHECK ((int8(a) > 0))
+ check_cast_parent | t          |           0 | CHECK (((a)::bigint > 0))
+ check_cast_part   | f          |           1 | CHECK (((a)::bigint > 0))
+ check_cast_parted | t          |           0 | CHECK ((int8(a) > 0))
+(4 rows)
+
+-- a constraint on another column is still different, even when that column
+-- has the same number in the child as the parent's column has in the parent
+CREATE TABLE fail_part (b int, a int, CONSTRAINT check_cast CHECK (int8(b) > 0));
+ALTER TABLE check_cast_parted ATTACH PARTITION fail_part FOR VALUES IN (2);
+ERROR:  child table "fail_part" has different definition for check constraint "check_cast"
+DROP TABLE fail_part;
+-- a whole-row reference is compared by its deparsed text, as before
+CREATE SCHEMA check_wr1;
+CREATE SCHEMA check_wr2;
+CREATE TABLE check_wr1.t (a int, CONSTRAINT check_wr CHECK (t IS NOT NULL));
+CREATE TABLE check_wr2.t (a int, CONSTRAINT check_wr CHECK (t IS NOT NULL));
+ALTER TABLE check_wr2.t INHERIT check_wr1.t;
+DROP SCHEMA check_wr1, check_wr2 CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table check_wr1.t
+drop cascades to table check_wr2.t
 -- check the attributes and constraints after partition is attached
 CREATE TABLE part_1 (
 	a int NOT NULL,

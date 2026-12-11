@@ -458,7 +458,8 @@ static void QueueCheckConstraintValidation(List **wqueue, Relation conrel, Relat
 static void QueueNNConstraintValidation(List **wqueue, Relation conrel, Relation rel,
 										HeapTuple contuple, bool recurse, bool recursing,
 										LOCKMODE lockmode);
-static bool constraints_equivalent(HeapTuple a, HeapTuple b, TupleDesc tupleDesc);
+static bool constraints_equivalent(HeapTuple a, HeapTuple b, TupleDesc tupleDesc,
+								   const AttrMap *attmap);
 static int	transformColumnNameList(Oid relId, List *colList,
 									int16 *attnums, Oid *atttypids, Oid *attcollids);
 static int	transformFkeyGetPrimaryKey(Relation pkrel, Oid *indexOid,
@@ -13609,6 +13610,9 @@ ATCheckCheckConstrHasEnforcedParent(Relation conrel, Relation rel,
 		while (HeapTupleIsValid(parenttup = systable_getnext(pscan)))
 		{
 			Form_pg_constraint parentcon;
+			Relation	prel;
+			AttrMap    *attmap;
+			bool		equivalent;
 
 			parentcon = (Form_pg_constraint) GETSTRUCT(parenttup);
 
@@ -13617,8 +13621,21 @@ ATCheckCheckConstrHasEnforcedParent(Relation conrel, Relation rel,
 				!parentcon->conenforced)
 				continue;
 
-			if (!constraints_equivalent(parenttup, contuple,
-										RelationGetDescr(conrel)))
+			/*
+			 * Lock the parent while we read its descriptor, as pg_get_expr()
+			 * did when we compared deparsed strings here.
+			 */
+			prel = table_open(parentoid, AccessShareLock);
+			attmap = build_attrmap_by_name(RelationGetDescr(prel),
+										   RelationGetDescr(rel),
+										   true);
+			table_close(prel, AccessShareLock);
+
+			equivalent = constraints_equivalent(parenttup, contuple,
+												RelationGetDescr(conrel),
+												attmap);
+			free_attrmap(attmap);
+			if (!equivalent)
 				elog(ERROR, "child table \"%s\" has different definition for check constraint \"%s\"",
 					 RelationGetRelationName(rel),
 					 NameStr(parentcon->conname));
@@ -18850,28 +18867,87 @@ decompile_conbin(HeapTuple contup, TupleDesc tupdesc)
 }
 
 /*
+ * Obtain the node tree of the constraint expression for a check constraint,
+ * given its pg_constraint tuple
+ */
+static Node *
+conbin_node(HeapTuple contup, TupleDesc tupdesc)
+{
+	Form_pg_constraint con;
+	bool		isnull;
+	Datum		attr;
+	char	   *conbin;
+	Node	   *result;
+
+	con = (Form_pg_constraint) GETSTRUCT(contup);
+	attr = heap_getattr(contup, Anum_pg_constraint_conbin, tupdesc, &isnull);
+	if (isnull)
+		elog(ERROR, "null conbin for constraint %u", con->oid);
+
+	conbin = TextDatumGetCString(attr);
+	result = stringToNode(conbin);
+	pfree(conbin);
+	return result;
+}
+
+/*
  * Determine whether two check constraints are functionally equivalent
  *
- * The test we apply is to see whether they reverse-compile to the same
- * source string.  This insulates us from issues like whether attributes
- * have the same physical column numbers in parent and child relations.
+ * a is the parent's constraint and b the child's.  attmap maps the child's
+ * attribute numbers to the parent's, as built by build_attrmap_by_name() with
+ * the parent as input and the child as output.  We translate the child's
+ * expression to the parent's column numbers and compare the two node trees
+ * with equal(); the translation insulates us from issues like whether
+ * attributes have the same physical column numbers in parent and child
+ * relations.  An expression that references a column the parent doesn't have
+ * can't be equivalent.
+ *
+ * A whole-row reference can't be translated that way, since its type is the
+ * relation's own rowtype.  For those we fall back to comparing the
+ * reverse-compiled source strings, which is what we used to do for all check
+ * constraints.
  *
  * Note that we ignore enforceability as there are cases where constraints
  * with differing enforceability are allowed.
  */
 static bool
-constraints_equivalent(HeapTuple a, HeapTuple b, TupleDesc tupleDesc)
+constraints_equivalent(HeapTuple a, HeapTuple b, TupleDesc tupleDesc,
+					   const AttrMap *attmap)
 {
 	Form_pg_constraint acon = (Form_pg_constraint) GETSTRUCT(a);
 	Form_pg_constraint bcon = (Form_pg_constraint) GETSTRUCT(b);
+	Node	   *aexpr;
+	Node	   *bexpr;
+	Bitmapset  *battrs = NULL;
+	bool		found_whole_row = false;
+	int			k;
 
 	if (acon->condeferrable != bcon->condeferrable ||
-		acon->condeferred != bcon->condeferred ||
-		strcmp(decompile_conbin(a, tupleDesc),
-			   decompile_conbin(b, tupleDesc)) != 0)
+		acon->condeferred != bcon->condeferred)
 		return false;
-	else
-		return true;
+
+	aexpr = conbin_node(a, tupleDesc);
+	bexpr = conbin_node(b, tupleDesc);
+
+	pull_varattnos(bexpr, 1, &battrs);
+	k = -1;
+	while ((k = bms_next_member(battrs, k)) >= 0)
+	{
+		AttrNumber	attno = k + FirstLowInvalidHeapAttributeNumber;
+
+		if (attno == InvalidAttrNumber)
+			return strcmp(decompile_conbin(a, tupleDesc),
+						  decompile_conbin(b, tupleDesc)) == 0;
+		if (attno > 0 &&
+			(attno > attmap->maplen || attmap->attnums[attno - 1] == 0))
+			return false;
+	}
+
+	bexpr = map_variable_attnos(bexpr, 1, 0, attmap, InvalidOid,
+								&found_whole_row);
+	Assert(!found_whole_row);
+
+	return equal(aexpr, bexpr);
 }
 
 /*
@@ -19033,6 +19109,7 @@ MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 	HeapTuple	parent_tuple;
 	Oid			parent_relid = RelationGetRelid(parent_rel);
 	HeapTuple  *child_notnulls = NULL;	/* indexed by parent attnum - 1 */
+	AttrMap    *attmap = NULL;	/* child attnum -> parent attnum */
 
 	cxt = AllocSetContextCreate(CurrentMemoryContext,
 								"MergeConstraintsIntoExisting",
@@ -19115,7 +19192,6 @@ MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 			 */
 			if (child_notnulls == NULL)
 			{
-				AttrMap    *attmap;
 				SysScanDesc child_scan;
 				ScanKeyData child_key;
 				HeapTuple	child_tuple;
@@ -19123,9 +19199,10 @@ MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 				child_notnulls = palloc0_array(HeapTuple,
 											   RelationGetNumberOfAttributes(parent_rel));
 
-				attmap = build_attrmap_by_name(RelationGetDescr(parent_rel),
-											   RelationGetDescr(child_rel),
-											   true);
+				if (attmap == NULL)
+					attmap = build_attrmap_by_name(RelationGetDescr(parent_rel),
+												   RelationGetDescr(child_rel),
+												   true);
 
 				ScanKeyInit(&child_key,
 							Anum_pg_constraint_conrelid,
@@ -19173,12 +19250,20 @@ MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 
 		child_con = (Form_pg_constraint) GETSTRUCT(child_copy);
 
-		if (child_con->contype == CONSTRAINT_CHECK &&
-			!constraints_equivalent(parent_tuple, child_copy, RelationGetDescr(constraintrel)))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("child table \"%s\" has different definition for check constraint \"%s\"",
-							RelationGetRelationName(child_rel), NameStr(parent_con->conname))));
+		if (child_con->contype == CONSTRAINT_CHECK)
+		{
+			if (attmap == NULL)
+				attmap = build_attrmap_by_name(RelationGetDescr(parent_rel),
+											   RelationGetDescr(child_rel),
+											   true);
+			if (!constraints_equivalent(parent_tuple, child_copy,
+										RelationGetDescr(constraintrel),
+										attmap))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATATYPE_MISMATCH),
+						 errmsg("child table \"%s\" has different definition for check constraint \"%s\"",
+								RelationGetRelationName(child_rel), NameStr(parent_con->conname))));
+		}
 
 		/*
 		 * If the child constraint is "no inherit" then cannot merge
