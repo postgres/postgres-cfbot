@@ -3393,3 +3393,55 @@ select make_timestamptz(1999, 12, 31, 24, 0, 0);
  Sat Jan 01 00:00:00 2000 PST
 (1 row)
 
+-- AT TIME ZONE with an interval whose offset in seconds does not fit in int32
+SET TimeZone TO 'UTC';
+SELECT timestamp '2024-01-01 00:00:00' AT TIME ZONE interval '596524 hours';
+           timezone           
+------------------------------
+ Tue Dec 13 20:00:00 1955 UTC
+(1 row)
+
+SELECT timestamp '2024-01-01 00:00:00' AT TIME ZONE interval '-596524 hours';
+           timezone           
+------------------------------
+ Sat Jan 19 04:00:00 2092 UTC
+(1 row)
+
+SELECT timestamp '2024-01-01 00:00:00' AT TIME ZONE interval '2562047 hours';
+           timezone           
+------------------------------
+ Sat Sep 22 01:00:00 1731 UTC
+(1 row)
+
+SELECT timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE interval '596524 hours';
+         timezone         
+--------------------------
+ Sat Jan 19 04:00:00 2092
+(1 row)
+
+SELECT timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE interval '-596524 hours';
+         timezone         
+--------------------------
+ Tue Dec 13 20:00:00 1955
+(1 row)
+
+SELECT timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE interval '2562047 hours';
+         timezone         
+--------------------------
+ Tue Apr 11 23:00:00 2316
+(1 row)
+
+SELECT timestamp '294000-01-01 00:00:00' AT TIME ZONE interval '-2562047 hours';  -- error
+ERROR:  timestamp out of range
+SELECT timestamptz '294000-01-01 00:00:00+00' AT TIME ZONE interval '2562047 hours';  -- error
+ERROR:  timestamp out of range
+-- the subtraction itself would overflow int64
+SELECT timestamp '294276-12-01 00:00:00' AT TIME ZONE interval '-2562047788 hours';  -- error
+ERROR:  timestamp out of range
+SELECT timestamp '4700-01-01 00:00:00 BC' AT TIME ZONE interval '2562047788 hours';  -- error
+ERROR:  timestamp out of range
+SELECT timestamptz '294276-12-01 00:00:00+00' AT TIME ZONE interval '2562047788 hours';  -- error
+ERROR:  timestamp out of range
+SELECT timestamptz '4700-01-01 00:00:00+00 BC' AT TIME ZONE interval '-2562047788 hours';  -- error
+ERROR:  timestamp out of range
+RESET TimeZone;

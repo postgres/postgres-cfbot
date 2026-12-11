@@ -700,3 +700,20 @@ SELECT age(timestamptz '-infinity', timestamptz '-infinity');
 -- test timestamp near POSTGRES_EPOCH_JDATE
 select timestamptz '1999-12-31 24:00:00';
 select make_timestamptz(1999, 12, 31, 24, 0, 0);
+
+-- AT TIME ZONE with an interval whose offset in seconds does not fit in int32
+SET TimeZone TO 'UTC';
+SELECT timestamp '2024-01-01 00:00:00' AT TIME ZONE interval '596524 hours';
+SELECT timestamp '2024-01-01 00:00:00' AT TIME ZONE interval '-596524 hours';
+SELECT timestamp '2024-01-01 00:00:00' AT TIME ZONE interval '2562047 hours';
+SELECT timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE interval '596524 hours';
+SELECT timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE interval '-596524 hours';
+SELECT timestamptz '2024-01-01 00:00:00+00' AT TIME ZONE interval '2562047 hours';
+SELECT timestamp '294000-01-01 00:00:00' AT TIME ZONE interval '-2562047 hours';  -- error
+SELECT timestamptz '294000-01-01 00:00:00+00' AT TIME ZONE interval '2562047 hours';  -- error
+-- the subtraction itself would overflow int64
+SELECT timestamp '294276-12-01 00:00:00' AT TIME ZONE interval '-2562047788 hours';  -- error
+SELECT timestamp '4700-01-01 00:00:00 BC' AT TIME ZONE interval '2562047788 hours';  -- error
+SELECT timestamptz '294276-12-01 00:00:00+00' AT TIME ZONE interval '2562047788 hours';  -- error
+SELECT timestamptz '4700-01-01 00:00:00+00 BC' AT TIME ZONE interval '-2562047788 hours';  -- error
+RESET TimeZone;
