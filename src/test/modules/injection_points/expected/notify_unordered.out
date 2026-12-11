@@ -1,0 +1,463 @@
+Parsed test spec with 5 sessions
+
+starting permutation: l_listen n1_unordered n2_unordered l_check w_wakeup n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step l_listen: LISTEN ch_b;
+step n1_unordered: 
+	INSERT INTO notify_unordered_tab VALUES (1);
+	SELECT pg_notify('ch_a', 'from n1', false);
+ <waiting ...>
+step n2_unordered: SELECT pg_notify('ch_b', 'from n2', false);
+pg_notify
+---------
+         
+(1 row)
+
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: <... completed>
+pg_notify
+---------
+         
+(1 row)
+
+step n1_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_b" with payload "from n2" from n2
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: l_listen n1_ordered n2_ordered w_wakeup n2_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step l_listen: LISTEN ch_b;
+step n1_ordered: 
+	INSERT INTO notify_unordered_tab VALUES (1);
+	NOTIFY ch_a, 'from n1';
+ <waiting ...>
+step n2_ordered: NOTIFY ch_b, 'from n2'; <waiting ...>
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_ordered: <... completed>
+step n2_ordered: <... completed>
+step n2_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_b" with payload "from n2" from n2
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: l_listen n1_ordered n2_unordered l_check w_wakeup n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step l_listen: LISTEN ch_b;
+step n1_ordered: 
+	INSERT INTO notify_unordered_tab VALUES (1);
+	NOTIFY ch_a, 'from n1';
+ <waiting ...>
+step n2_unordered: SELECT pg_notify('ch_b', 'from n2', false);
+pg_notify
+---------
+         
+(1 row)
+
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_ordered: <... completed>
+step n1_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_b" with payload "from n2" from n2
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: l_listen n1_unordered n2_ordered l_check w_wakeup n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step l_listen: LISTEN ch_b;
+step n1_unordered: 
+	INSERT INTO notify_unordered_tab VALUES (1);
+	SELECT pg_notify('ch_a', 'from n1', false);
+ <waiting ...>
+step n2_ordered: NOTIFY ch_b, 'from n2';
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: <... completed>
+pg_notify
+---------
+         
+(1 row)
+
+step n1_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_b" with payload "from n2" from n2
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: l_listen n1_hold_queued n1_ssi n3_ssi n1_commit n2_unordered l_check w_wakeup_queued n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step l_listen: LISTEN ch_b;
+step n1_hold_queued: 
+	SELECT injection_points_attach('notify-after-queue-insert', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_ssi: 
+	BEGIN ISOLATION LEVEL SERIALIZABLE;
+	UPDATE notify_unordered_ssi
+	  SET v = (SELECT v FROM notify_unordered_ssi WHERE k = 1) + 1 WHERE k = 2;
+	SELECT pg_notify('ch_a', 'from n1', false);
+
+pg_notify
+---------
+         
+(1 row)
+
+step n3_ssi: 
+	BEGIN ISOLATION LEVEL SERIALIZABLE;
+	UPDATE notify_unordered_ssi
+	  SET v = (SELECT v FROM notify_unordered_ssi WHERE k = 2) + 1 WHERE k = 1;
+	COMMIT;
+
+step n1_commit: COMMIT; <waiting ...>
+step n2_unordered: SELECT pg_notify('ch_b', 'from n2', false);
+pg_notify
+---------
+         
+(1 row)
+
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+step w_wakeup_queued: 
+	SELECT injection_points_detach('notify-after-queue-insert');
+	SELECT injection_points_wakeup('notify-after-queue-insert');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_commit: <... completed>
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step n1_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_b" with payload "from n2" from n2
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: l_listen l_hold_read n1_unordered n2_unordered w_wait_read w_wakeup n1_noop w_release_read l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step l_listen: LISTEN ch_b;
+step l_hold_read: 
+	SELECT injection_points_set_local();
+	SELECT injection_points_attach('notify-read-after-snapshot', 'wait');
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: 
+	INSERT INTO notify_unordered_tab VALUES (1);
+	SELECT pg_notify('ch_a', 'from n1', false);
+ <waiting ...>
+step n2_unordered: SELECT pg_notify('ch_b', 'from n2', false);
+pg_notify
+---------
+         
+(1 row)
+
+step w_wait_read: 
+	DO $$
+	BEGIN
+		WHILE NOT EXISTS (SELECT 1 FROM pg_stat_activity
+						  WHERE wait_event_type = 'InjectionPoint' AND
+								wait_event = 'notify-read-after-snapshot')
+		LOOP
+			PERFORM pg_sleep(0.01);
+			PERFORM pg_stat_clear_snapshot();
+		END LOOP;
+	END
+	$$;
+
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_unordered: <... completed>
+pg_notify
+---------
+         
+(1 row)
+
+step n1_noop: 
+step w_release_read: 
+	SELECT injection_points_detach('notify-read-after-snapshot');
+	SELECT injection_points_wakeup('notify-read-after-snapshot');
+	DO $$
+	BEGIN
+		WHILE EXISTS (SELECT 1 FROM pg_stat_activity
+					  WHERE wait_event_type = 'InjectionPoint' AND
+							wait_event = 'notify-read-after-snapshot')
+		LOOP
+			PERFORM pg_sleep(0.01);
+			PERFORM pg_stat_clear_snapshot();
+		END LOOP;
+	END
+	$$;
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_b" with payload "from n2" from n2
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+
+starting permutation: l_listen l_hold_read n1_hold_queued n1_ssi n3_ssi n1_commit n2_unordered w_wait_read w_wakeup_queued n1_noop w_release_read l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step l_listen: LISTEN ch_b;
+step l_hold_read: 
+	SELECT injection_points_set_local();
+	SELECT injection_points_attach('notify-read-after-snapshot', 'wait');
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_hold_queued: 
+	SELECT injection_points_attach('notify-after-queue-insert', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_ssi: 
+	BEGIN ISOLATION LEVEL SERIALIZABLE;
+	UPDATE notify_unordered_ssi
+	  SET v = (SELECT v FROM notify_unordered_ssi WHERE k = 1) + 1 WHERE k = 2;
+	SELECT pg_notify('ch_a', 'from n1', false);
+
+pg_notify
+---------
+         
+(1 row)
+
+step n3_ssi: 
+	BEGIN ISOLATION LEVEL SERIALIZABLE;
+	UPDATE notify_unordered_ssi
+	  SET v = (SELECT v FROM notify_unordered_ssi WHERE k = 2) + 1 WHERE k = 1;
+	COMMIT;
+
+step n1_commit: COMMIT; <waiting ...>
+step n2_unordered: SELECT pg_notify('ch_b', 'from n2', false);
+pg_notify
+---------
+         
+(1 row)
+
+step w_wait_read: 
+	DO $$
+	BEGIN
+		WHILE NOT EXISTS (SELECT 1 FROM pg_stat_activity
+						  WHERE wait_event_type = 'InjectionPoint' AND
+								wait_event = 'notify-read-after-snapshot')
+		LOOP
+			PERFORM pg_sleep(0.01);
+			PERFORM pg_stat_clear_snapshot();
+		END LOOP;
+	END
+	$$;
+
+step w_wakeup_queued: 
+	SELECT injection_points_detach('notify-after-queue-insert');
+	SELECT injection_points_wakeup('notify-after-queue-insert');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_commit: <... completed>
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step n1_noop: 
+step w_release_read: 
+	SELECT injection_points_detach('notify-read-after-snapshot');
+	SELECT injection_points_wakeup('notify-read-after-snapshot');
+	DO $$
+	BEGIN
+		WHILE EXISTS (SELECT 1 FROM pg_stat_activity
+					  WHERE wait_event_type = 'InjectionPoint' AND
+							wait_event = 'notify-read-after-snapshot')
+		LOOP
+			PERFORM pg_sleep(0.01);
+			PERFORM pg_stat_clear_snapshot();
+		END LOOP;
+	END
+	$$;
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_b" with payload "from n2" from n2
+injection_points_detach
+-----------------------
+                       
+(1 row)
+

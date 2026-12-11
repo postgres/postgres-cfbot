@@ -100,6 +100,10 @@
  *	  (notably, it requires an exclusive lock), so we don't want to do it
  *	  often. We make sending backends do this work if they advanced the queue
  *	  head into a new page, but only once every QUEUE_CLEANUP_DELAY pages.
+ *	  The tail must not pass the queue position of any listening backend, nor
+ *	  the entries of a transaction that is still running: a backend that
+ *	  starts listening before that transaction commits starts reading at the
+ *	  tail, and must still find them.
  *
  * 7. So far we have not discussed how backends change their listening state,
  *	  nor how notification senders know which backends to awaken.  To handle
@@ -131,16 +135,42 @@
  *	  signal is sent to it.
  *
  * 8. While writing notifications, PreCommit_Notify() records the queue head
- *	  position both before and after the write.  Because all writers serialize
- *	  on a cluster-wide heavyweight lock, no other backend can insert entries
- *	  between these two points.  SignalBackends() uses this fact to directly
- *	  advance the queue pointer for any backend that is still positioned at
- *	  the old head, or within the range written, but is not interested in any
- *	  of our notifications.  This avoids unnecessary wakeups for idle
- *	  listeners that have nothing to read.  Backends that are not interested
- *	  in our notifications, but cannot be directly advanced, are signaled only
- *	  if they are far behind the current queue head; that is to ensure that
- *	  we can advance the queue tail without undue delay.
+ *	  position both before and after the write.  Because the writer holds
+ *	  NotifyQueueLock in exclusive mode for its whole insertion, no other
+ *	  backend can insert entries between these two points.  SignalBackends()
+ *	  uses this fact to directly advance the queue pointer for any backend
+ *	  that is still positioned at the old head, or within the range written,
+ *	  but is not interested in any of our notifications.  This avoids
+ *	  unnecessary wakeups for idle listeners that have nothing to read.
+ *	  The exception is a backend whose last read stopped at our entries
+ *	  because we had not committed yet, as recorded by its
+ *	  stoppedAtUncommitted flag.  It may have been woken for entries written
+ *	  after ours that it has not read yet, so if anything was written after
+ *	  us, we wake it instead of moving it past our entries.  For the same
+ *	  reason, a backend that is reading the queue while we do this is woken
+ *	  again if anything was written after us: it may have taken its snapshot
+ *	  before we committed, and then it will stop at our entries.  If we abort
+ *	  after writing to the queue, PostAbort_Notify() moves backends that
+ *	  stopped at our entries past them, and wakes them in the same cases.
+ *	  Backends that are not interested in our notifications, but cannot be
+ *	  directly advanced, are signaled only if they are far behind the current
+ *	  queue head; that is to ensure that we can advance the queue tail
+ *	  without undue delay.
+ *
+ * 9. Normally, writers also serialize on a cluster-wide heavyweight lock,
+ *	  which they hold from PreCommit_Notify() until their commit is complete.
+ *	  That keeps queue entries in commit order, and ensures that uncommitted
+ *	  entries never precede committed ones.  But the lock is held across the
+ *	  commit's WAL flush and any synchronous replication wait, so it limits
+ *	  how fast notifying transactions can commit.  Notifications sent with
+ *	  pg_notify(channel, payload, false) don't need to be ordered relative to
+ *	  other transactions' notifications, and a transaction that sent only such
+ *	  notifications skips the heavyweight lock.  Its entries can then precede
+ *	  entries of transactions that commit before it does.  Readers stop at
+ *	  uncommitted entries, so those later notifications are delayed, not lost,
+ *	  until the earlier transaction finishes; the rules in item 8 make sure
+ *	  the reader is woken again when that happens, whether the earlier
+ *	  transaction commits or aborts.
  *
  * An application that listens on the same channel it notifies will get
  * NOTIFY messages for its own NOTIFYs.  These can be ignored, if not useful,
@@ -178,12 +208,14 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/lmgr.h"
+#include "storage/procarray.h"
 #include "storage/procsignal.h"
 #include "storage/subsystems.h"
 #include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/dsa.h"
 #include "utils/guc_hooks.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/snapmgr.h"
@@ -293,6 +325,11 @@ typedef struct QueueBackendStatus
 	QueuePosition pos;			/* backend has read queue up to here */
 	bool		wakeupPending;	/* signal sent to backend, not yet processed */
 	bool		isAdvancing;	/* backend is advancing its position */
+	TransactionId writeXid;		/* transaction that has queued entries and not
+								 * yet finished, or InvalidTransactionId */
+	QueuePosition writePos;		/* position of the first of those entries */
+	bool		stoppedAtUncommitted;	/* backend's last read stopped at an
+										 * entry of a running transaction */
 } QueueBackendStatus;
 
 /*
@@ -333,7 +370,8 @@ typedef struct AsyncQueueControl
 {
 	QueuePosition head;			/* head points to the next free location */
 	QueuePosition tail;			/* tail must be <= the queue position of every
-								 * listening backend */
+								 * listening backend and the first entry of
+								 * every running writer */
 	int64		stopPage;		/* oldest unrecycled page; must be <=
 								 * tail.page */
 	ProcNumber	firstListener;	/* id of first listener, or
@@ -366,6 +404,10 @@ const ShmemCallbacks AsyncShmemCallbacks = {
 #define QUEUE_BACKEND_POS(i)		(asyncQueueControl->backend[i].pos)
 #define QUEUE_BACKEND_WAKEUP_PENDING(i)	(asyncQueueControl->backend[i].wakeupPending)
 #define QUEUE_BACKEND_IS_ADVANCING(i)	(asyncQueueControl->backend[i].isAdvancing)
+#define QUEUE_BACKEND_WRITE_XID(i)	(asyncQueueControl->backend[i].writeXid)
+#define QUEUE_BACKEND_WRITE_POS(i)	(asyncQueueControl->backend[i].writePos)
+#define QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) \
+	(asyncQueueControl->backend[i].stoppedAtUncommitted)
 
 /*
  * The SLRU buffer area through which we access the notification queue
@@ -522,6 +564,7 @@ typedef struct NotificationList
 	HTAB	   *hashtab;		/* hash of NotificationHash structs, or NULL */
 	List	   *uniqueChannelNames; /* unique channel names being notified */
 	HTAB	   *uniqueChannelHash;	/* hash of unique channel names, or NULL */
+	bool		ordered;		/* does any event need commit ordering? */
 	struct NotificationList *upper; /* details for upper transaction levels */
 } NotificationList;
 
@@ -560,12 +603,21 @@ static bool amRegisteredListener = false;
 
 /*
  * Queue head positions for direct advancement.
- * These are captured during PreCommit_Notify while holding the heavyweight
- * lock on database 0, ensuring no other backend can insert notifications
- * between them.  SignalBackends uses these to advance idle backends.
+ * These are captured during PreCommit_Notify while holding NotifyQueueLock,
+ * ensuring no other backend can insert notifications between them.
+ * SignalBackends uses these to advance idle backends.  If we fail part way
+ * through writing, queueHeadAfterWrite still covers what we wrote.
  */
 static QueuePosition queueHeadBeforeWrite;
 static QueuePosition queueHeadAfterWrite;
+
+/*
+ * True from the moment we add our first entry to the queue until
+ * SignalBackends() or PostAbort_Notify() has dealt with our entries, after
+ * our transaction has committed or aborted.  While it is, the writeXid field
+ * of our QueueBackendStatus is set.
+ */
+static bool queueWritten = false;
 
 /*
  * Workspace arrays for SignalBackends.  These are preallocated in
@@ -592,6 +644,9 @@ static dshash_hash globalChannelTableHash(const void *key, size_t size,
 										  void *arg);
 static void initGlobalChannelTable(void);
 static void initLocalChannelTable(void);
+static void Async_Notify_internal(const char *channel, const char *payload,
+								  bool ordered);
+static void pg_notify_internal(FunctionCallInfo fcinfo, bool ordered);
 static void queue_listen(ListenActionKind action, const char *channel);
 static void Async_UnlistenOnExit(int code, Datum arg);
 static void BecomeRegisteredListener(void);
@@ -612,10 +667,13 @@ static ListCell *asyncQueueAddEntries(ListCell *nextNotify);
 static double asyncQueueUsage(void);
 static void asyncQueueFillWarning(void);
 static void SignalBackends(void);
+static void SendNotifySignals(int count);
 static void asyncQueueReadAllNotifications(void);
 static bool asyncQueueProcessPageEntries(QueuePosition *current,
 										 QueuePosition stop,
-										 Snapshot snapshot);
+										 Snapshot snapshot,
+										 bool *stoppedAtUncommitted);
+static QueuePosition asyncQueueComputeTail(void);
 static void asyncQueueAdvanceTail(void);
 static void ProcessIncomingNotify(bool flush);
 static bool AsyncExistsPendingNotify(Notification *n);
@@ -844,6 +902,9 @@ AsyncShmemInit(void *arg)
 		SET_QUEUE_POS(QUEUE_BACKEND_POS(i), 0, 0);
 		QUEUE_BACKEND_WAKEUP_PENDING(i) = false;
 		QUEUE_BACKEND_IS_ADVANCING(i) = false;
+		QUEUE_BACKEND_WRITE_XID(i) = InvalidTransactionId;
+		SET_QUEUE_POS(QUEUE_BACKEND_WRITE_POS(i), 0, 0);
+		QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) = false;
 	}
 
 	/*
@@ -859,6 +920,35 @@ AsyncShmemInit(void *arg)
  */
 Datum
 pg_notify(PG_FUNCTION_ARGS)
+{
+	pg_notify_internal(fcinfo, true);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * pg_notify_with_ordering -
+ *	  SQL function to send a notification event, saying whether it must be
+ *	  delivered in commit order relative to other transactions' notifications
+ *
+ * A NULL "ordered" argument means the default, true.
+ */
+Datum
+pg_notify_with_ordering(PG_FUNCTION_ARGS)
+{
+	bool		ordered = PG_ARGISNULL(2) ? true : PG_GETARG_BOOL(2);
+
+	pg_notify_internal(fcinfo, ordered);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * Common code for the pg_notify SQL functions, whose first two arguments are
+ * the channel name and the payload.
+ */
+static void
+pg_notify_internal(FunctionCallInfo fcinfo, bool ordered)
 {
 	const char *channel;
 	const char *payload;
@@ -876,9 +966,7 @@ pg_notify(PG_FUNCTION_ARGS)
 	/* For NOTIFY as a statement, this is checked in ProcessUtility */
 	PreventCommandDuringRecovery("NOTIFY");
 
-	Async_Notify(channel, payload);
-
-	PG_RETURN_VOID();
+	Async_Notify_internal(channel, payload, ordered);
 }
 
 
@@ -893,6 +981,21 @@ pg_notify(PG_FUNCTION_ARGS)
  */
 void
 Async_Notify(const char *channel, const char *payload)
+{
+	Async_Notify_internal(channel, payload, true);
+}
+
+/*
+ * Async_Notify_internal
+ *
+ *		Workhorse for Async_Notify.  If "ordered" is false, the notification
+ *		doesn't need to be delivered in commit order relative to other
+ *		transactions' notifications; if no notification of the transaction
+ *		needs that, PreCommit_Notify can skip the cluster-wide lock that
+ *		provides it.
+ */
+static void
+Async_Notify_internal(const char *channel, const char *payload, bool ordered)
 {
 	int			my_level = GetCurrentTransactionNestLevel();
 	size_t		channel_len;
@@ -964,11 +1067,20 @@ Async_Notify(const char *channel, const char *payload)
 		/* We won't build uniqueChannelNames/Hash till later, either */
 		notifies->uniqueChannelNames = NIL;
 		notifies->uniqueChannelHash = NULL;
+		notifies->ordered = ordered;
 		notifies->upper = pendingNotifies;
 		pendingNotifies = notifies;
 	}
 	else
 	{
+		/*
+		 * If any event of the (sub)transaction needs commit ordering, all of
+		 * them get it.  Note this before checking for duplicates, so that an
+		 * ordered event is honored even if it duplicates an unordered one.
+		 */
+		if (ordered)
+			pendingNotifies->ordered = true;
+
 		/* Now check for duplicates */
 		if (AsyncExistsPendingNotify(n))
 		{
@@ -1213,7 +1325,6 @@ PreCommit_Notify(void)
 	if (pendingNotifies)
 	{
 		ListCell   *nextNotify;
-		bool		firstIteration = true;
 
 		/*
 		 * Build list of unique channel names being notified for use by
@@ -1277,11 +1388,14 @@ PreCommit_Notify(void)
 		(void) GetCurrentTransactionId();
 
 		/*
-		 * Serialize writers by acquiring a special lock that we hold till
-		 * after commit.  This ensures that queue entries appear in commit
-		 * order, and in particular that there are never uncommitted queue
-		 * entries ahead of committed ones, so an uncommitted transaction
-		 * can't block delivery of deliverable notifications.
+		 * Unless all of our notifications were sent unordered, serialize
+		 * writers by acquiring a special lock that we hold till after commit.
+		 * This ensures that queue entries appear in commit order, and in
+		 * particular that there are never uncommitted queue entries ahead of
+		 * committed ones, so an uncommitted transaction can't block delivery
+		 * of deliverable notifications.  Writers of unordered notifications
+		 * give up both properties for their own entries, to avoid waiting for
+		 * this lock; see item 9 at the top of this file.
 		 *
 		 * We use a heavyweight lock so that it'll automatically be released
 		 * after either commit or abort.  This also allows deadlocks to be
@@ -1292,47 +1406,69 @@ PreCommit_Notify(void)
 		 * (Historical note: before PG 9.0, a similar lock on "database 0" was
 		 * used by the flatfiles mechanism.)
 		 */
-		LockSharedObject(DatabaseRelationId, InvalidOid, 0,
-						 AccessExclusiveLock);
+		if (pendingNotifies->ordered)
+			LockSharedObject(DatabaseRelationId, InvalidOid, 0,
+							 AccessExclusiveLock);
 
 		/*
+		 * Now push the notifications into the queue.
+		 *
 		 * For the direct advancement optimization in SignalBackends(), we
 		 * need to ensure that no other backend can insert queue entries
 		 * between queueHeadBeforeWrite and queueHeadAfterWrite.  The
-		 * heavyweight lock above provides this guarantee, since it serializes
-		 * all writers.
+		 * heavyweight lock above isn't enough for that, since writers of
+		 * unordered notifications don't take it.  So we hold NotifyQueueLock
+		 * in EXCLUSIVE mode across all our insertions, even if they span
+		 * several pages.
 		 *
-		 * Note: if the heavyweight lock were ever removed for scalability
-		 * reasons, we could achieve the same guarantee by holding
-		 * NotifyQueueLock in EXCLUSIVE mode across all our insertions, rather
-		 * than releasing and reacquiring it for each page as we do below.
+		 * A full queue is very uncommon and should really not happen, given
+		 * that we have so much space available in the SLRU pages.
+		 * Nevertheless we need to deal with this possibility. Note that when
+		 * we get here we are in the process of committing our transaction,
+		 * but we have not yet committed to clog, so at this point in time we
+		 * can still roll the transaction back.
 		 */
+		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+		queueHeadBeforeWrite = QUEUE_HEAD;
+		queueHeadAfterWrite = QUEUE_HEAD;
 
-		/* Initialize values to a safe default in case list is empty */
-		SET_QUEUE_POS(queueHeadBeforeWrite, 0, 0);
-		SET_QUEUE_POS(queueHeadAfterWrite, 0, 0);
+		/*
+		 * Keep asyncQueueAdvanceTail() from moving the tail past our entries
+		 * while our transaction is running.
+		 */
+		QUEUE_BACKEND_WRITE_POS(MyProcNumber) = QUEUE_HEAD;
+		QUEUE_BACKEND_WRITE_XID(MyProcNumber) = GetCurrentTransactionId();
+		queueWritten = true;
 
-		/* Now push the notifications into the queue */
 		nextNotify = list_head(pendingNotifies->events);
 		while (nextNotify != NULL)
 		{
-			/*
-			 * Add the pending notifications to the queue.  We acquire and
-			 * release NotifyQueueLock once per page, which might be overkill
-			 * but it does allow readers to get in while we're doing this.
-			 *
-			 * A full queue is very uncommon and should really not happen,
-			 * given that we have so much space available in the SLRU pages.
-			 * Nevertheless we need to deal with this possibility. Note that
-			 * when we get here we are in the process of committing our
-			 * transaction, but we have not yet committed to clog, so at this
-			 * point in time we can still roll the transaction back.
-			 */
-			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
-			if (firstIteration)
+			if (asyncQueueIsFull() &&
+				LWLockConditionalAcquire(NotifyQueueTailLock, LW_EXCLUSIVE))
 			{
-				queueHeadBeforeWrite = QUEUE_HEAD;
-				firstIteration = false;
+				/*
+				 * The global tail is only advanced every few pages of queue
+				 * writes (see asyncQueueAddEntries()), so it may lag behind.
+				 * Once the queue is full, nobody can write to it anymore, and
+				 * the lag would never be made up for: the queue would stay
+				 * full even after whatever held the tail back is gone.  So
+				 * advance the tail now, before giving up.  It won't move past
+				 * the entries of transactions that are still running, ours
+				 * included (see asyncQueueComputeTail()), so a transaction
+				 * that needs more room than the whole queue still fails.
+				 *
+				 * Changing the tail requires NotifyQueueTailLock, which is
+				 * normally acquired before NotifyQueueLock.  We can't wait
+				 * for it here, but if someone else holds it, they are either
+				 * advancing the tail themselves or need it to stay put for
+				 * now, and a later attempt will find the queue in better
+				 * shape.  We can't remove the pages the tail moves past while
+				 * holding NotifyQueueLock, so leave that to
+				 * asyncQueueAdvanceTail() at our commit.
+				 */
+				QUEUE_TAIL = asyncQueueComputeTail();
+				LWLockRelease(NotifyQueueTailLock);
+				tryAdvanceTail = true;
 			}
 			asyncQueueFillWarning();
 			if (asyncQueueIsFull())
@@ -1341,8 +1477,14 @@ PreCommit_Notify(void)
 						 errmsg("too many notifications in the NOTIFY queue")));
 			nextNotify = asyncQueueAddEntries(nextNotify);
 			queueHeadAfterWrite = QUEUE_HEAD;
-			LWLockRelease(NotifyQueueLock);
 		}
+		LWLockRelease(NotifyQueueLock);
+
+		/*
+		 * Test the window where our entries are in the queue, but the
+		 * transaction can still fail before it commits.
+		 */
+		INJECTION_POINT("notify-after-queue-insert", NULL);
 
 		/* Note that we don't clear pendingNotifies; AtCommit_Notify will. */
 	}
@@ -1369,6 +1511,12 @@ AtCommit_Notify(void)
 	 */
 	if (!pendingActions && !pendingNotifies)
 		return;
+
+	/*
+	 * Test the window where our transaction is shown as committed, but we
+	 * have not cleaned up after it yet.
+	 */
+	INJECTION_POINT("notify-at-commit", NULL);
 
 	if (Trace_notify)
 		elog(DEBUG1, "AtCommit_Notify");
@@ -1444,8 +1592,9 @@ BecomeRegisteredListener(void)
 	 *
 	 * We set our pointer to the global tail pointer and then move it forward
 	 * over already-committed notifications.  This ensures we cannot miss any
-	 * not-yet-committed notifications.  We might get a few more but that
-	 * doesn't hurt.
+	 * not-yet-committed notifications, since asyncQueueAdvanceTail() never
+	 * moves the tail past them.  We might get a few more but that doesn't
+	 * hurt.
 	 *
 	 * In some scenarios there might be a lot of committed notifications that
 	 * have not yet been pruned away (because some backend is being lazy about
@@ -1476,6 +1625,7 @@ BecomeRegisteredListener(void)
 	QUEUE_BACKEND_DBOID(MyProcNumber) = MyDatabaseId;
 	QUEUE_BACKEND_WAKEUP_PENDING(MyProcNumber) = false;
 	QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
+	QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(MyProcNumber) = false;
 	/* Insert backend into list of listeners at correct position */
 	if (prevListener != INVALID_PROC_NUMBER)
 	{
@@ -1912,6 +2062,7 @@ asyncQueueUnregister(void)
 	QUEUE_BACKEND_DBOID(MyProcNumber) = InvalidOid;
 	QUEUE_BACKEND_WAKEUP_PENDING(MyProcNumber) = false;
 	QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
+	QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(MyProcNumber) = false;
 	/* and remove it from the list */
 	if (QUEUE_FIRST_LISTENER == MyProcNumber)
 		QUEUE_FIRST_LISTENER = QUEUE_NEXT_LISTENER(MyProcNumber);
@@ -2242,6 +2393,9 @@ asyncQueueFillWarning(void)
  *
  * Since we know the ProcNumber and the Pid the signaling is quite cheap.
  *
+ * Our transaction has committed by now, so we also let the global tail
+ * advance past our entries again.
+ *
  * This is called during CommitTransaction(), so it's important for it
  * to have very low probability of failure.
  */
@@ -2264,6 +2418,15 @@ SignalBackends(void)
 	count = 0;
 
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+
+	/*
+	 * A backend that starts listening from now on is not supposed to see our
+	 * notifications, so asyncQueueAdvanceTail() may move the tail past them.
+	 * (It already may since we stopped being shown as running; see
+	 * asyncQueueComputeTail().)
+	 */
+	QUEUE_BACKEND_WRITE_XID(MyProcNumber) = InvalidTransactionId;
+	queueWritten = false;
 
 	/* Scan each channel name that we notified in this transaction */
 	foreach_ptr(char, channel, pendingNotifies->uniqueChannelNames)
@@ -2332,12 +2495,30 @@ SignalBackends(void)
 		if (QUEUE_BACKEND_WAKEUP_PENDING(i))
 			continue;
 
-		/* If it's currently advancing, we should not touch it */
-		if (QUEUE_BACKEND_IS_ADVANCING(i))
-			continue;
-
 		pid = QUEUE_BACKEND_PID(i);
 		pos = QUEUE_BACKEND_POS(i);
+
+		/*
+		 * If it's currently advancing, we should not touch its position.  But
+		 * it may be reading with a snapshot taken before we committed, and
+		 * then it will stop at our entries.  If anything was written after
+		 * us, it may not get to read that, so wake it again: it will reread
+		 * with a new snapshot once it is done.
+		 */
+		if (QUEUE_BACKEND_IS_ADVANCING(i))
+		{
+			if (QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD))
+			{
+				Assert(pid != InvalidPid);
+
+				QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+				signalPids[count] = pid;
+				signalProcnos[count] = i;
+				count++;
+			}
+			continue;
+		}
 
 		/*
 		 * We can directly advance the other backend's queue pointer if it's
@@ -2349,8 +2530,30 @@ SignalBackends(void)
 		if (!QUEUE_POS_PRECEDES(pos, queueHeadBeforeWrite) &&
 			QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite))
 		{
-			/* We can directly advance its pointer past what we wrote */
-			QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+			/*
+			 * If the backend last stopped reading at our entries, because we
+			 * had not committed yet, it may have been woken for entries that
+			 * were written after ours, and not have read those yet.  If we
+			 * moved it past our entries, nobody would wake it again for them,
+			 * so wake it instead.  That can only matter if something was
+			 * written after us.
+			 */
+			if (QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD))
+			{
+				Assert(pid != InvalidPid);
+
+				QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+				signalPids[count] = pid;
+				signalProcnos[count] = i;
+				count++;
+			}
+			else
+			{
+				/* We can directly advance its pointer past what we wrote */
+				QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+				QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) = false;
+			}
 		}
 		else if (asyncQueuePageDiff(QUEUE_POS_PAGE(QUEUE_HEAD),
 									QUEUE_POS_PAGE(pos)) >= QUEUE_CLEANUP_DELAY)
@@ -2367,7 +2570,16 @@ SignalBackends(void)
 
 	LWLockRelease(NotifyQueueLock);
 
-	/* Now send signals */
+	SendNotifySignals(count);
+}
+
+/*
+ * Send PROCSIG_NOTIFY_INTERRUPT to the first count backends listed in
+ * signalPids[] and signalProcnos[].
+ */
+static void
+SendNotifySignals(int count)
+{
 	for (int i = 0; i < count; i++)
 	{
 		int32		pid = signalPids[i];
@@ -2425,6 +2637,82 @@ AtAbort_Notify(void)
 
 	/* And clean up */
 	ClearPendingActionsAndNotifies();
+}
+
+/*
+ * PostAbort_Notify
+ *
+ *		This is called at transaction abort, after the transaction has stopped
+ *		being shown as running.
+ *
+ *		If we had already put entries in the queue when the transaction failed,
+ *		listeners may have stopped reading at them, waiting for us to finish,
+ *		with entries of other transactions behind them.  Nobody will ever
+ *		deliver our entries, so move such listeners past them, and wake those
+ *		that have something after them to read.  A listener that is reading
+ *		right now may still stop at our entries, if it took its snapshot
+ *		before we stopped being shown as running, so wake it again too.
+ */
+void
+PostAbort_Notify(void)
+{
+	int			count = 0;
+
+	if (!queueWritten)
+		return;
+	queueWritten = false;
+
+	/* PreCommit_Notify allocated these before writing to the queue */
+	Assert(signalPids != NULL && signalProcnos != NULL);
+
+	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+
+	/* Our entries will never be delivered, so the global tail may pass them */
+	QUEUE_BACKEND_WRITE_XID(MyProcNumber) = InvalidTransactionId;
+
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
+	{
+		QueuePosition pos;
+		bool		wake = false;
+
+		/*
+		 * A backend that is about to read will take its snapshot after this,
+		 * and so will skip our entries.
+		 */
+		if (QUEUE_BACKEND_WAKEUP_PENDING(i))
+			continue;
+
+		pos = QUEUE_BACKEND_POS(i);
+
+		if (QUEUE_BACKEND_IS_ADVANCING(i))
+		{
+			/* Same as in SignalBackends() */
+			wake = QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD);
+		}
+		else if (!QUEUE_POS_PRECEDES(pos, queueHeadBeforeWrite) &&
+				 QUEUE_POS_PRECEDES(pos, queueHeadAfterWrite))
+		{
+			wake = QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) &&
+				QUEUE_POS_PRECEDES(queueHeadAfterWrite, QUEUE_HEAD);
+			QUEUE_BACKEND_POS(i) = queueHeadAfterWrite;
+			QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(i) = false;
+		}
+
+		if (wake)
+		{
+			Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
+
+			QUEUE_BACKEND_WAKEUP_PENDING(i) = true;
+			signalPids[count] = QUEUE_BACKEND_PID(i);
+			signalProcnos[count] = i;
+			count++;
+		}
+	}
+
+	LWLockRelease(NotifyQueueLock);
+
+	SendNotifySignals(count);
 }
 
 /*
@@ -2494,6 +2782,9 @@ AtSubCommit_Notify(void)
 				if (!AsyncExistsPendingNotify(childn))
 					AddEventToPendingNotifies(childn);
 			}
+			/* The parent needs commit ordering if the subxact did */
+			if (childPendingNotifies->ordered)
+				pendingNotifies->ordered = true;
 			pfree(childPendingNotifies);
 		}
 	}
@@ -2666,6 +2957,13 @@ asyncQueueReadAllNotifications(void)
 	snapshot = RegisterSnapshot(GetSecondarySnapshot());
 
 	/*
+	 * Test the window where a writer whose entries we are about to read
+	 * finishes after we took our snapshot, but before we have stopped
+	 * advancing.
+	 */
+	INJECTION_POINT("notify-read-after-snapshot", NULL);
+
+	/*
 	 * It is possible that we fail while trying to send a message to our
 	 * frontend (for example, because of encoding conversion failure).  If
 	 * that happens it is critical that we not try to send the same message
@@ -2685,6 +2983,7 @@ asyncQueueReadAllNotifications(void)
 	{
 		bool		save_ExitOnAnyError = ExitOnAnyError;
 		bool		reachedStop;
+		bool		stoppedAtUncommitted = false;
 
 		ExitOnAnyError = true;
 
@@ -2705,12 +3004,19 @@ asyncQueueReadAllNotifications(void)
 			 * rewrite pages under us. Especially we don't want to hold a lock
 			 * while sending the notifications to the frontend.
 			 */
-			reachedStop = asyncQueueProcessPageEntries(&pos, head, snapshot);
+			reachedStop = asyncQueueProcessPageEntries(&pos, head, snapshot,
+													   &stoppedAtUncommitted);
 		} while (!reachedStop);
 
-		/* Update shared state */
+		/*
+		 * Update shared state.  Also record whether we stopped at an entry of
+		 * a transaction that is still running, so that SignalBackends() knows
+		 * not to move us past that transaction's entries without waking us;
+		 * see item 8 at the top of this file.
+		 */
 		LWLockAcquire(NotifyQueueLock, LW_SHARED);
 		QUEUE_BACKEND_POS(MyProcNumber) = pos;
+		QUEUE_BACKEND_STOPPED_AT_UNCOMMITTED(MyProcNumber) = stoppedAtUncommitted;
 		QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
 		LWLockRelease(NotifyQueueLock);
 
@@ -2729,11 +3035,14 @@ asyncQueueReadAllNotifications(void)
  * uncommitted notification, and false if we have finished with the page.
  * In other words: once it returns true there is no need to look further.
  * The QueuePosition *current is advanced past all processed messages.
+ * If we stopped at an uncommitted notification, *stoppedAtUncommitted is
+ * set to true; otherwise it is not changed.
  */
 static bool
 asyncQueueProcessPageEntries(QueuePosition *current,
 							 QueuePosition stop,
-							 Snapshot snapshot)
+							 Snapshot snapshot,
+							 bool *stoppedAtUncommitted)
 {
 	int64		curpage = QUEUE_POS_PAGE(*current);
 	int			slotno;
@@ -2795,6 +3104,7 @@ asyncQueueProcessPageEntries(QueuePosition *current,
 				 */
 				*current = thisentry;
 				reachedStop = true;
+				*stoppedAtUncommitted = true;
 				break;
 			}
 
@@ -2862,8 +3172,56 @@ asyncQueueProcessPageEntries(QueuePosition *current,
 }
 
 /*
+ * Compute the position that the shared queue tail can be advanced to: the
+ * oldest position that any listening backend still has to read from, or
+ * where a transaction that is still running wrote its first entry.
+ *
+ * Caller must hold NotifyQueueLock exclusively, and must also hold
+ * NotifyQueueTailLock exclusively to store the result in QUEUE_TAIL.
+ */
+static QueuePosition
+asyncQueueComputeTail(void)
+{
+	QueuePosition min = QUEUE_HEAD;
+
+	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
+	{
+		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
+		min = QUEUE_POS_MIN(min, QUEUE_BACKEND_POS(i));
+	}
+
+	/*
+	 * A backend that starts listening while such a transaction is running
+	 * must see its notifications, if it commits, and
+	 * BecomeRegisteredListener() starts the new listener at the tail.  The
+	 * listeners alone don't hold the tail back in that case: there may be
+	 * none, or only ones in other databases, which read past the entries.  We
+	 * have to look at every backend for this, but the tail isn't computed
+	 * often.
+	 *
+	 * Once the transaction is no longer shown as running, its entries need no
+	 * protection anymore, even though the writer clears writeXid only later
+	 * in its commit, after work such as removing the files of dropped
+	 * relations, which can take a while.  A backend that starts listening
+	 * from then on takes its snapshot after that, so it skips the entries,
+	 * and one that started earlier holds the tail back with its own position.
+	 */
+	for (ProcNumber i = 0; i < MaxBackends; i++)
+	{
+		TransactionId xid = QUEUE_BACKEND_WRITE_XID(i);
+
+		if (TransactionIdIsValid(xid) && TransactionIdIsInProgress(xid))
+			min = QUEUE_POS_MIN(min, QUEUE_BACKEND_WRITE_POS(i));
+	}
+
+	return min;
+}
+
+/*
  * Advance the shared queue tail variable to the minimum of all the
- * per-backend tail pointers.  Truncate pg_notify space if possible.
+ * per-backend tail pointers, that is, the queue positions of listening
+ * backends and the first entries of transactions that are still running.
+ * Truncate pg_notify space if possible.
  *
  * This is (usually) called during CommitTransaction(), so it's important for
  * it to have very low probability of failure.
@@ -2897,12 +3255,7 @@ asyncQueueAdvanceTail(void)
 	 * to access the pages we are in the midst of truncating.
 	 */
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
-	min = QUEUE_HEAD;
-	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
-	{
-		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
-		min = QUEUE_POS_MIN(min, QUEUE_BACKEND_POS(i));
-	}
+	min = asyncQueueComputeTail();
 	QUEUE_TAIL = min;
 	oldtailpage = QUEUE_STOP_PAGE;
 	LWLockRelease(NotifyQueueLock);

@@ -3047,6 +3047,13 @@ AbortTransaction(void)
 							 false, true);
 		smgrDoPendingDeletes(false);
 
+		/*
+		 * Take care of listeners that stopped at notifications we had already
+		 * queued.  Like AtCommit_Notify(), this must wait until our
+		 * transaction is no longer shown as running.
+		 */
+		PostAbort_Notify();
+
 		AtEOXact_GUC(false, 1);
 		AtEOXact_SPI(false);
 		AtEOXact_Enum();

@@ -1,0 +1,23 @@
+Parsed test spec with 3 sessions
+
+starting permutation: n1_notify n2_fill w_wakeup n1_noop
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_notify: NOTIFY ch_a, 'from n1'; <waiting ...>
+step n2_fill: CALL notify_many(100);
+step w_wakeup: SELECT injection_points_wakeup('notify-at-commit');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_notify: <... completed>
+step n1_noop: 
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
