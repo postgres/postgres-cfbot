@@ -150,6 +150,7 @@ typedef struct socket_set
 								 * registered socket waits for read or for
 								 * write */
 	socket_wait_method method;	/* wait backend, chosen at runtime */
+	bool		batch;			/* wait backend is batch based */
 
 	union
 	{
@@ -336,6 +337,7 @@ static bool is_connect;			/* establish connection for each transaction */
 static bool report_per_command = false; /* report per-command latencies,
 										 * retries after errors and failures
 										 * (errors without retrying) */
+static bool low_latency = false;	/* low latency mode by polling fds often */
 static int	main_pid;			/* main process id used in log filename */
 
 /*
@@ -1001,6 +1003,7 @@ usage(void)
 		   "  --failures-detailed      report the failures grouped by basic types\n"
 		   "  --log-prefix=PREFIX      prefix for transaction time log file\n"
 		   "                           (default: \"pgbench_log\")\n"
+		   "  --low-latency            enable low latency mode by checking sockets more often\n"
 		   "  --max-tries=NUM          max number of tries to run transaction (default: 1)\n"
 		   "  --progress-timestamp     use Unix epoch timestamps for progress\n"
 		   "  --random-seed=SEED       set random seed (\"time\", \"rand\", integer)\n"
@@ -3982,7 +3985,17 @@ l_end_tx:
 		run->thread->conn_duration += run->now - start;
 	}
 
-	/* next transaction (script) */
+	/*
+	 * Next transaction (script).  In low-latency mode the sockets are checked
+	 * on every loop iteration, so for the batch wait backends (ppoll and
+	 * select), which hand their whole registration set to the kernel on every
+	 * wait, keep the client's socket out of the set while it is not waiting
+	 * for data; add_socket_to_set() puts it back when the next command
+	 * starts.  (epoll keeps registrations in the kernel and returns only
+	 * ready sockets, so they are left as is there.)
+	 */
+	if (low_latency && run->sockets->batch)
+		remove_socket_from_set(run->sockets, st);
 	CORO_SCHED();
 	goto l_restart;
 
@@ -7098,6 +7111,27 @@ option_parse_double(const char *optarg, const char *optname,
 	return true;
 }
 
+/*
+ * Parse a boolean value of a PostgreSQL standard form, as accepted by the
+ * PGBENCH_LOW_LATENCY environment variable: "on"/"off", "true"/"false",
+ * "yes"/"no", "1"/"0" and the one-letter forms "t"/"f"/"y"/"n",
+ * case-insensitively.  This mirrors parse_bool_with_len(), which is not
+ * available to frontend programs.  Unrecognized values are rejected with a
+ * fatal error, like PGBENCH_RANDOM_SEED and PGBENCH_SOCKET_WAIT do.
+ */
+static bool
+parse_bool_env(const char *name, const char *value)
+{
+	if (pg_strcase_oneof(value, " true tru tr t yes ye y on 1") >= 0)
+		return true;
+
+	if (pg_strcase_oneof(value, " false fals fal fa f no n off of 0") >= 0)
+		return false;
+
+	pg_fatal("invalid value for %s environment variable: \"%s\"",
+			 name, value);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -7150,6 +7184,7 @@ main(int argc, char **argv)
 		{"debug", no_argument, NULL, 17},
 		{"continue-on-error", no_argument, NULL, 18},
 		{"socket-wait", required_argument, NULL, 19},
+		{"low-latency", no_argument, NULL, 256},
 		{NULL, 0, NULL, 0}
 	};
 
@@ -7490,6 +7525,10 @@ main(int argc, char **argv)
 				benchmarking_option_set = true;
 				socket_wait_opt = pg_strdup(optarg);
 				break;
+			case 256:			/* low-latency */
+				benchmarking_option_set = true;
+				low_latency = true;
+				break;
 			default:
 				/* getopt_long already emitted a complaint */
 				pg_log_error_hint("Try \"%s --help\" for more information.", progname);
@@ -7641,6 +7680,18 @@ main(int argc, char **argv)
 			}
 		}
 #endif							/* HAVE_GETRLIMIT */
+
+		/*
+		 * PGBENCH_LOW_LATENCY enables the mode like the --low-latency option.
+		 * The option takes precedence, so the variable is only consulted when
+		 * the option was not given, in which case low_latency is still false.
+		 */
+		{
+			char	   *low_lat = getenv("PGBENCH_LOW_LATENCY");
+
+			if (low_lat && low_lat[0] && !low_latency)
+				low_latency = parse_bool_env("PGBENCH_LOW_LATENCY", low_lat);
+		}
 	}
 
 	check_mut_excl_opts(nxacts > 0, "-t/--transactions",
@@ -8000,9 +8051,10 @@ threadRun(void *arg)
 				ready_add(&run, &state[inext]);
 			}
 
-			if (run.ready == NULL && run.sockets->curfds > 0)
+			if (run.sockets->curfds > 0)
 			{
-				int			rc = wait_on_socket_set(&run, 0);
+				int64		timeout = run.ready == NULL ? PG_INT64_MAX : 0;
+				int			rc = wait_on_socket_set(&run, timeout);
 
 				if (rc < 0)
 				{
@@ -8084,7 +8136,8 @@ threadRun(void *arg)
 		 * to consider sleep/throttle timers here.
 		 *
 		 * If any client is ready to run (in the ready list), we must not
-		 * wait.
+		 * sleep; in low-latency mode the wait below still peeks at the
+		 * sockets.
 		 */
 		if (run.ready != NULL)
 			min_usec = 0;
@@ -8109,27 +8162,24 @@ threadRun(void *arg)
 		}
 
 		/*
-		 * If no clients are ready to execute actions, sleep until we receive
-		 * data on some client socket or the timeout (if any) elapses.
+		 * If there is nothing to run yet, wait until we receive data on some
+		 * client socket or the timeout (if any) elapses.  In low-latency
+		 * mode, also check the sockets without blocking whenever any are
+		 * registered, so responses that arrived while we were busy with other
+		 * clients are picked up now instead of after the next blocking wait.
 		 */
-		if (min_usec > 0)
+		if (min_usec > 0 ||
+			(low_latency && run.sockets->curfds > 0))
 		{
 			int			rc = 0;
 
-			if (min_usec != PG_INT64_MAX)
+			if (run.sockets->curfds > 0)
 			{
-				if (run.sockets->curfds > 0)
-				{
-					rc = wait_on_socket_set(&run, min_usec);
-				}
-				else			/* nothing active, simple sleep */
-				{
-					pg_usleep(min_usec);
-				}
+				rc = wait_on_socket_set(&run, min_usec);
 			}
-			else				/* no explicit delay, wait without timeout */
+			else				/* nothing active, simple sleep */
 			{
-				rc = wait_on_socket_set(&run, 0);
+				pg_usleep(min_usec);
 			}
 
 			if (rc < 0)
@@ -8391,7 +8441,10 @@ setalarm(int seconds)
  *		sets st->sockidx to -1.
  *
  * wait_on_socket_set: wait for input on any socket in set, or for timeout
- *		to expire.  timeout is measured in microseconds; 0 means wait forever.
+ *		to expire.  The timeout is measured in microseconds; PG_INT64_MAX
+ *		waits forever, 0 just checks the sockets without blocking.  When no
+ *		sockets are registered, sleeps the timeout out instead, so an
+ *		infinite wait requires at least one registered socket.
  *		Returns result code of underlying syscall (>=0 if OK, else see errno).
  *		Calls ready_add for each socket that is ready.
  *
@@ -8495,6 +8548,7 @@ alloc_socket_set(int count)
 		if (sa->u.epoll.epfd < 0)
 			pg_fatal("could not create epoll set: %m");
 		sa->u.epoll.revents = pg_malloc0_array(struct epoll_event, count);
+		sa->batch = false;
 #else
 		pg_fatal("epoll wait backend is not available in this build");
 #endif
@@ -8503,6 +8557,7 @@ alloc_socket_set(int count)
 	{
 #ifdef POLL_USING_PPOLL
 		sa->u.ppoll.pollfds = pg_malloc0_array(struct pollfd, count);
+		sa->batch = true;
 #else
 		pg_fatal("ppoll wait backend is not available in this build");
 #endif
@@ -8512,6 +8567,7 @@ alloc_socket_set(int count)
 #ifdef POLL_USING_SELECT
 		sa->u.select.maxfd = -1;
 		sa->u.select.state_fds = pg_malloc0_array(int, count);
+		sa->batch = true;
 #else
 		pg_fatal("select wait backend is not available in this build");
 #endif
@@ -8711,14 +8767,18 @@ wait_on_socket_set(RunState *run, int64 usecs)
 	int			n;
 
 	if (sa->curfds == 0)
+	{
+		Assert(usecs != PG_INT64_MAX);
+		pg_usleep(usecs);
 		return 0;
+	}
 
 	if (sa->method == SOCKET_WAIT_EPOLL)
 	{
 #ifdef POLL_USING_EPOLL
 		struct epoll_event *events = sa->u.epoll.revents;
 
-		if (usecs > 0)
+		if (usecs != PG_INT64_MAX)
 		{
 			struct timespec timeout;
 
@@ -8750,7 +8810,7 @@ wait_on_socket_set(RunState *run, int64 usecs)
 	else if (sa->method == SOCKET_WAIT_PPOLL)
 	{
 #ifdef POLL_USING_PPOLL
-		if (usecs > 0)
+		if (usecs != PG_INT64_MAX)
 		{
 			struct timespec timeout;
 
@@ -8798,7 +8858,7 @@ wait_on_socket_set(RunState *run, int64 usecs)
 		/* Windows reports connection errors in exceptfds */
 		memcpy(&efds, &sa->u.select.wfds, sizeof(fd_set));
 #endif
-		if (usecs > 0)
+		if (usecs != PG_INT64_MAX)
 		{
 			struct timeval timeout;
 
