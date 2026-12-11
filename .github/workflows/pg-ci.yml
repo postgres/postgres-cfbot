@@ -1342,6 +1342,7 @@ jobs:
               echo "::group::configure"
               meson setup \
                 -Dwerror=true \
+                -Dcassert=true \
                 -Ddebug=false \
                 ${{env.CONF}} \
                 "$BUILD_DIR"
