@@ -33,6 +33,20 @@ EXPLAIN (COSTS OFF, FORMAT JSON) SELECT 1;
  ]
 (1 row)
 
+SET pg_plan_advice.advice = 'NESTED_LOOP()';
+EXPLAIN (COSTS OFF) SELECT 1;
+ QUERY PLAN 
+------------
+ Result
+(1 row)
+
+SET pg_plan_advice.advice = 'MERGE_JOIN()';
+EXPLAIN (COSTS OFF) SELECT 1;
+ QUERY PLAN 
+------------
+ Result
+(1 row)
+
 SET pg_plan_advice.advice = 'JOIN_ORDER()';
 ERROR:  invalid value for parameter "pg_plan_advice.advice": "JOIN_ORDER()"
 DETAIL:  Could not parse advice: JOIN_ORDER must have at least one target at or near ")"
