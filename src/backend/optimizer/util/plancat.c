@@ -427,10 +427,12 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 			 * correct varno for the parent relation, so that they match up
 			 * correctly against qual clauses.
 			 *
-			 * After fixing the varnos, we need to run the index expressions
-			 * and predicate through const-simplification again, using a valid
-			 * "root".  This ensures that NullTest quals for Vars can be
-			 * properly reduced.
+			 * We must also const-simplify them the same way as the qual
+			 * clauses they will be compared to, or valid matches could be
+			 * missed.  For the predicate, this must match the processing done
+			 * to qual clauses in preprocess_expression(), apart from the
+			 * subquery handling, since index predicates cannot contain
+			 * subqueries.
 			 */
 			info->indexprs = RelationGetIndexExpressions(indexRelation);
 			info->indpred = RelationGetIndexPredicate(indexRelation);
@@ -447,10 +449,7 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 				if (varno != 1)
 					ChangeVarNodes((Node *) info->indpred, 1, varno, 0);
 
-				info->indpred = (List *)
-					eval_const_expressions(root,
-										   (Node *) make_ands_explicit(info->indpred));
-				info->indpred = make_ands_implicit((Expr *) info->indpred);
+				info->indpred = simplify_index_predicate(root, info->indpred);
 			}
 
 			/* Build targetlist using the completed indexprs data */
@@ -1147,16 +1146,14 @@ infer_arbiter_indexes(PlannerInfo *root)
 		if (list_difference(idxNonVarExprs, inferElems) != NIL)
 			continue;
 
+		/* Simplify the index predicate the same way arbiterWhere was */
 		predExprs = RelationGetIndexPredicate(idxRel);
 		if (predExprs)
 		{
 			if (varno != 1)
 				ChangeVarNodes((Node *) predExprs, 1, varno, 0);
 
-			predExprs = (List *)
-				eval_const_expressions(root,
-									   (Node *) make_ands_explicit(predExprs));
-			predExprs = make_ands_implicit((Expr *) predExprs);
+			predExprs = simplify_index_predicate(root, predExprs);
 		}
 
 		/*

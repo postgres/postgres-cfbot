@@ -7279,6 +7279,8 @@ plan_create_index_workers(Oid tableOid, Oid indexOid)
 	RangeTblEntry *rte;
 	Relation	heap;
 	Relation	index;
+	Node	   *indexprs;
+	Node	   *indpred;
 	RelOptInfo *rel;
 	int			parallel_workers;
 	BlockNumber heap_blocks;
@@ -7340,11 +7342,16 @@ plan_create_index_workers(Oid tableOid, Oid indexOid)
 	 *
 	 * Currently, parallel workers can't access the leader's temporary tables.
 	 * Furthermore, any index predicate or index expressions must be parallel
-	 * safe.
+	 * safe.  We check them in the form the executor will run them in, which
+	 * may have functions inlined.
 	 */
+	indexprs = (Node *)
+		expression_planner((Expr *) RelationGetIndexExpressions(index));
+	indpred = (Node *)
+		expression_planner((Expr *) RelationGetIndexPredicate(index));
 	if (heap->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
-		!is_parallel_safe(root, (Node *) RelationGetIndexExpressions(index)) ||
-		!is_parallel_safe(root, (Node *) RelationGetIndexPredicate(index)))
+		!is_parallel_safe(root, indexprs) ||
+		!is_parallel_safe(root, indpred))
 	{
 		parallel_workers = 0;
 		goto done;
