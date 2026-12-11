@@ -396,21 +396,26 @@ extractPageInfo(XLogReaderState *record)
 	if (rmid == RM_DBASE_ID && rminfo == XLOG_DBASE_CREATE_FILE_COPY)
 	{
 		/*
-		 * New databases can be safely ignored. It won't be present in the
-		 * source system, so it will be deleted. There's one corner-case,
-		 * though: if a new, different, database is also created in the source
-		 * system, we'll see that the files already exist and not copy them.
-		 * That's OK, though; WAL replay of creating the new database, from
-		 * the source systems's WAL, will re-copy the new database,
-		 * overwriting the database created in the target system.
+		 * A new database is normally not present in the source system, so it
+		 * will be deleted. There's one corner-case, though: if a new,
+		 * different, database with the same OID is also created in the source
+		 * system, its files exist in both systems. Remember the database, so
+		 * that these files are copied in toto.
 		 */
+		xl_dbase_create_file_copy_rec *xlrec =
+			(xl_dbase_create_file_copy_rec *) XLogRecGetData(record);
+
+		process_target_wal_database_create(xlrec->tablespace_id,
+										   xlrec->db_id);
 	}
 	else if (rmid == RM_DBASE_ID && rminfo == XLOG_DBASE_CREATE_WAL_LOG)
 	{
-		/*
-		 * New databases can be safely ignored. It won't be present in the
-		 * source system, so it will be deleted.
-		 */
+		/* As above. */
+		xl_dbase_create_wal_log_rec *xlrec =
+			(xl_dbase_create_wal_log_rec *) XLogRecGetData(record);
+
+		process_target_wal_database_create(xlrec->tablespace_id,
+										   xlrec->db_id);
 	}
 	else if (rmid == RM_DBASE_ID && rminfo == XLOG_DBASE_DROP)
 	{
