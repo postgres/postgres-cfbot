@@ -13926,17 +13926,11 @@ get_reloptions(StringInfo buf, Datum reloptions)
 		appendStringInfo(buf, "%s=", quote_identifier(name));
 
 		/*
-		 * In general we need to quote the value; but to avoid unnecessary
-		 * clutter, do not quote if it is an identifier that would not need
-		 * quoting.  (We could also allow numbers, but that is a bit trickier
-		 * than it looks --- for example, are leading zeroes significant?  We
-		 * don't want to assume very much here about what custom reloptions
-		 * might mean.)
+		 * Always quote the value.  Unquoted, it would be parsed as an
+		 * identifier and truncated to the NAMEDATALEN of the server reading
+		 * it.
 		 */
-		if (quote_identifier(value) == value)
-			appendStringInfoString(buf, value);
-		else
-			simple_quote_literal(buf, value);
+		simple_quote_literal(buf, value);
 
 		pfree(option);
 	}
