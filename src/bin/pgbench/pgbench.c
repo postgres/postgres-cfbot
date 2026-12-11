@@ -803,6 +803,7 @@ typedef struct ParsedScript
 
 static ParsedScript sql_script[MAX_SCRIPTS];	/* SQL script files */
 static int	num_scripts;		/* number of scripts in sql_script[] */
+static int	num_commands;		/* total number of commands */
 static int64 total_weight = 0;
 
 static bool verbose_errors = false; /* print verbose messages of all errors */
@@ -3109,18 +3110,30 @@ chooseScript(TState *thread)
 static void
 allocCStatePrepared(CState *st)
 {
+	size_t		alloc_size;
+	bool	   *bools;
+	int			curbool = 0;
+
 	Assert(st->prepared == NULL);
 
-	st->prepared = pg_malloc_array(bool *, num_scripts);
+	alloc_size = mul_size(sizeof(bool *), num_scripts);
+	alloc_size = add_size(alloc_size, mul_size(sizeof(bool), num_commands));
+
+	st->prepared = (bool **) pg_malloc0(alloc_size);
+	bools = (bool *) (st->prepared + num_scripts);
+
 	for (int i = 0; i < num_scripts; i++)
 	{
 		ParsedScript *script = &sql_script[i];
 		int			numcmds;
 
+		st->prepared[i] = bools + curbool;
 		for (numcmds = 0; script->commands[numcmds] != NULL; numcmds++)
 			;
-		st->prepared[i] = pg_malloc0_array(bool, numcmds);
+		curbool += numcmds;
 	}
+
+	Assert(curbool == num_commands);
 }
 
 static bool
@@ -3823,10 +3836,6 @@ l_recalc_throttle:
 
 		/* reset now after connection */
 		run->thread->conn_duration += pg_time_now_lazy(run) - st->con_begin;
-
-		/* Reset session-local state */
-		pg_free(st->prepared);
-		st->prepared = NULL;
 	}
 
 	/*
@@ -6634,6 +6643,8 @@ addScript(const ParsedScript *script)
 
 	sql_script[num_scripts] = *script;
 	num_scripts++;
+	for (int i = 0; script->commands[i] != NULL; i++, num_commands++)
+		;
 }
 
 /*
@@ -8321,6 +8332,11 @@ done:
 static void
 finishCon(socket_set *sockets, CState *st)
 {
+	if (st->prepared)
+	{
+		pg_free(st->prepared);
+		st->prepared = NULL;
+	}
 	if (st->res != NULL)
 	{
 		PQclear(st->res);
