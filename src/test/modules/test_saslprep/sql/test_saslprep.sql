@@ -33,4 +33,27 @@ FROM cases
 CROSS JOIN LATERAL test_saslprep(src)
 ORDER BY name COLLATE "C";
 
+-- Test SASLprep, code points unassigned in Unicode 3.2 must be rejected
+-- before normalization.
+WITH cases(name, src, expected_status, expected_res) AS (
+    VALUES
+    -- Code points unassigned in Unicode 3.2 that normalize
+    -- to assigned characters using newer Unicode data.
+    ('unassigned Greek', 'cfb9',
+     'PROHIBITED', NULL),
+    ('unassigned modifier', 'e1b4ac',
+     'PROHIBITED', NULL)
+)
+SELECT name,
+       actual.status,
+       encode(actual.res, 'hex') AS result,
+       actual.status = expected_status
+         AND encode(actual.res, 'hex')
+             IS NOT DISTINCT FROM expected_res AS passed
+FROM cases
+CROSS JOIN LATERAL test_saslprep(
+    decode(cases.src, 'hex')
+) AS actual
+ORDER BY name COLLATE "C";
+
 DROP EXTENSION test_saslprep;

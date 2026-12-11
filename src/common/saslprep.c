@@ -1099,6 +1099,14 @@ pg_saslprep(const char *input, char **output)
 	{
 		char32_t	code = input_chars[i];
 
+		/*
+		 * Reject code points unassigned in Unicode 3.2 before normalization.
+		 * The normalizer uses newer Unicode data and may map such code
+		 * points to characters that were already assigned in Unicode 3.2.
+		 */
+		if (IS_CODE_IN_TABLE(code, unassigned_codepoint_ranges))
+			goto prohibited;
+
 		if (IS_CODE_IN_TABLE(code, non_ascii_space_ranges))
 			input_chars[count++] = 0x0020;
 		else if (IS_CODE_IN_TABLE(code, commonly_mapped_to_nothing_ranges))
