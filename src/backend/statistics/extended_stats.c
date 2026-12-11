@@ -1254,18 +1254,55 @@ stat_covers_expressions(StatisticExtInfo *stat, List *exprs,
 }
 
 /*
+ * stat_matches_clause
+ *		Test whether a clause as a whole matches a statistics expression.
+ *
+ * Strip any RestrictInfo wrapper and binary-compatible relabeling, as in
+ * mcv_get_match_bitmap(), before looking for an exact expression match.
+ * Returns true if a match is found.  If expr_idxs is non-NULL, add the
+ * zero-based index in stat->exprs to it.
+ */
+static bool
+stat_matches_clause(StatisticExtInfo *stat, Node *expr,
+					Bitmapset **expr_idxs)
+{
+	int			expr_idx;
+
+	/* If it's a RestrictInfo, extract the clause. */
+	if (IsA(expr, RestrictInfo))
+		expr = (Node *) ((RestrictInfo *) expr)->clause;
+
+	/* Look inside any binary-compatible relabeling (as in examine_variable) */
+	if (IsA(expr, RelabelType))
+		expr = (Node *) ((RelabelType *) expr)->arg;
+
+	expr_idx = stat_find_expression(stat, expr);
+	if (expr_idx == -1)
+		return false;
+
+	if (expr_idxs != NULL)
+		*expr_idxs = bms_add_member(*expr_idxs, expr_idx);
+
+	return true;
+}
+
+/*
  * choose_best_statistics
  *		Look for and return statistics with the specified 'requiredkind' which
- *		have keys that match at least two of the given attnums.  Return NULL if
- *		there's no match.
+ *		cover at least two attributes and/or expressions in the given clauses.
+ *		Return NULL if there's no match.
  *
  * The current selection criteria is very simple - we choose the statistics
- * object referencing the most attributes in covered (and still unestimated
- * clauses), breaking ties in favor of objects with fewer keys overall.
+ * object referencing the most attributes and expressions in covered (and
+ * still unestimated) clauses, breaking ties in favor of objects with fewer
+ * keys overall.
  *
- * The clause_attnums is an array of bitmaps, storing attnums for individual
- * clauses. A NULL element means the clause is either incompatible or already
- * estimated.
+ * clause_attnums and clause_exprs are arrays storing the attributes and
+ * expressions extracted from each entry in clauses.  If both entries for a
+ * clause are NULL, the clause is either incompatible or already estimated.
+ * The original clauses are also needed to check for whole-clause expression
+ * matches.  Only clauses accepted by statext_is_compatible_clause() are
+ * considered.  nclauses must equal the length of clauses.
  *
  * XXX If multiple statistics objects tie on both criteria, then which object
  * is chosen depends on the order that they appear in the stats list. Perhaps
@@ -1274,13 +1311,14 @@ stat_covers_expressions(StatisticExtInfo *stat, List *exprs,
 StatisticExtInfo *
 choose_best_statistics(List *stats, char requiredkind, bool inh,
 					   Bitmapset **clause_attnums, List **clause_exprs,
-					   int nclauses)
+					   int nclauses, List *clauses)
 {
 	ListCell   *lc;
 	StatisticExtInfo *best_match = NULL;
 	int			best_num_matched = 2;	/* goal #1: maximize */
 	int			best_match_keys = (STATS_MAX_DIMENSIONS + 1);	/* goal #2: minimize */
 
+	Assert(nclauses == list_length(clauses));
 	foreach(lc, stats)
 	{
 		int			i;
@@ -1289,6 +1327,7 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 		Bitmapset  *matched_exprs = NULL;
 		int			num_matched;
 		int			numkeys;
+		ListCell   *l;
 
 		/* skip statistics that are not of the correct type */
 		if (info->kind != requiredkind)
@@ -1306,22 +1345,35 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 		 * clause_exprs set to NULL. We leave the pointers NULL if already
 		 * estimated, or we reset them to NULL after estimating the clause.
 		 */
-		for (i = 0; i < nclauses; i++)
+		foreach(l, clauses)
 		{
 			Bitmapset  *expr_idxs = NULL;
+			bool		whole_clause_matched;
+
+			i = foreach_current_index(l);
 
 			/* ignore incompatible/estimated clauses */
 			if (!clause_attnums[i] && !clause_exprs[i])
 				continue;
 
-			/* ignore clauses that are not covered by this object */
-			if (!bms_is_subset(clause_attnums[i], info->keys) ||
-				!stat_covers_expressions(info, clause_exprs[i], &expr_idxs))
-				continue;
+			/*
+			 * Try an exact match for the whole clause first.  Otherwise,
+			 * require coverage of all extracted attributes and expressions.
+			 */
+			whole_clause_matched = stat_matches_clause(info, (Node *) lfirst(l),
+													   &expr_idxs);
+			if (!whole_clause_matched)
+			{
+				if (!bms_is_subset(clause_attnums[i], info->keys) ||
+					!stat_covers_expressions(info, clause_exprs[i], &expr_idxs))
+					continue;
+			}
 
-			/* record attnums and indexes of expressions covered */
-			matched_attnums = bms_add_members(matched_attnums, clause_attnums[i]);
+			/* A whole-clause match uses only the stored expression dimension. */
+			if (!whole_clause_matched)
+				matched_attnums = bms_add_members(matched_attnums, clause_attnums[i]);
 			matched_exprs = bms_add_members(matched_exprs, expr_idxs);
+			bms_free(expr_idxs);
 		}
 
 		num_matched = bms_num_members(matched_attnums) + bms_num_members(matched_exprs);
@@ -1817,7 +1869,7 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 		/* find the best suited statistics object for these attnums */
 		stat = choose_best_statistics(rel->statlist, STATS_EXT_MCV, rte->inh,
 									  list_attnums, list_exprs,
-									  list_length(clauses));
+									  list_length(clauses), clauses);
 
 		/*
 		 * if no (additional) matching stats could be found then we've nothing
@@ -1861,12 +1913,15 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			 * attnums or expressions from it. Ignore it if it's not fully
 			 * covered by the chosen statistics object.
 			 *
-			 * We need to check both attributes and expressions, and reject if
-			 * either is not covered.
+			 * Try an exact match for the whole clause first.  Otherwise,
+			 * require coverage of all extracted attributes and expressions.
 			 */
-			if (!bms_is_subset(list_attnums[listidx], stat->keys) ||
-				!stat_covers_expressions(stat, list_exprs[listidx], NULL))
-				continue;
+			if (!stat_matches_clause(stat, (Node *) lfirst(l), NULL))
+			{
+				if (!bms_is_subset(list_attnums[listidx], stat->keys) ||
+					!stat_covers_expressions(stat, list_exprs[listidx], NULL))
+					continue;
+			}
 
 			/*
 			 * Now we know the clause is compatible (we have either attnums or
