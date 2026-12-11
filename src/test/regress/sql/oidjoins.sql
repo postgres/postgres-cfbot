@@ -47,3 +47,30 @@ begin
   end loop;
 end
 $doblock$;
+
+--
+-- Verify that relations and functions depend on their namespace
+--
+-- GetNamespaceRelations() and GetNamespaceFunctions() find the members of a
+-- namespace through pg_depend, so every relation of a kind they can return,
+-- and every function, must have a dependency on its namespace, unless the
+-- namespace is pinned (OID below FirstUnpinnedObjectId, except public).
+
+SELECT c.oid::regclass, c.relkind
+FROM pg_class c
+WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p') AND
+      (c.relnamespace >= 12000 OR c.relnamespace = 'public'::regnamespace) AND
+      NOT EXISTS (SELECT 1 FROM pg_depend d
+                  WHERE d.classid = 'pg_class'::regclass AND
+                        d.objid = c.oid AND d.objsubid = 0 AND
+                        d.refclassid = 'pg_namespace'::regclass AND
+                        d.refobjid = c.relnamespace AND d.refobjsubid = 0);
+
+SELECT p.oid::regprocedure, p.prokind
+FROM pg_proc p
+WHERE (p.pronamespace >= 12000 OR p.pronamespace = 'public'::regnamespace) AND
+      NOT EXISTS (SELECT 1 FROM pg_depend d
+                  WHERE d.classid = 'pg_proc'::regclass AND
+                        d.objid = p.oid AND d.objsubid = 0 AND
+                        d.refclassid = 'pg_namespace'::regclass AND
+                        d.refobjid = p.pronamespace AND d.refobjsubid = 0);

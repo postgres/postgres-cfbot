@@ -3313,13 +3313,13 @@ ReindexMultipleTables(const ReindexStmt *stmt, const ReindexParams *params)
 
 	Oid			objectOid;
 	Relation	relationRelation;
-	TableScanDesc scan;
-	ScanKeyData scan_keys[1];
+	TableScanDesc scan = NULL;
 	HeapTuple	tuple;
 	MemoryContext private_context;
 	MemoryContext old;
 	List	   *relids = NIL;
-	int			num_keys;
+	List	   *schemarels = NIL;
+	int			nextrel = 0;
 	bool		concurrent_warning = false;
 	bool		tablespace_warning = false;
 	const char *objectName = stmt->name;
@@ -3381,33 +3381,51 @@ ReindexMultipleTables(const ReindexStmt *stmt, const ReindexParams *params)
 											ALLOCSET_SMALL_SIZES);
 
 	/*
-	 * Define the search keys to find the objects to reindex. For a schema, we
-	 * select target relations using relnamespace, something not necessary for
-	 * a database-wide operation.
-	 */
-	if (objectKind == REINDEX_OBJECT_SCHEMA)
-	{
-		num_keys = 1;
-		ScanKeyInit(&scan_keys[0],
-					Anum_pg_class_relnamespace,
-					BTEqualStrategyNumber, F_OIDEQ,
-					ObjectIdGetDatum(objectOid));
-	}
-	else
-		num_keys = 0;
-
-	/*
-	 * Scan pg_class to build a list of the relations we need to reindex.
+	 * Build a list of the relations we need to reindex.  For a schema, we
+	 * get its tables and materialized views from GetNamespaceRelations();
+	 * for a database-wide operation, we scan pg_class.
 	 *
 	 * We only consider plain relations and materialized views here (toast
 	 * rels will be processed indirectly by reindex_relation).
 	 */
 	relationRelation = table_open(RelationRelationId, AccessShareLock);
-	scan = table_beginscan_catalog(relationRelation, num_keys, scan_keys);
-	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
+	if (objectKind == REINDEX_OBJECT_SCHEMA)
 	{
-		Form_pg_class classtuple = (Form_pg_class) GETSTRUCT(tuple);
-		Oid			relid = classtuple->oid;
+		static const char reindexkinds[] = {RELKIND_RELATION, RELKIND_MATVIEW, '\0'};
+
+		schemarels = GetNamespaceRelations(objectOid, reindexkinds);
+	}
+	else
+		scan = table_beginscan_catalog(relationRelation, 0, NULL);
+
+	for (;;)
+	{
+		FormData_pg_class classform;
+		Form_pg_class classtuple;
+		Oid			relid;
+
+		if (objectKind == REINDEX_OBJECT_SCHEMA)
+		{
+			if (nextrel >= list_length(schemarels))
+				break;
+			tuple = SearchSysCache1(RELOID,
+									ObjectIdGetDatum(list_nth_oid(schemarels,
+																  nextrel++)));
+			if (!HeapTupleIsValid(tuple))
+				continue;
+			/* keep the fixed-size part only, so that we can just "continue" */
+			memcpy(&classform, GETSTRUCT(tuple), CLASS_TUPLE_SIZE);
+			ReleaseSysCache(tuple);
+			classtuple = &classform;
+		}
+		else
+		{
+			tuple = heap_getnext(scan, ForwardScanDirection);
+			if (tuple == NULL)
+				break;
+			classtuple = (Form_pg_class) GETSTRUCT(tuple);
+		}
+		relid = classtuple->oid;
 
 		/*
 		 * Only regular tables and matviews can have indexes, so ignore any
@@ -3511,7 +3529,8 @@ ReindexMultipleTables(const ReindexStmt *stmt, const ReindexParams *params)
 
 		MemoryContextSwitchTo(old);
 	}
-	table_endscan(scan);
+	if (scan != NULL)
+		table_endscan(scan);
 	table_close(relationRelation, AccessShareLock);
 
 	/*
