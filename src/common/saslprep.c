@@ -959,6 +959,23 @@ static const char32_t LCat_codepoint_ranges[] =
 	0x100000, 0x10FFFD
 };
 
+/*
+ * Original Unicode 3.2 normalization mappings for the five code
+ * points affected by Unicode Normalization Corrigendum #4.
+ */
+static const struct
+{
+	char32_t source;
+	char32_t target;
+} normalization_corrections[] =
+{
+	{0x2F868, 0x2136A},
+	{0x2F874, 0x5F33},
+	{0x2F91F, 0x43AB},
+	{0x2F95F, 0x7AAE},
+	{0x2F9BF, 0x4D57}
+};
+
 /* End of stringprep tables */
 
 
@@ -1114,7 +1131,27 @@ pg_saslprep(const char *input, char **output)
 			/* map to nothing */
 		}
 		else
+		{
+			/*
+			 * PostgreSQL's Unicode normalization tables include the
+			 * corrections introduced by Unicode Corrigendum #4.
+			 * SASLprep (RFC 4013), however, requires Unicode 3.2
+			 * normalization, which predates these corrections.
+			 * Map the five affected characters to their original Unicode 3.2
+			 * normalization mappings before normalization.
+			 * See Unicode Standard Annex #15, section 11.3 for details.
+			 */
+			for (int j = 0; j < lengthof(normalization_corrections); j++)
+			{
+				if (code == normalization_corrections[j].source)
+				{
+					code = normalization_corrections[j].target;
+					break;
+				}
+			}
+
 			input_chars[count++] = code;
+		}
 	}
 	input_chars[count] = (char32_t) '\0';
 	input_size = count;
