@@ -7995,6 +7995,16 @@ ATExecAddColumn(List **wqueue, AlteredTableInfo *tab, Relation rel,
 	CheckAttributeType(NameStr(attribute->attname), attribute->atttypid, attribute->attcollation,
 					   list_make1_oid(rel->rd_rel->reltype),
 					   (attribute->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL ? CHKATYPE_IS_VIRTUAL : 0));
+	if (rel->rd_rel->relpersistence != RELPERSISTENCE_TEMP)
+	{
+		HTAB	   *checked = NULL;
+
+		CheckAttributeTypeNotTemp(RelationGetRelationName(rel), rel->rd_rel->relkind,
+								  NameStr(attribute->attname), attribute->atttypid,
+								  attribute->attcollation, &checked);
+		if (checked)
+			hash_destroy(checked);
+	}
 
 	/*
 	 * Set up information to set the new attribute's version, if needed (the
@@ -15603,6 +15613,15 @@ ATPrepAlterColumnType(List **wqueue,
 	CheckAttributeType(colName, targettype, targetcollid,
 					   list_make1_oid(rel->rd_rel->reltype),
 					   (attTup->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL ? CHKATYPE_IS_VIRTUAL : 0));
+	if (rel->rd_rel->relpersistence != RELPERSISTENCE_TEMP)
+	{
+		HTAB	   *checked = NULL;
+
+		CheckAttributeTypeNotTemp(RelationGetRelationName(rel), rel->rd_rel->relkind,
+								  colName, targettype, targetcollid, &checked);
+		if (checked)
+			hash_destroy(checked);
+	}
 
 	if (attTup->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
 	{
@@ -19662,6 +19681,16 @@ ATExecAddOf(Relation rel, const TypeName *ofTypename, LOCKMODE lockmode)
 	aclresult = object_aclcheck(TypeRelationId, typeid, GetUserId(), ACL_USAGE);
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error_type(aclresult, typeid);
+
+	if (rel->rd_rel->relpersistence != RELPERSISTENCE_TEMP)
+	{
+		HTAB	   *checked = NULL;
+
+		CheckAttributeTypeNotTemp(RelationGetRelationName(rel), rel->rd_rel->relkind,
+								  NULL, typeid, InvalidOid, &checked);
+		if (checked)
+			hash_destroy(checked);
+	}
 
 	/* Fail if the table has any inheritance parents. */
 	inheritsRelation = table_open(InheritsRelationId, AccessShareLock);
