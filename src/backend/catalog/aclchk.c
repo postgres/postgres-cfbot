@@ -124,7 +124,6 @@ static void SetDefaultACL(InternalDefaultACL *iacls);
 static List *objectNamesToOids(ObjectType objtype, List *objnames,
 							   bool is_grant);
 static List *objectsInSchemaToOids(ObjectType objtype, List *nspnames);
-static List *getRelationsInNamespace(Oid namespaceId, char relkind);
 static void expand_col_privileges(List *colnames, Oid table_oid,
 								  AclMode this_privileges,
 								  AclMode *col_privileges,
@@ -788,16 +787,15 @@ objectsInSchemaToOids(ObjectType objtype, List *nspnames)
 		switch (objtype)
 		{
 			case OBJECT_TABLE:
-				objs = getRelationsInNamespace(namespaceId, RELKIND_RELATION);
-				objects = list_concat(objects, objs);
-				objs = getRelationsInNamespace(namespaceId, RELKIND_VIEW);
-				objects = list_concat(objects, objs);
-				objs = getRelationsInNamespace(namespaceId, RELKIND_MATVIEW);
-				objects = list_concat(objects, objs);
-				objs = getRelationsInNamespace(namespaceId, RELKIND_FOREIGN_TABLE);
-				objects = list_concat(objects, objs);
-				objs = getRelationsInNamespace(namespaceId, RELKIND_PARTITIONED_TABLE);
-				objects = list_concat(objects, objs);
+				{
+					static const char tablekinds[] = {
+						RELKIND_RELATION, RELKIND_VIEW, RELKIND_MATVIEW,
+						RELKIND_FOREIGN_TABLE, RELKIND_PARTITIONED_TABLE, '\0'
+					};
+
+					objs = GetNamespaceRelations(namespaceId, tablekinds);
+					objects = list_concat(objects, objs);
+				}
 				break;
 			case OBJECT_SEQUENCE:
 				{
@@ -825,46 +823,6 @@ objectsInSchemaToOids(ObjectType objtype, List *nspnames)
 
 	return objects;
 }
-
-/*
- * getRelationsInNamespace
- *
- * Return Oid list of relations in given namespace filtered by relation kind
- */
-static List *
-getRelationsInNamespace(Oid namespaceId, char relkind)
-{
-	List	   *relations = NIL;
-	ScanKeyData key[2];
-	Relation	rel;
-	TableScanDesc scan;
-	HeapTuple	tuple;
-
-	ScanKeyInit(&key[0],
-				Anum_pg_class_relnamespace,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(namespaceId));
-	ScanKeyInit(&key[1],
-				Anum_pg_class_relkind,
-				BTEqualStrategyNumber, F_CHAREQ,
-				CharGetDatum(relkind));
-
-	rel = table_open(RelationRelationId, AccessShareLock);
-	scan = table_beginscan_catalog(rel, 2, key);
-
-	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
-	{
-		Oid			oid = ((Form_pg_class) GETSTRUCT(tuple))->oid;
-
-		relations = lappend_oid(relations, oid);
-	}
-
-	table_endscan(scan);
-	table_close(rel, AccessShareLock);
-
-	return relations;
-}
-
 
 /*
  * ALTER DEFAULT PRIVILEGES statement
