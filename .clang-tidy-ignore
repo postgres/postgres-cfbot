@@ -1,0 +1,5 @@
+# Ignored because they cannot be built standalone without including c.h or similar first.
+*.h
+
+# Ignored because it requires norm_test_table.h which is generated from downloaded files.
+src/common/unicode/norm_test.c

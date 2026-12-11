@@ -1,0 +1,5 @@
+---
+Checks: |
+  -clang-analyzer-*,
+  -bugprone-integer-division,
+  bugprone-suspicious-memset-usage
