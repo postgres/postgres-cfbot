@@ -443,11 +443,15 @@ ExecuteSqlCommandBuf(Archive *AHX, const char *buf, size_t bufLen)
 
 /*
  * Terminate a COPY operation during direct-to-DB restore
+ *
+ * Returns the number of rows loaded, or -1 if not known (COPY failed, or no
+ * COPY was in progress).
  */
-void
+int64
 EndDBCopyMode(Archive *AHX, const char *tocEntryTag)
 {
 	ArchiveHandle *AH = (ArchiveHandle *) AHX;
+	int64		ntuples = -1;
 
 	if (AH->pgCopyIn)
 	{
@@ -467,6 +471,8 @@ EndDBCopyMode(Archive *AHX, const char *tocEntryTag)
 		if (PQresultStatus(res) != PGRES_COMMAND_OK)
 			warn_or_exit_horribly(AH, "COPY failed for table \"%s\": %s",
 								  tocEntryTag, PQerrorMessage(AH->connection));
+		else
+			ntuples = strtoi64(PQcmdTuples(res), NULL, 10);
 		PQclear(res);
 
 		/* Do this to ensure we've pumped libpq back to idle state */
@@ -476,6 +482,8 @@ EndDBCopyMode(Archive *AHX, const char *tocEntryTag)
 
 		AH->pgCopyIn = false;
 	}
+
+	return ntuples;
 }
 
 void
