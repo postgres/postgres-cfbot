@@ -9362,6 +9362,30 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-stats-flush-in-transaction" xreflabel="stats_flush_in_transaction">
+      <term><varname>stats_flush_in_transaction</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>stats_flush_in_transaction</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables flushing pending statistics within a transaction.  When on,
+        statistics that do not depend on the outcome of the transaction, such
+        as scan counts, are flushed when a statement completes, but not more
+        frequently than once per second, and within about 10 seconds while the
+        session is idle in the transaction.  The other statistics are flushed
+        when the transaction ends.  These flushes do not wait for locks held by
+        other processes; anything they cannot flush is flushed later.
+        This applies to regular backends only; logical replication apply
+        workers flush their statistics only outside of transactions.
+        This parameter is on by default.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
      </variablelist>
     </sect2>
 
