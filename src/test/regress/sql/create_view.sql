@@ -843,6 +843,16 @@ select x is document as c1,
 from (values(false,null::xml)) v(f,x);
 select pg_get_viewdef('tt261v', true);
 
+-- GROUP BY, DISTINCT ON and ORDER BY items over output columns with
+-- equal volatile expressions must be printed as column numbers.  Printed as
+-- expressions, they would all bind to the first such column when parsed again.
+create view tt262v as
+select distinct on (1, 2) random() as x, random() as y
+from generate_series(1, 3) g
+group by 1, 2
+order by 1, 2;
+select pg_get_viewdef('tt262v', true);
+
 -- test restriction on non-system view expansion.
 create table tt27v_tbl (a int);
 create view tt27v as select a from tt27v_tbl;

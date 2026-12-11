@@ -2296,6 +2296,24 @@ select pg_get_viewdef('tt261v', true);
     FROM ( VALUES (false,NULL::xml)) v(f, x);
 (1 row)
 
+-- GROUP BY, DISTINCT ON and ORDER BY items over output columns with
+-- equal volatile expressions must be printed as column numbers.  Printed as
+-- expressions, they would all bind to the first such column when parsed again.
+create view tt262v as
+select distinct on (1, 2) random() as x, random() as y
+from generate_series(1, 3) g
+group by 1, 2
+order by 1, 2;
+select pg_get_viewdef('tt262v', true);
+                   pg_get_viewdef                   
+----------------------------------------------------
+  SELECT DISTINCT ON ((random()), 2) random() AS x,+
+     random() AS y                                 +
+    FROM generate_series(1, 3) g(g)                +
+   GROUP BY (random()), 2                          +
+   ORDER BY (random()), 2;
+(1 row)
+
 -- test restriction on non-system view expansion.
 create table tt27v_tbl (a int);
 create view tt27v as select a from tt27v_tbl;
@@ -2342,7 +2360,7 @@ drop cascades to view aliased_view_2
 drop cascades to view aliased_view_3
 drop cascades to view aliased_view_4
 DROP SCHEMA testviewschm2 CASCADE;
-NOTICE:  drop cascades to 82 other objects
+NOTICE:  drop cascades to 83 other objects
 DETAIL:  drop cascades to table t1
 drop cascades to view temporal1
 drop cascades to view temporal2
@@ -2423,5 +2441,6 @@ drop cascades to view tt25v
 drop cascades to view tt26v
 drop cascades to operator ||(xml,xml)
 drop cascades to view tt261v
+drop cascades to view tt262v
 drop cascades to table tt27v_tbl
 drop cascades to view tt27v

@@ -435,10 +435,12 @@ static void get_setop_query(Node *setOp, Query *query,
 static Node *get_rule_sortgroupclause(Index ref, List *tlist,
 									  bool force_colno,
 									  deparse_context *context);
+static bool sortgroupref_needs_colno(Index ref, List *tlist);
 static void get_rule_groupingset(GroupingSet *gset, List *targetlist,
 								 bool omit_parens, deparse_context *context);
 static void get_rule_orderby(List *orderList, List *targetList,
-							 bool force_colno, deparse_context *context);
+							 bool force_colno, bool colno_if_needed,
+							 deparse_context *context);
 static void get_rule_windowclause(Query *query, deparse_context *context);
 static void get_rule_windowspec(WindowClause *wc, List *targetList,
 								deparse_context *context);
@@ -5963,7 +5965,7 @@ get_select_query_def(Query *query, deparse_context *context)
 		appendContextKeyword(context, " ORDER BY ",
 							 -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
 		get_rule_orderby(query->sortClause, query->targetList,
-						 force_colno, context);
+						 force_colno, true, context);
 	}
 
 	/*
@@ -6176,7 +6178,9 @@ get_basic_select_query(Query *query, deparse_context *context)
 
 				appendStringInfoString(buf, sep);
 				get_rule_sortgroupclause(srt->tleSortGroupRef, query->targetList,
-										 false, context);
+										 sortgroupref_needs_colno(srt->tleSortGroupRef,
+																  query->targetList),
+										 context);
 				sep = ", ";
 			}
 			appendStringInfoChar(buf, ')');
@@ -6221,7 +6225,9 @@ get_basic_select_query(Query *query, deparse_context *context)
 
 				appendStringInfoString(buf, sep);
 				get_rule_sortgroupclause(grp->tleSortGroupRef, query->targetList,
-										 false, context);
+										 sortgroupref_needs_colno(grp->tleSortGroupRef,
+																  query->targetList),
+										 context);
 				sep = ", ";
 			}
 		}
@@ -6650,6 +6656,38 @@ get_rule_sortgroupclause(Index ref, List *tlist, bool force_colno,
 }
 
 /*
+ * Must a GROUP BY, DISTINCT ON or ORDER BY item be printed as a column number?
+ *
+ * When parsed again, an item printed as an expression binds to the first
+ * targetlist entry with an equal expression.  If that is an earlier entry
+ * than the one the item refers to, the item would move to that column.  That
+ * changes the query's results when the expression is volatile, and always
+ * for grouping sets, which null each column separately.
+ */
+static bool
+sortgroupref_needs_colno(Index ref, List *tlist)
+{
+	TargetEntry *tle = get_sortgroupref_tle(ref, tlist);
+	ListCell   *l;
+
+	/* resjunk entries have no column number */
+	if (tle->resjunk)
+		return false;
+
+	foreach(l, tlist)
+	{
+		TargetEntry *other = (TargetEntry *) lfirst(l);
+
+		if (other == tle)
+			break;
+		if (equal(strip_implicit_coercions((Node *) other->expr),
+				  tle->expr))
+			return true;
+	}
+	return false;
+}
+
+/*
  * Display a GroupingSet
  */
 static void
@@ -6678,7 +6716,8 @@ get_rule_groupingset(GroupingSet *gset, List *targetlist,
 
 					appendStringInfoString(buf, sep);
 					get_rule_sortgroupclause(ref, targetlist,
-											 false, context);
+											 sortgroupref_needs_colno(ref, targetlist),
+											 context);
 					sep = ", ";
 				}
 
@@ -6711,10 +6750,15 @@ get_rule_groupingset(GroupingSet *gset, List *targetlist,
 
 /*
  * Display an ORDER BY list.
+ *
+ * If colno_if_needed, items are printed as column numbers where that is
+ * needed to keep their meaning; see sortgroupref_needs_colno().  Only a
+ * query's own ORDER BY accepts column numbers.
  */
 static void
 get_rule_orderby(List *orderList, List *targetList,
-				 bool force_colno, deparse_context *context)
+				 bool force_colno, bool colno_if_needed,
+				 deparse_context *context)
 {
 	StringInfo	buf = context->buf;
 	const char *sep;
@@ -6730,7 +6774,11 @@ get_rule_orderby(List *orderList, List *targetList,
 
 		appendStringInfoString(buf, sep);
 		sortexpr = get_rule_sortgroupclause(srt->tleSortGroupRef, targetList,
-											force_colno, context);
+											force_colno ||
+											(colno_if_needed &&
+											 sortgroupref_needs_colno(srt->tleSortGroupRef,
+																	  targetList)),
+											context);
 		sortcoltype = exprType(sortexpr);
 		/* See whether operator is default < or > for datatype */
 		typentry = lookup_type_cache(sortcoltype,
@@ -6841,7 +6889,7 @@ get_rule_windowspec(WindowClause *wc, List *targetList,
 		if (needspace)
 			appendStringInfoChar(buf, ' ');
 		appendStringInfoString(buf, "ORDER BY ");
-		get_rule_orderby(wc->orderClause, targetList, false, context);
+		get_rule_orderby(wc->orderClause, targetList, false, false, context);
 		needspace = true;
 	}
 	/* framing clause is never inherited, so print unless it's default */
@@ -11079,7 +11127,7 @@ get_agg_expr_helper(Aggref *aggref, deparse_context *context,
 		get_rule_expr((Node *) aggref->aggdirectargs, context, true);
 		Assert(aggref->aggorder != NIL);
 		appendStringInfoString(buf, ") WITHIN GROUP (ORDER BY ");
-		get_rule_orderby(aggref->aggorder, aggref->args, false, context);
+		get_rule_orderby(aggref->aggorder, aggref->args, false, false, context);
 	}
 	else
 	{
@@ -11125,7 +11173,7 @@ get_agg_expr_helper(Aggref *aggref, deparse_context *context,
 		if (aggref->aggorder != NIL)
 		{
 			appendStringInfoString(buf, " ORDER BY ");
-			get_rule_orderby(aggref->aggorder, aggref->args, false, context);
+			get_rule_orderby(aggref->aggorder, aggref->args, false, false, context);
 		}
 	}
 
