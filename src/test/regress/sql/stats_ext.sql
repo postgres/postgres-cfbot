@@ -1604,6 +1604,45 @@ SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats WHERE a = 0 AND (b 
 
 DROP TABLE expr_stats;
 
+-- Match whole boolean clauses before examining their arguments.
+CREATE TABLE expr_stats_whole (a boolean, b integer)
+  WITH (autovacuum_enabled = off);
+INSERT INTO expr_stats_whole
+SELECT CASE WHEN i <= 40 THEN false WHEN i <= 80 THEN NULL ELSE true END,
+       CASE WHEN i <= 80 THEN 1 ELSE 2 END
+FROM generate_series(1, 100) AS s(i);
+ANALYZE expr_stats_whole;
+
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    AND b = 1');
+
+CREATE STATISTICS expr_stats_whole_mcv (mcv) ON
+  (NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)), b
+  FROM expr_stats_whole;
+ANALYZE expr_stats_whole;
+
+-- The stored expression has true, false and NULL results.  Only true matches.
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    AND b = 1');
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    AND b = 2');
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    OR b = 1');
+
+-- Whole-clause matches need not have the underlying columns as statistics keys.
+DROP STATISTICS expr_stats_whole_mcv;
+CREATE STATISTICS expr_stats_whole_mcv (mcv)
+  ON (b = 1), (a IS NULL) FROM expr_stats_whole;
+ANALYZE expr_stats_whole;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE b = 1 AND a IS NULL');
+
+DROP TABLE expr_stats_whole;
+
 -- test handling of a mix of compatible and incompatible expressions
 CREATE TABLE expr_stats_incompatible_test (
     c0 double precision,

@@ -125,7 +125,7 @@ extern StatisticExtInfo *choose_best_statistics(List *stats, char requiredkind,
 												bool inh,
 												Bitmapset **clause_attnums,
 												List **clause_exprs,
-												int nclauses);
+												int nclauses, List *clauses);
 extern HeapTuple statext_expressions_load(Oid stxoid, bool inh, int idx);
 
 extern bool import_relation_statistics(Relation rel,

@@ -1526,10 +1526,13 @@ pg_mcv_list_send(PG_FUNCTION_ARGS)
  * match the attribute/expression to a dimension of the statistic
  *
  * Returns the zero-based index of the matching statistics dimension.
- * Optionally determines the collation.
+ * If no match is found, return -1 when missing_ok is true, otherwise
+ * raise an error.  If collid is non-NULL, also report the expression's
+ * collation.
  */
 static int
-mcv_match_expression(Node *expr, Bitmapset *keys, List *exprs, Oid *collid)
+mcv_match_expression(Node *expr, Bitmapset *keys, List *exprs, Oid *collid,
+					 bool missing_ok)
 {
 	int			idx;
 
@@ -1543,7 +1546,7 @@ mcv_match_expression(Node *expr, Bitmapset *keys, List *exprs, Oid *collid)
 
 		idx = bms_member_index(keys, var->varattno);
 
-		if (idx < 0)
+		if (idx < 0 && !missing_ok)
 			elog(ERROR, "variable not found in statistics object");
 	}
 	else
@@ -1567,7 +1570,11 @@ mcv_match_expression(Node *expr, Bitmapset *keys, List *exprs, Oid *collid)
 		}
 
 		if (lc == NULL)
+		{
+			if (missing_ok)
+				return -1;
 			elog(ERROR, "expression not found in statistics object");
+		}
 	}
 
 	return idx;
@@ -1629,6 +1636,41 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			clause = (Node *) ((RelabelType *) clause)->arg;
 
 		/*
+		 * Try to match the whole clause to a stored boolean expression before
+		 * interpreting its operator or recursing into its arguments.  A
+		 * failed lookup is expected here; fall back to the clause-specific
+		 * handling below.
+		 */
+		if (!IsA(clause, Var))
+		{
+			int			idx;
+
+			/* match the expression to a dimension of the statistic */
+			idx = mcv_match_expression(clause, keys, exprs, NULL, true);
+
+			if (idx >= 0)
+			{
+				/*
+				 * The stored value is the result of the whole clause, so only
+				 * non-NULL true values match.  There is no need to evaluate
+				 * its arguments against other statistics dimensions.
+				 */
+				for (uint32 i = 0; i < mcvlist->nitems; i++)
+				{
+					bool		match;
+					MCVItem    *item = &mcvlist->items[i];
+
+					/* "match" just means it's bool TRUE */
+					match = !item->isnull[idx] && DatumGetBool(item->values[idx]);
+
+					/* now, update the match bitmap, depending on OR/AND type */
+					matches[i] = RESULT_MERGE(matches[i], is_or, match);
+				}
+				continue;
+			}
+		}
+
+		/*
 		 * Handle the various types of clauses - OpClause, NullTest and
 		 * AND/OR/NOT
 		 */
@@ -1651,7 +1693,7 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 				elog(ERROR, "incompatible clause");
 
 			/* match the attribute/expression to a dimension of the statistic */
-			idx = mcv_match_expression(clause_expr, keys, exprs, &collid);
+			idx = mcv_match_expression(clause_expr, keys, exprs, &collid, false);
 
 			/*
 			 * Walk through the MCV items and evaluate the current clause. We
@@ -1758,7 +1800,7 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			}
 
 			/* match the attribute/expression to a dimension of the statistic */
-			idx = mcv_match_expression(clause_expr, keys, exprs, &collid);
+			idx = mcv_match_expression(clause_expr, keys, exprs, &collid, false);
 
 			/*
 			 * Walk through the MCV items and evaluate the current clause. We
@@ -1829,7 +1871,7 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			Node	   *clause_expr = (Node *) (expr->arg);
 
 			/* match the attribute/expression to a dimension of the statistic */
-			int			idx = mcv_match_expression(clause_expr, keys, exprs, NULL);
+			int			idx = mcv_match_expression(clause_expr, keys, exprs, NULL, false);
 
 			/*
 			 * Walk through the MCV items and evaluate the current clause. We
@@ -1946,7 +1988,7 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			int			idx;
 
 			/* match the expression to a dimension of the statistic */
-			idx = mcv_match_expression(clause, keys, exprs, NULL);
+			idx = mcv_match_expression(clause, keys, exprs, NULL, false);
 
 			/*
 			 * Walk through the MCV items and evaluate the current clause. We
