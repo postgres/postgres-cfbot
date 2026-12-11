@@ -44,6 +44,7 @@
 #include "libpq/be-fsstubs.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
+#include "partitioning/partdesc.h"
 #include "pg_trace.h"
 #include "pgstat.h"
 #include "replication/logical.h"
@@ -2366,6 +2367,12 @@ CommitTransaction(void)
 	 * cursors, to avoid dangling-reference problems)
 	 */
 	PreCommit_on_commit_actions();
+
+	/*
+	 * Release the partition descriptor records of dropped tables.  This reads
+	 * the catalog, so it must happen before commit.
+	 */
+	PreCommit_PartitionDescRecords();
 
 	/*
 	 * Synchronize files that are created and not WAL-logged during this
