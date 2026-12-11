@@ -1,0 +1,39 @@
+Parsed test spec with 4 sessions
+
+starting permutation: n1_notify n2_usage l_listen w_wakeup n1_noop l_check
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step n1_notify: 
+	INSERT INTO notify_tail_tab VALUES (1);
+	NOTIFY ch_a, 'from n1';
+ <waiting ...>
+step n2_usage: SELECT pg_notification_queue_usage() >= 0 AS ok;
+ok
+--
+t 
+(1 row)
+
+step l_listen: LISTEN ch_a;
+step w_wakeup: SELECT injection_points_wakeup('commit-before-clog-update');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step n1_notify: <... completed>
+step n1_noop: 
+step l_check: SELECT 1 AS x;
+x
+-
+1
+(1 row)
+
+listener: NOTIFY "ch_a" with payload "from n1" from n1
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
