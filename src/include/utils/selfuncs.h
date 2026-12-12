@@ -106,6 +106,12 @@ typedef struct VariableStatData
 			(vardata).freefunc((vardata).statsTuple); \
 	} while(0)
 
+/*
+ * VarEqConstState is an opaque type whose details are not known outside
+ * selfuncs.c.  See var_eq_const_init().
+ */
+typedef struct VarEqConstState VarEqConstState;
+
 
 /*
  * genericcostestimate is a general-purpose estimator that can be used for
@@ -197,6 +203,11 @@ extern double var_eq_const(VariableStatData *vardata,
 						   Oid oproid, Oid collation,
 						   Datum constval, bool constisnull,
 						   bool varonleft, bool negate);
+extern VarEqConstState *var_eq_const_init(VariableStatData *vardata,
+										  Oid oproid, Oid collation,
+										  bool varonleft, bool negate);
+extern double var_eq_const_lookup(VarEqConstState *state, Datum constval);
+extern void var_eq_const_free(VarEqConstState *state);
 extern double var_eq_non_const(VariableStatData *vardata,
 							   Oid oproid, Oid collation,
 							   Node *other,

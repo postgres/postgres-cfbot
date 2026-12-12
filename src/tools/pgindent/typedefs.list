@@ -3366,6 +3366,7 @@ ValuesScanState
 Var
 VarBit
 VarChar
+VarEqConstState
 VarParamState
 VarReturningType
 VarString
