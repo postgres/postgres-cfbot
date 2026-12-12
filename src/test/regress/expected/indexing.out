@@ -1800,3 +1800,62 @@ alter table idx_excl_part_1 drop constraint idxpart_1_id_data_excl;
 alter table idx_excl_part_1 add constraint idxpart_1_id_data_excl exclude using gist (a with =, b with &&);
 alter index idxpart_id_data_excl attach partition idxpart_1_id_data_excl;
 -- leave these tables around, for pg_upgrade testing
+-- A partitioned index must become valid exactly when the index of its last
+-- partition is attached, whatever the order of the attaches.
+create table idxprobe (a int, b int) partition by range (a);
+do $$
+begin
+  for i in 1..20 loop
+    execute format('create table idxprobe%s partition of idxprobe for values from (%s) to (%s)',
+                   i, i * 10, i * 10 + 10);
+  end loop;
+end $$;
+create function idxprobe_attach(ord int[]) returns text language plpgsql as $$
+declare
+  i int;
+  res text := '';
+begin
+  for i in 1..20 loop
+    execute format('create index idxprobe%s_b on idxprobe%s (b)', i, i);
+  end loop;
+  create index idxprobe_b on only idxprobe (b);
+  foreach i in array ord loop
+    execute format('alter index idxprobe_b attach partition idxprobe%s_b', i);
+    res := res || case when (select indisvalid from pg_index
+                             where indexrelid = 'idxprobe_b'::regclass)
+                       then 'v' else '.' end;
+  end loop;
+  drop index idxprobe_b;
+  return res;
+end $$;
+-- ascending and descending bound order
+select idxprobe_attach(array(select generate_series(1, 20)));
+   idxprobe_attach    
+----------------------
+ ...................v
+(1 row)
+
+select idxprobe_attach(array(select generate_series(20, 1, -1)));
+   idxprobe_attach    
+----------------------
+ ...................v
+(1 row)
+
+-- the first partition is attached last: when the 20th is attached, all its
+-- neighbors have their index, but the parent must still be invalid
+select idxprobe_attach(array(select generate_series(2, 20)) || 1);
+   idxprobe_attach    
+----------------------
+ ...................v
+(1 row)
+
+-- odd partitions first, then even ones
+select idxprobe_attach(array(select generate_series(1, 20, 2)) ||
+                       array(select generate_series(2, 20, 2)));
+   idxprobe_attach    
+----------------------
+ ...................v
+(1 row)
+
+drop table idxprobe;
+drop function idxprobe_attach(int[]);
