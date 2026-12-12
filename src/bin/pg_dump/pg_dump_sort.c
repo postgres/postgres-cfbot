@@ -157,6 +157,7 @@ static const int dbObjectTypePriority[] =
 StaticAssertDecl(lengthof(dbObjectTypePriority) == NUM_DUMPABLE_OBJECT_TYPES,
 				 "array length mismatch");
 
+static DumpId preDataBoundId;
 static DumpId postDataBoundId;
 
 
@@ -168,6 +169,10 @@ static bool TopoSort(DumpableObject **objs,
 					 DumpableObject **ordering,
 					 int *nOrdering);
 static void findDependencyLoops(DumpableObject **objs, int nObjs, int totObjs);
+static int	findBoundaryLoops(DumpableObject *boundobj,
+							  bool *processed,
+							  DumpId *searchFailed,
+							  DumpableObject **workspace);
 static int	findLoop(DumpableObject *obj,
 					 DumpId startPoint,
 					 bool *processed,
@@ -568,6 +573,7 @@ sortDumpableObjects(DumpableObject **objs, int numObjs,
 	 * Saving the boundary IDs in static variables is a bit grotty, but seems
 	 * better than adding them to parameter lists of subsidiary functions.
 	 */
+	preDataBoundId = preBoundaryId;
 	postDataBoundId = postBoundaryId;
 
 	ordering = pg_malloc_array(DumpableObject *, numObjs);
@@ -783,12 +789,34 @@ findDependencyLoops(DumpableObject **objs, int nObjs, int totObjs)
 	DumpId	   *searchFailed;
 	DumpableObject **workspace;
 	bool		fixedloop;
+	DumpableObject *preBoundObj = NULL;
+	DumpableObject *postBoundObj = NULL;
+	int			nrepaired = 0;
 	int			i;
 
 	processed = pg_malloc0_array(bool, (getMaxDumpId() + 1));
 	searchFailed = pg_malloc0_array(DumpId, (getMaxDumpId() + 1));
 	workspace = pg_malloc_array(DumpableObject *, totObjs);
-	fixedloop = false;
+
+	/*
+	 * Repair the loops through the section boundaries first, see
+	 * findBoundaryLoops().  The searches below then stop at the boundaries
+	 * instead of each walking all the pre-data objects.
+	 */
+	for (i = 0; i < nObjs; i++)
+	{
+		if (objs[i]->dumpId == preDataBoundId)
+			preBoundObj = objs[i];
+		else if (objs[i]->dumpId == postDataBoundId)
+			postBoundObj = objs[i];
+	}
+	if (preBoundObj)
+		nrepaired += findBoundaryLoops(preBoundObj, processed,
+									   searchFailed, workspace);
+	if (postBoundObj)
+		nrepaired += findBoundaryLoops(postBoundObj, processed,
+									   searchFailed, workspace);
+	fixedloop = (nrepaired > 0);
 
 	for (i = 0; i < nObjs; i++)
 	{
@@ -831,6 +859,78 @@ findDependencyLoops(DumpableObject **objs, int nObjs, int totObjs)
 	pg_free(workspace);
 	pg_free(searchFailed);
 	pg_free(processed);
+}
+
+/*
+ * findBoundaryLoops - repair all the loops through a section boundary object
+ *
+ * Every loop that crosses a section boundary goes through a boundary object,
+ * and there can be many, for instance a few for each matview that depends on
+ * a primary key.  Instead of repairing one of them per sort pass, keep
+ * searching from the boundary until no loop through it is left, and only then
+ * mark it as processed.  The start point stays the same, so searchFailed[]
+ * stays valid, and each search picks up where the last one left off.
+ *
+ * Returns the number of loops repaired.
+ */
+static int
+findBoundaryLoops(DumpableObject *boundobj,
+				  bool *processed,
+				  DumpId *searchFailed,
+				  DumpableObject **workspace)
+{
+	int			nrepaired = 0;
+	int			i = 0;
+
+	if (processed[boundobj->dumpId])
+		return 0;
+
+	while (i < boundobj->nDeps)
+	{
+		DumpableObject *nextobj;
+		int			looplen;
+		int			j;
+
+		nextobj = findObjectByDumpId(boundobj->dependencies[i]);
+		if (!nextobj)
+		{
+			i++;				/* ignore dependencies on undumped objects */
+			continue;
+		}
+
+		workspace[0] = boundobj;
+		looplen = findLoop(nextobj,
+						   boundobj->dumpId,
+						   processed,
+						   searchFailed,
+						   workspace,
+						   1);
+		if (looplen == 0)
+		{
+			i++;
+			continue;
+		}
+
+		/* Found a loop, repair it */
+		repairDependencyLoop(workspace, looplen);
+		nrepaired++;
+
+		/* Mark loop members other than the boundaries as processed */
+		for (j = 0; j < looplen; j++)
+		{
+			if (workspace[j]->objType != DO_PRE_DATA_BOUNDARY &&
+				workspace[j]->objType != DO_POST_DATA_BOUNDARY)
+				processed[workspace[j]->dumpId] = true;
+		}
+
+		/* The repair may have removed this dependency, so step back one */
+		if (i > 0)
+			i--;
+	}
+
+	processed[boundobj->dumpId] = true;
+
+	return nrepaired;
 }
 
 /*
