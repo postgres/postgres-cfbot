@@ -106,6 +106,8 @@ DROP STATISTICS stats_ext_temp;  -- shall fail
 DROP STATISTICS pg_temp.stats_ext_temp;
 
 CREATE STATISTICS IF NOT EXISTS ab1_a_b_stats ON a, b FROM ab1;
+-- the existing name is found before the columns are looked up
+CREATE STATISTICS IF NOT EXISTS ab1_a_b_stats ON a, nosuch FROM ab1;
 DROP STATISTICS ab1_a_b_stats;
 
 CREATE SCHEMA regress_schema_2;
@@ -2083,12 +2085,15 @@ DROP TABLE declared_order_grouping;
 -- Auto-generated statistics object names.
 --
 -- A simple column reference contributes the column name, whether written
--- unqualified or wrapped in parens; a more complex expression contributes a
--- fixed "expr".
+-- unqualified, table-qualified, or wrapped in parens; a more complex expression
+-- contributes a fixed "expr".
 CREATE TABLE auto_t1 (a INTEGER, b INTEGER, c INTEGER);
 
 -- Unqualified columns: bare column names.
 CREATE STATISTICS ON b, c FROM auto_t1;
+
+-- Table-qualified columns: still the column names.
+CREATE STATISTICS ON auto_t1.a, auto_t1.b FROM auto_t1;
 
 -- Table-qualified columns in parens: still the column names.
 CREATE STATISTICS ON (auto_t1.a), (auto_t1.b) FROM auto_t1;

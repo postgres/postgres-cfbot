@@ -21,6 +21,7 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
 #include "commands/defrem.h"
@@ -72,10 +73,17 @@ typedef struct StatExtEntry
 	List	   *exprs;			/* all columns and expressions in
 								 * user-declared order, mirroring stxexprs */
 	Bitmapset  *columns;		/* positions in exprs of the plain columns */
+	List	   *joinrels;		/* OIDs of the tables of join statistics, in
+								 * position order, or NIL */
+	List	   *joinconds;		/* join conditions of join statistics */
 } StatExtEntry;
 
 
 static List *fetch_statentries_for_relation(Relation pg_statext, Relation rel);
+static StatExtEntry *fetch_join_statentry(Oid statOid);
+static bool join_stats_target(StatExtEntry *stat, int *stattarget,
+							  Var **skipped);
+static Oid	join_stats_index(StatExtEntry *stat, Var **probed);
 static VacAttrStats **lookup_var_attr_stats(StatExtEntry *stat,
 											int nvacatts, VacAttrStats **vacatts);
 static void statext_store(Oid statOid, bool inh,
@@ -285,6 +293,162 @@ BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 	list_free(statslist);
 
 	table_close(pg_stext, RowExclusiveLock);
+}
+
+/*
+ * ComputeJoinExtStatisticsRows
+ *		Compute the number of rows of the first table of join statistics to
+ *		sample to build them.
+ *
+ * Returns 0 if the statistics are not built this time, keeping any existing
+ * data, after warning about the reason, if any.  The caller has locked the
+ * tables.
+ */
+int
+ComputeJoinExtStatisticsRows(Oid statOid)
+{
+	StatExtEntry *stat = fetch_join_statentry(statOid);
+	int			stattarget;
+	Var		   *var;
+	ListCell   *lc;
+
+	/*
+	 * Only a join of two tables on a single condition can be built so far,
+	 * although CREATE STATISTICS accepts other shapes.
+	 */
+	if (list_length(stat->joinrels) != 2 || list_length(stat->joinconds) != 1)
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("statistics object \"%s.%s\" could not be computed",
+						stat->schema, stat->name),
+				 errdetail("Statistics can currently be built only for joins of two tables on a single equality condition.")));
+		return 0;
+	}
+
+	/*
+	 * CREATE STATISTICS rejects tables with inheritance children, as the
+	 * sampling does not cover them, but a table may have gained some since.
+	 */
+	foreach(lc, stat->joinrels)
+	{
+		Oid			relid = lfirst_oid(lc);
+
+		if (find_inheritance_children(relid, NoLock) != NIL)
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("statistics object \"%s.%s\" could not be computed",
+							stat->schema, stat->name),
+					 errdetail("Table \"%s.%s\" has inheritance children.",
+							   get_namespace_name(get_rel_namespace(relid)),
+							   get_rel_name(relid))));
+			return 0;
+		}
+	}
+
+	if (!join_stats_target(stat, &stattarget, &var))
+	{
+		Oid			relid = list_nth_oid(stat->joinrels, var->varno - 1);
+
+		ereport(WARNING,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("statistics object \"%s.%s\" could not be computed",
+						stat->schema, stat->name),
+				 errdetail("ANALYZE does not collect statistics on column \"%s\" of table \"%s.%s\".",
+						   get_attname(relid, var->varattno, false),
+						   get_namespace_name(get_rel_namespace(relid)),
+						   get_rel_name(relid))));
+		return 0;
+	}
+
+	/*
+	 * Don't rebuild statistics with a statistics target of 0, as for
+	 * statistics on one table.
+	 */
+	if (stattarget == 0)
+		return 0;
+
+	/*
+	 * The join values are looked up in an index on the probed table's join
+	 * column, so skip the statistics without one and keep any existing data.
+	 *
+	 * XXX Sampling by a sequential scan of the probed table, instead of index
+	 * lookups, would remove this skip.
+	 */
+	if (!OidIsValid(join_stats_index(stat, &var)))
+	{
+		Oid			relid = list_nth_oid(stat->joinrels, var->varno - 1);
+
+		ereport(WARNING,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("statistics object \"%s.%s\" could not be computed",
+						stat->schema, stat->name),
+				 errdetail("Table \"%s.%s\" has no suitable index on column \"%s\".",
+						   get_namespace_name(get_rel_namespace(relid)),
+						   get_rel_name(relid),
+						   get_attname(relid, var->varattno, false))));
+		return 0;
+	}
+
+	/* as ComputeExtStatisticsRows() does */
+	return 300 * stattarget;
+}
+
+/*
+ * BuildJoinExtStatistics
+ *		Build join statistics from the rows sampled from their first table,
+ *		and store them.
+ *
+ * The caller has checked with ComputeJoinExtStatisticsRows() that they can
+ * be built, and still holds the locks it held then.  totalrows is the
+ * estimated number of rows of the first table.
+ */
+void
+BuildJoinExtStatistics(Oid statOid, Relation rel, double totalrows,
+					   int numrows, HeapTuple *rows)
+{
+	StatExtEntry *stat = fetch_join_statentry(statOid);
+	int			stattarget;
+	Var		   *var;
+	Oid			join_index;
+	int			njoinrels = list_length(stat->joinrels);
+	int			ncols = list_length(stat->exprs);
+	Oid		   *joinrels;
+	int16	   *attnums;
+	int16	   *varnos;
+	MCVList    *mcv;
+	VacAttrStats **mcv_stats = NULL;
+	ListCell   *lc;
+
+	if (!join_stats_target(stat, &stattarget, &var))
+		elog(ERROR, "column of statistics object %u cannot be analyzed", statOid);
+	join_index = join_stats_index(stat, &var);
+	if (!OidIsValid(join_index))
+		elog(ERROR, "no index to build statistics object %u", statOid);
+	Assert(RelationGetRelid(rel) == linitial_oid(stat->joinrels));
+
+	joinrels = palloc_array(Oid, njoinrels);
+	foreach(lc, stat->joinrels)
+		joinrels[foreach_current_index(lc)] = lfirst_oid(lc);
+
+	attnums = palloc_array(int16, ncols);
+	varnos = palloc_array(int16, ncols);
+	foreach(lc, stat->exprs)
+	{
+		Var		   *col = lfirst_node(Var, lc);
+
+		attnums[foreach_current_index(lc)] = col->varattno;
+		varnos[foreach_current_index(lc)] = col->varno;
+	}
+
+	mcv = statext_join_mcv_build(rel, joinrels, njoinrels, stat->joinconds,
+								 join_index, attnums, varnos, ncols,
+								 stattarget, numrows, rows, totalrows,
+								 &mcv_stats);
+
+	/* join statistics cover no inheritance tree, so inh is false */
+	statext_store(statOid, false, NULL, NULL, mcv, (Datum) 0, mcv_stats);
 }
 
 /*
@@ -542,13 +706,52 @@ statext_get_stxexprs(HeapTuple htup, Relation rel, Bitmapset **columns)
 }
 
 /*
+ * statext_get_join_stxexprs
+ *		Decode the columns and join conditions of join statistics.
+ *
+ * The counterpart of statext_get_stxexprs() for join statistics.  Their
+ * entries are plain columns of several tables, numbered by the varnos of
+ * their positions, so they are not expanded and const-folded as columns of
+ * one table.  *columns is set to the positions of all the entries, and
+ * *joinconds to the join conditions.
+ */
+List *
+statext_get_join_stxexprs(HeapTuple htup, Bitmapset **columns,
+						  List **joinconds)
+{
+	Datum		datum;
+	char	   *str;
+	List	   *exprs;
+
+	Assert(!OidIsValid(((Form_pg_statistic_ext) GETSTRUCT(htup))->stxrelid));
+
+	datum = SysCacheGetAttrNotNull(STATEXTOID, htup,
+								   Anum_pg_statistic_ext_stxexprs);
+	str = TextDatumGetCString(datum);
+	exprs = (List *) stringToNode(str);
+	pfree(str);
+	*columns = statext_column_entries(exprs, NULL);
+	Assert(bms_num_members(*columns) == list_length(exprs));
+
+	datum = SysCacheGetAttrNotNull(STATEXTOID, htup,
+								   Anum_pg_statistic_ext_stxjoinconds);
+	str = TextDatumGetCString(datum);
+	*joinconds = (List *) stringToNode(str);
+	pfree(str);
+
+	return exprs;
+}
+
+/*
  * statext_column_entries
  *		Positions of the entries of a statistics object that are plain columns.
  *
  * exprs must be the entries as stored in stxexprs, not yet expanded or
  * const-folded.  An entry is a plain column if it is a Var on a user column
  * that is not a virtual generated column; everything else is an expression.
- * rel is the table its Vars refer to, varno 1.
+ * rel is the table of statistics on a single table, NULL for join
+ * statistics, which belong to no table and do not allow virtual generated
+ * columns.
  */
 Bitmapset *
 statext_column_entries(List *exprs, Relation rel)
@@ -568,7 +771,7 @@ statext_column_entries(List *exprs, Relation rel)
 		if (!AttrNumberIsForUserDefinedAttr(var->varattno))
 			continue;
 
-		if (var->varno == 1 &&
+		if (rel != NULL &&
 			TupleDescAttr(RelationGetDescr(rel), var->varattno - 1)->attgenerated ==
 			ATTRIBUTE_GENERATED_VIRTUAL)
 			continue;
@@ -722,6 +925,124 @@ fetch_statentries_for_relation(Relation pg_statext, Relation rel)
 	}
 
 	systable_endscan(scan);
+
+	return result;
+}
+
+/*
+ * fetch_join_statentry
+ *		Return the StatExtEntry of a join statistics object.
+ *
+ * Only the fields that building join statistics needs are set.  Join
+ * statistics have only plain columns, so their entries need no expansion or
+ * const-folding.
+ */
+static StatExtEntry *
+fetch_join_statentry(Oid statOid)
+{
+	HeapTuple	htup;
+	Form_pg_statistic_ext staForm;
+	StatExtEntry *entry;
+	Datum		datum;
+	bool		isnull;
+
+	htup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(statOid));
+	if (!HeapTupleIsValid(htup))
+		elog(ERROR, "cache lookup failed for statistics object %u", statOid);
+	staForm = (Form_pg_statistic_ext) GETSTRUCT(htup);
+	Assert(!OidIsValid(staForm->stxrelid));
+
+	entry = palloc0_object(StatExtEntry);
+	entry->statOid = statOid;
+	entry->schema = get_namespace_name(staForm->stxnamespace);
+	entry->name = pstrdup(NameStr(staForm->stxname));
+
+	datum = SysCacheGetAttr(STATEXTOID, htup,
+							Anum_pg_statistic_ext_stxstattarget, &isnull);
+	entry->stattarget = isnull ? -1 : DatumGetInt16(datum);
+
+	entry->exprs = statext_get_join_stxexprs(htup, &entry->columns,
+											 &entry->joinconds);
+
+	ReleaseSysCache(htup);
+
+	entry->joinrels = StatisticsGetJoinRelations(statOid);
+
+	return entry;
+}
+
+/*
+ * join_stats_target
+ *		Compute the statistics target of join statistics, as
+ *		statext_compute_stattarget() does for statistics on one table.
+ *
+ * Returns false, setting *skipped to the column, if one of the columns is not
+ * analyzed, as for statistics on one table.
+ */
+static bool
+join_stats_target(StatExtEntry *stat, int *stattarget, Var **skipped)
+{
+	int			ncols = list_length(stat->exprs);
+	VacAttrStats **stats = palloc_array(VacAttrStats *, ncols);
+	ListCell   *lc;
+
+	foreach(lc, stat->exprs)
+	{
+		Var		   *var = lfirst_node(Var, lc);
+		Relation	rel;
+		VacAttrStats *colstats;
+		int			attstattarget;
+		bool		analyzable;
+
+		rel = table_open(list_nth_oid(stat->joinrels, var->varno - 1), NoLock);
+		analyzable = attribute_is_analyzable(rel, var->varattno,
+											 TupleDescAttr(RelationGetDescr(rel),
+														   var->varattno - 1),
+											 &attstattarget);
+		table_close(rel, NoLock);
+
+		if (!analyzable)
+		{
+			*skipped = var;
+			return false;
+		}
+
+		/* as std_typanalyze() does, -1 means the default target */
+		colstats = palloc0_object(VacAttrStats);
+		colstats->attstattarget = attstattarget < 0 ?
+			default_statistics_target : attstattarget;
+		stats[foreach_current_index(lc)] = colstats;
+	}
+
+	*stattarget = statext_compute_stattarget(stat->stattarget, ncols, stats);
+	return true;
+}
+
+/*
+ * join_stats_index
+ *		Find the index that sampling join statistics looks rows up in.
+ *
+ * *probed is set to the column of the probed table in the join condition.
+ * Returns InvalidOid if that column has no suitable index.  The index is left
+ * locked.
+ */
+static Oid
+join_stats_index(StatExtEntry *stat, Var **probed)
+{
+	OpExpr	   *joincond = linitial_node(OpExpr, stat->joinconds);
+	Var		   *sampled;
+	bool		commuted;
+	Relation	probed_rel;
+	Oid			result;
+
+	join_stats_cond_sides(joincond, &sampled, probed, &commuted);
+	probed_rel = table_open(list_nth_oid(stat->joinrels, (*probed)->varno - 1),
+							NoLock);
+	result = find_index_for_operator(probed_rel, (*probed)->varattno,
+									 join_stats_probe_operator(joincond,
+															   commuted),
+									 joincond->inputcollid);
+	table_close(probed_rel, NoLock);
 
 	return result;
 }
@@ -1050,7 +1371,8 @@ multi_sort_init(int ndims)
 {
 	MultiSortSupport mss;
 
-	Assert(ndims >= 2);
+	/* join MCV statistics may have a single column */
+	Assert(ndims >= 1);
 
 	mss = (MultiSortSupport) palloc0(offsetof(MultiSortSupportData, ssup)
 									 + sizeof(SortSupportData) * ndims);
@@ -1439,6 +1761,14 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 			continue;
 
 		/*
+		 * Skip join statistics.  These describe the distribution over the
+		 * join result, not the base table, so they must not be used to
+		 * estimate single-table clauses.
+		 */
+		if (info->joinrels != NIL)
+			continue;
+
+		/*
 		 * Collect attributes and expressions in remaining (unestimated)
 		 * clauses fully covered by this statistic object.
 		 *
@@ -1533,7 +1863,7 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
  * Returns false if there is something we definitively can't handle.
  * On true return, we can proceed to match the *exprs against statistics.
  */
-static bool
+bool
 statext_is_compatible_clause_internal(PlannerInfo *root, Node *clause,
 									  Index relid, Bitmapset **attnums,
 									  List **exprs, bool *leakproof)
