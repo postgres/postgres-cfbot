@@ -1404,6 +1404,7 @@ JoinCostWorkspace
 JoinDomain
 JoinExpr
 JoinHashEntry
+JoinMCVCandidate
 JoinMCVFilter
 JoinPath
 JoinPathExtraData
