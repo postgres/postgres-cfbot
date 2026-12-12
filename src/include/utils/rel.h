@@ -122,6 +122,9 @@ typedef struct RelationData
 	List	   *rd_fkeylist;	/* list of ForeignKeyCacheInfo (see below) */
 	bool		rd_fkeyvalid;	/* true if list has been computed */
 
+	/* data managed by RelationGetConstraintOids: */
+	struct RelationConstraintOids *rd_conoids;	/* NULL if not computed */
+
 	/* data managed by RelationGetPartitionKey: */
 	PartitionKey rd_partkey;	/* partition key, or NULL */
 	MemoryContext rd_partkeycxt;	/* private context for rd_partkey, if any */
@@ -264,6 +267,23 @@ typedef struct RelationData
 	struct PgStat_RelationStatus *pgstat_info;	/* statistics collection area */
 } RelationData;
 
+
+/*
+ * RelationConstraintOids
+ *		OIDs of the not-null constraints of a relation's columns, and of the
+ *		primary key and unique constraints owning its indexes
+ *
+ * The arrays follow the struct in the same chunk of CacheMemoryContext, so a
+ * single pfree releases it all.
+ */
+typedef struct RelationConstraintOids
+{
+	int			natts;
+	Oid		   *notnull;		/* by attnum - 1, InvalidOid if none */
+	int			nindexes;
+	Oid		   *indexoids;		/* index ... */
+	Oid		   *index_conoids;	/* ... and the constraint owning it */
+} RelationConstraintOids;
 
 /*
  * ForeignKeyCacheInfo
