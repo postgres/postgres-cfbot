@@ -146,7 +146,9 @@
  * large enough to amortize hash setup cost.  (This threshold is compared to
  * the sum of the lengths of the two MCV lists.  This is simplistic but seems
  * to work well enough.)  In debug builds, we use a smaller threshold so that
- * the regression tests cover both paths well.
+ * the regression tests cover both paths well.  var_eq_const_init() uses the
+ * same threshold, compared to the number of constants plus the length of the
+ * MCV list.
  */
 #ifndef USE_ASSERT_CHECKING
 #define EQJOINSEL_MCV_HASH_THRESHOLD 200
@@ -187,6 +189,10 @@ struct VarEqConstState
 	double		nullfrac;		/* the var's fraction of NULLs */
 	AttStatsSlot sslot;			/* the var's most common values */
 	FmgrInfo	eqproc;			/* the operator's function */
+	MCVHashTable_hash *hashtable;	/* hash table over sslot's values, or NULL
+									 * for a linear search */
+	MCVHashContext hash_context;	/* private_data of hashtable */
+	FmgrInfo	hash_proc;		/* hash function of hash_context */
 	bool		have_other_selec;	/* is other_selec set? */
 	double		other_selec;	/* selectivity of a constant not in sslot */
 };
@@ -196,6 +202,7 @@ get_relation_stats_hook_type get_relation_stats_hook = NULL;
 get_index_stats_hook_type get_index_stats_hook = NULL;
 
 static double eqsel_internal(PG_FUNCTION_ARGS, bool negate);
+static void var_eq_const_build_hash(VarEqConstState *state, Oid oproid);
 static double var_eq_const_other_selec(VarEqConstState *state);
 static double eqjoinsel_inner(FmgrInfo *eqproc, Oid collation,
 							  Oid hashLeft, Oid hashRight,
@@ -394,7 +401,7 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 	if (constisnull)
 		return 0.0;
 
-	state = var_eq_const_init(vardata, oproid, collation, varonleft, negate);
+	state = var_eq_const_init(vardata, oproid, collation, varonleft, negate, 1);
 	selec = var_eq_const_lookup(state, constval);
 	var_eq_const_free(state);
 
@@ -405,11 +412,14 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
  * var_eq_const_init --- prepare to estimate var = const for some constants
  *
  * The var's statistics are fetched and checked once.  Estimate each constant
- * with var_eq_const_lookup(), then call var_eq_const_free().
+ * with var_eq_const_lookup(), then call var_eq_const_free().  nconsts is the
+ * number of constants the caller expects to estimate.  If there are enough,
+ * a hash table over the most common values replaces the linear search, if
+ * the operator has hash functions.
  */
 VarEqConstState *
 var_eq_const_init(VariableStatData *vardata, Oid oproid, Oid collation,
-				  bool varonleft, bool negate)
+				  bool varonleft, bool negate, int nconsts)
 {
 	VarEqConstState *state = palloc0_object(VarEqConstState);
 	Oid			opfuncoid;
@@ -453,6 +463,10 @@ var_eq_const_init(VariableStatData *vardata, Oid oproid, Oid collation,
 							 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
 		{
 			fmgr_info(opfuncoid, &state->eqproc);
+			/* a single lookup can never pay for building the hash table */
+			if (nconsts > 1 &&
+				nconsts + state->sslot.nvalues >= EQJOINSEL_MCV_HASH_THRESHOLD)
+				var_eq_const_build_hash(state, oproid);
 		}
 		/* else no most-common-value info available */
 	}
@@ -490,7 +504,17 @@ var_eq_const_lookup(VarEqConstState *state, Datum constval)
 	 * seeing whether it returns TRUE is an appropriate test.  If you don't
 	 * like this, maybe you shouldn't be using eqsel for your operator...)
 	 */
-	if (sslot->nvalues > 0)
+	if (state->hashtable != NULL)
+	{
+		MCVHashEntry *entry = MCVHashTable_lookup(state->hashtable, constval);
+
+		if (entry != NULL)
+		{
+			match = true;
+			i = entry->index;
+		}
+	}
+	else if (sslot->nvalues > 0)
 	{
 		LOCAL_FCINFO(fcinfo, 2);
 
@@ -555,8 +579,82 @@ var_eq_const_lookup(VarEqConstState *state, Datum constval)
 void
 var_eq_const_free(VarEqConstState *state)
 {
+	if (state->hashtable != NULL)
+	{
+		MCVHashTable_destroy(state->hashtable);
+		pfree(state->hash_context.equal_fcinfo);
+		pfree(state->hash_context.hash_fcinfo);
+	}
 	free_attstatsslot(&state->sslot);
 	pfree(state);
+}
+
+/*
+ * var_eq_const_build_hash --- hash the most common values, if the operator
+ * has hash functions
+ */
+static void
+var_eq_const_build_hash(VarEqConstState *state, Oid oproid)
+{
+	AttStatsSlot *sslot = &state->sslot;
+	FunctionCallInfo equal_fcinfo;
+	FunctionCallInfo hash_fcinfo;
+	Oid			hashLeft;
+	Oid			hashRight;
+
+	/*
+	 * The operator of a container type such as an array takes the same type
+	 * on both sides, so the var's type is its left input type.
+	 */
+	if (!get_op_hash_functions_ext(oproid, state->vardata->vartype,
+								   &hashLeft, &hashRight))
+		return;
+
+	equal_fcinfo = palloc0(SizeForFunctionCallInfo(2));
+	InitFunctionCallInfoData(*equal_fcinfo, &state->eqproc, 2,
+							 state->collation, NULL, NULL);
+	equal_fcinfo->args[0].isnull = false;
+	equal_fcinfo->args[1].isnull = false;
+
+	/* the table holds the var's values, hashed with the var's side's function */
+	hash_fcinfo = palloc0(SizeForFunctionCallInfo(1));
+	fmgr_info(state->varonleft ? hashLeft : hashRight, &state->hash_proc);
+	InitFunctionCallInfoData(*hash_fcinfo, &state->hash_proc, 1,
+							 state->collation, NULL, NULL);
+	hash_fcinfo->args[0].isnull = false;
+
+	state->hash_context.equal_fcinfo = equal_fcinfo;
+	state->hash_context.hash_fcinfo = hash_fcinfo;
+	/* mcvs_equal() puts the table's value first only if reversed */
+	state->hash_context.op_is_reversed = state->varonleft;
+	state->hash_context.insert_mode = true;
+	get_typlenbyval(sslot->valuetype, &state->hash_context.hash_typlen,
+					&state->hash_context.hash_typbyval);
+
+	state->hashtable = MCVHashTable_create(CurrentMemoryContext,
+										   sslot->nvalues,
+										   &state->hash_context);
+	for (int i = 0; i < sslot->nvalues; i++)
+	{
+		bool		found = false;
+		MCVHashEntry *entry = MCVHashTable_insert(state->hashtable,
+												  sslot->values[i],
+												  &found);
+
+		/* keep the first of duplicates, as eqjoinsel_find_matches() does */
+		if (likely(!found))
+			entry->index = i;
+	}
+
+	/* the constants are hashed with the function for their side */
+	state->hash_context.insert_mode = false;
+	if (hashLeft != hashRight)
+	{
+		fmgr_info(state->varonleft ? hashRight : hashLeft, &state->hash_proc);
+		InitFunctionCallInfoData(*hash_fcinfo, &state->hash_proc, 1,
+								 state->collation, NULL, NULL);
+		hash_fcinfo->args[0].isnull = false;
+	}
 }
 
 /*

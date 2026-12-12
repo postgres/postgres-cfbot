@@ -717,6 +717,7 @@ join_mcv_base_selectivity(PlannerInfo *root,
 	VariableStatData *vardatas;
 	VarEqConstState **eqstates;
 	Selectivity *nullsels;
+	int			nmatched = 0;
 	ListCell   *lc;
 	int			dim;
 	int			i;
@@ -724,6 +725,12 @@ join_mcv_base_selectivity(PlannerInfo *root,
 	vardatas = palloc_array(VariableStatData, mcvlist->ndimensions);
 	eqstates = palloc_array(VarEqConstState *, mcvlist->ndimensions);
 	nullsels = palloc_array(Selectivity, mcvlist->ndimensions);
+
+	for (i = 0; i < mcvlist->nitems; i++)
+	{
+		if (matched[i])
+			nmatched++;
+	}
 
 	/* The dimensions of the MCV list are the stat's columns, in order */
 	dim = 0;
@@ -750,7 +757,8 @@ join_mcv_base_selectivity(PlannerInfo *root,
 		Assert(OidIsValid(typentry->eq_opr));
 
 		eqstates[dim] = var_eq_const_init(&vardatas[dim], typentry->eq_opr,
-										  var->varcollid, true, false);
+										  var->varcollid, true, false,
+										  nmatched);
 		nullsels[dim] = nulltestsel(root, IS_NULL, (Node *) var, 0,
 									JOIN_INNER, NULL);
 
