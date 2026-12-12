@@ -17,6 +17,13 @@
 #include "statistics/statistics.h"
 #include "utils/sortsupport.h"
 
+typedef uint8 MCVMatchedResult;
+
+#define MCVMATCHED_UNKNOWN  ((MCVMatchedResult) 0)
+#define MCVMATCHED_FALSE    ((MCVMatchedResult) 1)
+#define MCVMATCHED_TRUE     ((MCVMatchedResult) 2)
+
+
 typedef struct
 {
 	Oid			eqopr;			/* '=' operator for datatype, if any */
@@ -135,7 +142,7 @@ extern Selectivity mcv_clause_selectivity_or(PlannerInfo *root,
 											 StatisticExtInfo *stat,
 											 MCVList *mcv,
 											 Node *clause,
-											 bool **or_matches,
+											 MCVMatchedResult **or_matches,
 											 Selectivity *basesel,
 											 Selectivity *overlap_mcvsel,
 											 Selectivity *overlap_basesel,
