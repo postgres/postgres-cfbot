@@ -146,6 +146,9 @@ typedef struct socket_set
 	int			maxfds;			/* allocated length of states[] array */
 	int			curfds;			/* number currently in use */
 	CState	  **states;			/* maps slot index (0..curfds-1) to CState */
+	bool	   *read;			/* same length as states[]; whether the
+								 * registered socket waits for read or for
+								 * write */
 	socket_wait_method method;	/* wait backend, chosen at runtime */
 
 	union
@@ -168,8 +171,11 @@ typedef struct socket_set
 #ifdef POLL_USING_SELECT
 		struct
 		{
-			int			maxfd;	/* largest FD currently set in fds */
-			fd_set		fds;	/* registration set: sockets we wait on */
+			int			maxfd;	/* largest FD currently set in the sets */
+			fd_set		fds;	/* registration set: sockets we wait to read
+								 * on */
+			fd_set		wfds;	/* registration set: sockets we wait to write
+								 * on */
 			int		   *state_fds;	/* stored connection fds */
 		}			select;
 #endif
@@ -614,6 +620,7 @@ struct CState
 	pg_time_usec_t sleep_until; /* scheduled start time of next cmd */
 	pg_time_usec_t txn_begin;	/* used for measuring schedule lag times */
 	pg_time_usec_t stmt_begin;	/* used for measuring statement latencies */
+	pg_time_usec_t con_begin;	/* used for measuring connection time */
 
 	/* whether client prepared each command of each script */
 	bool	  **prepared;
@@ -869,6 +876,7 @@ static void setalarm(int seconds);
 static socket_set *alloc_socket_set(int count);
 static void free_socket_set(socket_set *sa);
 static void add_socket_to_set(socket_set *sa, CState *st);
+static void add_socket_to_wset(socket_set *sa, CState *st);
 static void remove_socket_from_set(socket_set *sa, CState *st);
 static int	wait_on_socket_set(RunState *run, int64 usecs);
 static socket_wait_method choose_socket_wait_backend(void);
@@ -1553,13 +1561,14 @@ tryExecuteStatement(PGconn *con, const char *sql)
 	PQclear(res);
 }
 
+static char *password = NULL;
+
 /* set up a connection to the backend */
 static PGconn *
 doConnect(void)
 {
 	PGconn	   *conn;
 	bool		new_pass;
-	static char *password = NULL;
 
 	/*
 	 * Start the connection.  Loop until we have a password if requested by
@@ -3599,6 +3608,107 @@ static CoroResult metaCommandHandling(RunState *run, CState *st);
 static bool metaCommandAsync(CState *st);
 
 /*
+ * Establish a connection to the backend asynchronously.
+ *
+ * This is a coroutine: the connection is started with PQconnectStartParams()
+ * and polled with PQconnectPoll(), suspending in the socket set while the
+ * socket is busy, until it is established.
+ */
+static CoroResult
+connectHandling(RunState *run, CState *st)
+{
+	PostgresPollingStatusType pollres;
+#define PARAMS_ARRAY_SIZE	7
+	const char *keywords[PARAMS_ARRAY_SIZE];
+	const char *values[PARAMS_ARRAY_SIZE];
+
+	CORO_DISPATCH();
+
+	Assert(st->con == NULL);
+
+	/*
+	 * Start the connection.  Unlike doConnect(), this does not prompt for a
+	 * password, as that would block the thread: if the backend requests a
+	 * password that was not supplied -- the connection pgbench makes in
+	 * main() should have prompted for it -- the attempt just fails.
+	 */
+
+	keywords[0] = "host";
+	values[0] = pghost;
+	keywords[1] = "port";
+	values[1] = pgport;
+	keywords[2] = "user";
+	values[2] = username;
+	keywords[3] = "password";
+	values[3] = password;
+	keywords[4] = "dbname";
+	values[4] = dbName;
+	keywords[5] = "fallback_application_name";
+	values[5] = progname;
+	keywords[6] = NULL;
+	values[6] = NULL;
+
+	st->con = PQconnectStartParams(keywords, values, true);
+
+	if (!st->con)
+	{
+		pg_log_error("connection to database \"%s\" failed", dbName);
+		CORO_ABORT();
+	}
+
+	if (PQstatus(st->con) == CONNECTION_BAD)
+	{
+		pg_log_error("connection to database \"%s\" failed: %s",
+					 dbName, PQerrorMessage(st->con));
+		PQfinish(st->con);
+		st->con = NULL;
+		CORO_ABORT();
+	}
+
+	add_socket_to_wset(run->sockets, st);
+	goto wait;
+
+	/*
+	 * Poll the connection until it is established, suspending in the socket
+	 * set while the socket is busy.  The wait direction asked by
+	 * PQconnectPoll() alternates, so the socket is registered in the
+	 * corresponding wait set on each suspension, and removed from the set
+	 * once the connection is established or failed.
+	 */
+	for (;;)
+	{
+		pollres = PQconnectPoll(st->con);
+
+		if (pollres == PGRES_POLLING_FAILED)
+		{
+			pg_log_error("client %d aborted while establishing connection: %s",
+						 st->id, PQerrorMessage(st->con));
+			PQfinish(st->con);
+			st->con = NULL;
+			CORO_ABORT();
+		}
+
+		if (pollres == PGRES_POLLING_OK)
+			CORO_RETURN();
+
+		/* the connection is still busy */
+		if (pollres == PGRES_POLLING_READING)
+			add_socket_to_set(run->sockets, st);
+		else if (pollres == PGRES_POLLING_WRITING)
+			add_socket_to_wset(run->sockets, st);
+		else
+			pg_fatal("client %d got unexpected connection state %d",
+					 st->id, PQstatus(st->con));
+
+wait:
+		CORO_WAIT();
+		remove_socket_from_set(run->sockets, st);
+	}
+
+	CORO_DISPATCH_END();
+}
+
+/*
  * Run the transactions of one client: choose a script and execute its
  * commands.
  *
@@ -3699,21 +3809,17 @@ l_recalc_throttle:
 	/* establish connection if needed, i.e. under --connect */
 	if (st->con == NULL)
 	{
-		pg_time_usec_t start = pg_time_now_lazy(run);
+		st->con_begin = pg_time_now_lazy(run);
 
-		if ((st->con = doConnect()) == NULL)
-		{
-			/*
-			 * as the bench is already running, we do not abort the process
-			 */
-			pg_log_error("client %d aborted while establishing connection", st->id);
-			CORO_ABORT();
-		}
+		/*
+		 * The connection is established asynchronously; on a failure only
+		 * this client is aborted, not the whole process, as the bench is
+		 * already running.
+		 */
+		CORO_CALL(connectHandling);
 
 		/* reset now after connection */
-		run->now = pg_time_now();
-
-		run->thread->conn_duration += run->now - start;
+		run->thread->conn_duration += pg_time_now_lazy(run) - st->con_begin;
 
 		/* Reset session-local state */
 		pg_free(st->prepared);
@@ -7843,17 +7949,9 @@ threadRun(void *arg)
 			pg_fatal("could not open logfile \"%s\": %m", logpath);
 	}
 
-	/*
-	 * Each client starts by executing its script; all clients are initially
-	 * ready.  Initialize the ready list and socket indexes as well.
-	 */
 	run.ready = NULL;
 	for (int i = 0; i < nstate; i++)
-	{
-		coro_invoke(&state[i], scriptHandling);
-		ready_add(&run, &state[i]);
 		state[i].sockidx = -1;
-	}
 
 	/* READY */
 	THREAD_BARRIER_WAIT(&barrier);
@@ -7867,16 +7965,94 @@ threadRun(void *arg)
 	/* STEADY */
 	if (!is_connect)
 	{
-		/* make connections to the database before starting */
-		for (int i = 0; i < nstate; i++)
+		/*
+		 * Make connections to the database before starting.  The connections
+		 * are established asynchronously, through the same event loop as the
+		 * benchmark itself, so clients of a thread connect in parallel:
+		 * connectHandling() does not block the thread.
+		 *
+		 * The number of connections being established at the same time is
+		 * limited: if too many clients start their connections at once, the
+		 * server cannot accept them fast enough and some of the attempts
+		 * fail.  A thread establishes at most max(1, min(1000 / nthreads,
+		 * 10)) connections simultaneously, so the total over the threads
+		 * stays within the order of 1000 while a small thread setup keeps a
+		 * wider parallelism per thread.
+		 */
+		int			max_connects = Max(1, Min(1000 / nthreads, 10));
+		int			nconnects = 0;	/* connections being established */
+		int			inext = 0;	/* next state to start connecting */
+
+		while (remains > 0)
 		{
-			if ((state[i].con = doConnect()) == NULL)
+			CState	   *ready;
+
+			/*
+			 * Start the connections of as many clients as the limit allows,
+			 * going on with the next ones as established connections free up
+			 * slots (nconnects-- below).
+			 */
+			for (; nconnects < max_connects && inext < nstate; inext++)
 			{
-				/* coldly abort on initial connection failure */
-				pg_fatal("could not create connection for client %d",
-						 state[i].id);
+				Assert(state[inext].con == NULL);
+				nconnects++;
+				coro_invoke(&state[inext], connectHandling);
+				ready_add(&run, &state[inext]);
+			}
+
+			if (run.ready == NULL && run.sockets->curfds > 0)
+			{
+				int			rc = wait_on_socket_set(&run, 0);
+
+				if (rc < 0)
+				{
+					if (errno == EINTR)
+						continue;
+
+					/* must be something wrong */
+					pg_fatal("%s() failed: %m",
+							 socket_wait_backend_name(run.sockets->method));
+				}
+			}
+
+			ready = run.ready;
+			run.ready = NULL;
+
+			while (ready != NULL)
+			{
+				CState	   *next = ready->next_ready;
+				CoroResult	res;
+
+				ready->is_ready = false;
+
+				do
+					res = advanceConnectionState(&run, ready);
+				while (res == CORO_CONTINUE);
+
+				if (ready->aborted)
+				{
+					/* coldly abort on initial connection failure */
+					pg_fatal("could not create connection for client %d",
+							 ready->id);
+				}
+
+				if (res == CORO_DONE)
+				{
+					/* the connection is established */
+					nconnects--;
+					remains--;
+				}
+
+				ready = next;
 			}
 		}
+	}
+
+	remains = nstate;
+	for (int i = 0; i < nstate; i++)
+	{
+		coro_invoke(&state[i], scriptHandling);
+		ready_add(&run, &state[i]);
 	}
 
 	/* GO */
@@ -8310,6 +8486,7 @@ alloc_socket_set(int count)
 	sa->curfds = 0;
 	sa->method = socket_wait_engine;
 	sa->states = pg_malloc0_array(CState *, count);
+	sa->read = (bool *) pg_malloc0(sizeof(bool) * count);
 
 	if (sa->method == SOCKET_WAIT_EPOLL)
 	{
@@ -8368,17 +8545,20 @@ free_socket_set(socket_set *sa)
 
 
 	pg_free(sa->states);
+	pg_free(sa->read);
 	pg_free(sa);
 }
 
 static void
-add_socket_to_set(socket_set *sa, CState *st)
+add_socket_to_set_impl(socket_set *sa, CState *st, bool read)
 {
 	int			fd;
 
 	if (st->sockidx >= 0)
 	{
-		Assert(st->sockidx < sa->curfds && sa->states[st->sockidx] == st);
+		Assert(st->sockidx < sa->curfds &&
+			   sa->states[st->sockidx] == st &&
+			   sa->read[st->sockidx] == read);
 		Assert(PQsocket(st->con) >= 0);
 		return;
 	}
@@ -8394,7 +8574,7 @@ add_socket_to_set(socket_set *sa, CState *st)
 #ifdef POLL_USING_EPOLL
 		struct epoll_event ev;
 
-		ev.events = EPOLLIN;
+		ev.events = read ? EPOLLIN : EPOLLOUT;
 		ev.data.ptr = st;
 		if (epoll_ctl(sa->u.epoll.epfd, EPOLL_CTL_ADD, fd, &ev) < 0)
 			pg_fatal("epoll_ctl(EPOLL_CTL_ADD) failed: %m");
@@ -8406,7 +8586,7 @@ add_socket_to_set(socket_set *sa, CState *st)
 	{
 #ifdef POLL_USING_PPOLL
 		sa->u.ppoll.pollfds[sa->curfds].fd = fd;
-		sa->u.ppoll.pollfds[sa->curfds].events = POLLIN;
+		sa->u.ppoll.pollfds[sa->curfds].events = read ? POLLIN : POLLOUT;
 		sa->u.ppoll.pollfds[sa->curfds].revents = 0;
 #else
 		pg_fatal("ppoll wait backend is not available in this build");
@@ -8415,11 +8595,13 @@ add_socket_to_set(socket_set *sa, CState *st)
 	else
 	{
 #ifdef POLL_USING_SELECT
+		fd_set	   *target = read ? &sa->u.select.fds : &sa->u.select.wfds;
+
 #ifdef WIN32
-		if (sa->u.select.fds.fd_count + 1 >= FD_SETSIZE)
+		if (target->fd_count + 1 >= FD_SETSIZE)
 		{
 			pg_log_error("too many concurrent database clients for this platform: %d",
-						 sa->u.select.fds.fd_count + 1);
+						 target->fd_count + 1);
 			exit(1);
 		}
 #else
@@ -8432,7 +8614,7 @@ add_socket_to_set(socket_set *sa, CState *st)
 		}
 #endif
 
-		FD_SET(fd, &sa->u.select.fds);
+		FD_SET(fd, target);
 		sa->u.select.state_fds[sa->curfds] = fd;
 		if (fd > sa->u.select.maxfd)
 			sa->u.select.maxfd = fd;
@@ -8442,8 +8624,26 @@ add_socket_to_set(socket_set *sa, CState *st)
 	}
 
 	sa->states[sa->curfds] = st;
+	sa->read[sa->curfds] = read;
 	st->sockidx = sa->curfds;
 	sa->curfds++;
+}
+
+/*
+ * The two entry points, for sockets waiting for input and for output
+ * respectively.  Which set was chosen for a socket is remembered in
+ * sa->read[], so that a no-op re-add can be asserted.
+ */
+static void
+add_socket_to_set(socket_set *sa, CState *st)
+{
+	add_socket_to_set_impl(sa, st, true);
+}
+
+static void
+add_socket_to_wset(socket_set *sa, CState *st)
+{
+	add_socket_to_set_impl(sa, st, false);
 }
 
 static void
@@ -8487,6 +8687,7 @@ remove_socket_from_set(socket_set *sa, CState *st)
 	{
 #ifdef POLL_USING_SELECT
 		FD_CLR(sa->u.select.state_fds[idx], &sa->u.select.fds);
+		FD_CLR(sa->u.select.state_fds[idx], &sa->u.select.wfds);
 		sa->u.select.state_fds[idx] = sa->u.select.state_fds[sa->curfds - 1];
 #else
 		pg_fatal("select wait backend is not available in this build");
@@ -8496,6 +8697,7 @@ remove_socket_from_set(socket_set *sa, CState *st)
 	/* Compact the states array by swapping with the last element */
 	if (idx != sa->curfds - 1)
 	{
+		sa->read[idx] = sa->read[sa->curfds - 1];
 		sa->states[idx] = sa->states[sa->curfds - 1];
 		sa->states[idx]->sockidx = idx;
 	}
@@ -8566,7 +8768,7 @@ wait_on_socket_set(RunState *run, int64 usecs)
 
 		for (int i = 0; i < sa->curfds; i++)
 		{
-			if ((sa->u.ppoll.pollfds[i].revents & POLLIN) != 0)
+			if ((sa->u.ppoll.pollfds[i].revents & (POLLIN | POLLOUT)) != 0)
 				ready_add(run, sa->states[i]);
 		}
 #else
@@ -8577,13 +8779,25 @@ wait_on_socket_set(RunState *run, int64 usecs)
 	{
 #ifdef POLL_USING_SELECT
 		fd_set		rfds;
+		fd_set		wfds;
+#ifdef WIN32
+		fd_set		efds;
+#define efdsp &efds
+#else
+#define efdsp NULL
+#endif
 
 		/*
-		 * select() destructively modifies its input set, clearing bits for
-		 * sockets that are not ready.  So we pass a copy of our registration
-		 * set (sa->u.select.fds) as the input.
+		 * select() destructively modifies its input sets, clearing bits for
+		 * sockets that are not ready.  So we pass copies of our registration
+		 * sets as the input.
 		 */
 		memcpy(&rfds, &sa->u.select.fds, sizeof(fd_set));
+		memcpy(&wfds, &sa->u.select.wfds, sizeof(fd_set));
+#ifdef WIN32
+		/* Windows reports connection errors in exceptfds */
+		memcpy(&efds, &sa->u.select.wfds, sizeof(fd_set));
+#endif
 		if (usecs > 0)
 		{
 			struct timeval timeout;
@@ -8591,12 +8805,12 @@ wait_on_socket_set(RunState *run, int64 usecs)
 			timeout.tv_sec = usecs / 1000000;
 			timeout.tv_usec = usecs % 1000000;
 
-			n = select(sa->u.select.maxfd + 1, &rfds, NULL, NULL,
+			n = select(sa->u.select.maxfd + 1, &rfds, &wfds, efdsp,
 					   &timeout);
 		}
 		else
 		{
-			n = select(sa->u.select.maxfd + 1, &rfds, NULL, NULL,
+			n = select(sa->u.select.maxfd + 1, &rfds, &wfds, efdsp,
 					   NULL);
 		}
 
@@ -8605,9 +8819,16 @@ wait_on_socket_set(RunState *run, int64 usecs)
 
 		for (int i = 0; i < sa->curfds; i++)
 		{
-			if (FD_ISSET(sa->u.select.state_fds[i], &rfds) != 0)
+			int			fd = sa->u.select.state_fds[i];
+
+#ifndef WIN32
+			if (FD_ISSET(fd, &rfds) || FD_ISSET(fd, &wfds))
+#else
+			if (FD_ISSET(fd, &rfds) || FD_ISSET(fd, &wfds) || FD_ISSET(fd, &efds))
+#endif
 				ready_add(run, sa->states[i]);
 		}
+#undef efdsp
 #else
 		pg_fatal("select wait backend is not available in this build");
 #endif
