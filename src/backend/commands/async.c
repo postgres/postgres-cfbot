@@ -100,6 +100,10 @@
  *	  (notably, it requires an exclusive lock), so we don't want to do it
  *	  often. We make sending backends do this work if they advanced the queue
  *	  head into a new page, but only once every QUEUE_CLEANUP_DELAY pages.
+ *	  The tail must not pass the queue position of any listening backend, nor
+ *	  the entries of a transaction that may not have committed yet: a backend
+ *	  that starts listening before that transaction commits starts reading at
+ *	  the tail, and must still find them.
  *
  * 7. So far we have not discussed how backends change their listening state,
  *	  nor how notification senders know which backends to awaken.  To handle
@@ -184,6 +188,7 @@
 #include "utils/builtins.h"
 #include "utils/dsa.h"
 #include "utils/guc_hooks.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/ps_status.h"
 #include "utils/snapmgr.h"
@@ -328,14 +333,28 @@ typedef struct QueueBackendStatus
  * scan them without having to iterate over inactive entries.  We keep this
  * list in order by ProcNumber so that the scan is cache-friendly when there
  * are many active entries.
+ *
+ * uncommittedPos is where the entries of the transaction that is writing to
+ * the queue begin, while haveUncommitted is set.  A backend that starts
+ * listening reads forward from the tail and must find the notifications of
+ * any transaction that commits after its LISTEN, so the tail must not pass
+ * these entries until the transaction is no longer shown as running.  One
+ * position is enough: writers are serialized by the heavyweight lock taken
+ * in PreCommit_Notify(), which is released only after the transaction has
+ * been removed from the ProcArray, so a new writer can simply replace the
+ * position of the previous one.  Both fields are protected by
+ * NotifyQueueLock.
  */
 typedef struct AsyncQueueControl
 {
 	QueuePosition head;			/* head points to the next free location */
 	QueuePosition tail;			/* tail must be <= the queue position of every
-								 * listening backend */
+								 * listening backend, and <= uncommittedPos */
 	int64		stopPage;		/* oldest unrecycled page; must be <=
 								 * tail.page */
+	QueuePosition uncommittedPos;	/* first entry of a writer that may not
+									 * have committed yet */
+	bool		haveUncommitted;	/* is uncommittedPos valid? */
 	ProcNumber	firstListener;	/* id of first listener, or
 								 * INVALID_PROC_NUMBER */
 	TimestampTz lastQueueFillWarn;	/* time of last queue-full msg */
@@ -359,6 +378,8 @@ const ShmemCallbacks AsyncShmemCallbacks = {
 #define QUEUE_HEAD					(asyncQueueControl->head)
 #define QUEUE_TAIL					(asyncQueueControl->tail)
 #define QUEUE_STOP_PAGE				(asyncQueueControl->stopPage)
+#define QUEUE_UNCOMMITTED_POS		(asyncQueueControl->uncommittedPos)
+#define QUEUE_HAVE_UNCOMMITTED		(asyncQueueControl->haveUncommitted)
 #define QUEUE_FIRST_LISTENER		(asyncQueueControl->firstListener)
 #define QUEUE_BACKEND_PID(i)		(asyncQueueControl->backend[i].pid)
 #define QUEUE_BACKEND_DBOID(i)		(asyncQueueControl->backend[i].dboid)
@@ -568,6 +589,12 @@ static QueuePosition queueHeadBeforeWrite;
 static QueuePosition queueHeadAfterWrite;
 
 /*
+ * True if this transaction has set QUEUE_UNCOMMITTED_POS to
+ * queueHeadBeforeWrite and has not yet committed or aborted.
+ */
+static bool setUncommittedPos = false;
+
+/*
  * Workspace arrays for SignalBackends.  These are preallocated in
  * PreCommit_Notify to avoid needing memory allocation after committing to
  * clog.
@@ -616,6 +643,7 @@ static void asyncQueueReadAllNotifications(void);
 static bool asyncQueueProcessPageEntries(QueuePosition *current,
 										 QueuePosition stop,
 										 Snapshot snapshot);
+static void asyncQueueClearUncommitted(void);
 static void asyncQueueAdvanceTail(void);
 static void ProcessIncomingNotify(bool flush);
 static bool AsyncExistsPendingNotify(Notification *n);
@@ -832,6 +860,8 @@ AsyncShmemInit(void *arg)
 	SET_QUEUE_POS(QUEUE_HEAD, 0, 0);
 	SET_QUEUE_POS(QUEUE_TAIL, 0, 0);
 	QUEUE_STOP_PAGE = 0;
+	SET_QUEUE_POS(QUEUE_UNCOMMITTED_POS, 0, 0);
+	QUEUE_HAVE_UNCOMMITTED = false;
 	QUEUE_FIRST_LISTENER = INVALID_PROC_NUMBER;
 	asyncQueueControl->lastQueueFillWarn = 0;
 	asyncQueueControl->globalChannelTableDSA = DSA_HANDLE_INVALID;
@@ -1332,6 +1362,18 @@ PreCommit_Notify(void)
 			if (firstIteration)
 			{
 				queueHeadBeforeWrite = QUEUE_HEAD;
+
+				/*
+				 * Keep the tail from advancing past our entries until we've
+				 * committed or aborted.  Whoever set this before us has
+				 * released the heavyweight lock we now hold, so its
+				 * transaction has been removed from the ProcArray, and its
+				 * entries no longer need this protection.
+				 */
+				QUEUE_UNCOMMITTED_POS = QUEUE_HEAD;
+				QUEUE_HAVE_UNCOMMITTED = true;
+				setUncommittedPos = true;
+
 				firstIteration = false;
 			}
 			asyncQueueFillWarning();
@@ -1369,6 +1411,12 @@ AtCommit_Notify(void)
 	 */
 	if (!pendingActions && !pendingNotifies)
 		return;
+
+	/*
+	 * Test the window where our transaction is shown as committed, but we
+	 * have not cleaned up after it yet.
+	 */
+	INJECTION_POINT("notify-at-commit", NULL);
 
 	if (Trace_notify)
 		elog(DEBUG1, "AtCommit_Notify");
@@ -2265,6 +2313,9 @@ SignalBackends(void)
 
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 
+	/* We've committed, so the tail may pass our entries now */
+	asyncQueueClearUncommitted();
+
 	/* Scan each channel name that we notified in this transaction */
 	foreach_ptr(char, channel, pendingNotifies->uniqueChannelNames)
 	{
@@ -2413,6 +2464,14 @@ AtAbort_Notify(void)
 	{
 		LWLockAcquire(NotifyQueueLock, LW_SHARED);
 		QUEUE_BACKEND_IS_ADVANCING(MyProcNumber) = false;
+		LWLockRelease(NotifyQueueLock);
+	}
+
+	/* Our entries won't be committed, so the tail may pass them */
+	if (setUncommittedPos)
+	{
+		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+		asyncQueueClearUncommitted();
 		LWLockRelease(NotifyQueueLock);
 	}
 
@@ -2862,8 +2921,28 @@ asyncQueueProcessPageEntries(QueuePosition *current,
 }
 
 /*
+ * Stop keeping the tail from advancing past our entries.
+ *
+ * After we've released the heavyweight lock, another writer may have
+ * replaced QUEUE_UNCOMMITTED_POS with the position of its own entries; leave
+ * that alone.  It can't be equal to ours, since we added at least one entry
+ * before releasing the lock.
+ *
+ * Caller must hold NotifyQueueLock in exclusive mode.
+ */
+static void
+asyncQueueClearUncommitted(void)
+{
+	if (setUncommittedPos && QUEUE_HAVE_UNCOMMITTED &&
+		QUEUE_POS_EQUAL(QUEUE_UNCOMMITTED_POS, queueHeadBeforeWrite))
+		QUEUE_HAVE_UNCOMMITTED = false;
+	setUncommittedPos = false;
+}
+
+/*
  * Advance the shared queue tail variable to the minimum of all the
- * per-backend tail pointers.  Truncate pg_notify space if possible.
+ * per-backend tail pointers and the first entry of a writer that may not
+ * have committed yet.  Truncate pg_notify space if possible.
  *
  * This is (usually) called during CommitTransaction(), so it's important for
  * it to have very low probability of failure.
@@ -2898,6 +2977,8 @@ asyncQueueAdvanceTail(void)
 	 */
 	LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 	min = QUEUE_HEAD;
+	if (QUEUE_HAVE_UNCOMMITTED)
+		min = QUEUE_POS_MIN(min, QUEUE_UNCOMMITTED_POS);
 	for (ProcNumber i = QUEUE_FIRST_LISTENER; i != INVALID_PROC_NUMBER; i = QUEUE_NEXT_LISTENER(i))
 	{
 		Assert(QUEUE_BACKEND_PID(i) != InvalidPid);
