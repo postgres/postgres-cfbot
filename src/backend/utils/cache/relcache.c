@@ -60,12 +60,14 @@
 #include "catalog/pg_parameter_acl.h"
 #include "catalog/pg_shseclabel.h"
 #include "catalog/pg_statistic_ext.h"
+#include "catalog/pg_statistic_ext_rel.h"
 #include "catalog/pg_subscription.h"
 #include "catalog/pg_tablespace.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
 #include "catalog/schemapg.h"
 #include "catalog/storage.h"
+#include "commands/defrem.h"
 #include "commands/policy.h"
 #include "commands/publicationcmds.h"
 #include "commands/trigger.h"
@@ -285,6 +287,8 @@ typedef struct StatExtExprsCacheEnt
 	Oid			statOid;		/* OID of the statistics object */
 	List	   *exprs;			/* all its entries, columns included */
 	Bitmapset  *columns;		/* positions in exprs of plain columns */
+	List	   *joinrels;		/* tables of join statistics, or NIL */
+	List	   *joinconds;		/* join conditions of join statistics */
 } StatExtExprsCacheEnt;
 
 
@@ -5014,11 +5018,12 @@ RelationGetIndexList(Relation relation)
  *
  * The statistics list is created only if someone requests it, in a way
  * similar to RelationGetIndexList().  We scan pg_statistic_ext to find
- * relevant statistics, and add the list to the relcache entry so that we
- * won't have to compute it again.  Note that shared cache inval of a
- * relcache entry will delete the old list and set rd_statvalid to 0,
- * so that we must recompute the statistics list on next request.  This
- * handles creation or deletion of a statistics object.
+ * relevant statistics, and pg_statistic_ext_rel for the join statistics
+ * joining this relation, which belong to no relation, and add the list to
+ * the relcache entry so that we won't have to compute it again.  Note that
+ * shared cache inval of a relcache entry will delete the old list and set
+ * rd_statvalid to 0, so that we must recompute the statistics list on next
+ * request.  This handles creation or deletion of a statistics object.
  *
  * The returned list is guaranteed to be sorted in order by OID, although
  * this is not currently needed.
@@ -5076,8 +5081,35 @@ RelationGetStatExtList(Relation relation)
 
 	table_close(indrel, AccessShareLock);
 
+	/* Now the join statistics, which belong to no relation */
+	ScanKeyInit(&skey,
+				Anum_pg_statistic_ext_rel_stxrrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(RelationGetRelid(relation)));
+
+	indrel = table_open(StatisticExtRelRelationId, AccessShareLock);
+	indscan = systable_beginscan(indrel, StatisticExtRelRelidIndexId, true,
+								 NULL, 1, &skey);
+
+	while (HeapTupleIsValid(htup = systable_getnext(indscan)))
+	{
+		Oid			oid = ((Form_pg_statistic_ext_rel) GETSTRUCT(htup))->stxoid;
+
+		result = lappend_oid(result, oid);
+	}
+
+	systable_endscan(indscan);
+
+	table_close(indrel, AccessShareLock);
+
 	/* Sort the result list into OID order, per API spec. */
 	list_sort(result, list_oid_cmp);
+
+	/*
+	 * A relation joined to itself has a pg_statistic_ext_rel row for each of
+	 * its positions, but its statistics are listed once.
+	 */
+	list_deduplicate_oid(result);
 
 	/* Now save a copy of the completed list in the relcache entry. */
 	oldcxt = MemoryContextSwitchTo(CacheMemoryContext);
@@ -5099,14 +5131,20 @@ RelationGetStatExtList(Relation relation)
  * We cache the result of transforming the node trees in htup, the object's
  * pg_statistic_ext tuple, and return a copy, as RelationGetIndexExpressions()
  * does for indexes.  *columns is set to the positions of the plain columns.
+ * *joinrels and *joinconds are NIL except for join statistics.
+ *
+ * Returns NIL if join statistics have been dropped since htup was read.
  */
 List *
-RelationGetStatExtExprs(Relation relation, HeapTuple htup, Bitmapset **columns)
+RelationGetStatExtExprs(Relation relation, HeapTuple htup, Bitmapset **columns,
+						List **joinrels, List **joinconds)
 {
 	Form_pg_statistic_ext stxform = (Form_pg_statistic_ext) GETSTRUCT(htup);
 	Oid			statOid = stxform->oid;
 	List	   *exprs;
 	Bitmapset  *cols;
+	List	   *jrels = NIL;
+	List	   *jconds = NIL;
 	StatExtExprsCacheEnt *entry;
 	MemoryContext oldcxt;
 
@@ -5116,6 +5154,8 @@ RelationGetStatExtExprs(Relation relation, HeapTuple htup, Bitmapset **columns)
 		if (cached->statOid == statOid)
 		{
 			*columns = bms_copy(cached->columns);
+			*joinrels = list_copy(cached->joinrels);
+			*joinconds = copyObject(cached->joinconds);
 			return copyObject(cached->exprs);
 		}
 	}
@@ -5125,8 +5165,19 @@ RelationGetStatExtExprs(Relation relation, HeapTuple htup, Bitmapset **columns)
 	 * successfully completing the work, we copy them into the relcache entry.
 	 * This avoids problems if we get some sort of error partway through.
 	 */
-	Assert(stxform->stxrelid == RelationGetRelid(relation));
-	exprs = statext_get_stxexprs(htup, relation, &cols);
+	if (OidIsValid(stxform->stxrelid))
+	{
+		Assert(stxform->stxrelid == RelationGetRelid(relation));
+		exprs = statext_get_stxexprs(htup, relation, &cols);
+	}
+	else
+	{
+		jrels = StatisticsGetJoinRelations(statOid);
+		if (jrels == NIL)
+			return NIL;
+		exprs = statext_get_join_stxexprs(htup, &cols, &jconds);
+		Assert(list_member_oid(jrels, RelationGetRelid(relation)));
+	}
 
 	if (relation->rd_statexprcxt == NULL)
 	{
@@ -5143,10 +5194,14 @@ RelationGetStatExtExprs(Relation relation, HeapTuple htup, Bitmapset **columns)
 	entry->statOid = statOid;
 	entry->exprs = copyObject(exprs);
 	entry->columns = bms_copy(cols);
+	entry->joinrels = list_copy(jrels);
+	entry->joinconds = copyObject(jconds);
 	relation->rd_statexprs = lappend(relation->rd_statexprs, entry);
 	MemoryContextSwitchTo(oldcxt);
 
 	*columns = cols;
+	*joinrels = jrels;
+	*joinconds = jconds;
 	return exprs;
 }
 

@@ -96,6 +96,49 @@ extern Datum statext_mcv_import(int elevel, int numattrs, Oid *atttypids,
 								bool *mcv_nulls, float8 *freqs,
 								float8 *base_freqs);
 
+/*
+ * A table whose rows ANALYZE looks up while sampling the join of join
+ * statistics: the rows joining those found so far, by the condition
+ * comparing its column attnum with column outer_attnum of the table
+ * numbered outer_varno, an earlier one, through index indexoid on attnum.
+ */
+typedef struct JoinStatsLookup
+{
+	Index		varno;			/* the table looked up */
+	AttrNumber	attnum;			/* its column in the condition */
+	Index		outer_varno;	/* the earlier table it is joined to */
+	AttrNumber	outer_attnum;	/* that table's column in the condition */
+	Oid			opno;			/* the operator, attnum on its left */
+	Oid			collid;			/* the condition's collation */
+	Oid			indexoid;		/* the index it is looked up in */
+} JoinStatsLookup;
+
+/*
+ * An order in which ANALYZE samples the join of join statistics, found by
+ * join_stats_sampling_order().  The rows of table start are sampled, and the
+ * other tables are looked up in the order of lookups, each by a condition
+ * joining it to start or to a table looked up before it.
+ */
+typedef struct JoinStatsOrder
+{
+	Index		start;			/* the table whose rows are sampled */
+	int			nlookups;		/* the number of other tables */
+	JoinStatsLookup *lookups;	/* the other tables, in the order looked up */
+} JoinStatsOrder;
+
+extern Oid	find_index_for_operator(Relation rel, AttrNumber attnum,
+									Oid eq_op, Oid collid);
+extern bool join_stats_sampling_order(List *relids, List *joinconds,
+									  JoinStatsOrder *order, Var **missing);
+
+extern MCVList *statext_join_mcv_build(Relation sampled_rel,
+									   List *relids, List *exprs,
+									   JoinStatsOrder *order,
+									   int stattarget,
+									   int numrows, HeapTuple *rows,
+									   double totalrows,
+									   VacAttrStats ***result_stats);
+
 extern MultiSortSupport multi_sort_init(int ndims);
 extern void multi_sort_add_dimension(MultiSortSupport mss, int sortdim,
 									 Oid oper, Oid collation);
@@ -112,8 +155,17 @@ extern SortItem *build_sorted_items(StatsBuildData *data, int *nitems,
 									MultiSortSupport mss,
 									int numattrs, AttrNumber *attnums);
 
+extern bool statext_is_compatible_clause_internal(PlannerInfo *root,
+												  Node *clause, Index relid,
+												  Bitmapset **attnums,
+												  List **exprs,
+												  bool *leakproof);
+
 extern bool examine_opclause_args(List *args, Node **exprp,
 								  Const **cstp, bool *expronleftp);
+
+extern bool *mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
+								  List *exprs, MCVList *mcvlist, bool is_or);
 
 extern Selectivity mcv_combine_selectivities(Selectivity simple_sel,
 											 Selectivity mcv_sel,
