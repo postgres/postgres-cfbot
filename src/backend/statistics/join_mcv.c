@@ -874,15 +874,15 @@ join_mcv_base_selectivity(PlannerInfo *root,
 {
 	Selectivity basesel = 0.0;
 	VariableStatData *vardatas;
-	Var		  **vars;
-	Oid		   *eqops;
+	VarEqConstState **eqstates;
+	Selectivity *nullsels;
 	ListCell   *lc;
 	int			dim;
 	int			i;
 
 	vardatas = palloc_array(VariableStatData, mcvlist->ndimensions);
-	vars = palloc_array(Var *, mcvlist->ndimensions);
-	eqops = palloc_array(Oid, mcvlist->ndimensions);
+	eqstates = palloc_array(VarEqConstState *, mcvlist->ndimensions);
+	nullsels = palloc_array(Selectivity, mcvlist->ndimensions);
 
 	/* The dimensions of the MCV list are the stat's columns, in order */
 	dim = 0;
@@ -903,12 +903,15 @@ join_mcv_base_selectivity(PlannerInfo *root,
 					   rels[var->varno - 1].rel->relid, 0);
 
 		examine_variable(root, (Node *) var, 0, &vardatas[dim]);
-		vars[dim] = var;
 
 		/* the MCV list is built with the type's btree opclass, which has = */
 		typentry = lookup_type_cache(mcvlist->types[dim], TYPECACHE_EQ_OPR);
 		Assert(OidIsValid(typentry->eq_opr));
-		eqops[dim] = typentry->eq_opr;
+
+		eqstates[dim] = var_eq_const_init(&vardatas[dim], typentry->eq_opr,
+										  var->varcollid, true, false);
+		nullsels[dim] = nulltestsel(root, IS_NULL, (Node *) var, 0,
+									JOIN_INNER, NULL);
 
 		dim++;
 	}
@@ -925,22 +928,23 @@ join_mcv_base_selectivity(PlannerInfo *root,
 		for (dim = 0; dim < mcvlist->ndimensions; dim++)
 		{
 			if (item->isnull[dim])
-				itemsel *= nulltestsel(root, IS_NULL, (Node *) vars[dim], 0,
-									   JOIN_INNER, NULL);
+				itemsel *= nullsels[dim];
 			else
-				itemsel *= var_eq_const(&vardatas[dim], eqops[dim],
-										vars[dim]->varcollid,
-										item->values[dim], false, true, false);
+				itemsel *= var_eq_const_lookup(eqstates[dim],
+											   item->values[dim]);
 		}
 
 		basesel += itemsel;
 	}
 
 	for (dim = 0; dim < mcvlist->ndimensions; dim++)
+	{
+		var_eq_const_free(eqstates[dim]);
 		ReleaseVariableStats(vardatas[dim]);
+	}
 	pfree(vardatas);
-	pfree(vars);
-	pfree(eqops);
+	pfree(eqstates);
+	pfree(nullsels);
 
 	return basesel;
 }
