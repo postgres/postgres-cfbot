@@ -1376,6 +1376,21 @@ PreCommit_Notify(void)
 
 				firstIteration = false;
 			}
+
+			/*
+			 * The tail is advanced only every QUEUE_CLEANUP_DELAY pages of
+			 * new entries, so it may lag behind, and while the queue is full
+			 * nobody adds entries to advance it.  Before giving up, advance
+			 * it ourselves.  It won't pass our own entries, so a transaction
+			 * that needs more room than the whole queue still fails.
+			 */
+			if (asyncQueueIsFull())
+			{
+				LWLockRelease(NotifyQueueLock);
+				asyncQueueAdvanceTail();
+				LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+			}
+
 			asyncQueueFillWarning();
 			if (asyncQueueIsFull())
 				ereport(ERROR,
