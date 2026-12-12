@@ -763,7 +763,10 @@ static void DetachPartitionFinalize(Relation rel, Relation partRel,
 static ObjectAddress ATExecDetachPartitionFinalize(Relation rel, RangeVar *name);
 static ObjectAddress ATExecAttachPartitionIdx(List **wqueue, Relation parentIdx,
 											  RangeVar *name);
-static void validatePartitionedIndex(Relation partedIdx, Relation partedTbl);
+static void validatePartitionedIndex(Relation partedIdx, Relation partedTbl,
+									 Oid attachedPartOid);
+static bool partitionHasValidIndexOf(Relation indexRel, Relation inheritsRel,
+									 Oid partOid, Oid parentIdxOid);
 static void refuseDupeIndexAttach(Relation parentIdx, Relation partIdx,
 								  Relation partitionTbl);
 static void verifyPartitionIndexNotNull(IndexInfo *iinfo, Relation partition);
@@ -23227,7 +23230,8 @@ ATExecAttachPartitionIdx(List **wqueue, Relation parentIdx, RangeVar *name)
 
 		free_attrmap(attmap);
 
-		validatePartitionedIndex(parentIdx, parentTbl);
+		validatePartitionedIndex(parentIdx, parentTbl,
+								 RelationGetRelid(partTbl));
 	}
 	else if (!parentIdx->rd_index->indisvalid)
 	{
@@ -23235,7 +23239,8 @@ ATExecAttachPartitionIdx(List **wqueue, Relation parentIdx, RangeVar *name)
 		 * The index is attached, but the parent is still invalid; see if it
 		 * can be validated now.
 		 */
-		validatePartitionedIndex(parentIdx, parentTbl);
+		validatePartitionedIndex(parentIdx, parentTbl,
+								 RelationGetRelid(partTbl));
 	}
 
 	relation_close(parentTbl, AccessShareLock);
@@ -23269,59 +23274,116 @@ refuseDupeIndexAttach(Relation parentIdx, Relation partIdx, Relation partitionTb
 }
 
 /*
+ * Does partition partOid have a valid index that is attached to the
+ * partitioned index parentIdxOid?
+ */
+static bool
+partitionHasValidIndexOf(Relation indexRel, Relation inheritsRel,
+						 Oid partOid, Oid parentIdxOid)
+{
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		found = false;
+
+	ScanKeyInit(&key, Anum_pg_index_indrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(partOid));
+	scan = systable_beginscan(indexRel, IndexIndrelidIndexId, true,
+							  NULL, 1, &key);
+	while (!found && HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_index indexForm = (Form_pg_index) GETSTRUCT(tuple);
+		ScanKeyData inhkey;
+		SysScanDesc inhscan;
+		HeapTuple	inhtuple;
+
+		if (!indexForm->indisvalid)
+			continue;
+
+		ScanKeyInit(&inhkey, Anum_pg_inherits_inhrelid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(indexForm->indexrelid));
+		inhscan = systable_beginscan(inheritsRel, InheritsRelidSeqnoIndexId,
+									 true, NULL, 1, &inhkey);
+		inhtuple = systable_getnext(inhscan);
+		if (HeapTupleIsValid(inhtuple) &&
+			((Form_pg_inherits) GETSTRUCT(inhtuple))->inhparent == parentIdxOid)
+			found = true;
+		systable_endscan(inhscan);
+	}
+	systable_endscan(scan);
+
+	return found;
+}
+
+/*
  * Verify whether the set of attached partition indexes to a parent index on
  * a partitioned table is complete.  If it is, mark the parent index valid.
  *
- * This should be called each time a partition index is attached.
+ * This should be called each time a partition index is attached;
+ * attachedPartOid is the partition whose index was attached.
+ *
+ * The set is complete when every partition in the partition descriptor of
+ * partedTbl has a valid index attached to partedIdx.  A partition that is
+ * pending a concurrent detach is not in the descriptor, so it does not need
+ * one; but its index remains attached to partedIdx until the detach is
+ * finalized, so counting the indexes attached to partedIdx is not enough.
+ *
+ * Checking every partition takes time proportional to their number, so
+ * attaching the indexes of N partitions one at a time, as pg_dump does,
+ * would be quadratic if the check ran through all of them each time.  The
+ * partitions are therefore checked in order of distance from the one just
+ * attached, alternating after and before it in bound order.  Indexes are
+ * usually attached in bound order or close to it, so a neighbor that still
+ * lacks its index is normally found right away.
  */
 static void
-validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
+validatePartitionedIndex(Relation partedIdx, Relation partedTbl,
+						 Oid attachedPartOid)
 {
+	Relation	indexRel;
 	Relation	inheritsRel;
-	SysScanDesc scan;
-	ScanKeyData key;
-	int			tuples = 0;
-	HeapTuple	inhTup;
+	PartitionDesc partdesc;
+	Oid			parentIdxOid = RelationGetRelid(partedIdx);
+	int			start = 0;
+	bool		complete = true;
 	bool		updated = false;
 
 	Assert(partedIdx->rd_rel->relkind == RELKIND_PARTITIONED_INDEX);
 
-	/*
-	 * Scan pg_inherits for this parent index.  Count each valid index we find
-	 * (verifying the pg_index entry for each), and if we reach the total
-	 * amount we expect, we can mark this parent index as valid.
-	 */
+	indexRel = table_open(IndexRelationId, AccessShareLock);
 	inheritsRel = table_open(InheritsRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_inherits_inhparent,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(RelationGetRelid(partedIdx)));
-	scan = systable_beginscan(inheritsRel, InheritsParentIndexId, true,
-							  NULL, 1, &key);
-	while ((inhTup = systable_getnext(scan)) != NULL)
+	partdesc = RelationGetPartitionDesc(partedTbl, true);
+	for (int i = 0; i < partdesc->nparts; i++)
 	{
-		Form_pg_inherits inhForm = (Form_pg_inherits) GETSTRUCT(inhTup);
-		HeapTuple	indTup;
-		Form_pg_index indexForm;
-
-		indTup = SearchSysCache1(INDEXRELID,
-								 ObjectIdGetDatum(inhForm->inhrelid));
-		if (!HeapTupleIsValid(indTup))
-			elog(ERROR, "cache lookup failed for index %u", inhForm->inhrelid);
-		indexForm = (Form_pg_index) GETSTRUCT(indTup);
-		if (indexForm->indisvalid)
-			tuples += 1;
-		ReleaseSysCache(indTup);
+		if (partdesc->oids[i] == attachedPartOid)
+		{
+			start = i;
+			break;
+		}
 	}
+	for (int dist = 0; complete; dist++)
+	{
+		int			after = start + dist;
+		int			before = start - dist;
 
-	/* Done with pg_inherits */
-	systable_endscan(scan);
+		if (after >= partdesc->nparts && before < 0)
+			break;
+		if (after < partdesc->nparts &&
+			!partitionHasValidIndexOf(indexRel, inheritsRel,
+									  partdesc->oids[after], parentIdxOid))
+			complete = false;
+		else if (dist > 0 && before >= 0 &&
+				 !partitionHasValidIndexOf(indexRel, inheritsRel,
+										   partdesc->oids[before], parentIdxOid))
+			complete = false;
+	}
 	table_close(inheritsRel, AccessShareLock);
+	table_close(indexRel, AccessShareLock);
 
-	/*
-	 * If we found as many inherited indexes as the partitioned table has
-	 * partitions, we're good; update pg_index to set indisvalid.
-	 */
-	if (tuples == RelationGetPartitionDesc(partedTbl, true)->nparts)
+	/* If the set is complete, update pg_index to set indisvalid. */
+	if (complete)
 	{
 		Relation	idxRel;
 		HeapTuple	indTup;
@@ -23364,7 +23426,8 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 		parentTbl = relation_open(parentTblId, AccessExclusiveLock);
 		Assert(!parentIdx->rd_index->indisvalid);
 
-		validatePartitionedIndex(parentIdx, parentTbl);
+		validatePartitionedIndex(parentIdx, parentTbl,
+								 RelationGetRelid(partedTbl));
 
 		/*
 		 * Keep these locks until commit so that the concurrent validator of
