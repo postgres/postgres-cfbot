@@ -205,7 +205,8 @@ extern double var_eq_const(VariableStatData *vardata,
 						   bool varonleft, bool negate);
 extern VarEqConstState *var_eq_const_init(VariableStatData *vardata,
 										  Oid oproid, Oid collation,
-										  bool varonleft, bool negate);
+										  bool varonleft, bool negate,
+										  int nconsts);
 extern double var_eq_const_lookup(VarEqConstState *state, Datum constval);
 extern void var_eq_const_free(VarEqConstState *state);
 extern double var_eq_non_const(VariableStatData *vardata,
