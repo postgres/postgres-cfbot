@@ -712,7 +712,7 @@ statext_get_stxexprs(HeapTuple htup, Relation rel, Bitmapset **columns)
  * entries are plain columns of several tables, numbered by the varnos of
  * their positions, so they are not expanded and const-folded as columns of
  * one table.  *columns is set to the positions of all the entries, and
- * *joinconds to the join conditions.
+ * *joinconds, unless NULL, to the join conditions.
  */
 List *
 statext_get_join_stxexprs(HeapTuple htup, Bitmapset **columns,
@@ -732,11 +732,14 @@ statext_get_join_stxexprs(HeapTuple htup, Bitmapset **columns,
 	*columns = statext_column_entries(exprs, InvalidOid);
 	Assert(bms_num_members(*columns) == list_length(exprs));
 
-	datum = SysCacheGetAttrNotNull(STATEXTOID, htup,
-								   Anum_pg_statistic_ext_stxjoinconds);
-	str = TextDatumGetCString(datum);
-	*joinconds = (List *) stringToNode(str);
-	pfree(str);
+	if (joinconds != NULL)
+	{
+		datum = SysCacheGetAttrNotNull(STATEXTOID, htup,
+									   Anum_pg_statistic_ext_stxjoinconds);
+		str = TextDatumGetCString(datum);
+		*joinconds = (List *) stringToNode(str);
+		pfree(str);
+	}
 
 	return exprs;
 }

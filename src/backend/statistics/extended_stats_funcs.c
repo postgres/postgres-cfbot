@@ -21,17 +21,20 @@
 #include "access/table.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaddress.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
+#include "commands/defrem.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "statistics/extended_stats_internal.h"
 #include "statistics/stat_utils.h"
+#include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -125,6 +128,8 @@ static const char *extexprargname[NUM_ATTRIBUTE_STATS_ELEMS] =
 
 static bool extended_statistics_update(FunctionCallInfo fcinfo);
 
+static HeapTuple lock_join_statistics(FunctionCallInfo fcinfo, Oid nspoid,
+									  const char *stxname, List **rels);
 static HeapTuple get_pg_statistic_ext(Relation pg_stext, Oid nspoid,
 									  const char *stxname);
 static bool delete_pg_statistic_ext_data(Oid stxoid, bool inherited);
@@ -215,6 +220,98 @@ get_pg_statistic_ext(Relation pg_stext, Oid nspoid, const char *stxname)
 		return NULL;
 
 	return SearchSysCacheCopy1(STATEXTOID, ObjectIdGetDatum(stxoid));
+}
+
+/*
+ * Find join statistics by name, check that the current user may modify their
+ * statistics, and lock them.
+ *
+ * Join statistics belong to none of their tables, so they are found before
+ * any lock is taken, and the privileges are checked on each of their tables,
+ * as RangeVarCallbackForStats() does for the table of single-table
+ * statistics.  The object is fetched again once locked, as it may have been
+ * dropped while we waited.  If rels is not NULL, the tables are also locked
+ * and opened, in position order, and appended to *rels.
+ *
+ * Returns NULL if there is no statistics object of that name, or if it was
+ * dropped.
+ */
+static HeapTuple
+lock_join_statistics(FunctionCallInfo fcinfo, Oid nspoid, const char *stxname,
+					 List **rels)
+{
+	HeapTuple	tup;
+	Oid			stxoid;
+	Oid			stxrelid;
+	List	   *relids;
+
+	tup = SearchSysCache2(STATEXTNAMENSP, CStringGetDatum(stxname),
+						  ObjectIdGetDatum(nspoid));
+	if (!HeapTupleIsValid(tup))
+		return NULL;
+	stxoid = ((Form_pg_statistic_ext) GETSTRUCT(tup))->oid;
+	stxrelid = ((Form_pg_statistic_ext) GETSTRUCT(tup))->stxrelid;
+	ReleaseSysCache(tup);
+
+	/* single-table statistics are found through their table */
+	if (OidIsValid(stxrelid))
+		stats_check_required_arg(fcinfo, extarginfo, RELSCHEMA_ARG);
+
+	relids = StatisticsGetJoinRelations(stxoid);
+	if (!object_ownercheck(DatabaseRelationId, MyDatabaseId, GetUserId()))
+	{
+		foreach_oid(relid, relids)
+		{
+			bool		is_missing = false;
+			AclResult	aclresult = pg_class_aclcheck_ext(relid, GetUserId(),
+														  ACL_MAINTAIN,
+														  &is_missing);
+
+			/* dropping the table dropped the object too */
+			if (is_missing)
+				return NULL;
+			if (aclresult != ACLCHECK_OK)
+				aclcheck_error(aclresult,
+							   get_relkind_objtype(get_rel_relkind(relid)),
+							   get_rel_name(relid));
+		}
+	}
+
+	/*
+	 * Lock the tables to be opened before the object, since DDL on a table
+	 * locks the table before the objects that depend on it, and we risk
+	 * deadlock if we do it the other way around.  Clearing opens no tables,
+	 * as it parses no input that could run user code, so it needs only the
+	 * object lock.
+	 */
+	if (rels != NULL)
+	{
+		foreach_oid(relid, relids)
+			LockRelationOid(relid, AccessShareLock);
+	}
+
+	/*
+	 * ANALYZE STATISTICS takes the same lock, so that the two do not write
+	 * the statistics at once.
+	 */
+	LockDatabaseObject(StatisticExtRelationId, stxoid, 0,
+					   ShareUpdateExclusiveLock);
+
+	tup = SearchSysCacheCopy1(STATEXTOID, ObjectIdGetDatum(stxoid));
+	if (!HeapTupleIsValid(tup))
+		return NULL;
+
+	if (rels != NULL)
+	{
+		foreach_oid(relid, relids)
+		{
+			Relation	rel = relation_open(relid, NoLock);
+
+			*rels = lappend(*rels, rel);
+		}
+	}
+
+	return tup;
 }
 
 /*
@@ -347,8 +444,10 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 
 	/* the expressions (declared order), for import_expressions */
 	List	   *exprnodes = NIL;
-	Oid			relid;
+	Oid			relid = InvalidOid;
 	Oid			locked_table = InvalidOid;
+	bool		is_join;
+	List	   *joinrels = NIL;
 
 	/*
 	 * Fill out the StakindFlags "has" structure based on which parameters
@@ -377,11 +476,15 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 		return false;
 	}
 
-	/* relation arguments */
-	stats_check_required_arg(fcinfo, extarginfo, RELSCHEMA_ARG);
-	relnspname = TextDatumGetCString(PG_GETARG_DATUM(RELSCHEMA_ARG));
-	stats_check_required_arg(fcinfo, extarginfo, RELNAME_ARG);
-	relname = TextDatumGetCString(PG_GETARG_DATUM(RELNAME_ARG));
+	/* relation arguments, which join statistics don't have */
+	is_join = PG_ARGISNULL(RELSCHEMA_ARG) && PG_ARGISNULL(RELNAME_ARG);
+	if (!is_join)
+	{
+		stats_check_required_arg(fcinfo, extarginfo, RELSCHEMA_ARG);
+		relnspname = TextDatumGetCString(PG_GETARG_DATUM(RELSCHEMA_ARG));
+		stats_check_required_arg(fcinfo, extarginfo, RELNAME_ARG);
+		relname = TextDatumGetCString(PG_GETARG_DATUM(RELNAME_ARG));
+	}
 
 	/* extended statistics arguments */
 	stats_check_required_arg(fcinfo, extarginfo, STATSCHEMA_ARG);
@@ -391,25 +494,28 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	stats_check_required_arg(fcinfo, extarginfo, INHERITED_ARG);
 	inherited = PG_GETARG_BOOL(INHERITED_ARG);
 
-	/*
-	 * First open the relation where we expect to find the statistics.  This
-	 * is similar to relation and attribute statistics, so as ACL checks are
-	 * done before any locks are taken, even before any attempts related to
-	 * the extended stats object.
-	 */
-	relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
-									 ShareUpdateExclusiveLock, 0,
-									 RangeVarCallbackForStats, &locked_table);
+	if (!is_join)
+	{
+		/*
+		 * First open the relation where we expect to find the statistics.
+		 * This is similar to relation and attribute statistics, so as ACL
+		 * checks are done before any locks are taken, even before any
+		 * attempts related to the extended stats object.
+		 */
+		relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
+										 ShareUpdateExclusiveLock, 0,
+										 RangeVarCallbackForStats, &locked_table);
 
-	/*
-	 * Parsing the MCV and expression inputs below can run user-defined code
-	 * (such as a domain's CHECK constraint) that alters a column's type
-	 * within our own transaction, which our lock does not prevent.  Hold the
-	 * relation open so that such a reentrant ALTER TABLE is rejected by
-	 * CheckTableNotInUse().  NoLock is fine here as we already hold
-	 * ShareUpdateExclusiveLock on it.
-	 */
-	targetrel = relation_open(relid, NoLock);
+		/*
+		 * Parsing the MCV and expression inputs below can run user-defined
+		 * code (such as a domain's CHECK constraint) that alters a column's
+		 * type within our own transaction, which our lock does not prevent.
+		 * Hold the relation open so that such a reentrant ALTER TABLE is
+		 * rejected by CheckTableNotInUse().  NoLock is fine here as we
+		 * already hold ShareUpdateExclusiveLock on it.
+		 */
+		targetrel = relation_open(relid, NoLock);
+	}
 
 	nspoid = get_namespace_oid(nspname, true);
 	if (nspoid == InvalidOid)
@@ -421,8 +527,18 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 		goto cleanup;
 	}
 
+	/*
+	 * Join statistics are locked with their tables before the catalog is
+	 * opened, as the relation above is, and their tables are held open for
+	 * the same reason.
+	 */
+	if (is_join)
+		tup = lock_join_statistics(fcinfo, nspoid, stxname, &joinrels);
+
 	pg_stext = table_open(StatisticExtRelationId, RowExclusiveLock);
-	tup = get_pg_statistic_ext(pg_stext, nspoid, stxname);
+
+	if (!is_join)
+		tup = get_pg_statistic_ext(pg_stext, nspoid, stxname);
 
 	if (!HeapTupleIsValid(tup))
 	{
@@ -440,7 +556,7 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	 * The relation tracked by the stats object has to match with the relation
 	 * we have already locked.
 	 */
-	if (stxform->stxrelid != relid)
+	if (!is_join && stxform->stxrelid != relid)
 	{
 		ereport(WARNING,
 				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -459,9 +575,14 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	 * Decode stxexprs, and collect the column attnums and expression count
 	 * needed to validate the ndistinct and dependencies inputs.
 	 */
-	rel = table_open(relid, NoLock);
-	exprs = statext_get_stxexprs(tup, rel, &columns);
-	table_close(rel, NoLock);
+	if (is_join)
+		exprs = statext_get_join_stxexprs(tup, &columns, NULL);
+	else
+	{
+		rel = table_open(relid, NoLock);
+		exprs = statext_get_stxexprs(tup, rel, &columns);
+		table_close(rel, NoLock);
+	}
 
 	foreach(lc, exprs)
 	{
@@ -598,11 +719,22 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 
 			if (bms_is_member(foreach_current_index(lc), columns))
 			{
-				AttrNumber	attnum = ((Var *) node)->varattno;
-				HeapTuple	atup = SearchSysCache2(ATTNUM,
-												   ObjectIdGetDatum(relid),
-												   Int16GetDatum(attnum));
+				Var		   *var = (Var *) node;
+				AttrNumber	attnum = var->varattno;
+				Oid			attrelid;
+				HeapTuple	atup;
 				Form_pg_attribute attr;
+
+				/* the columns of join statistics are numbered by position */
+				if (is_join)
+					attrelid = RelationGetRelid((Relation) list_nth(joinrels,
+																	var->varno - 1));
+				else
+					attrelid = relid;
+
+				atup = SearchSysCache2(ATTNUM,
+									   ObjectIdGetDatum(attrelid),
+									   Int16GetDatum(attnum));
 
 				/* Attribute not found */
 				if (!HeapTupleIsValid(atup))
@@ -752,7 +884,10 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	upsert_pg_statistic_ext_data(values, nulls, replaces);
 
 cleanup:
-	relation_close(targetrel, NoLock);
+	if (targetrel != NULL)
+		relation_close(targetrel, NoLock);
+	foreach_ptr(RelationData, joinrel, joinrels)
+		relation_close(joinrel, NoLock);
 	if (HeapTupleIsValid(tup))
 		heap_freetuple(tup);
 	if (pg_stext != NULL)
@@ -1751,19 +1886,24 @@ pg_clear_extended_stats(PG_FUNCTION_ARGS)
 	char	   *relname;
 	char	   *nspname;
 	Oid			nspoid;
-	Oid			relid;
+	Oid			relid = InvalidOid;
 	char	   *stxname;
 	bool		inherited;
 	Relation	pg_stext;
-	HeapTuple	tup;
+	HeapTuple	tup = NULL;
 	Form_pg_statistic_ext stxform;
 	Oid			locked_table = InvalidOid;
+	bool		is_join;
 
-	/* relation arguments */
-	stats_check_required_arg(fcinfo, extarginfo, RELSCHEMA_ARG);
-	relnspname = TextDatumGetCString(PG_GETARG_DATUM(RELSCHEMA_ARG));
-	stats_check_required_arg(fcinfo, extarginfo, RELNAME_ARG);
-	relname = TextDatumGetCString(PG_GETARG_DATUM(RELNAME_ARG));
+	/* relation arguments, which join statistics don't have */
+	is_join = PG_ARGISNULL(RELSCHEMA_ARG) && PG_ARGISNULL(RELNAME_ARG);
+	if (!is_join)
+	{
+		stats_check_required_arg(fcinfo, extarginfo, RELSCHEMA_ARG);
+		relnspname = TextDatumGetCString(PG_GETARG_DATUM(RELSCHEMA_ARG));
+		stats_check_required_arg(fcinfo, extarginfo, RELNAME_ARG);
+		relname = TextDatumGetCString(PG_GETARG_DATUM(RELNAME_ARG));
+	}
 
 	/* extended statistics arguments */
 	stats_check_required_arg(fcinfo, extarginfo, STATSCHEMA_ARG);
@@ -1788,9 +1928,10 @@ pg_clear_extended_stats(PG_FUNCTION_ARGS)
 	 * done before any locks are taken, even before any attempts related to
 	 * the extended stats object.
 	 */
-	relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
-									 ShareUpdateExclusiveLock, 0,
-									 RangeVarCallbackForStats, &locked_table);
+	if (!is_join)
+		relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
+										 ShareUpdateExclusiveLock, 0,
+										 RangeVarCallbackForStats, &locked_table);
 
 	/* Now check if the namespace of the stats object exists. */
 	nspoid = get_namespace_oid(nspname, true);
@@ -1802,8 +1943,11 @@ pg_clear_extended_stats(PG_FUNCTION_ARGS)
 		PG_RETURN_VOID();
 	}
 
+	if (is_join)
+		tup = lock_join_statistics(fcinfo, nspoid, stxname, NULL);
 	pg_stext = table_open(StatisticExtRelationId, RowExclusiveLock);
-	tup = get_pg_statistic_ext(pg_stext, nspoid, stxname);
+	if (!is_join)
+		tup = get_pg_statistic_ext(pg_stext, nspoid, stxname);
 
 	if (!HeapTupleIsValid(tup))
 	{
@@ -1821,7 +1965,7 @@ pg_clear_extended_stats(PG_FUNCTION_ARGS)
 	 * This should be consistent, based on the lock taken on the table when we
 	 * started.
 	 */
-	if (stxform->stxrelid != relid)
+	if (!is_join && stxform->stxrelid != relid)
 	{
 		heap_freetuple(tup);
 		table_close(pg_stext, RowExclusiveLock);
