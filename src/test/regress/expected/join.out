@@ -6758,6 +6758,46 @@ select * from (values (null::int), (1)) a(x)
 (2 rows)
 
 drop domain fj_int_nn;
+-- nor is it null-preserving if the context item's cast function is inlined
+-- to an expression that ignores its input, leaving the Var only in the
+-- JsonValueExpr's raw_expr
+create type fj_tag as enum ('a', 'b');
+create function fj_tag_jsonb(fj_tag) returns jsonb
+  language sql stable return to_jsonb(0);
+create cast (fj_tag as jsonb) with function fj_tag_jsonb(fj_tag);
+explain (costs off)
+select * from (values (null::int), (1)) a(x)
+  full join (values ('a'::fj_tag), ('b')) b(v)
+    on a.x = json_value(b.v, '$' returning int)
+  where coalesce(a.x, json_value(b.v, '$' returning int)) = 0
+  order by a.x, b.v;
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ Sort
+   Sort Key: "*VALUES*".column1, "*VALUES*_1".column1
+   ->  Hash Full Join
+         Hash Cond: ("*VALUES*".column1 = JSON_VALUE("*VALUES*_1".column1, '$' RETURNING integer))
+         Filter: (COALESCE("*VALUES*".column1, JSON_VALUE("*VALUES*_1".column1, '$' RETURNING integer)) = 0)
+         ->  Values Scan on "*VALUES*"
+         ->  Hash
+               ->  Values Scan on "*VALUES*_1"
+(8 rows)
+
+select * from (values (null::int), (1)) a(x)
+  full join (values ('a'::fj_tag), ('b')) b(v)
+    on a.x = json_value(b.v, '$' returning int)
+  where coalesce(a.x, json_value(b.v, '$' returning int)) = 0
+  order by a.x, b.v;
+ x | v 
+---+---
+   | a
+   | b
+   | 
+(3 rows)
+
+drop cast (fj_tag as jsonb);
+drop function fj_tag_jsonb(fj_tag);
+drop type fj_tag;
 -- but one depending only on its context item is null-preserving
 explain (costs off)
 select * from (values (null::int), (1)) a(x)

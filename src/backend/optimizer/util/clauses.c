@@ -1219,6 +1219,16 @@ contain_nonstrict_functions_walker(Node *node, void *context)
 		return true;
 	else if (IsA(node, JsonConstructorExpr))
 		return true;
+	else if (IsA(node, JsonValueExpr))
+	{
+		/*
+		 * Only formatted_expr determines the value; raw_expr is kept for
+		 * deparsing, and after const-simplification it may reference inputs
+		 * that formatted_expr no longer depends on.  So ignore raw_expr.
+		 */
+		return contain_nonstrict_functions_walker((Node *) ((JsonValueExpr *) node)->formatted_expr,
+												  context);
+	}
 	else if (IsA(node, JsonExpr))
 	{
 		JsonExpr   *jsexpr = (JsonExpr *) node;
@@ -1450,6 +1460,15 @@ full_join_expr_nonstrict_walker(Node *node, bool *found_nullable)
 		return true;
 	else if (IsA(node, JsonConstructorExpr))
 		return true;
+	else if (IsA(node, JsonValueExpr))
+	{
+		/*
+		 * Only formatted_expr determines the value, so a Var appearing only
+		 * in raw_expr must not be counted as an input nulled by the join.
+		 */
+		return full_join_expr_nonstrict_walker((Node *) ((JsonValueExpr *) node)->formatted_expr,
+											   found_nullable);
+	}
 	else if (IsA(node, JsonExpr))
 	{
 		JsonExpr   *jsexpr = (JsonExpr *) node;
