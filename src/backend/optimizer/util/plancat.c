@@ -1656,7 +1656,8 @@ get_relation_constraints(PlannerInfo *root,
 static void
 get_relation_statistics_worker(List **stainfos, RelOptInfo *rel,
 							   Oid statOid, bool inh,
-							   List *exprs, Bitmapset *columns)
+							   List *exprs, Bitmapset *columns,
+							   List *joinrels, List *joinconds)
 {
 	Form_pg_statistic_ext_data dataForm;
 	HeapTuple	dtup;
@@ -1708,6 +1709,13 @@ get_relation_statistics_worker(List **stainfos, RelOptInfo *rel,
 		info->exprs = exprs;
 		info->columns = columns;
 
+		/*
+		 * Join statistics have only the MCV kind, so only it carries the join
+		 * fields, which are NIL for statistics on a single table.
+		 */
+		info->joinrels = joinrels;
+		info->joinconds = joinconds;
+
 		*stainfos = lappend(*stainfos, info);
 	}
 
@@ -1752,11 +1760,17 @@ get_relation_statistics(PlannerInfo *root, RelOptInfo *rel,
 		Oid			statOid = lfirst_oid(l);
 		List	   *exprs = NIL;
 		Bitmapset  *columns = NULL;
+		List	   *joinrels = NIL;
+		List	   *joinconds = NIL;
+		bool		isjoin;
 		HeapTuple	htup;
+		Oid			stxowner;
 
+		/* skip statistics dropped since the list was read */
 		htup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(statOid));
 		if (!HeapTupleIsValid(htup))
-			elog(ERROR, "cache lookup failed for statistics object %u", statOid);
+			continue;
+		stxowner = ((Form_pg_statistic_ext) GETSTRUCT(htup))->stxowner;
 
 		/*
 		 * Preprocess the columns and expressions. We read them, fix the
@@ -1767,8 +1781,24 @@ get_relation_statistics(PlannerInfo *root, RelOptInfo *rel,
 		 * is at least one of those, possibly both. So it's better to process
 		 * columns and expressions here.
 		 */
-		exprs = RelationGetStatExtExprs(relation, htup, &columns);
+		exprs = RelationGetStatExtExprs(relation, htup, &columns,
+										&joinrels, &joinconds);
 		ReleaseSysCache(htup);
+		if (exprs == NIL)
+			continue;
+		isjoin = (joinrels != NIL);
+
+		/*
+		 * Skip join statistics whose owner lacks a required privilege on one
+		 * of the tables.  ANALYZE STATISTICS keeps their data in that case.
+		 */
+		if (isjoin)
+		{
+			if (OidIsValid(join_stats_check_privileges(stxowner, joinrels)))
+				continue;
+
+			root->hasJoinStats = true;
+		}
 
 		/*
 		 * Modify the copies we obtain from the relcache to have the correct
@@ -1777,8 +1807,10 @@ get_relation_statistics(PlannerInfo *root, RelOptInfo *rel,
 		 *
 		 * This must be done before const-simplification because
 		 * eval_const_expressions reduces NullTest for Vars based on varno.
+		 *
+		 * Join statistics keep their varnos, the positions of their tables.
 		 */
-		if (varno != 1)
+		if (varno != 1 && !isjoin)
 			ChangeVarNodes((Node *) exprs, 1, varno, 0);
 
 		/*
@@ -1803,10 +1835,10 @@ get_relation_statistics(PlannerInfo *root, RelOptInfo *rel,
 		/* extract statistics for possible values of stxdinherit flag */
 
 		get_relation_statistics_worker(&stainfos, rel, statOid, true,
-									   exprs, columns);
+									   exprs, columns, joinrels, joinconds);
 
 		get_relation_statistics_worker(&stainfos, rel, statOid, false,
-									   exprs, columns);
+									   exprs, columns, joinrels, joinconds);
 	}
 
 	list_free(statoidlist);

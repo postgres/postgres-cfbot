@@ -1769,6 +1769,18 @@ SELECT m.* FROM pg_statistic_ext join pg_statistic_ext_data on (oid = stxoid),
      plans.  Otherwise, the <command>ANALYZE</command> and planning cycles
      are just wasted.
     </para>
+
+    <para>
+     An <acronym>MCV</acronym> list can also be collected over the rows of a
+     join, recording how often combinations of values from the joined tables
+     occur together.  When a query joins those tables and restricts the listed
+     columns, the planner uses the join <acronym>MCV</acronym> list instead of
+     assuming the restrictions are independent of the join.  Such lists are
+     created with the <literal>FROM ... JOIN</literal> form of
+     <link linkend="sql-createstatistics"><command>CREATE STATISTICS</command></link>,
+     which describes what is currently supported, and built with
+     <link linkend="sql-analyze"><command>ANALYZE STATISTICS</command></link>.
+    </para>
    </sect3>
 
   </sect2>

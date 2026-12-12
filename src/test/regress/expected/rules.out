@@ -2717,7 +2717,7 @@ pg_stats| SELECT n.nspname AS schemaname,
   WHERE ((NOT a.attisdropped) AND has_column_privilege(c.oid, a.attnum, 'select'::text) AND ((c.relrowsecurity = false) OR (NOT row_security_active(c.oid))));
 pg_stats_ext| SELECT cn.nspname AS schemaname,
     c.relname AS tablename,
-    s.stxrelid AS tableid,
+    c.oid AS tableid,
     sn.nspname AS statistics_schemaname,
     s.stxname AS statistics_name,
     s.oid AS statistics_id,
@@ -2732,7 +2732,7 @@ pg_stats_ext| SELECT cn.nspname AS schemaname,
     m.most_common_freqs,
     m.most_common_base_freqs
    FROM (((((pg_statistic_ext s
-     JOIN pg_class c ON ((c.oid = s.stxrelid)))
+     LEFT JOIN pg_class c ON ((c.oid = s.stxrelid)))
      JOIN pg_statistic_ext_data sd ON ((s.oid = sd.stxoid)))
      LEFT JOIN pg_namespace cn ON ((cn.oid = c.relnamespace)))
      LEFT JOIN pg_namespace sn ON ((sn.oid = s.stxnamespace)))
@@ -2741,7 +2741,14 @@ pg_stats_ext| SELECT cn.nspname AS schemaname,
             array_agg(pg_mcv_list_items.frequency) AS most_common_freqs,
             array_agg(pg_mcv_list_items.base_frequency) AS most_common_base_freqs
            FROM pg_mcv_list_items(sd.stxdmcv) pg_mcv_list_items(index, "values", nulls, frequency, base_frequency)) m ON ((sd.stxdmcv IS NOT NULL)))
-  WHERE (pg_has_role(c.relowner, 'USAGE'::text) AND ((c.relrowsecurity = false) OR (NOT row_security_active(c.oid))));
+  WHERE
+        CASE
+            WHEN (s.stxrelid <> (0)::oid) THEN (pg_has_role(c.relowner, 'USAGE'::text) AND ((c.relrowsecurity = false) OR (NOT row_security_active(c.oid))))
+            ELSE ( SELECT bool_and((pg_has_role(rc.relowner, 'USAGE'::text) AND ((rc.relrowsecurity = false) OR (NOT row_security_active(rc.oid))))) AS bool_and
+               FROM (pg_statistic_ext_rel r
+                 JOIN pg_class rc ON ((rc.oid = r.stxrrelid)))
+              WHERE (r.stxoid = s.oid))
+        END;
 pg_stats_ext_exprs| SELECT cn.nspname AS schemaname,
     c.relname AS tablename,
     s.stxrelid AS tableid,

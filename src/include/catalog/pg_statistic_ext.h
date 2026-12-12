@@ -36,8 +36,12 @@ CATALOG(pg_statistic_ext,3381,StatisticExtRelationId)
 {
 	Oid			oid;			/* oid */
 
-	Oid			stxrelid BKI_LOOKUP(pg_class);	/* relation containing
-												 * attributes */
+	/*
+	 * Relation containing the attributes.  Join statistics belong to none of
+	 * the relations they join, so for them stxrelid is 0 and the relations
+	 * are listed in pg_statistic_ext_rel.
+	 */
+	Oid			stxrelid BKI_LOOKUP_OPT(pg_class);
 
 	/* These two fields form the unique key for the entry: */
 	NameData	stxname;		/* statistics object name */
@@ -55,6 +59,13 @@ CATALOG(pg_statistic_ext,3381,StatisticExtRelationId)
 												 * statistics object is
 												 * defined on; simple columns
 												 * are Var nodes */
+
+	/*
+	 * Join conditions of join statistics, NULL for statistics on a single
+	 * relation.  In them and in stxexprs, a Var's varno is the position of
+	 * its relation in pg_statistic_ext_rel.
+	 */
+	pg_node_tree stxjoinconds BKI_DEFAULT(_null_) BKI_FORCE_NULL;
 #endif
 
 } FormData_pg_statistic_ext;

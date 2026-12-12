@@ -642,6 +642,12 @@ struct PlannerInfo
 	bool		placeholdersFrozen;
 	/* true if planning a recursive WITH item */
 	bool		hasRecursion;
+	/* true if any base relation has join statistics */
+	bool		hasJoinStats;
+	/* true once join_mcv_candidates is built */
+	bool		joinMCVCandidatesBuilt;
+	/* join statistics of pairs of base relations, see join_mcv.c */
+	List	   *join_mcv_candidates pg_node_attr(read_write_ignore);
 	/* true if a planner extension may replan this subquery */
 	bool		assumeReplanning;
 
@@ -1535,6 +1541,15 @@ typedef struct StatisticExtInfo
 
 	/* positions in "exprs" of the entries that are plain columns */
 	Bitmapset  *columns;
+
+	/*
+	 * Join statistics fields, NIL for statistics on a single table.  The
+	 * columns in "exprs" of join statistics have the positions of their
+	 * tables in joinrels as varnos, which the join estimator uses to map each
+	 * column to its relation.
+	 */
+	List	   *joinrels;		/* OIDs of the tables, in position order */
+	List	   *joinconds;		/* parsed join conditions (List of OpExpr) */
 } StatisticExtInfo;
 
 /*

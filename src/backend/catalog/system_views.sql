@@ -280,7 +280,7 @@ REVOKE ALL ON pg_statistic FROM public;
 CREATE VIEW pg_stats_ext WITH (security_barrier) AS
     SELECT cn.nspname AS schemaname,
            c.relname AS tablename,
-           s.stxrelid AS tableid,
+           c.oid AS tableid,
            sn.nspname AS statistics_schemaname,
            s.stxname AS statistics_name,
            s.oid AS statistics_id,
@@ -294,7 +294,7 @@ CREATE VIEW pg_stats_ext WITH (security_barrier) AS
            m.most_common_val_nulls,
            m.most_common_freqs,
            m.most_common_base_freqs
-    FROM pg_statistic_ext s JOIN pg_class c ON (c.oid = s.stxrelid)
+    FROM pg_statistic_ext s LEFT JOIN pg_class c ON (c.oid = s.stxrelid)
          JOIN pg_statistic_ext_data sd ON (s.oid = sd.stxoid)
          LEFT JOIN pg_namespace cn ON (cn.oid = c.relnamespace)
          LEFT JOIN pg_namespace sn ON (sn.oid = s.stxnamespace)
@@ -305,8 +305,17 @@ CREATE VIEW pg_stats_ext WITH (security_barrier) AS
                             array_agg(base_frequency) AS most_common_base_freqs
                      FROM pg_mcv_list_items(sd.stxdmcv)
                    ) m ON sd.stxdmcv IS NOT NULL
-    WHERE pg_has_role(c.relowner, 'USAGE')
-    AND (c.relrowsecurity = false OR NOT row_security_active(c.oid));
+    WHERE CASE WHEN s.stxrelid <> 0 THEN
+              pg_has_role(c.relowner, 'USAGE')
+              AND (c.relrowsecurity = false OR NOT row_security_active(c.oid))
+          ELSE
+              ( SELECT bool_and(pg_has_role(rc.relowner, 'USAGE')
+                                AND (rc.relrowsecurity = false
+                                     OR NOT row_security_active(rc.oid)))
+                FROM pg_statistic_ext_rel r
+                     JOIN pg_class rc ON (rc.oid = r.stxrrelid)
+                WHERE r.stxoid = s.oid )
+          END;
 
 CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
     SELECT cn.nspname AS schemaname,
