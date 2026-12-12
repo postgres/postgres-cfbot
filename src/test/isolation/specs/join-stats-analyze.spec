@@ -37,6 +37,7 @@ session s2
 setup			{ SET deadlock_timeout = '10s'; }
 step analyze_stats	{ ANALYZE STATISTICS join_stat; }
 step analyze_stats_skip	{ ANALYZE (SKIP_LOCKED) STATISTICS join_stat; }
+step analyze_all_skip	{ ANALYZE (SKIP_LOCKED); }
 step built
 {
 	SELECT d.stxdmcv IS NOT NULL AS built
@@ -52,3 +53,7 @@ permutation lock_dim analyze_stats alter_dim commit built
 
 # With SKIP_LOCKED, it skips them with a warning, as it would a named table
 permutation lock_dim analyze_stats_skip commit built
+
+# A database-wide ANALYZE with SKIP_LOCKED skips them silently, as it skips
+# dim, since the user named neither
+permutation lock_dim analyze_all_skip commit built

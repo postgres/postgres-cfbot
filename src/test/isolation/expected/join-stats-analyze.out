@@ -41,3 +41,22 @@ built
 f    
 (1 row)
 
+
+starting permutation: lock_dim analyze_all_skip commit built
+step lock_dim: 
+	BEGIN;
+	LOCK dim IN ACCESS EXCLUSIVE MODE;
+
+step analyze_all_skip: ANALYZE (SKIP_LOCKED);
+step commit: COMMIT;
+step built: 
+	SELECT d.stxdmcv IS NOT NULL AS built
+	FROM pg_statistic_ext s
+	LEFT JOIN pg_statistic_ext_data d ON (d.stxoid = s.oid)
+	WHERE s.stxname = 'join_stat';
+
+built
+-----
+f    
+(1 row)
+
