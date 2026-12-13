@@ -532,6 +532,8 @@ struct PlannerInfo
 	List	   *window_pathkeys;
 	/* distinctClause pathkeys, if any */
 	List	   *distinct_pathkeys;
+	/* ECs of dependent DISTINCT items (see processed_distinctClause) */
+	List	   *distinct_dependent_ecs;
 	/* sortClause pathkeys, if any */
 	List	   *sort_pathkeys;
 	/* set operator pathkeys, if any */
@@ -582,9 +584,9 @@ struct PlannerInfo
 	 * specified, test for nonempty parse->distinctClause, not for nonempty
 	 * processed_distinctClause.
 	 *
-	 * For plain DISTINCT we also remove functionally dependent items.  They
-	 * are equal in duplicate rows, so distinct_pathkeys can still include
-	 * them.
+	 * For plain DISTINCT, items removed by functional dependency are equal in
+	 * duplicate rows.  When distinct_pathkeys is nonempty,
+	 * distinct_dependent_ecs lists their ECs absent from distinct_pathkeys.
 	 */
 	List	   *processed_distinctClause;
 
