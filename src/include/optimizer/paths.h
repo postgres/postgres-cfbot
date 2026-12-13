@@ -231,6 +231,7 @@ extern List *get_dependent_ecs(PlannerInfo *root, List *clauses,
 extern int	pathkeys_grouping_prefix_length(List *pathkeys,
 											List *compared_pathkeys,
 											List *dependent_ecs);
+extern int	count_leading_group_pathkeys(PlannerInfo *root, List *pathkeys);
 extern List *get_useful_group_keys_orderings(PlannerInfo *root, Path *path);
 extern Path *get_cheapest_path_for_pathkeys(List *paths, List *pathkeys,
 											Relids required_outer,
