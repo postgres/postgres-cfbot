@@ -3686,6 +3686,135 @@ CREATE TABLE test_tbl3 (c) AS SELECT '(1)'::test_type3;
 ALTER TYPE test_type3 DROP ATTRIBUTE a, ADD ATTRIBUTE b int;
 CREATE TYPE test_type_empty AS ();
 DROP TYPE test_type_empty;
+-- Cached statements must re-expand named composite results after ALTER TYPE.
+CREATE TYPE plan_row AS ();
+CREATE TYPE plan_box AS (r plan_row, rows plan_row[]);
+CREATE FUNCTION plan_rows() RETURNS SETOF plan_row
+LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT NULL::plan_row; END $$;
+CREATE FUNCTION plan_boxed() RETURNS plan_box
+LANGUAGE plpgsql STABLE AS
+$$ BEGIN RETURN ROW(NULL::plan_row, ARRAY[NULL::plan_row])::plan_box; END $$;
+-- A cached statement inside PL/pgSQL and a field expansion inside an
+-- inlineable SQL function also need to follow the changed rowtype.
+CREATE FUNCTION plan_caller() RETURNS SETOF plan_row LANGUAGE plpgsql AS
+$$ BEGIN RETURN QUERY SELECT r.* FROM plan_rows() r; END $$;
+CREATE FUNCTION plan_json() RETURNS json LANGUAGE sql STABLE AS
+$$ SELECT row_to_json(ROW(((plan_boxed()).r).*)) $$;
+-- The conversion from varchar to text adds a projection above the UNION.
+CREATE FUNCTION plan_srf() RETURNS SETOF text LANGUAGE sql STABLE AS $$
+  SELECT row_to_json(ROW((NULL::plan_row).*))::varchar
+  UNION ALL SELECT 'other'::varchar
+$$;
+PREPARE from_inline AS SELECT plan_json();
+PREPARE from_srf AS SELECT s FROM plan_srf() s ORDER BY s COLLATE "C";
+PREPARE from_func AS
+  SELECT row_to_json(q) FROM (SELECT r.* FROM plan_rows() r) q;
+PREPARE from_expr AS
+  SELECT row_to_json(q) FROM (SELECT (((plan_boxed()).rows)[1]).*) q;
+-- An INSTEAD rule replaces the query that expanded the row.
+CREATE TABLE plan_src (j json);
+CREATE TABLE plan_dst (j json);
+CREATE RULE plan_rule AS ON INSERT TO plan_src DO INSTEAD
+  INSERT INTO plan_dst VALUES (NEW.j);
+PREPARE via_rule AS
+  INSERT INTO plan_src VALUES (row_to_json(ROW((NULL::plan_row).*)));
+EXECUTE from_func;
+ row_to_json 
+-------------
+ {}
+(1 row)
+
+EXECUTE from_expr;
+ row_to_json 
+-------------
+ {}
+(1 row)
+
+EXECUTE from_inline;
+ plan_json 
+-----------
+ {}
+(1 row)
+
+EXECUTE from_srf;
+   s   
+-------
+ other
+ {}
+(2 rows)
+
+EXECUTE via_rule;
+SELECT * FROM plan_caller();
+--
+(1 row)
+
+ALTER TYPE plan_row ADD ATTRIBUTE a int;
+EXECUTE from_func;
+ row_to_json 
+-------------
+ {"a":null}
+(1 row)
+
+EXECUTE from_expr;
+ row_to_json 
+-------------
+ {"a":null}
+(1 row)
+
+EXECUTE from_inline;
+  plan_json  
+-------------
+ {"f1":null}
+(1 row)
+
+EXECUTE from_srf;
+      s      
+-------------
+ other
+ {"f1":null}
+(2 rows)
+
+EXECUTE via_rule;
+SELECT * FROM plan_dst ORDER BY j::text COLLATE "C";
+      j      
+-------------
+ {"f1":null}
+ {}
+(2 rows)
+
+SELECT * FROM plan_caller();
+ a 
+---
+  
+(1 row)
+
+DEALLOCATE via_rule;
+DROP TABLE plan_src, plan_dst;
+DEALLOCATE from_srf;
+DEALLOCATE from_inline;
+DEALLOCATE from_func;
+DEALLOCATE from_expr;
+DROP FUNCTION plan_caller(), plan_json(), plan_srf(), plan_rows(), plan_boxed();
+-- The assignment must use the new attribute number.
+CREATE TABLE plan_tab (c plan_row);
+INSERT INTO plan_tab VALUES (NULL);
+PREPARE set_field AS UPDATE plan_tab SET c.a = 42 RETURNING c;
+EXECUTE set_field;
+  c   
+------
+ (42)
+(1 row)
+
+ALTER TYPE plan_row DROP ATTRIBUTE a, ADD ATTRIBUTE a int;
+EXECUTE set_field;
+  c   
+------
+ (42)
+(1 row)
+
+DEALLOCATE set_field;
+DROP TABLE plan_tab;
+DROP TYPE plan_box, plan_row;
 --
 -- typed tables: OF / NOT OF
 --
