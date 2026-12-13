@@ -581,6 +581,10 @@ struct PlannerInfo
 	 * one output row.  Hence, if you want to check whether DISTINCT was
 	 * specified, test for nonempty parse->distinctClause, not for nonempty
 	 * processed_distinctClause.
+	 *
+	 * For plain DISTINCT we also remove functionally dependent items.  They
+	 * are equal in duplicate rows, so distinct_pathkeys can still include
+	 * them.
 	 */
 	List	   *processed_distinctClause;
 
