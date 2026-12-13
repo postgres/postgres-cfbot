@@ -1622,6 +1622,7 @@ LockCheckConflicts(LockMethod lockMethodTable,
 {
 	int			numLockModes = lockMethodTable->numLockModes;
 	LOCKMASK	myLocks;
+	PGPROC	   *proc = proclock->tag.myProc;
 	int			conflictMask = lockMethodTable->conflictTab[lockmode];
 	int			conflictsRemaining[MAX_LOCKMODES];
 	int			totalConflictsRemaining = 0;
@@ -1670,9 +1671,10 @@ LockCheckConflicts(LockMethod lockMethodTable,
 	}
 
 	/* If no group locking, it's definitely a conflict. */
-	if (proclock->groupLeader == MyProc && MyProc->lockGroupLeader == NULL)
+	if (proclock->groupLeader == proc &&
+		(proc->lockGroupLeader == NULL ||
+		 !dlist_has_next(&proc->lockGroupMembers, &proc->lockGroupLink)))
 	{
-		Assert(proclock->tag.myProc == MyProc);
 		PROCLOCK_PRINT("LockCheckConflicts: conflicting (simple)",
 					   proclock);
 		return true;

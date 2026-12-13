@@ -559,10 +559,9 @@ it attempts to actually execute any rearrangement.
 last-to-wait process.  If earlier waiters in the cycle have not yet run
 CheckDeadLock, then the first one to do so will be the victim.
 
-3. No live (wakable) process can be missed by ProcLockWakeup, since it
-examines every member of the wait queue (this was not true in the 7.0
-implementation, BTW).  Therefore, if ProcLockWakeup is always invoked
-after a lock is released or a wait queue is rearranged, there can be no
+3. No live (wakable) process can be missed by ProcLockWakeup (this was not
+true in the 7.0 implementation, BTW).  Therefore, if ProcLockWakeup is always
+invoked after a lock is released or a wait queue is rearranged, there can be no
 failure to wake a wakable process.  One should also note that
 LockErrorCleanup (abort a waiter due to outside factors) must run
 ProcLockWakeup, in case the canceled waiter was soft-blocking other

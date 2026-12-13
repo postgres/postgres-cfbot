@@ -1888,6 +1888,7 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 	dclist_head *waitQueue = &lock->waitProcs;
 	LOCKMASK	aheadRequests = 0;
 	LOCKMASK	lowPriorityRequests = 0;
+	int			nOrdinary = dclist_count(waitQueue) - lock->nLowPriorityWaiters;
 	dlist_mutable_iter miter;
 
 	if (dclist_is_empty(waitQueue))
@@ -1898,6 +1899,9 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 		PGPROC	   *proc = dlist_container(PGPROC, waitLink, miter.cur);
 		LOCKMODE	lockmode = proc->waitLockMode;
 		LOCKMASK	conflictMask = lockMethodTable->conflictTab[lockmode];
+
+		if (!proc->waitLowPriority)
+			nOrdinary--;
 
 		/*
 		 * Waken if (a) doesn't conflict with requests of earlier waiters, and
@@ -1923,6 +1927,10 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 				lowPriorityRequests |= LOCKBIT_ON(lockmode);
 			else
 				aheadRequests |= LOCKBIT_ON(lockmode);
+			if ((aheadRequests & LOCKBIT_ON(AccessExclusiveLock)) ||
+				(nOrdinary == 0 &&
+				 (lowPriorityRequests & LOCKBIT_ON(AccessExclusiveLock))))
+				break;
 		}
 	}
 }
