@@ -520,3 +520,22 @@ CREATE TABLE btree_part (id int4) PARTITION BY RANGE (id);
 CREATE INDEX btree_part_idx ON btree_part(id);
 ALTER INDEX btree_part_idx ALTER COLUMN id SET (n_distinct=100);
 DROP TABLE btree_part;
+
+--
+-- Check that an equality lookup on all columns of a unique index isn't
+-- charged for more than one leaf page when the index has more pages than
+-- tuples.  That happens with very wide keys (low fanout), and also with a
+-- bloated index, which is easier to set up here.  We used to pro-rate the
+-- index's total page count, making the unique index look more expensive
+-- than a skip scan of a small index.
+--
+CREATE TEMP TABLE btree_lowfanout (c int, a int, b int);
+CREATE UNIQUE INDEX btree_lowfanout_u ON btree_lowfanout (a, b);
+INSERT INTO btree_lowfanout SELECT 1, i, i FROM generate_series(1, 100000) i;
+DELETE FROM btree_lowfanout WHERE a % 1000 <> 0;
+VACUUM btree_lowfanout;
+CREATE INDEX btree_lowfanout_x ON btree_lowfanout (c, a) WITH (fillfactor = 10);
+ANALYZE btree_lowfanout;
+EXPLAIN (COSTS OFF)
+SELECT * FROM btree_lowfanout WHERE a = 4000 AND b = 4000;
+DROP TABLE btree_lowfanout;

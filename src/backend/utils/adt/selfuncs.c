@@ -8161,11 +8161,29 @@ btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	 * few relative to leaf pages, so accounting for them would move the
 	 * estimates at most a percent or two.  Given the uncertainty in just how
 	 * many upper pages exist in a particular index, we'll skip trying to
-	 * handle that.
+	 * handle that in general.
+	 *
+	 * However, that reasoning breaks down when fanout is very low, as happens
+	 * when index tuples are a large fraction of the page size (keys of a
+	 * couple of kilobytes), and also when the index contains many free or
+	 * deleted pages.  index->pages can then exceed index->tuples, so the
+	 * pro-rating done by genericcostestimate would claim that visiting a
+	 * single leaf tuple costs more than one leaf page.  That can't be right:
+	 * every leaf page that a scan has to read holds at least one tuple, so
+	 * there can be no more leaf pages than tuples.  Hence at least (pages -
+	 * tuples) pages must be upper, free or otherwise non-leaf pages, and we
+	 * can safely count them as such.  This makes no difference unless the
+	 * index averages less than one tuple per page.  It matters most for an
+	 * equality lookup on all columns of a unique index (numIndexTuples = 1),
+	 * which would otherwise be charged for two or more leaf pages, possibly
+	 * making it look more expensive than a far worse plan using another index
+	 * (such as a skip scan).
 	 */
 	costs.numIndexTuples = numIndexTuples;
 	costs.num_sa_scans = num_sa_scans;
 	costs.numNonLeafPages = 1;
+	if (index->tuples >= 1 && (double) index->pages > index->tuples + 1)
+		costs.numNonLeafPages = index->pages - (BlockNumber) index->tuples;
 
 	genericcostestimate(root, path, loop_count, &costs);
 
