@@ -487,6 +487,7 @@ minmax_qp_callback(PlannerInfo *root, void *extra)
 	root->group_pathkeys = NIL;
 	root->window_pathkeys = NIL;
 	root->distinct_pathkeys = NIL;
+	root->distinct_dependent_ecs = NIL;
 
 	root->sort_pathkeys =
 		make_pathkeys_for_sortclauses(root,
