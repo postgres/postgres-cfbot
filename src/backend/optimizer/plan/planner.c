@@ -229,6 +229,8 @@ static void create_partial_distinct_paths(PlannerInfo *root,
 static RelOptInfo *create_final_distinct_paths(PlannerInfo *root,
 											   RelOptInfo *input_rel,
 											   RelOptInfo *distinct_rel);
+static List *get_distinct_sort_pathkeys(PlannerInfo *root);
+static int	get_distinct_numcols(PlannerInfo *root, List *pathkeys);
 static List *get_useful_pathkeys_for_distinct(PlannerInfo *root,
 											  List *needed_pathkeys,
 											  List *path_pathkeys);
@@ -3870,6 +3872,7 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 	 * root->processed_distinctClause, leaving the original
 	 * parse->distinctClause alone.
 	 */
+	root->distinct_dependent_ecs = NIL;
 	if (parse->distinctClause)
 	{
 		bool		sortable;
@@ -3891,15 +3894,11 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 		if (!sortable)
 			root->distinct_pathkeys = NIL;
 
-		/*
-		 * Keep the original ordering when possible, so we can still match
-		 * ORDER BY through dependent items.  If a removed item has no sort
-		 * operator, we can now sort by the remaining keys alone.
-		 */
-		if (have_dependent_items && root->distinct_pathkeys != NIL &&
-			grouping_is_sortable(parse->distinctClause))
-			root->distinct_pathkeys =
-				make_pathkeys_for_sortclauses(root, parse->distinctClause, tlist);
+		/* Dependent items can appear among the sort keys. */
+		if (have_dependent_items && root->distinct_pathkeys != NIL)
+			root->distinct_dependent_ecs =
+				get_dependent_ecs(root, parse->distinctClause, tlist,
+								  root->distinct_pathkeys);
 	}
 	else
 		root->distinct_pathkeys = NIL;
@@ -3937,11 +3936,10 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 	 * If we have a sortable GROUP BY clause, then we want a result sorted
 	 * properly for grouping.  Otherwise, if we have window functions to
 	 * evaluate, we try to sort for the first window.  Otherwise, if there's a
-	 * sortable DISTINCT clause that's more rigorous than the ORDER BY clause,
-	 * we try to produce output that's sufficiently well sorted for the
-	 * DISTINCT.  Otherwise, if there is an ORDER BY clause, we want to sort
-	 * by the ORDER BY clause.  Otherwise, if we're a subquery being planned
-	 * for a set operation which can benefit from presorted results and have a
+	 * sortable DISTINCT clause, request an order that also satisfies ORDER
+	 * BY.  Otherwise, if there is an ORDER BY clause, we want to sort by the
+	 * ORDER BY clause.  Otherwise, if we're a subquery being planned for a
+	 * set operation which can benefit from presorted results and have a
 	 * sortable targetlist, we want to sort by the target list.
 	 *
 	 * Note: if we have both ORDER BY and GROUP BY, and ORDER BY is a superset
@@ -3955,9 +3953,8 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 		root->query_pathkeys = root->group_pathkeys;
 	else if (root->window_pathkeys)
 		root->query_pathkeys = root->window_pathkeys;
-	else if (list_length(root->distinct_pathkeys) >
-			 list_length(root->sort_pathkeys))
-		root->query_pathkeys = root->distinct_pathkeys;
+	else if (root->distinct_pathkeys)
+		root->query_pathkeys = get_distinct_sort_pathkeys(root);
 	else if (root->sort_pathkeys)
 		root->query_pathkeys = root->sort_pathkeys;
 	else if (root->setop_pathkeys != NIL)
@@ -5238,6 +5235,8 @@ create_partial_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel,
 	 */
 	if (grouping_is_sortable(root->processed_distinctClause))
 	{
+		List	   *needed_pathkeys = get_distinct_sort_pathkeys(root);
+
 		foreach(lc, input_rel->partial_pathlist)
 		{
 			Path	   *input_path = (Path *) lfirst(lc);
@@ -5246,7 +5245,7 @@ create_partial_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel,
 
 			useful_pathkeys_list =
 				get_useful_pathkeys_for_distinct(root,
-												 root->distinct_pathkeys,
+												 needed_pathkeys,
 												 input_path->pathkeys);
 			Assert(list_length(useful_pathkeys_list) > 0);
 
@@ -5300,7 +5299,8 @@ create_partial_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel,
 					add_partial_path(partial_distinct_rel, (Path *)
 									 create_unique_path(root, partial_distinct_rel,
 														sorted_path,
-														list_length(root->distinct_pathkeys),
+														get_distinct_numcols(root,
+																			 sorted_path->pathkeys),
 														numDistinctRows));
 				}
 			}
@@ -5414,24 +5414,11 @@ create_final_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel,
 		 * before adding a unique node on the top.  We'll also attempt to
 		 * reorder the required pathkeys to match the input path's pathkeys as
 		 * much as possible, in hopes of avoiding a possible need to re-sort.
-		 *
-		 * When we have DISTINCT ON, we must sort by the more rigorous of
-		 * DISTINCT and ORDER BY, else it won't have the desired behavior.
-		 * Also, if we do have to do an explicit sort, we might as well use
-		 * the more rigorous ordering to avoid a second sort later.  (Note
-		 * that the parser will have ensured that one clause is a prefix of
-		 * the other.)
+		 * See get_distinct_sort_pathkeys() for the required pathkeys.
 		 */
-		List	   *needed_pathkeys;
+		List	   *needed_pathkeys = get_distinct_sort_pathkeys(root);
 		ListCell   *lc;
 		double		limittuples = root->distinct_pathkeys == NIL ? 1.0 : -1.0;
-
-		if (parse->hasDistinctOn &&
-			list_length(root->distinct_pathkeys) <
-			list_length(root->sort_pathkeys))
-			needed_pathkeys = root->sort_pathkeys;
-		else
-			needed_pathkeys = root->distinct_pathkeys;
 
 		foreach(lc, input_rel->pathlist)
 		{
@@ -5494,7 +5481,8 @@ create_final_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel,
 					add_path(distinct_rel, (Path *)
 							 create_unique_path(root, distinct_rel,
 												sorted_path,
-												list_length(root->distinct_pathkeys),
+												get_distinct_numcols(root,
+																	 sorted_path->pathkeys),
 												numDistinctRows));
 				}
 			}
@@ -5542,6 +5530,62 @@ create_final_distinct_paths(PlannerInfo *root, RelOptInfo *input_rel,
 }
 
 /*
+ * get_distinct_sort_pathkeys
+ *	  Get the sort order a sort-based DISTINCT should request.
+ *
+ * For DISTINCT ON, that is the more rigorous of DISTINCT and ORDER BY, else
+ * it won't have the desired behavior.  (The parser ensured that one is a
+ * prefix of the other.)  For plain DISTINCT, every ORDER BY item is a
+ * DISTINCT item, compared or dependent, so ORDER BY followed by the rest of
+ * distinct_pathkeys keeps duplicates together and serves ORDER BY too,
+ * without sorting by dependent items that ORDER BY doesn't need.
+ */
+static List *
+get_distinct_sort_pathkeys(PlannerInfo *root)
+{
+	if (root->parse->hasDistinctOn)
+	{
+		if (list_length(root->distinct_pathkeys) <
+			list_length(root->sort_pathkeys))
+			return root->sort_pathkeys;
+		return root->distinct_pathkeys;
+	}
+
+	/*
+	 * An ORDER BY item removed by functional dependency may be equivalent to
+	 * a retained item with a different direction or nulls placement.  Prefer
+	 * the ORDER BY pathkey for that EC.
+	 */
+	if (root->sort_pathkeys != NIL && root->distinct_pathkeys != NIL &&
+		!pathkeys_contained_in(root->sort_pathkeys, root->distinct_pathkeys))
+		return append_pathkeys(list_copy(root->sort_pathkeys),
+							   root->distinct_pathkeys);
+
+	return root->distinct_pathkeys;
+}
+
+/*
+ * get_distinct_numcols
+ *	  Return the number of leading 'pathkeys' columns Unique must compare.
+ */
+static int
+get_distinct_numcols(PlannerInfo *root, List *pathkeys)
+{
+	int			numcols;
+
+	if (root->distinct_dependent_ecs == NIL)
+		return list_length(root->distinct_pathkeys);
+
+	numcols =
+		pathkeys_grouping_prefix_length(pathkeys, root->distinct_pathkeys,
+										root->distinct_dependent_ecs);
+	if (numcols == 0)
+		elog(ERROR, "input path is not sorted by the DISTINCT pathkeys");
+
+	return numcols;
+}
+
+/*
  * get_useful_pathkeys_for_distinct
  * 	  Get useful orderings of pathkeys for distinctClause by reordering
  * 	  'needed_pathkeys' to match the given 'path_pathkeys' as much as possible.
@@ -5555,22 +5599,24 @@ get_useful_pathkeys_for_distinct(PlannerInfo *root, List *needed_pathkeys,
 {
 	List	   *useful_pathkeys_list = NIL;
 	List	   *useful_pathkeys = NIL;
+	List	   *remaining_pathkeys;
+	int			ncompared = 0;
 
 	/* always include the given 'needed_pathkeys' */
 	useful_pathkeys_list = lappend(useful_pathkeys_list,
 								   needed_pathkeys);
 
-	if (!enable_distinct_reordering)
+	if (!enable_distinct_reordering ||
+		pathkeys_contained_in(needed_pathkeys, path_pathkeys))
 		return useful_pathkeys_list;
 
 	/*
-	 * Scan the given 'path_pathkeys' and construct a list of PathKey nodes
-	 * that match 'needed_pathkeys', but only up to the longest matching
-	 * prefix.
+	 * Scan the given 'path_pathkeys' and construct a list of PathKey nodes of
+	 * DISTINCT items, compared or dependent, but only up to the longest
+	 * matching prefix.
 	 *
-	 * When we have DISTINCT ON, we must ensure that the resulting pathkey
-	 * list matches initial distinctClause pathkeys; otherwise, it won't have
-	 * the desired behavior.
+	 * For DISTINCT ON, only match the initial DISTINCT keys.  Any extra ORDER
+	 * BY keys must follow them in their original order.
 	 */
 	foreach_node(PathKey, pathkey, path_pathkeys)
 	{
@@ -5578,10 +5624,10 @@ get_useful_pathkeys_for_distinct(PlannerInfo *root, List *needed_pathkeys,
 		 * The PathKey nodes are canonical, so they can be checked for
 		 * equality by simple pointer comparison.
 		 */
-		if (!list_member_ptr(needed_pathkeys, pathkey))
-			break;
-		if (root->parse->hasDistinctOn &&
-			!list_member_ptr(root->distinct_pathkeys, pathkey))
+		if (list_member_ptr(root->distinct_pathkeys, pathkey))
+			ncompared++;
+		else if (!list_member_ptr(root->distinct_dependent_ecs,
+								  pathkey->pk_eclass))
 			break;
 
 		useful_pathkeys = lappend(useful_pathkeys, pathkey);
@@ -5591,17 +5637,19 @@ get_useful_pathkeys_for_distinct(PlannerInfo *root, List *needed_pathkeys,
 	if (useful_pathkeys == NIL)
 		return useful_pathkeys_list;
 
-	/*
-	 * If not full match, the resulting pathkey list is not useful without
-	 * incremental sort.
-	 */
-	if (list_length(useful_pathkeys) < list_length(needed_pathkeys) &&
-		!enable_incremental_sort)
-		return useful_pathkeys_list;
+	/* Only DISTINCT ON needs the additional ORDER BY keys here. */
+	remaining_pathkeys = root->parse->hasDistinctOn ?
+		needed_pathkeys : root->distinct_pathkeys;
+	if (ncompared < list_length(remaining_pathkeys))
+	{
+		/* Only try an incremental sort if it can use a different prefix. */
+		if (!enable_incremental_sort ||
+			pathkeys_contained_in(useful_pathkeys, needed_pathkeys))
+			return useful_pathkeys_list;
 
-	/* Append the remaining PathKey nodes in needed_pathkeys */
-	useful_pathkeys = list_concat_unique_ptr(useful_pathkeys,
-											 needed_pathkeys);
+		useful_pathkeys = list_concat_unique_ptr(useful_pathkeys,
+												 remaining_pathkeys);
+	}
 
 	/*
 	 * If the resulting pathkey list is the same as the 'needed_pathkeys',

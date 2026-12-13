@@ -594,7 +594,38 @@ reset enable_groupagg;
 -- Removing xmin makes sort-based DISTINCT possible.
 set enable_hashagg to off;
 explain (costs off) select distinct a,b,xmin from t1;
+
+-- Sort only by the keys needed for DISTINCT and ORDER BY.
+set enable_indexscan to off;
+explain (costs off) select distinct * from t1;
+explain (costs off) select distinct * from t1 order by a,c,b;
+-- The removed column shares an EC with a key sorted the other way
+explain (costs off) select distinct * from t1 where b = c order by d,c desc,a;
+reset enable_indexscan;
+
+-- The primary key order suffices for Unique.  Sort only the distinct rows.
+explain (costs off)
+select distinct t1.* from t1, generate_series(1, 100) order by a,b,c;
+
+create temp table t4 (a int, b int, c int, primary key (b, a));
+insert into t4 values (1,1,5), (1,2,5), (1,3,4), (2,1,4);
+set enable_seqscan to off;
+-- ORDER BY uses c's direction for the shared EC.  Keep a for Unique.
+create index t4_c_a on t4 (c desc, a);
+explain (costs off) select distinct * from t4 where b = c order by c desc;
+drop index t4_c_a;
+
+-- Either direction for c keeps equal (a,b) pairs together.
+create index t4_a_c_b on t4 (a, c desc, b);
+explain (costs off)
+select distinct t4.* from t4, generate_series(1, 2) order by a;
+-- Unique must distinguish rows with the same (a, c) but different b.
+select distinct t4.* from t4, generate_series(1, 2) order by a,c desc,b;
+-- The final ORDER BY still requires ascending c.
+select distinct t4.* from t4, generate_series(1, 2) order by a,c,b;
 reset enable_hashagg;
+reset enable_seqscan;
+drop table t4;
 
 create temp table t1c () inherits (t1);
 

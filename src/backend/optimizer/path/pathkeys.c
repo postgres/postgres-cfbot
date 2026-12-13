@@ -354,6 +354,72 @@ pathkeys_contained_in(List *keys1, List *keys2)
 }
 
 /*
+ * get_dependent_ecs
+ *		Return the ECs of sortable GROUP BY or DISTINCT items omitted from
+ *		compared_pathkeys because of functional dependency.
+ *
+ * Track ECs rather than PathKeys: a dependent item is constant within
+ * each group, so its sort direction and nulls placement do not matter.
+ * An EC shared with a remaining key is already accounted for.
+ */
+List *
+get_dependent_ecs(PlannerInfo *root, List *clauses, List *tlist,
+				  List *compared_pathkeys)
+{
+	List	   *pathkeys;
+	List	   *result = NIL;
+	bool		sortable;
+
+	/* Ignore unsortable items, which cannot appear in an input ordering. */
+	pathkeys = make_pathkeys_for_sortclauses_extended(root, &clauses, tlist,
+													  false, false, &sortable, false);
+	foreach_node(PathKey, pathkey, pathkeys)
+	{
+		if (!pathkey_is_redundant(pathkey, compared_pathkeys))
+			result = lappend(result, pathkey->pk_eclass);
+	}
+	list_free(pathkeys);
+	return result;
+}
+
+/*
+ * pathkeys_grouping_prefix_length
+ *		Return the length of the shortest prefix covering all the ECs of
+ *		compared_pathkeys and no other ECs except those in dependent_ecs.
+ *		Return zero if there is no such prefix.
+ *
+ * Rows equal on the compared keys also agree on the dependent items, so
+ * such a prefix keeps each group together in either sort direction.  Both
+ * lists are canonical, so each matching EC accounts for one remaining key.
+ */
+int
+pathkeys_grouping_prefix_length(List *pathkeys, List *compared_pathkeys,
+								List *dependent_ecs)
+{
+	int			nremaining = list_length(compared_pathkeys);
+	int			n = 0;
+
+	if (nremaining == 0)
+		return 0;
+
+	foreach_node(PathKey, pathkey, pathkeys)
+	{
+		n++;
+
+		/* Direction and nulls placement do not affect grouping equality. */
+		if (pathkey_is_redundant(pathkey, compared_pathkeys))
+		{
+			if (--nremaining == 0)
+				return n;
+		}
+		else if (!list_member_ptr(dependent_ecs, pathkey->pk_eclass))
+			break;
+	}
+
+	return 0;
+}
+
+/*
  * group_keys_reorder_by_pathkeys
  *		Reorder GROUP BY pathkeys and clauses to match the input pathkeys.
  *
@@ -2171,10 +2237,14 @@ count_common_leading_pathkeys_ordered(List *keys1, List *keys2)
 /*
  * count_common_leading_pathkeys_unordered
  *		Returns the number of leading PathKeys in 'keys2' which exist in
- *		'keys1'.
+ *		'keys1' or belong to an EC in 'dependent_ecs'.
+ *
+ * A dependent item is constant within each group, so its sort direction
+ * and nulls ordering do not matter.
  */
 static int
-count_common_leading_pathkeys_unordered(List *keys1, List *keys2)
+count_common_leading_pathkeys_unordered(List *keys1, List *dependent_ecs,
+										List *keys2)
 {
 	int			ncommon = 0;
 
@@ -2187,9 +2257,10 @@ count_common_leading_pathkeys_unordered(List *keys1, List *keys2)
 	{
 		/*
 		 * return the number of matches so far as soon as keys1 doesn't
-		 * contain the given keys2 key.
+		 * contain the given keys2 key and it isn't a dependent item.
 		 */
-		if (!list_member_ptr(keys1, pathkey))
+		if (!list_member_ptr(keys1, pathkey) &&
+			!list_member_ptr(dependent_ecs, pathkey->pk_eclass))
 			break;
 
 		ncommon++;
@@ -2249,18 +2320,36 @@ truncate_useless_pathkeys(PlannerInfo *root,
 	 * GROUP BY/DISTINCT pathkeys.
 	 */
 	nuseful2 = count_common_leading_pathkeys_unordered(root->group_pathkeys,
+													   NIL,
 													   pathkeys);
 	if (nuseful2 == ntotal)
 		return pathkeys;
 
 	nuseful = Max(nuseful, nuseful2);
 	nuseful2 = count_common_leading_pathkeys_unordered(root->distinct_pathkeys,
+													   root->distinct_dependent_ecs,
 													   pathkeys);
 
 	if (nuseful2 == ntotal)
 		return pathkeys;
 
 	nuseful = Max(nuseful, nuseful2);
+
+	/*
+	 * DISTINCT can request the ORDER BY pathkeys followed by additional
+	 * DISTINCT keys.  The separate checks above can miss this order if ORDER
+	 * BY uses the opposite direction for a shared EC.
+	 */
+	if (root->distinct_pathkeys && root->sort_pathkeys &&
+		list_length(root->query_pathkeys) > nuseful)
+	{
+		nuseful2 = count_common_leading_pathkeys_ordered(root->query_pathkeys,
+														 pathkeys);
+		if (nuseful2 == ntotal)
+			return pathkeys;
+
+		nuseful = Max(nuseful, nuseful2);
+	}
 
 	/*
 	 * Finally, check how many PathKeys might be useful for Merge Joins.  This
