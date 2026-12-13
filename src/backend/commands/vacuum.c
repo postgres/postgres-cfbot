@@ -1008,9 +1008,12 @@ expand_vacuum_rel(VacuumRelation *vrel, MemoryContext vac_context,
 		 * returned by find_all_inheritors() includes the passed-in OID, so we
 		 * have to skip that.  There's no point in taking locks on the
 		 * individual partitions or child tables yet, and doing so would just
-		 * add unnecessary deadlock risk.  For this last reason, we do not yet
-		 * check the ownership of the partitions/tables, which get added to
-		 * the list to process.  Ownership will be checked later on anyway.
+		 * add unnecessary deadlock risk.  We do check privileges on each
+		 * child here, without a lock, to avoid queueing a lock request later
+		 * on a relation the user cannot process.  Privileges may change
+		 * before each relation is processed in its own transaction, so they
+		 * are checked again by vacuum_rel() and analyze_rel() once the lock
+		 * is acquired.
 		 */
 		if (include_children)
 		{
@@ -1020,9 +1023,21 @@ expand_vacuum_rel(VacuumRelation *vrel, MemoryContext vac_context,
 			foreach(part_lc, part_oids)
 			{
 				Oid			part_oid = lfirst_oid(part_lc);
+				HeapTuple	part_tuple;
+				bool		permitted;
 
 				if (part_oid == relid)
 					continue;	/* ignore original table */
+
+				part_tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(part_oid));
+				if (!HeapTupleIsValid(part_tuple))
+					continue;	/* concurrently dropped */
+				permitted = vacuum_is_permitted_for_relation(part_oid,
+															 (Form_pg_class) GETSTRUCT(part_tuple),
+															 options, true);
+				ReleaseSysCache(part_tuple);
+				if (!permitted)
+					continue;
 
 				/*
 				 * We omit a RangeVar since it wouldn't be appropriate to
