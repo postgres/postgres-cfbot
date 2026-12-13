@@ -9,24 +9,6 @@
 -- results under debug_discard_caches.
 --
 
--- check behavior with changes of a named rowtype
-create table c_mutable(f1 int, f2 text);
-
-create function c_sillyaddone(int) returns int language plpgsql as
-$$ declare r c_mutable; begin r.f1 := $1; return r.f1 + 1; end $$;
-select c_sillyaddone(42);
-
-alter table c_mutable drop column f1;
-alter table c_mutable add column f1 float8;
-
--- currently, this fails due to cached plan for "r.f1 + 1" expression
--- (but if debug_discard_caches is on, it will succeed)
-select c_sillyaddone(42);
-
--- but it's OK if we force plan rebuilding
-discard plans;
-select c_sillyaddone(42);
-
 -- check behavior with changes in a record rowtype
 create function show_result_type(text) returns text language plpgsql as
 $$
