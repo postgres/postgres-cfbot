@@ -623,9 +623,39 @@ select distinct t4.* from t4, generate_series(1, 2) order by a;
 select distinct t4.* from t4, generate_series(1, 2) order by a,c desc,b;
 -- The final ORDER BY still requires ascending c.
 select distinct t4.* from t4, generate_series(1, 2) order by a,c,b;
-reset enable_hashagg;
+-- Preserve c's ordering for the window even without a top-level ORDER BY.
+explain (costs off)
+select a,b,count(*),row_number() over (order by a,c desc,b)
+from t4 group by a,b,c;
+-- Within each group c is constant, but i still needs to be sorted
+explain (costs off)
+select a,b,c,array_agg(i order by c,i desc)
+from t4, generate_series(1, 2) i group by a,b,c order by a,c desc,b;
+select a,b,c,array_agg(i order by c,i desc)
+from t4, generate_series(1, 2) i group by a,b,c order by a,c desc,b;
+-- Even a prefix of dependent columns alone can support incremental sort.
+create index t4_c on t4 (c);
+explain (costs off)
+select a,b,c,count(*) from t4 where c > 0 group by a,b,c order by c limit 1;
 reset enable_seqscan;
 drop table t4;
+
+-- The primary key order suffices for grouping before the final sort.
+explain (costs off)
+select a,b,c,count(*) from t1, generate_series(1, 100)
+group by a,b,c order by a,b,c;
+
+-- Follow ORDER BY through a removed column even with reordering off.
+set enable_indexscan to off;
+set enable_group_by_reordering to off;
+explain (costs off)
+select a,b,c,count(*) from t1 group by a,b,c order by c,a,b;
+reset enable_group_by_reordering;
+-- All remaining grouping keys are constant.
+explain (costs off)
+select a,b,c,count(*) from t1 where a = 1 and b = 2 group by a,b,c order by c;
+reset enable_hashagg;
+reset enable_indexscan;
 
 create temp table t1c () inherits (t1);
 

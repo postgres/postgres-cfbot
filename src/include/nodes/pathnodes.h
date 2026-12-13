@@ -520,6 +520,8 @@ struct PlannerInfo
 
 	/* groupClause pathkeys, if any */
 	List	   *group_pathkeys;
+	/* ECs of dependent GROUP BY items (see processed_groupClause) */
+	List	   *group_dependent_ecs;
 
 	/*
 	 * The number of elements in the group_pathkeys list which belong to the
@@ -571,6 +573,10 @@ struct PlannerInfo
 	 * Currently, when grouping sets are specified we do not attempt to
 	 * optimize the groupClause, so that processed_groupClause will be
 	 * identical to parse->groupClause.
+	 *
+	 * Items removed by remove_useless_groupby_columns() are constant within
+	 * each group.  When grouping keys remain, group_dependent_ecs lists the
+	 * removed items' ECs absent from those keys.
 	 */
 	List	   *processed_groupClause;
 
@@ -1829,10 +1835,11 @@ typedef struct PathKey
  * Contains an order of group-by clauses and the corresponding list of
  * pathkeys.
  *
- * The elements of 'clauses' list should have the same order as the head of
- * 'pathkeys' list.  The tleSortGroupRef of the clause should be equal to
- * ec_sortref of the pathkey equivalence class.  If there are redundant
- * clauses with the same tleSortGroupRef, they must be grouped together.
+ * The order of 'clauses' must match the leading 'pathkeys', ignoring
+ * pathkeys whose ECs are in root->group_dependent_ecs.  The tleSortGroupRef
+ * of each clause must match the ec_sortref of the corresponding EC.  If
+ * there are redundant clauses with the same tleSortGroupRef, they must be
+ * grouped together.
  */
 typedef struct GroupByOrdering
 {
