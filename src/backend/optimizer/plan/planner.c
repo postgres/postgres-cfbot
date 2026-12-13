@@ -3757,6 +3757,37 @@ adjust_group_pathkeys_for_groupagg(PlannerInfo *root)
 }
 
 /*
+ * get_group_sort_pathkeys
+ *		Get the default GROUP BY ordering, including the aggregates' sort
+ *		keys if requested.  After partial aggregation we need only the
+ *		grouping order.
+ *
+ * Follow ORDER BY as far as it lists grouping or dependent items, then
+ * append any missing keys.  A dependent item is constant within
+ * each group, so it doesn't disturb any ordering needed by aggregates.
+ */
+static List *
+get_group_sort_pathkeys(PlannerInfo *root, bool include_agg)
+{
+	List	   *pathkeys = root->group_pathkeys;
+	int			n;
+
+	if (!include_agg && list_length(pathkeys) > root->num_groupby_pathkeys)
+		pathkeys = list_copy_head(pathkeys, root->num_groupby_pathkeys);
+
+	if (root->group_dependent_ecs == NIL ||
+		pathkeys_contained_in(root->sort_pathkeys, pathkeys))
+		return pathkeys;
+
+	n = count_leading_group_pathkeys(root, root->sort_pathkeys);
+	if (n == 0)
+		return pathkeys;
+
+	/* Skip aggregate keys whose EC is already in the ORDER BY prefix. */
+	return append_pathkeys(list_copy_head(root->sort_pathkeys, n), pathkeys);
+}
+
+/*
  * Compute query_pathkeys and other pathkeys during plan generation
  */
 static void
@@ -3771,6 +3802,7 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 	 * Calculate pathkeys that represent grouping/ordering and/or ordered
 	 * aggregate requirements.
 	 */
+	root->group_dependent_ecs = NIL;
 	if (qp_extra->gset_data)
 	{
 		/*
@@ -3820,6 +3852,11 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 		 * the original parse->groupClause.
 		 */
 		bool		sortable;
+		bool		have_dependent_items;
+
+		/* Did remove_useless_groupby_columns() remove any items? */
+		have_dependent_items = (list_length(root->processed_groupClause) <
+								list_length(parse->groupClause));
 
 		/*
 		 * Convert group clauses into pathkeys.  Set the ec_sortref field of
@@ -3841,6 +3878,12 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 		}
 		else
 		{
+			/* Dependent items can appear among the sort keys. */
+			if (have_dependent_items && root->group_pathkeys != NIL)
+				root->group_dependent_ecs =
+					get_dependent_ecs(root, parse->groupClause, tlist,
+									  root->group_pathkeys);
+
 			root->num_groupby_pathkeys = list_length(root->group_pathkeys);
 			/* If we have ordered aggs, consider adding onto group_pathkeys */
 			if (root->numOrderedAggs > 0)
@@ -3950,7 +3993,7 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 	 * superset of the other.
 	 */
 	if (root->group_pathkeys)
-		root->query_pathkeys = root->group_pathkeys;
+		root->query_pathkeys = get_group_sort_pathkeys(root, true);
 	else if (root->window_pathkeys)
 		root->query_pathkeys = root->window_pathkeys;
 	else if (root->distinct_pathkeys)
@@ -8155,11 +8198,7 @@ gather_grouping_paths(PlannerInfo *root, RelOptInfo *rel)
 	 * This occurs after any partial aggregation has taken place, so trim off
 	 * any pathkeys added for ORDER BY / DISTINCT aggregates.
 	 */
-	if (list_length(root->group_pathkeys) > root->num_groupby_pathkeys)
-		groupby_pathkeys = list_copy_head(root->group_pathkeys,
-										  root->num_groupby_pathkeys);
-	else
-		groupby_pathkeys = root->group_pathkeys;
+	groupby_pathkeys = get_group_sort_pathkeys(root, false);
 
 	/* Try Gather for unordered paths and Gather Merge for ordered ones. */
 	generate_useful_gather_paths(root, rel, true);

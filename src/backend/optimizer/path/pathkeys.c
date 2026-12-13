@@ -423,19 +423,16 @@ pathkeys_grouping_prefix_length(List *pathkeys, List *compared_pathkeys,
  * group_keys_reorder_by_pathkeys
  *		Reorder GROUP BY pathkeys and clauses to match the input pathkeys.
  *
- * 'pathkeys' is an input list of pathkeys
- * '*group_pathkeys' and '*group_clauses' are pathkeys and clauses lists to
- *		reorder.  The pointers are redirected to new lists, original lists
- *		stay untouched.
- * 'num_groupby_pathkeys' is the number of first '*group_pathkeys' items to
- *		search matching pathkeys.
+ * Match as much of 'pathkeys' as possible, then append the remaining
+ * grouping and aggregate keys.  Only grouping keys need matching clauses.
  *
- * Returns the number of GROUP BY keys with a matching pathkey.
+ * Return the number of matching GROUP BY keys, or -1 and leave the outputs
+ * untouched if there is no usable prefix.  A prefix of dependent items
+ * alone matches zero GROUP BY keys but can still support incremental sort.
  */
 static int
-group_keys_reorder_by_pathkeys(List *pathkeys, List **group_pathkeys,
-							   List **group_clauses,
-							   int num_groupby_pathkeys)
+group_keys_reorder_by_pathkeys(PlannerInfo *root, List *pathkeys,
+							   List **group_pathkeys, List **group_clauses)
 {
 	List	   *new_group_pathkeys = NIL,
 			   *new_group_clauses = NIL;
@@ -443,19 +440,17 @@ group_keys_reorder_by_pathkeys(List *pathkeys, List **group_pathkeys,
 	ListCell   *lc;
 	int			n;
 
-	if (pathkeys == NIL || *group_pathkeys == NIL)
-		return 0;
+	if (pathkeys == NIL || root->group_pathkeys == NIL)
+		return -1;
 
 	/*
-	 * We're going to search within just the first num_groupby_pathkeys of
-	 * *group_pathkeys.  The thing is that root->group_pathkeys is passed as
-	 * *group_pathkeys containing grouping pathkeys altogether with aggregate
-	 * pathkeys.  If we process aggregate pathkeys we could get an invalid
-	 * result of get_sortgroupref_clause_noerr(), because their
-	 * pathkey->pk_eclass->ec_sortref doesn't reference query targetlist.  So,
-	 * we allocate a separate list of pathkeys for lookups.
+	 * Look up clauses only for the grouping keys.  Sort keys added for
+	 * ordered aggregates may have sortrefs into the aggregate's target list.
 	 */
-	grouping_pathkeys = list_copy_head(*group_pathkeys, num_groupby_pathkeys);
+	grouping_pathkeys = root->group_pathkeys;
+	if (list_length(grouping_pathkeys) > root->num_groupby_pathkeys)
+		grouping_pathkeys = list_copy_head(grouping_pathkeys,
+										   root->num_groupby_pathkeys);
 
 	/*
 	 * Walk the pathkeys (determining ordering of the input path) and see if
@@ -472,12 +467,22 @@ group_keys_reorder_by_pathkeys(List *pathkeys, List **group_pathkeys,
 		SortGroupClause *sgc;
 
 		/*
+		 * A dependent item has the same value in all rows of a group, so its
+		 * pathkey may appear among those of the GROUP BY items.  Agg doesn't
+		 * compare it.
+		 */
+		if (list_member_ptr(root->group_dependent_ecs, pathkey->pk_eclass))
+		{
+			new_group_pathkeys = lappend(new_group_pathkeys, pathkey);
+			continue;
+		}
+
+		/*
 		 * Pathkeys are built in a way that allows simply comparing pointers.
 		 * Give up if we can't find the matching pointer.  Also give up if
 		 * there is no sortclause reference for some reason.
 		 */
-		if (foreach_current_index(lc) >= num_groupby_pathkeys ||
-			!list_member_ptr(grouping_pathkeys, pathkey) ||
+		if (!list_member_ptr(grouping_pathkeys, pathkey) ||
 			pathkey->pk_eclass->ec_sortref == 0)
 			break;
 
@@ -487,7 +492,7 @@ group_keys_reorder_by_pathkeys(List *pathkeys, List **group_pathkeys,
 		 * should be careful here.
 		 */
 		sgc = get_sortgroupref_clause_noerr(pathkey->pk_eclass->ec_sortref,
-											*group_clauses);
+											root->processed_groupClause);
 		if (!sgc)
 			/* The grouping clause does not cover this pathkey */
 			break;
@@ -502,16 +507,19 @@ group_keys_reorder_by_pathkeys(List *pathkeys, List **group_pathkeys,
 		new_group_clauses = lappend(new_group_clauses, sgc);
 	}
 
+	if (grouping_pathkeys != root->group_pathkeys)
+		list_free(grouping_pathkeys);
+
+	if (new_group_pathkeys == NIL)
+		return -1;
+
 	/* remember the number of pathkeys with a matching GROUP BY key */
-	n = list_length(new_group_pathkeys);
+	n = list_length(new_group_clauses);
 
-	/* append the remaining group pathkeys (will be treated as not sorted) */
-	*group_pathkeys = list_concat_unique_ptr(new_group_pathkeys,
-											 *group_pathkeys);
+	/* Skip aggregate keys whose EC is already in the matched prefix. */
+	*group_pathkeys = append_pathkeys(new_group_pathkeys, root->group_pathkeys);
 	*group_clauses = list_concat_unique_ptr(new_group_clauses,
-											*group_clauses);
-
-	list_free(grouping_pathkeys);
+											root->processed_groupClause);
 	return n;
 }
 
@@ -535,15 +543,24 @@ get_useful_group_keys_orderings(PlannerInfo *root, Path *path)
 	Query	   *parse = root->parse;
 	List	   *infos = NIL;
 	GroupByOrdering *info;
+	GroupByOrdering *default_info;
+	PathKeysComparison cmp;
 
 	List	   *pathkeys = root->group_pathkeys;
 	List	   *clauses = root->processed_groupClause;
+
+	/* Follow the useful ORDER BY prefix and append missing keys once. */
+	if (root->group_dependent_ecs != NIL &&
+		!pathkeys_contained_in(root->sort_pathkeys, pathkeys))
+		group_keys_reorder_by_pathkeys(root, root->sort_pathkeys,
+									   &pathkeys, &clauses);
 
 	/* always return at least the original pathkeys/clauses */
 	info = makeNode(GroupByOrdering);
 	info->pathkeys = pathkeys;
 	info->clauses = clauses;
 	infos = lappend(infos, info);
+	default_info = info;
 
 	/*
 	 * Should we try generating alternative orderings of the group keys? If
@@ -559,22 +576,28 @@ get_useful_group_keys_orderings(PlannerInfo *root, Path *path)
 	if (parse->groupingSets)
 		return infos;
 
+	if (!path->pathkeys)
+		return infos;
+
 	/*
-	 * If the path is sorted in some way, try reordering the group keys to
-	 * match the path as much of the ordering as possible.  Then thanks to
-	 * incremental sort we would get this sort as cheap as possible.
+	 * No need to reorder if the input already satisfies the default order.
+	 * With dependent items, even a prefix of the default order may suffice
+	 * for grouping.  If it falls short, an incremental sort on just the
+	 * grouping keys can also serve a window function above the Agg.
 	 */
-	if (path->pathkeys &&
-		!pathkeys_contained_in(path->pathkeys, root->group_pathkeys))
+	cmp = compare_pathkeys(default_info->pathkeys, path->pathkeys);
+	if (cmp == PATHKEYS_DIFFERENT ||
+		(cmp == PATHKEYS_BETTER1 && root->group_dependent_ecs != NIL))
 	{
 		int			n;
 
-		n = group_keys_reorder_by_pathkeys(path->pathkeys, &pathkeys, &clauses,
-										   root->num_groupby_pathkeys);
+		n = group_keys_reorder_by_pathkeys(root, path->pathkeys,
+										   &pathkeys, &clauses);
 
-		if (n > 0 &&
+		if (n >= 0 &&
 			(enable_incremental_sort || n == root->num_groupby_pathkeys) &&
-			compare_pathkeys(pathkeys, root->group_pathkeys) != PATHKEYS_EQUAL)
+			compare_pathkeys(pathkeys,
+							 default_info->pathkeys) != PATHKEYS_EQUAL)
 		{
 			info = makeNode(GroupByOrdering);
 			info->pathkeys = pathkeys;
@@ -585,31 +608,56 @@ get_useful_group_keys_orderings(PlannerInfo *root, Path *path)
 	}
 
 #ifdef USE_ASSERT_CHECKING
+	foreach_node(GroupByOrdering, ordering, infos)
 	{
-		GroupByOrdering *pinfo = linitial_node(GroupByOrdering, infos);
 		ListCell   *lc;
 
-		/* Test consistency of info structures */
-		for_each_from(lc, infos, 1)
+		if (ordering == default_info && root->group_dependent_ecs == NIL)
+			continue;
+
+		Assert(list_length(ordering->clauses) ==
+			   list_length(root->processed_groupClause));
+		Assert(list_difference_ptr(ordering->clauses,
+								   root->processed_groupClause) == NIL);
+
+		if (root->group_dependent_ecs != NIL)
 		{
-			ListCell   *lc1,
-					   *lc2;
+			List	   *grouping_pathkeys;
 
-			info = lfirst_node(GroupByOrdering, lc);
+			/* The rows of each group must be adjacent. */
+			grouping_pathkeys = list_copy_head(root->group_pathkeys,
+											   root->num_groupby_pathkeys);
+			Assert(pathkeys_grouping_prefix_length(ordering->pathkeys,
+												   grouping_pathkeys,
+												   root->group_dependent_ecs) > 0);
+			list_free(grouping_pathkeys);
 
-			Assert(list_length(info->clauses) == list_length(pinfo->clauses));
-			Assert(list_length(info->pathkeys) == list_length(pinfo->pathkeys));
-			Assert(list_difference(info->clauses, pinfo->clauses) == NIL);
-			Assert(list_difference_ptr(info->pathkeys, pinfo->pathkeys) == NIL);
-
-			forboth(lc1, info->clauses, lc2, info->pathkeys)
-			{
-				SortGroupClause *sgc = lfirst_node(SortGroupClause, lc1);
-				PathKey    *pk = lfirst_node(PathKey, lc2);
-
-				Assert(pk->pk_eclass->ec_sortref == sgc->tleSortGroupRef);
-			}
+			/* Check the extra ECs required by ordered aggregates. */
+			for_each_from(lc, root->group_pathkeys, root->num_groupby_pathkeys)
+				Assert(pathkey_is_redundant(lfirst_node(PathKey, lc),
+											ordering->pathkeys));
 		}
+		else
+		{
+			Assert(list_length(ordering->pathkeys) ==
+				   list_length(root->group_pathkeys));
+			Assert(list_difference_ptr(ordering->pathkeys,
+									   root->group_pathkeys) == NIL);
+		}
+
+		/* Grouping clauses follow their pathkeys, skipping dependent items. */
+		lc = list_head(ordering->clauses);
+		foreach_node(PathKey, pk, ordering->pathkeys)
+		{
+			if (lc == NULL)
+				break;
+			if (list_member_ptr(root->group_dependent_ecs, pk->pk_eclass))
+				continue;
+			Assert(pk->pk_eclass->ec_sortref ==
+				   lfirst_node(SortGroupClause, lc)->tleSortGroupRef);
+			lc = lnext(ordering->clauses, lc);
+		}
+		Assert(lc == NULL);
 	}
 #endif
 	return infos;
@@ -2270,6 +2318,32 @@ count_common_leading_pathkeys_unordered(List *keys1, List *dependent_ecs,
 }
 
 /*
+ * count_leading_group_pathkeys
+ *		Count the longest prefix containing only GROUP BY keys and
+ *		dependent items.  It need not cover all the grouping keys.
+ *
+ * Exclude any sort keys added solely for ordered aggregates.  They can
+ * be useful below Agg, but do not describe the order of its output.
+ */
+int
+count_leading_group_pathkeys(PlannerInfo *root, List *pathkeys)
+{
+	List	   *groupkeys = root->group_pathkeys;
+	int			n;
+
+	if (list_length(groupkeys) > root->num_groupby_pathkeys)
+		groupkeys = list_copy_head(groupkeys, root->num_groupby_pathkeys);
+
+	n = count_common_leading_pathkeys_unordered(groupkeys,
+												root->group_dependent_ecs,
+												pathkeys);
+	if (groupkeys != root->group_pathkeys)
+		list_free(groupkeys);
+
+	return n;
+}
+
+/*
  * truncate_useless_pathkeys
  *		Shorten the given PathKey List to just the useful PathKeys.  If all
  *		PathKeys are useful, return the input List, otherwise return a new
@@ -2320,7 +2394,7 @@ truncate_useless_pathkeys(PlannerInfo *root,
 	 * GROUP BY/DISTINCT pathkeys.
 	 */
 	nuseful2 = count_common_leading_pathkeys_unordered(root->group_pathkeys,
-													   NIL,
+													   root->group_dependent_ecs,
 													   pathkeys);
 	if (nuseful2 == ntotal)
 		return pathkeys;
