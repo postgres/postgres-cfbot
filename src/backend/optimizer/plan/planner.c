@@ -3865,16 +3865,21 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 
 	/*
 	 * As with GROUP BY, we can discard any DISTINCT items that are proven
-	 * redundant by EquivalenceClass processing.  The non-redundant list is
-	 * kept in root->processed_distinctClause, leaving the original
+	 * redundant by EquivalenceClass processing, or that are functionally
+	 * dependent on other items.  The non-redundant list is kept in
+	 * root->processed_distinctClause, leaving the original
 	 * parse->distinctClause alone.
 	 */
 	if (parse->distinctClause)
 	{
 		bool		sortable;
+		bool		have_dependent_items;
 
 		/* Make a copy since pathkey processing can modify the list */
 		root->processed_distinctClause = list_copy(parse->distinctClause);
+		remove_useless_distinct_columns(root);
+		have_dependent_items = (list_length(root->processed_distinctClause) <
+								list_length(parse->distinctClause));
 		root->distinct_pathkeys =
 			make_pathkeys_for_sortclauses_extended(root,
 												   &root->processed_distinctClause,
@@ -3885,6 +3890,16 @@ standard_qp_callback(PlannerInfo *root, void *extra)
 												   false);
 		if (!sortable)
 			root->distinct_pathkeys = NIL;
+
+		/*
+		 * Keep the original ordering when possible, so we can still match
+		 * ORDER BY through dependent items.  If a removed item has no sort
+		 * operator, we can now sort by the remaining keys alone.
+		 */
+		if (have_dependent_items && root->distinct_pathkeys != NIL &&
+			grouping_is_sortable(parse->distinctClause))
+			root->distinct_pathkeys =
+				make_pathkeys_for_sortclauses(root, parse->distinctClause, tlist);
 	}
 	else
 		root->distinct_pathkeys = NIL;
