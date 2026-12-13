@@ -3147,6 +3147,7 @@ StartTransactionCommand(void)
 		case TBLOCK_DEFAULT:
 			StartTransaction();
 			s->blockState = TBLOCK_STARTED;
+			TruncateOnCommitTablesAfterAbort();
 			break;
 
 			/*

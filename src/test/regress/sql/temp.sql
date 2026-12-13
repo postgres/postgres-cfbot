@@ -416,5 +416,25 @@ ROLLBACK;
 SELECT count(*), max(a) max_a, min(a) min_a, max(cnt) max_cnt FROM test_temp;
 
 
+-- Check that ON COMMIT DELETE ROWS tables are emptied after an aborted
+-- transaction, not left with the rows of that transaction.
+CREATE TEMP TABLE temp_delrows (a int PRIMARY KEY, b text) ON COMMIT DELETE ROWS;
+BEGIN;
+INSERT INTO temp_delrows SELECT g, repeat('x', 100) FROM generate_series(1, 1000) g;
+ROLLBACK;
+SELECT pg_relation_size('temp_delrows') AS heap_size,
+       pg_relation_size('temp_delrows_pkey') <= 8192 AS index_is_small;
+-- also after an error in an implicit transaction
+INSERT INTO temp_delrows SELECT g % 500, repeat('x', 100) FROM generate_series(1, 1000) g;
+SELECT pg_relation_size('temp_delrows') AS heap_size;
+SELECT count(*) FROM temp_delrows WHERE a = 1;
+-- a table created in a transaction that aborts goes away with it
+BEGIN;
+CREATE TEMP TABLE temp_delrows2 (a int) ON COMMIT DELETE ROWS;
+INSERT INTO temp_delrows2 VALUES (1);
+ROLLBACK;
+SELECT pg_relation_size('temp_delrows') AS heap_size;
+DROP TABLE temp_delrows;
+
 -- cleanup
 DROP FUNCTION test_temp_pin(int, int);
