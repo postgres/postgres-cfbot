@@ -126,7 +126,7 @@ DROP TABLE rta_tab;
 --
 -- Cached plans
 --
--- These depend on the cached plan surviving the ALTER. To allow for that,
+-- Some tests depend on the cached plan surviving the ALTER. To allow for that,
 -- disable debug_discard_caches, which would lead to always replanning if > 0.
 --
 SET debug_discard_caches = 0;
@@ -1150,6 +1150,16 @@ PREPARE rta_stmt AS
   SELECT '(1,\\x4649584d45)'::rta_type::text, NULL;
 EXECUTE rta_stmt;
 DEALLOCATE rta_stmt;
+DROP TYPE rta_type;
+
+-- Extract a field from an old datum, with and without a change of field type
+CREATE TYPE rta_type AS (a int, b bytea);
+SELECT (r).b FROM
+  (SELECT '(1,\\x4649584d45)'::rta_type AS r,
+          rta_exec('ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE bytea')) s;
+SELECT (r).b FROM
+  (SELECT '(1,\\x4649584d45)'::rta_type AS r,
+          rta_exec('ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text')) s;
 DROP TYPE rta_type;
 
 -- A datum formed before the ALTER, read via make_expanded_record_from_datum()
