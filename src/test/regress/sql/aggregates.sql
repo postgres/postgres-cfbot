@@ -555,7 +555,7 @@ select avg((select avg(a1.col1 order by (select avg(a2.col2) from tenk1 a3))
 from tenk1 a2(col2);
 
 --
--- Test removal of redundant GROUP BY columns
+-- Test removal of redundant GROUP BY and DISTINCT columns
 --
 
 create temp table t1 (a int, b int, c int, d int, primary key (a, b));
@@ -580,6 +580,21 @@ group by t1.a,t1.b,t1.c,t1.d,t2.x,t2.z;
 
 -- Cannot optimize when PK is deferrable
 explain (costs off) select * from t3 group by a,b,c;
+
+-- The join can produce duplicates, but hashing the primary key suffices.
+set enable_groupagg to off;
+explain (costs off) select distinct t1.* from t1 join t2 on t2.x = t1.a;
+
+-- The same (a,b) can have different values of c across grouping sets.
+insert into t1 values (1,2,3,4);
+select distinct a,b,c from t1 group by grouping sets ((a,b,c), (a,b))
+order by a,b,c;
+reset enable_groupagg;
+
+-- Removing xmin makes sort-based DISTINCT possible.
+set enable_hashagg to off;
+explain (costs off) select distinct a,b,xmin from t1;
+reset enable_hashagg;
 
 create temp table t1c () inherits (t1);
 
