@@ -106,6 +106,7 @@ tests += {
       't/006_pg_dump_compress.pl',
       't/010_dump_connstr.pl',
       't/011_restore.pl',
+      't/012_pg_dump_detach_pending.pl',
     ],
   },
 }
