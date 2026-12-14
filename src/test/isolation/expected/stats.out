@@ -2621,7 +2621,7 @@ n_live_tup
 (1 row)
 
 
-starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s1_commit_prepared_a s1_table_select s1_ff s1_table_stats
+starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s1_commit_prepared_a s1_table_select s1_ff s1_table_stats s1_table_ins_since_vacuum
 pg_stat_force_next_flush
 ------------------------
                         
@@ -2683,8 +2683,18 @@ seq_scan|seq_tup_read|n_tup_ins|n_tup_upd|n_tup_del|n_live_tup|n_dead_tup|vacuum
        9|          31|        4|        5|        1|         3|         6|           0
 (1 row)
 
+step s1_table_ins_since_vacuum: 
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
 
-starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s2_commit_prepared_a s1_table_select s1_ff s2_ff s1_table_stats
+n_ins_since_vacuum
+------------------
+                 4
+(1 row)
+
+
+starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s2_commit_prepared_a s1_table_select s1_ff s2_ff s1_table_stats s1_table_ins_since_vacuum
 pg_stat_force_next_flush
 ------------------------
                         
@@ -2752,8 +2762,18 @@ seq_scan|seq_tup_read|n_tup_ins|n_tup_upd|n_tup_del|n_live_tup|n_dead_tup|vacuum
        9|          31|        4|        5|        1|         3|         6|           0
 (1 row)
 
+step s1_table_ins_since_vacuum: 
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
 
-starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s1_rollback_prepared_a s1_table_select s1_ff s1_table_stats
+n_ins_since_vacuum
+------------------
+                 4
+(1 row)
+
+
+starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s1_rollback_prepared_a s1_table_select s1_ff s1_table_stats s1_table_ins_since_vacuum
 pg_stat_force_next_flush
 ------------------------
                         
@@ -2813,8 +2833,18 @@ seq_scan|seq_tup_read|n_tup_ins|n_tup_upd|n_tup_del|n_live_tup|n_dead_tup|vacuum
        9|          29|        4|        5|        1|         1|         8|           0
 (1 row)
 
+step s1_table_ins_since_vacuum: 
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
 
-starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s2_rollback_prepared_a s1_table_select s1_ff s2_ff s1_table_stats
+n_ins_since_vacuum
+------------------
+                 4
+(1 row)
+
+
+starting permutation: s1_begin s1_table_insert s1_table_update_k1 s1_table_update_k1 s1_table_update_k2 s1_table_update_k2 s1_table_update_k2 s1_table_delete_k1 s1_table_select s1_prepare_a s1_table_select s2_rollback_prepared_a s1_table_select s1_ff s2_ff s1_table_stats s1_table_ins_since_vacuum
 pg_stat_force_next_flush
 ------------------------
                         
@@ -2878,6 +2908,16 @@ step s1_table_stats:
 seq_scan|seq_tup_read|n_tup_ins|n_tup_upd|n_tup_del|n_live_tup|n_dead_tup|vacuum_count
 --------+------------+---------+---------+---------+----------+----------+------------
        9|          29|        4|        5|        1|         1|         8|           0
+(1 row)
+
+step s1_table_ins_since_vacuum: 
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
+
+n_ins_since_vacuum
+------------------
+                 4
 (1 row)
 
 

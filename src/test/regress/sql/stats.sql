@@ -45,7 +45,7 @@ SELECT t.seq_scan, t.seq_tup_read, t.idx_scan, t.idx_tup_fetch,
  WHERE t.relname='tenk2' AND b.relname='tenk2';
 COMMIT;
 
--- test effects of TRUNCATE on n_live_tup/n_dead_tup counters
+-- test effects of TRUNCATE on n_live_tup/n_dead_tup/n_ins_since_vacuum counters
 CREATE TABLE trunc_stats_test(id serial);
 CREATE TABLE trunc_stats_test1(id serial, stuff text);
 CREATE TABLE trunc_stats_test2(id serial);
@@ -54,6 +54,9 @@ CREATE TABLE trunc_stats_test4(id serial);
 CREATE TABLE trunc_stats_test5(id serial);
 CREATE TABLE trunc_stats_test6(id serial);
 CREATE TABLE trunc_stats_test7(id serial);
+CREATE TABLE trunc_stats_test8(id serial);
+CREATE TABLE trunc_stats_test_reset(id serial);
+CREATE TABLE drop_trunc_stats_test(id serial);
 CREATE TABLE dead_drop_stats_test(id serial);
 
 -- check that n_live_tup is reset to 0 after truncate
@@ -141,6 +144,32 @@ DROP TABLE dead_drop_stats_test;
 ROLLBACK TO SAVEPOINT p1;
 COMMIT;
 
+-- a truncate resets inserts from an aborted subtransaction
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test8 SELECT generate_series(1, 5);
+ROLLBACK TO SAVEPOINT p1;
+TRUNCATE trunc_stats_test8;
+COMMIT;
+
+-- a drop after a truncate in an aborted subtransaction restores prior inserts
+BEGIN;
+INSERT INTO drop_trunc_stats_test VALUES (1), (2);
+SAVEPOINT p1;
+TRUNCATE drop_trunc_stats_test;
+INSERT INTO drop_trunc_stats_test VALUES (3), (4), (5);
+DROP TABLE drop_trunc_stats_test;
+ROLLBACK TO SAVEPOINT p1;
+COMMIT;
+
+-- a pending truncate reset survives a later transaction
+INSERT INTO trunc_stats_test_reset DEFAULT VALUES;
+SELECT pg_stat_force_next_flush();
+TRUNCATE trunc_stats_test_reset;
+BEGIN;
+INSERT INTO trunc_stats_test_reset DEFAULT VALUES;
+COMMIT;
+
 -- do a seqscan
 SELECT count(*) FROM tenk2;
 -- do an indexscan
@@ -164,10 +193,12 @@ SELECT relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup
 
 SELECT relname, n_ins_since_vacuum
   FROM pg_stat_user_tables
- WHERE relname IN ('trunc_stats_test3', 'trunc_stats_test4',
-                   'trunc_stats_test5', 'trunc_stats_test6',
-                   'trunc_stats_test7')
+ WHERE relname LIKE 'trunc_stats_test%'
  ORDER BY relname;
+
+SELECT n_ins_since_vacuum
+  FROM pg_stat_user_tables
+ WHERE relname = 'drop_trunc_stats_test';
 
 SELECT n_dead_tup
   FROM pg_stat_user_tables
@@ -384,7 +415,9 @@ SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);
 
 DROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2,
            trunc_stats_test3, trunc_stats_test4, trunc_stats_test5,
-           trunc_stats_test6, trunc_stats_test7;
+           trunc_stats_test6, trunc_stats_test7,
+           trunc_stats_test8, trunc_stats_test_reset;
+DROP TABLE drop_trunc_stats_test;
 DROP TABLE dead_drop_stats_test;
 DROP TABLE prevstats;
 
