@@ -76,3 +76,16 @@ CREATE TYPE comptype AS (r float8);
 CREATE DOMAIN dcomptype AS comptype;
 ALTER DOMAIN dcomptype ADD CONSTRAINT c1 check ((value).r > 0);
 ALTER TYPE comptype ALTER ATTRIBUTE r TYPE bigint;
+
+CREATE TABLE gtest20_pk (x varchar(10), y int, PRIMARY KEY (x, y));
+CREATE TABLE gtest20_fk (
+  f varchar(10),
+  a int,
+  e int GENERATED ALWAYS AS (a) STORED,
+  g int GENERATED ALWAYS AS (a) STORED,
+  FOREIGN KEY (f, e) REFERENCES gtest20_pk);
+
+ALTER TABLE gtest20_fk DROP COLUMN g,
+    ALTER COLUMN f TYPE varchar(20),
+    ADD COLUMN g int GENERATED ALWAYS AS (100 / a) VIRTUAL,
+    ALTER COLUMN g SET EXPRESSION AS (a + 1);

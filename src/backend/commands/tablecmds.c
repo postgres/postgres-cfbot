@@ -684,7 +684,7 @@ static void RememberConstraintForRebuilding(Oid conoid, AlteredTableInfo *tab);
 static void RememberIndexForRebuilding(Oid indoid, AlteredTableInfo *tab);
 static void RememberStatisticsForRebuilding(Oid stxoid, AlteredTableInfo *tab);
 static void ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab,
-								   LOCKMODE lockmode);
+								   LOCKMODE lockmode, bool lastcall, bool rewrite);
 static void ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId, Oid ownerId,
 								 const char *cmdstring, List **wqueue,
 								 LOCKMODE lockmode, bool rewrite);
@@ -5421,7 +5421,15 @@ ATRewriteCatalogs(List **wqueue, LOCKMODE lockmode,
 			 * done only once if multiple columns of a table are altered).
 			 */
 			if (pass == AT_PASS_ALTER_TYPE || pass == AT_PASS_SET_EXPRESSION)
-				ATPostAlterTypeCleanup(wqueue, tab, lockmode);
+			{
+				bool		lastcall = (pass == AT_PASS_SET_EXPRESSION ||
+										tab->subcmds[AT_PASS_SET_EXPRESSION] == NIL);
+
+				bool		rewrite = (tab->rewrite ||
+									   tab->subcmds[AT_PASS_SET_EXPRESSION] != NIL);
+
+				ATPostAlterTypeCleanup(wqueue, tab, lockmode, lastcall, rewrite);
+			}
 
 			if (tab->rel)
 			{
@@ -16803,9 +16811,24 @@ RememberStatisticsForRebuilding(Oid stxoid, AlteredTableInfo *tab)
  * indexes and constraints that depend on the altered columns.  We do the
  * actual dropping here, but re-creation is managed by adding work queue
  * entries to do those steps later.
+ *
+ * If an ALTER TABLE statement has both ALTER TYPE and SET EXPRESSION
+ * subcommands, this is called twice.  Some objects are processed only in the
+ * last call, because they depend on objects that the second call may re-create.
+ * For example, the replica identity marking can only be restored once the NOT
+ * NULL constraints on all the index's columns exist again.  Statistics objects
+ * are also rebuilt only in the last call, since the ShareUpdateExclusiveLock
+ * taken on their table must not come before an AccessExclusiveLock that the
+ * second call may need on that table.
+ *
+ * Deferring them is safe because the Remember*ForRebuilding functions never
+ * record the same object twice, so an entry left by the first call is still
+ * there for the last call.  An object is dropped in the same call that queues
+ * its re-creation.
  */
 static void
-ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
+ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode,
+					   bool lastcall, bool rewrite)
 {
 	ObjectAddress obj;
 	ObjectAddresses *objects;
@@ -16814,9 +16837,9 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 	ListCell   *owner_item;
 
 	/*
-	 * Collect all the constraints and indexes to drop so we can process them
-	 * in a single call.  That way we don't have to worry about dependencies
-	 * among them.
+	 * Collect all the constraints, indexes and statistics objects to drop, so
+	 * we can drop them with a single performMultipleDeletions() call. That
+	 * way we don't have to worry about dependencies among them.
 	 */
 	objects = new_object_addresses();
 
@@ -16887,7 +16910,7 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 
 		ATPostAlterTypeParse(oldId, relid, confrelid, InvalidOid,
 							 (char *) lfirst(def_item),
-							 wqueue, lockmode, tab->rewrite);
+							 wqueue, lockmode, rewrite);
 	}
 	forboth(oid_item, tab->changedIndexOids,
 			def_item, tab->changedIndexDefs)
@@ -16906,10 +16929,42 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 
 		ATPostAlterTypeParse(oldId, relid, InvalidOid, InvalidOid,
 							 (char *) lfirst(def_item),
-							 wqueue, lockmode, tab->rewrite);
+							 wqueue, lockmode, rewrite);
 
 		ObjectAddressSet(obj, RelationRelationId, oldId);
 		add_exact_object_address(&obj, objects);
+	}
+
+	/*
+	 * This function may be called a second time (once after the ALTER TYPE
+	 * pass, again after the SET EXPRESSION pass). Reset the lists so objects
+	 * already dropped and re-queued here aren't processed again.
+	 */
+	list_free(tab->changedConstraintOids);
+	list_free(tab->changedConstraintDefs);
+	list_free(tab->changedIndexOids);
+	list_free(tab->changedIndexDefs);
+
+	tab->changedConstraintOids = NIL;
+	tab->changedConstraintDefs = NIL;
+	tab->changedIndexOids = NIL;
+	tab->changedIndexDefs = NIL;
+
+	if (!lastcall)
+	{
+		/*
+		 * It should be okay to use DROP_RESTRICT here, since nothing else
+		 * should be depending on these objects.
+		 */
+		performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
+
+		free_object_addresses(objects);
+
+		/*
+		 * The remaining objects stay in their lists until the last call; see
+		 * the comments at the top of this function.
+		 */
+		return;
 	}
 
 	/* add dependencies for new statistics */
@@ -16937,7 +16992,7 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 
 		ATPostAlterTypeParse(oldId, relid, InvalidOid, lfirst_oid(owner_item),
 							 (char *) lfirst(def_item),
-							 wqueue, lockmode, tab->rewrite);
+							 wqueue, lockmode, rewrite);
 
 		ObjectAddressSet(obj, StatisticExtRelationId, oldId);
 		add_exact_object_address(&obj, objects);
@@ -16983,6 +17038,15 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 	performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
 
 	free_object_addresses(objects);
+
+	list_free(tab->changedStatisticsOids);
+	list_free(tab->changedStatisticsDefs);
+	list_free(tab->changedStatisticsOwners);
+	tab->replicaIdentityIndex = NULL;
+	tab->clusterOnIndex = NULL;
+	tab->changedStatisticsOids = NIL;
+	tab->changedStatisticsDefs = NIL;
+	tab->changedStatisticsOwners = NIL;
 
 	/*
 	 * The objects will get recreated during subsequent passes over the work
