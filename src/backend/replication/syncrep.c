@@ -109,7 +109,6 @@ static struct
 static void SyncRepQueueInsert(int mode);
 static void SyncRepCancelWait(void);
 static void SyncRepInitWakeList(void);
-static void SyncRepWakeFromList(void);
 static int	SyncRepWakeQueue(bool all, int mode);
 
 static bool SyncRepGetSyncRecPtr(XLogRecPtr *writePtr,
@@ -514,9 +513,13 @@ SyncRepInitConfig(void)
  *
  * Other policies are possible, which would change what we do here and
  * perhaps also which information we store as well.
+ *
+ * If deferWake is true, the caller may get a nonempty wake list back.
+ * In that case return true; the caller must call SyncRepWakeFromList()
+ * before blocking or processing another reply, including on error or exit.
  */
-void
-SyncRepReleaseWaiters(void)
+bool
+SyncRepReleaseWaiters(bool deferWake)
 {
 	XLogRecPtr	writePtr;
 	XLogRecPtr	flushPtr;
@@ -540,7 +543,7 @@ SyncRepReleaseWaiters(void)
 		!XLogRecPtrIsValid(MyWalSnd->flush))
 	{
 		announce_next_takeover = true;
-		return;
+		return false;
 	}
 
 	/*
@@ -592,8 +595,9 @@ SyncRepReleaseWaiters(void)
 
 		LWLockRelease(SyncRepLock);
 
-		/* wake the released backends now that the lock is down */
-		SyncRepWakeFromList();
+		/* Never defer across a takeover announcement (see below). */
+		if (!deferWake || announce_next_takeover)
+			SyncRepWakeFromList();
 
 		elog(DEBUG3, "released %d procs up to write %X/%08X, %d procs up to flush %X/%08X, %d procs up to apply %X/%08X",
 			 numwrite, LSN_FORMAT_ARGS(writePtr),
@@ -620,6 +624,8 @@ SyncRepReleaseWaiters(void)
 							application_name)));
 	}
 	announce_next_takeover = !am_sync;
+
+	return SyncRepWakeList.n > 0;
 }
 
 /*
@@ -949,7 +955,7 @@ SyncRepGetStandbyPriority(void)
  * for every backend to be waiting at once; a proc waits in at most one queue,
  * so one list of that size is enough for a pass over all three.
  *
- * Every pass empties the list again, so it starts out empty here.
+ * The previous pass must have emptied the list before we start another.
  */
 static void
 SyncRepInitWakeList(void)
@@ -968,13 +974,12 @@ SyncRepInitWakeList(void)
  * Each latch is a kill() for a sleeping proc, and running one per released
  * commit inside the exclusive section makes every committer wait for those
  * syscalls.  The procs here are off the queue with their state already
- * complete, so nothing below needs the lock's protection.  Nothing here can
- * error out either: only this process dying outright could leave a released
- * proc completed but unlatched, and the in-lock SetLatch had that same
- * window.  A proc that noticed its state on its own and moved on, even into
- * a new wait, gets a spurious latch set, which every latch sleeper tolerates.
+ * complete, so nothing below needs the lock's protection.  This must also
+ * be safe to call during error and exit cleanup, even with an empty list.
+ * A proc that noticed its state on its own and moved on, even into a new
+ * wait, gets a spurious latch set, which every latch sleeper tolerates.
  */
-static void
+void
 SyncRepWakeFromList(void)
 {
 	for (int i = 0; i < SyncRepWakeList.n; i++)
