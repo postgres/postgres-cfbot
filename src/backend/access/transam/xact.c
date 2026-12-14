@@ -2489,6 +2489,8 @@ CommitTransaction(void)
 	 */
 	AtEOXact_Inval(true);
 
+	AtEOXact_PgStat_PreLocks();
+
 	AtEOXact_MultiXact();
 
 	ResourceOwnerRelease(TopTransactionResourceOwner,
