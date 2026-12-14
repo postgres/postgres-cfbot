@@ -55,6 +55,10 @@ CREATE TABLE trunc_stats_test5(id serial);
 CREATE TABLE trunc_stats_test6(id serial);
 CREATE TABLE trunc_stats_test7(id serial);
 CREATE TABLE trunc_stats_test8(id serial);
+CREATE TABLE trunc_stats_test9(id serial);
+CREATE TABLE trunc_stats_test10(id serial);
+CREATE TABLE trunc_stats_test11(id serial);
+CREATE TABLE trunc_stats_test12(id serial);
 
 -- check that n_live_tup is reset to 0 after truncate
 INSERT INTO trunc_stats_test DEFAULT VALUES;
@@ -136,6 +140,41 @@ TRUNCATE trunc_stats_test7;
 INSERT INTO trunc_stats_test7 SELECT generate_series(1, 4);
 ROLLBACK;
 
+-- a truncate resets inserts from an aborted subtransaction
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test9 SELECT generate_series(1, 5);
+ROLLBACK TO SAVEPOINT p1;
+TRUNCATE trunc_stats_test9;
+COMMIT;
+
+-- a drop after a truncate in an aborted subtransaction restores prior inserts
+BEGIN;
+INSERT INTO trunc_stats_test10 VALUES (1), (2);
+SAVEPOINT p1;
+TRUNCATE trunc_stats_test10;
+INSERT INTO trunc_stats_test10 VALUES (3), (4), (5);
+DROP TABLE trunc_stats_test10;
+ROLLBACK TO SAVEPOINT p1;
+COMMIT;
+
+-- an aborted drop restores dead tuples from preceding inserts
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test11 SELECT generate_series(1, 3);
+DROP TABLE trunc_stats_test11;
+ROLLBACK TO SAVEPOINT p1;
+COMMIT;
+
+-- an outer abort restores inserts preceding a subtransaction truncate
+BEGIN;
+INSERT INTO trunc_stats_test12 VALUES (1);
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test12 VALUES (2), (3);
+TRUNCATE trunc_stats_test12;
+RELEASE SAVEPOINT p1;
+ROLLBACK;
+
 -- a pending truncate reset survives a later transaction
 INSERT INTO trunc_stats_test8 DEFAULT VALUES;
 SELECT pg_stat_force_next_flush();
@@ -169,7 +208,9 @@ SELECT relname, n_ins_since_vacuum
   FROM pg_stat_user_tables
  WHERE relname IN ('trunc_stats_test3', 'trunc_stats_test4',
                    'trunc_stats_test5', 'trunc_stats_test6',
-                   'trunc_stats_test7', 'trunc_stats_test8')
+                   'trunc_stats_test7', 'trunc_stats_test8',
+                   'trunc_stats_test9', 'trunc_stats_test10',
+                   'trunc_stats_test11', 'trunc_stats_test12')
  ORDER BY relname;
 
 SELECT st.seq_scan >= pr.seq_scan + 1,
@@ -459,7 +500,9 @@ SELECT pg_stat_get_live_tuples(:drop_stats_test_subxact_oid);
 
 DROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2,
            trunc_stats_test3, trunc_stats_test4, trunc_stats_test5,
-           trunc_stats_test6, trunc_stats_test7, trunc_stats_test8;
+           trunc_stats_test6, trunc_stats_test7, trunc_stats_test8,
+           trunc_stats_test9, trunc_stats_test10, trunc_stats_test11,
+           trunc_stats_test12;
 DROP TABLE prevstats;
 
 

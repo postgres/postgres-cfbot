@@ -130,6 +130,12 @@ step s1_table_stats {
     FROM test_stat_oid AS tso
     WHERE tso.name = 'test_stat_tab'
 }
+step s1_table_ins_since_vacuum {
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
+}
+
 step s1_trunc_ins_since_vacuum {
     SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
     FROM test_stat_oid AS tso
@@ -572,6 +578,7 @@ permutation
   s1_table_select
   s1_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 # S1 prepares, S2 commits prepared
 permutation
@@ -584,6 +591,7 @@ permutation
   s1_table_select
   s1_ff s2_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 # S1 prepares, S2 commits prepared
 permutation
@@ -596,6 +604,7 @@ permutation
   s1_table_select
   s1_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 # S1 prepares, S1 aborts prepared
 permutation
@@ -608,6 +617,7 @@ permutation
   s1_table_select
   s1_ff s2_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 
 ### 2PC: truncate handling
