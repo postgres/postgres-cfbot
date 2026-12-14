@@ -115,6 +115,7 @@ extern void addNSItemToQuery(ParseState *pstate, ParseNamespaceItem *nsitem,
 pg_noreturn extern void errorMissingRTE(ParseState *pstate, RangeVar *relation);
 pg_noreturn extern void errorMissingColumn(ParseState *pstate,
 										   const char *relname, const char *colname, int location);
+extern Oid	recordRowtypeDependency(ParseState *pstate, Oid typeId);
 extern void expandRTE(RangeTblEntry *rte, int rtindex, int sublevels_up,
 					  VarReturningType returning_type,
 					  int location, bool include_dropped,
