@@ -139,7 +139,8 @@ LOAD 'auto_explain';
      <para>
       <varname>auto_explain.log_io</varname> controls whether I/O usage
       statistics are printed when an execution plan is logged; it's
-      equivalent to the <literal>IO</literal> option of <command>EXPLAIN</command>.
+      equivalent to the <literal>IO</literal> option of <command>EXPLAIN</command>,
+      except that <emphasis>Storage I/O</emphasis> statistics are not printed.
       This parameter has no effect
       unless <varname>auto_explain.log_analyze</varname> is enabled.
       This parameter is off by default.

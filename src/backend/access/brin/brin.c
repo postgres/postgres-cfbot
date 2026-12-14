@@ -54,6 +54,7 @@
 #define PARALLEL_KEY_QUERY_TEXT			UINT64CONST(0xB000000000000003)
 #define PARALLEL_KEY_WAL_USAGE			UINT64CONST(0xB000000000000004)
 #define PARALLEL_KEY_BUFFER_USAGE		UINT64CONST(0xB000000000000005)
+#define PARALLEL_KEY_STORAGEIO_USAGE	UINT64CONST(0xB000000000000006)
 
 /*
  * Status for index builds performed in parallel.  This is allocated in a
@@ -155,6 +156,7 @@ typedef struct BrinLeader
 	Snapshot	snapshot;
 	WalUsage   *walusage;
 	BufferUsage *bufferusage;
+	StorageIOUsage *storageiousage;
 } BrinLeader;
 
 /*
@@ -2402,6 +2404,7 @@ _brin_begin_parallel(BrinBuildState *buildstate, Relation heap, Relation index,
 	BrinLeader *brinleader = palloc0_object(BrinLeader);
 	WalUsage   *walusage;
 	BufferUsage *bufferusage;
+	StorageIOUsage *storageiousage;
 	bool		leaderparticipates = true;
 	int			querylen;
 
@@ -2443,18 +2446,23 @@ _brin_begin_parallel(BrinBuildState *buildstate, Relation heap, Relation index,
 	shm_toc_estimate_keys(&pcxt->estimator, 2);
 
 	/*
-	 * Estimate space for WalUsage and BufferUsage -- PARALLEL_KEY_WAL_USAGE
-	 * and PARALLEL_KEY_BUFFER_USAGE.
+	 * Estimate space for WalUsage, BufferUsage, and StorageIOUsage --
+	 * PARALLEL_KEY_WAL_USAGE, PARALLEL_KEY_BUFFER_USAGE, and
+	 * PARALLEL_KEY_STORAGEIO_USAGE.
 	 *
 	 * If there are no extensions loaded that care, we could skip this.  We
 	 * have no way of knowing whether anyone's looking at pgWalUsage or
-	 * pgBufferUsage, so do it unconditionally.
+	 * pgBufferUsage, or whether an EXPLAIN (ANALYZE, IO) is in progress, so
+	 * do it unconditionally.
 	 */
 	shm_toc_estimate_chunk(&pcxt->estimator,
 						   mul_size(sizeof(WalUsage), pcxt->nworkers));
 	shm_toc_estimate_keys(&pcxt->estimator, 1);
 	shm_toc_estimate_chunk(&pcxt->estimator,
 						   mul_size(sizeof(BufferUsage), pcxt->nworkers));
+	shm_toc_estimate_keys(&pcxt->estimator, 1);
+	shm_toc_estimate_chunk(&pcxt->estimator,
+						   mul_size(sizeof(StorageIOUsage), pcxt->nworkers));
 	shm_toc_estimate_keys(&pcxt->estimator, 1);
 
 	/* Finally, estimate PARALLEL_KEY_QUERY_TEXT space */
@@ -2528,8 +2536,8 @@ _brin_begin_parallel(BrinBuildState *buildstate, Relation heap, Relation index,
 	}
 
 	/*
-	 * Allocate space for each worker's WalUsage and BufferUsage; no need to
-	 * initialize.
+	 * Allocate space for each worker's WalUsage, BufferUsage, and
+	 * StorageIOUsage; no need to initialize.
 	 */
 	walusage = shm_toc_allocate(pcxt->toc,
 								mul_size(sizeof(WalUsage), pcxt->nworkers));
@@ -2537,6 +2545,9 @@ _brin_begin_parallel(BrinBuildState *buildstate, Relation heap, Relation index,
 	bufferusage = shm_toc_allocate(pcxt->toc,
 								   mul_size(sizeof(BufferUsage), pcxt->nworkers));
 	shm_toc_insert(pcxt->toc, PARALLEL_KEY_BUFFER_USAGE, bufferusage);
+	storageiousage = shm_toc_allocate(pcxt->toc,
+									  mul_size(sizeof(StorageIOUsage), pcxt->nworkers));
+	shm_toc_insert(pcxt->toc, PARALLEL_KEY_STORAGEIO_USAGE, storageiousage);
 
 	/* Launch workers, saving status for leader/caller */
 	LaunchParallelWorkers(pcxt);
@@ -2549,6 +2560,7 @@ _brin_begin_parallel(BrinBuildState *buildstate, Relation heap, Relation index,
 	brinleader->snapshot = snapshot;
 	brinleader->walusage = walusage;
 	brinleader->bufferusage = bufferusage;
+	brinleader->storageiousage = storageiousage;
 
 	/* If no workers were successfully launched, back out (do serial build) */
 	if (pcxt->nworkers_launched == 0)
@@ -2583,11 +2595,14 @@ _brin_end_parallel(BrinLeader *brinleader, BrinBuildState *state)
 	WaitForParallelWorkersToFinish(brinleader->pcxt);
 
 	/*
-	 * Next, accumulate WAL usage.  (This must wait for the workers to finish,
-	 * or we might get incomplete data.)
+	 * Next, accumulate buffer, WAL, and storage I/O usage.  (This must wait
+	 * for the workers to finish, or we might get incomplete data.)
 	 */
 	for (i = 0; i < brinleader->pcxt->nworkers_launched; i++)
+	{
 		InstrAccumParallelQuery(&brinleader->bufferusage[i], &brinleader->walusage[i]);
+		InstrAccumParallelStorageIO(&brinleader->storageiousage[i]);
+	}
 
 	/* Free last reference to MVCC snapshot, if one was used */
 	if (IsMVCCSnapshot(brinleader->snapshot))
@@ -2908,6 +2923,8 @@ _brin_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	LOCKMODE	indexLockmode;
 	WalUsage   *walusage;
 	BufferUsage *bufferusage;
+	StorageIOUsage *storageiousage;
+	StorageIOUsage storageio_start;
 	int			sortmem;
 
 	/*
@@ -2954,8 +2971,9 @@ _brin_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	sharedsort = shm_toc_lookup(toc, PARALLEL_KEY_TUPLESORT, false);
 	tuplesort_attach_shared(sharedsort, seg);
 
-	/* Prepare to track buffer usage during parallel execution */
+	/* Prepare to track buffer, WAL, and storage I/O usage */
 	InstrStartParallelQuery();
+	GetStorageIOUsage(&storageio_start);
 
 	/*
 	 * Might as well use reliable figure when doling out maintenance_work_mem
@@ -2967,11 +2985,14 @@ _brin_parallel_build_main(dsm_segment *seg, shm_toc *toc)
 	_brin_parallel_scan_and_build(buildstate, brinshared, sharedsort,
 								  heapRel, indexRel, sortmem, false);
 
-	/* Report WAL/buffer usage during parallel execution */
+	/* Report WAL/buffer/storage I/O usage during parallel execution */
 	bufferusage = shm_toc_lookup(toc, PARALLEL_KEY_BUFFER_USAGE, false);
 	walusage = shm_toc_lookup(toc, PARALLEL_KEY_WAL_USAGE, false);
 	InstrEndParallelQuery(&bufferusage[ParallelWorkerNumber],
 						  &walusage[ParallelWorkerNumber]);
+	storageiousage = shm_toc_lookup(toc, PARALLEL_KEY_STORAGEIO_USAGE, false);
+	GetStorageIOUsage(&storageiousage[ParallelWorkerNumber]);
+	StorageIOUsageDiff(&storageiousage[ParallelWorkerNumber], &storageio_start);
 
 	index_close(indexRel, indexLockmode);
 	table_close(heapRel, heapLockmode);
