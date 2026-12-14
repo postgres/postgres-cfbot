@@ -3287,6 +3287,7 @@ TwoPhaseCallback
 TwoPhaseFileHeader
 TwoPhaseLockRecord
 TwoPhasePgStatRecord
+TwoPhasePgStatRecordV2
 TwoPhasePredicateLockRecord
 TwoPhasePredicateRecord
 TwoPhasePredicateRecordType

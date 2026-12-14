@@ -1626,6 +1626,14 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 	/* Make sure files supposed to be dropped are dropped */
 	DropRelationFiles(delrels, ndelrels, false);
 
+	/*
+	 * Apply relation statistics before releasing relation locks.  Do this
+	 * before transactional stats drops, which discard pending data for
+	 * relations dropped by the prepared transaction.
+	 */
+	if (isCommit)
+		ProcessRecords(bufptr, fxid, twophase_postcommit_prelock_callbacks);
+
 	if (isCommit)
 		pgstat_execute_transactional_drops(hdr->ncommitstats, commitstats);
 	else
@@ -1655,7 +1663,7 @@ FinishPreparedTransaction(const char *gid, bool isCommit)
 	 */
 	LWLockAcquire(TwoPhaseStateLock, LW_EXCLUSIVE);
 
-	/* And now do the callbacks */
+	/* And now do the regular callbacks */
 	if (isCommit)
 		ProcessRecords(bufptr, fxid, twophase_postcommit_callbacks);
 	else

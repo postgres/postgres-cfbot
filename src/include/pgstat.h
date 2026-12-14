@@ -232,7 +232,6 @@ typedef struct PgStat_RelationStatus
 		{
 			Oid			id;		/* table's OID */
 			bool		shared; /* is it a shared catalog? */
-			bool		truncdropped;	/* pending truncate/drop reset */
 			struct PgStat_TableXactStatus *trans;	/* lowest subxact's counts */
 			PgStat_TableCounts counts;	/* event counts to be sent */
 			PgStat_TableCountsXact counts_xact; /* transactional counts */
