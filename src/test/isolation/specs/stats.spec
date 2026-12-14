@@ -51,6 +51,10 @@ step s1_clear_snapshot { SELECT pg_stat_clear_snapshot(); }
 step s1_begin { BEGIN; }
 step s1_commit { COMMIT; }
 step s1_rollback { ROLLBACK; }
+step s1_savepoint_p1 { SAVEPOINT p1; }
+step s1_rollback_to_p1 { ROLLBACK TO SAVEPOINT p1; }
+step s1_savepoint_p2 { SAVEPOINT p2; }
+step s1_rollback_to_p2 { ROLLBACK TO SAVEPOINT p2; }
 step s1_prepare_a { PREPARE TRANSACTION 'a'; }
 step s1_commit_prepared_a { COMMIT PREPARED 'a'; }
 step s1_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
@@ -201,6 +205,14 @@ step s2_func_stats {
 # Relation stats steps
 step s2_table_select { SELECT * FROM test_stat_tab ORDER BY key, value; }
 step s2_table_update_k1 { UPDATE test_stat_tab SET value = value + 1 WHERE key = 'k1';}
+step s2_table_have_stats {
+    SELECT pg_stat_have_stats('relation',
+                              (SELECT oid FROM pg_database
+                               WHERE datname = current_database()),
+                              tso.oid::int8)
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab';
+}
 step s2_trunc_delete_one { DELETE FROM test_stat_trunc WHERE value = 1; }
 step s2_trunc_insert_one { INSERT INTO test_stat_trunc VALUES (1); }
 
@@ -642,14 +654,25 @@ permutation
   s1_begin
   s1_table_update_k1 # should *not* be counted, different rel
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p1
+  s1_trunc_insert_five
+  s1_rollback_to_p1
   s1_table_truncate
+  s1_trunc_truncate
   s1_table_insert_k1 # should be counted
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p2
+  s1_trunc_insert_five
+  s1_rollback_to_p2
   s1_prepare_a
   s1_ff # flush out non-transactional stats, might happen anyway
   s2_commit_prepared_a
   s2_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
+  s1_trunc_ins_since_vacuum
 
 # S1 prepares, S1 aborts prepared
 permutation
@@ -671,13 +694,23 @@ permutation
   s1_begin
   s1_table_update_k1 # should be counted
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p1
+  s1_trunc_insert_five
+  s1_rollback_to_p1
   s1_table_truncate
+  s1_trunc_truncate
   s1_table_insert_k1 # should *not* be counted, different rel
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p2
+  s1_trunc_insert_five
+  s1_rollback_to_p2
   s1_prepare_a
   s2_rollback_prepared_a
   s1_ff s2_ff
   s1_table_stats
+  s1_trunc_ins_since_vacuum
 
 # A prepared truncate reset precedes later transactions
 permutation
@@ -753,6 +786,19 @@ permutation
   s2_rollback_prepared_a
   s1_ff s2_ff
   s1_table_stats
+
+# S1 prepares, S2 commits a drop
+permutation
+  s1_begin
+  s1_table_insert_k1
+  s1_savepoint_p1
+  s1_table_insert_k1
+  s1_rollback_to_p1
+  s1_table_drop
+  s1_prepare_a
+  s2_commit_prepared_a
+  s1_ff s2_ff
+  s2_table_have_stats
 
 
 ######################
