@@ -29,6 +29,7 @@
 #include "getopt_long.h"
 #include "libpq-fe.h"
 #include "pg_getopt.h"
+#include "pqexpbuffer.h"
 
 #define BUFSIZE			1024
 
@@ -66,6 +67,7 @@ vacuumlo(const char *database, const struct _param *param)
 	PGresult   *res,
 			   *res2;
 	char		buf[BUFSIZE];
+	PQExpBufferData sql;
 	long		matched;
 	long		deleted;
 	int			i;
@@ -183,35 +185,107 @@ vacuumlo(const char *database, const struct _param *param)
 	PQclear(res);
 
 	/*
-	 * Now find any candidate tables that have columns of type oid, or of a
-	 * domain over it (recursively), such as lo.
+	 * Now find any candidate tables that have columns of type oid or lo, of a
+	 * domain over these types, or of a composite type or array containing
+	 * them, at any depth.
 	 *
 	 * NOTE: we ignore system tables and temp tables by the expedient of
 	 * rejecting tables in schemas named 'pg_*'.  In particular, the temp
 	 * table formed above is ignored, and pg_largeobject will be too. If
 	 * either of these were scanned, obviously we'd end up with nothing to
 	 * delete...
+	 *
+	 * The query returns (schema, table, expr), where expr is an SQL
+	 * expression built on the server with quote_ident(), such as loid,
+	 * (val).loid, ((val).inner_comp).loid or pg_catalog.unnest(loids).
+	 *
+	 * Each recursive step goes from a domain to its base type, from a
+	 * composite type to each of its fields, or from an array to its element
+	 * type.  Only one of these can apply, since domains and composite types
+	 * never have a typelem.  Arrays are found by typelem and typlen, because
+	 * typsubscript only exists in v14 and later.  This also treats oidvector
+	 * as an array of oid, which is what we want.
+	 *
+	 * A step is only taken if the next type is oid or may still contain one.
+	 * On 9.3 and later, composite fields are fetched with LATERAL, so that
+	 * each lookup uses the pg_attribute index instead of reading all of
+	 * pg_attribute at each level.  Older servers use a plain join, which
+	 * gives the same result but can be slower on large catalogs.
 	 */
-	buf[0] = '\0';
-	strcat(buf, "WITH RECURSIVE oid_types(typid) AS (");
-	strcat(buf, "  SELECT t.oid FROM pg_type t WHERE t.oid = " CppAsString2(OIDOID) " ");
-	strcat(buf, "  UNION ");
-	strcat(buf, "  SELECT t.oid FROM pg_type t, oid_types o ");
-	strcat(buf, "  WHERE t.typtype = 'd' AND t.typbasetype = o.typid) ");
-	strcat(buf, "SELECT s.nspname, c.relname, a.attname ");
-	strcat(buf, "FROM pg_class c, pg_attribute a, pg_namespace s ");
-	strcat(buf, "WHERE a.attnum > 0 AND NOT a.attisdropped ");
-	strcat(buf, "      AND a.attrelid = c.oid ");
-	strcat(buf, "      AND a.atttypid IN (SELECT typid FROM oid_types) ");
-	strcat(buf, "      AND c.relnamespace = s.oid ");
-	strcat(buf, "      AND c.relkind in (" CppAsString2(RELKIND_RELATION) ", " CppAsString2(RELKIND_MATVIEW) ")");
-	strcat(buf, "      AND s.nspname !~ '^pg_'");
-	res = PQexec(conn, buf);
+	initPQExpBuffer(&sql);
+	appendPQExpBufferStr(&sql,
+						 "WITH RECURSIVE expressions(schema, tbl, expr, typid) AS ("
+						 "  SELECT pg_catalog.quote_ident(s.nspname), "
+						 "    pg_catalog.quote_ident(c.relname), "
+						 "    pg_catalog.quote_ident(a.attname), a.atttypid "
+						 "  FROM pg_class c "
+						 "  JOIN pg_attribute a ON a.attrelid = c.oid "
+						 "    AND a.attnum > 0 AND NOT a.attisdropped "
+						 "  JOIN pg_namespace s ON c.relnamespace = s.oid "
+						 "  JOIN pg_type t ON t.oid = a.atttypid "
+						 "  LEFT JOIN pg_type nt ON nt.oid = "
+						 "    CASE WHEN t.typtype = 'd' THEN t.typbasetype "
+						 "      WHEN t.typlen = -1 THEN t.typelem END "
+						 "  WHERE c.relkind IN ("
+						 CppAsString2(RELKIND_RELATION) ", "
+						 CppAsString2(RELKIND_MATVIEW) ") "
+						 "  AND s.nspname !~ '^pg_' "
+						 "  AND (t.oid = " CppAsString2(OIDOID) " "
+						 "    OR t.typtype = 'c' "
+						 "    OR nt.oid = " CppAsString2(OIDOID) " "
+						 "    OR nt.typtype IN ('d', 'c') "
+						 "    OR (nt.typelem != 0 AND nt.typlen = -1)) "
+						 "  UNION ALL "
+						 "  SELECT e.schema, e.tbl, "
+						 "    CASE t.typtype "
+						 "      WHEN 'd' THEN e.expr "
+						 "      WHEN 'c' THEN '(' || e.expr || ').' || "
+						 "        pg_catalog.quote_ident(a.attname) "
+						 "      ELSE 'pg_catalog.unnest(' || e.expr || ')' "
+						 "    END, "
+						 "    nt.oid "
+						 "  FROM expressions e "
+						 "  JOIN pg_type t ON t.oid = e.typid ");
+	if (PQserverVersion(conn) >= 90300)
+		appendPQExpBufferStr(&sql,
+							 "  LEFT JOIN LATERAL ("
+							 "    SELECT a.attname, a.atttypid "
+							 "    FROM pg_attribute a "
+							 "    WHERE t.typtype = 'c' AND a.attrelid = t.typrelid "
+							 "    AND a.attnum > 0 AND NOT a.attisdropped "
+							 "    OFFSET 0) a ON true ");
+	else
+		appendPQExpBufferStr(&sql,
+							 "  LEFT JOIN pg_attribute a ON t.typtype = 'c' "
+							 "    AND a.attrelid = t.typrelid "
+							 "    AND a.attnum > 0 AND NOT a.attisdropped ");
+	appendPQExpBufferStr(&sql,
+						 "  JOIN pg_type nt ON nt.oid = "
+						 "    CASE t.typtype "
+						 "      WHEN 'd' THEN t.typbasetype "
+						 "      WHEN 'c' THEN a.atttypid "
+						 "      ELSE t.typelem "
+						 "    END "
+						 "  WHERE nt.oid = " CppAsString2(OIDOID) " "
+						 "    OR nt.typtype IN ('d', 'c') "
+						 "    OR (nt.typelem != 0 AND nt.typlen = -1)"
+						 ") "
+						 "SELECT schema, tbl, expr "
+						 "FROM expressions WHERE typid = " CppAsString2(OIDOID));
+	if (PQExpBufferBroken(&sql))
+	{
+		pg_log_error("out of memory");
+		PQfinish(conn);
+		termPQExpBuffer(&sql);
+		return -1;
+	}
+	res = PQexec(conn, sql.data);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
 		pg_log_error("failed to find OID columns: %s", PQerrorMessage(conn));
 		PQclear(res);
 		PQfinish(conn);
+		termPQExpBuffer(&sql);
 		return -1;
 	}
 
@@ -219,53 +293,42 @@ vacuumlo(const char *database, const struct _param *param)
 	{
 		char	   *schema,
 				   *table,
-				   *field;
+				   *expr;
 
 		schema = PQgetvalue(res, i, 0);
 		table = PQgetvalue(res, i, 1);
-		field = PQgetvalue(res, i, 2);
+		expr = PQgetvalue(res, i, 2);
 
 		if (param->verbose)
-			fprintf(stdout, "Checking %s in %s.%s\n", field, schema, table);
+			fprintf(stdout, "Checking %s in %s.%s\n", expr, schema, table);
 
-		schema = PQescapeIdentifier(conn, schema, strlen(schema));
-		table = PQescapeIdentifier(conn, table, strlen(table));
-		field = PQescapeIdentifier(conn, field, strlen(field));
-
-		if (!schema || !table || !field)
+		printfPQExpBuffer(&sql,
+						  "DELETE FROM vacuum_l "
+						  "WHERE lo IN (SELECT %s FROM %s.%s)",
+						  expr, schema, table);
+		if (PQExpBufferBroken(&sql))
 		{
-			pg_log_error("%s", PQerrorMessage(conn));
+			pg_log_error("out of memory");
 			PQclear(res);
 			PQfinish(conn);
-			PQfreemem(schema);
-			PQfreemem(table);
-			PQfreemem(field);
+			termPQExpBuffer(&sql);
 			return -1;
 		}
 
-		snprintf(buf, BUFSIZE,
-				 "DELETE FROM vacuum_l "
-				 "WHERE lo IN (SELECT %s FROM %s.%s)",
-				 field, schema, table);
-		res2 = PQexec(conn, buf);
+		res2 = PQexec(conn, sql.data);
 		if (PQresultStatus(res2) != PGRES_COMMAND_OK)
 		{
 			pg_log_error("failed to check %s in table %s.%s: %s",
-						 field, schema, table, PQerrorMessage(conn));
+						 expr, schema, table, PQerrorMessage(conn));
 			PQclear(res2);
 			PQclear(res);
 			PQfinish(conn);
-			PQfreemem(schema);
-			PQfreemem(table);
-			PQfreemem(field);
+			termPQExpBuffer(&sql);
 			return -1;
 		}
 		PQclear(res2);
-
-		PQfreemem(schema);
-		PQfreemem(table);
-		PQfreemem(field);
 	}
+	termPQExpBuffer(&sql);
 	PQclear(res);
 
 	/*
