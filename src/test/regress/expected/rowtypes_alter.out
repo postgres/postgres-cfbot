@@ -172,15 +172,18 @@ EXECUTE rta_const;
 ERROR:  row type of datum tuple was altered after the datum's creation
 HINT:  See server log for additional details.
 EXECUTE rta_field;
-ERROR:  row type of datum tuple was altered after the datum's creation
-HINT:  See server log for additional details.
+       b        
+----------------
+ \x4649584d45
+ \x464958544f4f
+(2 rows)
+
 ALTER TABLE rta_tab ALTER COLUMN b TYPE text;
 EXECUTE rta_const;
 ERROR:  row type of datum tuple was altered after the datum's creation
 HINT:  See server log for additional details.
 EXECUTE rta_field;
-ERROR:  attribute 2 has wrong type
-DETAIL:  Table has type text, but query expects bytea.
+ERROR:  cached plan must not change result type
 DEALLOCATE rta_const;
 DEALLOCATE rta_field;
 DROP TABLE rta_tab;
@@ -208,15 +211,18 @@ EXECUTE rta_const;
 ERROR:  row type of datum tuple was altered after the datum's creation
 HINT:  See server log for additional details.
 EXECUTE rta_field;
-ERROR:  row type of datum tuple was altered after the datum's creation
-HINT:  See server log for additional details.
+       b        
+----------------
+ \x4649584d45
+ \x464958544f4f
+(2 rows)
+
 ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text;
 EXECUTE rta_const;
 ERROR:  row type of datum tuple was altered after the datum's creation
 HINT:  See server log for additional details.
 EXECUTE rta_field;
-ERROR:  attribute 2 has wrong type
-DETAIL:  Table has type text, but query expects bytea.
+ERROR:  cached plan must not change result type
 DEALLOCATE rta_const;
 DEALLOCATE rta_field;
 DROP TYPE rta_type;
