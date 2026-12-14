@@ -146,14 +146,25 @@ DROP TABLE rta_tab;
 -- disable debug_discard_caches, which would lead to always replanning if > 0.
 --
 SET debug_discard_caches = 0;
+-- The following tests need a constant that survives ALTER.  A composite
+-- literal or a ROW cast would cause reanalysis, so have the planner fold
+-- an immutable function instead.  The first argument supplies the row type.
+CREATE FUNCTION rta_value(anyelement, anycompatible, bytea)
+RETURNS anyelement LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  RETURN ROW($2, $3);
+END;
+$$;
 -- Prepared statements embedding constants of the row type.  The first ALTER
 -- keeps the column's type.  With more than one VALUES row, the field access
 -- is not folded into a constant at plan time.
 CREATE TABLE rta_tab (a int, b bytea);
-PREPARE rta_const AS SELECT '(1,\\x4649584d45)'::rta_tab;
+PREPARE rta_const AS
+  SELECT rta_value(NULL::rta_tab, 1, '\x4649584d45') AS rta_tab;
 PREPARE rta_field AS
-  SELECT (r).b FROM (VALUES ('(1,\\x4649584d45)'::rta_tab),
-                            ('(2,\\x464958544f4f)'::rta_tab)) v(r);
+  SELECT (r).b FROM
+    (VALUES (rta_value(NULL::rta_tab, 1, '\x4649584d45')),
+            (rta_value(NULL::rta_tab, 2, '\x464958544f4f'))) v(r);
 EXECUTE rta_const;
        rta_tab       
 ---------------------
@@ -189,10 +200,12 @@ DEALLOCATE rta_field;
 DROP TABLE rta_tab;
 -- Same for a composite type
 CREATE TYPE rta_type AS (a int, b bytea);
-PREPARE rta_const AS SELECT '(1,\\x4649584d45)'::rta_type;
+PREPARE rta_const AS
+  SELECT rta_value(NULL::rta_type, 1, '\x4649584d45') AS rta_type;
 PREPARE rta_field AS
-  SELECT (r).b FROM (VALUES ('(1,\\x4649584d45)'::rta_type),
-                            ('(2,\\x464958544f4f)'::rta_type)) v(r);
+  SELECT (r).b FROM
+    (VALUES (rta_value(NULL::rta_type, 1, '\x4649584d45')),
+            (rta_value(NULL::rta_type, 2, '\x464958544f4f'))) v(r);
 EXECUTE rta_const;
       rta_type       
 ---------------------
@@ -230,7 +243,8 @@ DROP TYPE rta_type;
 CREATE TABLE rta_tab (a text, b bytea);
 CREATE TYPE rta_range AS RANGE (SUBTYPE = rta_tab);
 PREPARE rta_const AS
-  SELECT rta_range('(aaa,\\x4649584d45)', '(bbb,\\x4649584d45)');
+  SELECT rta_range(rta_value(NULL::rta_tab, 'aaa', '\x4649584d45'),
+                   rta_value(NULL::rta_tab, 'bbb', '\x4649584d45'));
 EXECUTE rta_const;
                          rta_range                         
 -----------------------------------------------------------
@@ -251,7 +265,8 @@ BEGIN
   RETURN r::text;
 END;
 $$;
-PREPARE rta_const AS SELECT rta_func('(1,\\x4649584d45)'::rta_type);
+PREPARE rta_const AS
+  SELECT rta_func(rta_value(NULL::rta_type, 1, '\x4649584d45'));
 EXECUTE rta_const;
       rta_func       
 ---------------------
@@ -299,7 +314,7 @@ DECLARE
   t text;
 BEGIN
   FOR i IN 1..2 LOOP
-    SELECT '(1,\\x4649584d45)'::rta_tab INTO t;
+    SELECT rta_value(NULL::rta_tab, 1, '\x4649584d45') INTO t;
     RAISE NOTICE '%: %', i, t;
     IF i = 1 THEN
       ALTER TABLE rta_tab ALTER COLUMN b TYPE text;
@@ -319,7 +334,7 @@ DROP TABLE rta_tab;
 CREATE TYPE rta_type AS (a int, b bytea);
 CREATE FUNCTION rta_func() RETURNS text LANGUAGE sql
   SET search_path = public
-  AS $$SELECT '(1,\\x4649584d45)'::rta_type::text$$;
+  AS $$SELECT rta_value(NULL::rta_type, 1, '\x4649584d45')::text$$;
 SELECT rta_func();
       rta_func       
 ---------------------
@@ -339,7 +354,7 @@ CREATE FUNCTION rta_func() RETURNS SETOF rta_type LANGUAGE plpgsql AS $$
 DECLARE
   v rta_type;
 BEGIN
-  v := ROW(1, '\x4649584d45'::bytea)::rta_type;
+  v := rta_value(NULL::rta_type, 1, '\x4649584d45');
   RETURN NEXT v;
 END;
 $$;
@@ -360,7 +375,7 @@ DROP TYPE rta_type;
 CREATE TYPE rta_type AS (a int, b bytea);
 CREATE FUNCTION rta_func() RETURNS SETOF rta_type LANGUAGE plpgsql AS $$
 BEGIN
-  RETURN NEXT ROW(1, '\x4649584d45'::bytea)::rta_type;
+  RETURN NEXT rta_value(NULL::rta_type, 1, '\x4649584d45');
 END;
 $$;
 SELECT b FROM rta_func();
@@ -383,7 +398,7 @@ CREATE TYPE rta_src AS (a int, b bytea);
 CREATE TYPE rta_dst AS (a int, b bytea);
 CREATE FUNCTION rta_func() RETURNS rta_dst LANGUAGE plpgsql AS $$
 BEGIN
-  RETURN ROW(1, '\x4649584d45'::bytea)::rta_src;
+  RETURN rta_value(NULL::rta_src, 1, '\x4649584d45');
 END;
 $$;
 SELECT rta_func();
@@ -400,11 +415,11 @@ HINT:  See server log for additional details.
 CONTEXT:  PL/pgSQL function rta_func() while casting return value to function's return type
 DROP FUNCTION rta_func();
 DROP TYPE rta_src, rta_dst;
--- PL/pgSQL trigger returning a row expression
+-- PL/pgSQL trigger returning an expression
 CREATE TABLE rta_tab (a int, b bytea);
 CREATE FUNCTION rta_trig() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  RETURN ROW(1, '\x4649584d45'::bytea)::rta_tab;
+  RETURN rta_value(NULL::rta_tab, 1, '\x4649584d45');
 END;
 $$;
 CREATE TRIGGER rta_trig BEFORE INSERT ON rta_tab
@@ -429,7 +444,7 @@ CREATE FUNCTION rta_trig() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   v rta_tab;
 BEGIN
-  v := ROW(1, '\x4649584d45'::bytea)::rta_tab;
+  v := rta_value(NULL::rta_tab, 1, '\x4649584d45');
   RETURN v;
 END;
 $$;
@@ -1227,7 +1242,8 @@ SET debug_discard_caches = 0;
 CREATE TYPE rta_type AS (a int);
 BEGIN;
 ALTER TYPE rta_type ADD ATTRIBUTE b bytea;
-PREPARE rta_stmt AS SELECT '(1,\\x4649584d45)'::rta_type;
+PREPARE rta_stmt AS
+  SELECT rta_value(NULL::rta_type, 1, '\x4649584d45') AS rta_type;
 EXECUTE rta_stmt;
       rta_type       
 ---------------------
@@ -1249,7 +1265,8 @@ CREATE TYPE rta_type AS (a int);
 BEGIN;
 SAVEPOINT s;
 ALTER TYPE rta_type ADD ATTRIBUTE b bytea;
-PREPARE rta_stmt AS SELECT '(1,\\x4649584d45)'::rta_type;
+PREPARE rta_stmt AS
+  SELECT rta_value(NULL::rta_type, 1, '\x4649584d45') AS rta_type;
 EXECUTE rta_stmt;
       rta_type       
 ---------------------
@@ -1264,6 +1281,7 @@ HINT:  See server log for additional details.
 COMMIT;
 DEALLOCATE rta_stmt;
 DROP TYPE rta_type;
+DROP FUNCTION rta_value(anyelement, anycompatible, bytea);
 RESET debug_discard_caches;
 -- Rolled back subtransaction, via an exception block in a procedure
 CREATE TYPE rta_type AS (a int);

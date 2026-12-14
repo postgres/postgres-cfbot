@@ -2,8 +2,8 @@ Parsed test spec with 3 sessions
 
 starting permutation: s1_prepare s1_exec_tab s1_exec_type s2_alter_tab s2_alter_type s1_exec_tab s1_exec_type
 step s1_prepare: 
-    PREPARE rta_tab_const AS SELECT '(1,\\x4649584d45)'::rta_tab;
-    PREPARE rta_type_const AS SELECT '(1,\\x4649584d45)'::rta_type;
+    PREPARE rta_tab_const AS SELECT rta_value(NULL::rta_tab) AS rta_tab;
+    PREPARE rta_type_const AS SELECT rta_value(NULL::rta_type) AS rta_type;
 
 step s1_exec_tab: EXECUTE rta_tab_const;
 rta_tab            
@@ -109,8 +109,8 @@ ERROR:  row type of datum tuple was altered after the datum's creation
 
 starting permutation: s1_prepare s1_exec_tab s2_alter_tab_same s1_exec_tab
 step s1_prepare: 
-    PREPARE rta_tab_const AS SELECT '(1,\\x4649584d45)'::rta_tab;
-    PREPARE rta_type_const AS SELECT '(1,\\x4649584d45)'::rta_type;
+    PREPARE rta_tab_const AS SELECT rta_value(NULL::rta_tab) AS rta_tab;
+    PREPARE rta_type_const AS SELECT rta_value(NULL::rta_type) AS rta_type;
 
 step s1_exec_tab: EXECUTE rta_tab_const;
 rta_tab            

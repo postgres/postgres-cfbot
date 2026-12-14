@@ -11,6 +11,15 @@ setup
     CREATE TYPE rta_type AS (a int, b bytea);
     CREATE TABLE rta_lockme ();
 
+    -- Fold a constant at plan time, as in rowtypes_alter.sql.  A composite
+    -- literal would be parsed again after the other session's ALTER.
+    CREATE FUNCTION rta_value(anyelement) RETURNS anyelement
+      LANGUAGE plpgsql IMMUTABLE AS $$
+    BEGIN
+        RETURN ROW(1, '\x4649584d45'::bytea);
+    END;
+    $$;
+
     -- Blocks until s2 releases its advisory lock, then processes the
     -- invalidations s2 sent meanwhile.
     CREATE FUNCTION rta_wait() RETURNS void LANGUAGE plpgsql AS $$
@@ -37,7 +46,7 @@ setup
 
 teardown
 {
-    DROP FUNCTION rta_wait(), rta_wait_read(rta_type);
+    DROP FUNCTION rta_wait(), rta_wait_read(rta_type), rta_value(anyelement);
     DROP TABLE rta_tab, rta_lockme, rta_ptab;
     DROP TYPE rta_type;
 }
@@ -47,8 +56,8 @@ session s1
 setup { SET debug_discard_caches = 0; }
 step s1_prepare
 {
-    PREPARE rta_tab_const AS SELECT '(1,\\x4649584d45)'::rta_tab;
-    PREPARE rta_type_const AS SELECT '(1,\\x4649584d45)'::rta_type;
+    PREPARE rta_tab_const AS SELECT rta_value(NULL::rta_tab) AS rta_tab;
+    PREPARE rta_type_const AS SELECT rta_value(NULL::rta_type) AS rta_type;
 }
 step s1_exec_tab { EXECUTE rta_tab_const; }
 step s1_exec_type { EXECUTE rta_type_const; }

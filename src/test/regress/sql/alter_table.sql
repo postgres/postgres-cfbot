@@ -2371,14 +2371,23 @@ DEALLOCATE from_func;
 DEALLOCATE from_expr;
 DROP FUNCTION plan_caller(), plan_json(), plan_srf(), plan_rows(), plan_boxed();
 
--- The assignment must use the new attribute number.
+-- The assignment, ROW cast and literal must use the new attribute number.
+-- Prepare them separately so that each must register its own dependency.
 CREATE TABLE plan_tab (c plan_row);
 INSERT INTO plan_tab VALUES (NULL);
 PREPARE set_field AS UPDATE plan_tab SET c.a = 42 RETURNING c;
+PREPARE make_row AS SELECT ROW(1)::plan_row;
+PREPARE read_row AS SELECT '(1)'::plan_row;
 EXECUTE set_field;
+EXECUTE make_row;
+EXECUTE read_row;
 ALTER TYPE plan_row DROP ATTRIBUTE a, ADD ATTRIBUTE a int;
 EXECUTE set_field;
+EXECUTE make_row;
+EXECUTE read_row;
 DEALLOCATE set_field;
+DEALLOCATE make_row;
+DEALLOCATE read_row;
 DROP TABLE plan_tab;
 DROP TYPE plan_box, plan_row;
 
