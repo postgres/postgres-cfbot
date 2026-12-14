@@ -2500,6 +2500,10 @@ tlist_coercion_finished:
 		 */
 		newquery->hasRowSecurity = parse->hasRowSecurity;
 
+		/* Keep the rowtype dependencies on the top-level query. */
+		newquery->rowtypeDeps = parse->rowtypeDeps;
+		parse->rowtypeDeps = NIL;
+
 		/* Replace original query in the correct element of the query list */
 		lfirst(parse_cell) = newquery;
 	}
