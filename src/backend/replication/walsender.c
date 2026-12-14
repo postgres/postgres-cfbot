@@ -190,6 +190,9 @@ static XLogRecPtr sendTimeLineValidUpto = InvalidXLogRecPtr;
  */
 static XLogRecPtr sentPtr = InvalidXLogRecPtr;
 
+/* Can the physical replication client process WALDataZeros messages? */
+static bool sendZeroWALData = false;
+
 /* Buffers for constructing outgoing messages and processing reply messages. */
 static StringInfoData output_message;
 static StringInfoData reply_message;
@@ -867,6 +870,26 @@ StartReplication(StartReplicationCmd *cmd)
 	StringInfoData buf;
 	XLogRecPtr	FlushPtr;
 	TimeLineID	FlushTLI;
+	bool		wal_zeros_given = false;
+
+	sendZeroWALData = false;
+	foreach_ptr(DefElem, defel, cmd->options)
+	{
+		if (strcmp(defel->defname, "wal_zeros") == 0)
+		{
+			if (wal_zeros_given)
+				ereport(ERROR,
+						(errcode(ERRCODE_SYNTAX_ERROR),
+						 errmsg("conflicting or redundant options")));
+			sendZeroWALData = defGetBoolean(defel);
+			wal_zeros_given = true;
+		}
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("unrecognized START_REPLICATION option: \"%s\"",
+							defel->defname)));
+	}
 
 	/* create xlogreader for physical replication */
 	xlogreader =
@@ -3409,6 +3432,7 @@ XLogSendPhysical(void)
 	XLogSegNo	segno;
 	WALReadError errinfo;
 	Size		rbytes;
+	Size		hdrlen;
 
 	/* If requested switch the WAL sender to the stopping state. */
 	if (got_STOPPING)
@@ -3616,6 +3640,7 @@ XLogSendPhysical(void)
 	pq_sendint64(&output_message, startptr);	/* dataStart */
 	pq_sendint64(&output_message, SendRqstPtr); /* walEnd */
 	pq_sendint64(&output_message, 0);	/* sendtime, filled in last */
+	hdrlen = output_message.len;
 
 	/*
 	 * Read the log directly into the output buffer to avoid extra memcpy
@@ -3673,6 +3698,25 @@ retry:
 
 	output_message.len += nbytes;
 	output_message.data[output_message.len] = '\0';
+
+	/*
+	 * XLOG_SWITCH can leave nearly a whole segment of zeros.  Encode only the
+	 * bytes we actually read.  A stream can start in the middle of a record,
+	 * and even after a switch a recycled segment can contain stale data if
+	 * the server crashed while writing the padding.
+	 */
+	if (sendZeroWALData)
+	{
+		Size		payloadlen = output_message.len - hdrlen;
+
+		if (payloadlen > sizeof(int64) && payloadlen <= MAX_WAL_ZERO_BYTES &&
+			pg_memory_is_all_zeros(output_message.data + hdrlen, payloadlen))
+		{
+			output_message.data[0] = PqReplMsg_WALDataZeros;
+			output_message.len = hdrlen;
+			pq_sendint64(&output_message, payloadlen);
+		}
+	}
 
 	/*
 	 * Fill the send timestamp last, so that it is taken as late as possible.

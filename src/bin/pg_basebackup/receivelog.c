@@ -589,6 +589,8 @@ ReceiveXlogStream(PGconn *conn, StreamCtl *stream)
 		appendPQExpBuffer(query, " %X/%08X TIMELINE %u",
 						  LSN_FORMAT_ARGS(stream->startpos),
 						  stream->timeline);
+		if (PQserverVersion(conn) >= 200000)
+			appendPQExpBufferStr(query, " (WAL_ZEROS)");
 		res = PQexec(conn, query->data);
 		destroyPQExpBuffer(query);
 		if (PQresultStatus(res) != PGRES_COPY_BOTH)
@@ -846,7 +848,8 @@ HandleCopyStream(PGconn *conn, StreamCtl *stream,
 										 &last_status))
 					goto error;
 			}
-			else if (copybuf[0] == PqReplMsg_WALData)
+			else if (copybuf[0] == PqReplMsg_WALData ||
+					 copybuf[0] == PqReplMsg_WALDataZeros)
 			{
 				if (!ProcessWALDataMsg(conn, stream, copybuf, r, &blockpos))
 					goto error;
@@ -1058,7 +1061,7 @@ ProcessKeepaliveMsg(PGconn *conn, StreamCtl *stream, char *copybuf, int len,
 }
 
 /*
- * Process WALData message.
+ * Process a WALData or WALDataZeros message.
  */
 static bool
 ProcessWALDataMsg(PGconn *conn, StreamCtl *stream, char *copybuf, int len,
@@ -1068,6 +1071,7 @@ ProcessWALDataMsg(PGconn *conn, StreamCtl *stream, char *copybuf, int len,
 	int			bytes_left;
 	int			bytes_written;
 	int			hdr_len;
+	bool		zeros = copybuf[0] == PqReplMsg_WALDataZeros;
 
 	/*
 	 * Once we've decided we don't want to receive any more, just ignore any
@@ -1081,7 +1085,7 @@ ProcessWALDataMsg(PGconn *conn, StreamCtl *stream, char *copybuf, int len,
 	 * message. We only need the WAL location field (dataStart), the rest of
 	 * the header is ignored.
 	 */
-	hdr_len = 1;				/* msgtype PqReplMsg_WALData */
+	hdr_len = 1;				/* message type */
 	hdr_len += 8;				/* dataStart */
 	hdr_len += 8;				/* walEnd */
 	hdr_len += 8;				/* sendTime */
@@ -1120,12 +1124,31 @@ ProcessWALDataMsg(PGconn *conn, StreamCtl *stream, char *copybuf, int len,
 		}
 	}
 
-	bytes_left = len - hdr_len;
+	if (zeros)
+	{
+		uint64		nbytes;
+
+		if (len != hdr_len + 8)
+		{
+			pg_log_error("invalid zero WAL message size: %d", len);
+			return false;
+		}
+		nbytes = fe_recvint64(&copybuf[hdr_len]);
+		if (nbytes == 0 || nbytes > MAX_WAL_ZERO_BYTES)
+		{
+			pg_log_error("invalid zero WAL range length: " UINT64_FORMAT, nbytes);
+			return false;
+		}
+		bytes_left = nbytes;
+	}
+	else
+		bytes_left = len - hdr_len;
 	bytes_written = 0;
 
 	while (bytes_left)
 	{
 		int			bytes_to_write;
+		ssize_t		written;
 
 		/*
 		 * If crossing a WAL boundary, only write up until we reach wal
@@ -1145,9 +1168,13 @@ ProcessWALDataMsg(PGconn *conn, StreamCtl *stream, char *copybuf, int len,
 			}
 		}
 
-		if (stream->walmethod->ops->write(walfile,
-										  copybuf + hdr_len + bytes_written,
-										  bytes_to_write) != bytes_to_write)
+		if (zeros)
+			written = stream->walmethod->ops->write_zeros(walfile, bytes_to_write);
+		else
+			written = stream->walmethod->ops->write(walfile,
+													copybuf + hdr_len + bytes_written,
+													bytes_to_write);
+		if (written != bytes_to_write)
 		{
 			pg_log_error("could not write %d bytes to WAL file \"%s\": %s",
 						 bytes_to_write, walfile->pathname,

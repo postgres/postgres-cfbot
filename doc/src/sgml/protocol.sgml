@@ -2616,7 +2616,7 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
     </varlistentry>
 
     <varlistentry id="protocol-replication-start-replication">
-     <term><literal>START_REPLICATION</literal> [ <literal>SLOT</literal> <replaceable class="parameter">slot_name</replaceable> ] [ <literal>PHYSICAL</literal> ] <replaceable class="parameter">XXX/XXX</replaceable> [ <literal>TIMELINE</literal> <replaceable class="parameter">tli</replaceable> ]
+     <term><literal>START_REPLICATION</literal> [ <literal>SLOT</literal> <replaceable class="parameter">slot_name</replaceable> ] [ <literal>PHYSICAL</literal> ] <replaceable class="parameter">XXX/XXX</replaceable> [ <literal>TIMELINE</literal> <replaceable class="parameter">tli</replaceable> ] [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ]
       <indexterm><primary>START_REPLICATION</primary></indexterm>
      </term>
      <listitem>
@@ -2630,6 +2630,25 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        been recycled. On success, the server responds with a CopyBothResponse
        message, and then starts to stream WAL to the frontend.
       </para>
+
+      <para>
+       The following option is supported:
+      </para>
+
+      <variablelist>
+       <varlistentry>
+        <term><literal>WAL_ZEROS</literal> [ <replaceable class="parameter">boolean</replaceable> ]</term>
+        <listitem>
+         <para>
+          Allows the server to send a <literal>WALDataZeros</literal>
+          message in place of a <literal>WALData</literal> message whose
+          payload consists entirely of zeros.  This can reduce network
+          traffic when WAL segments are switched before they are full.
+          The default is <literal>false</literal>.
+         </para>
+        </listitem>
+       </varlistentry>
+      </variablelist>
 
       <para>
        If a slot's name is provided
@@ -2728,6 +2747,63 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
              already split using continuation records, it can be split at the page
              boundary. In other words, the first main WAL record and its
              continuation records can be sent in different WALData messages.
+            </para>
+           </listitem>
+          </varlistentry>
+         </variablelist>
+        </listitem>
+       </varlistentry>
+
+       <varlistentry id="protocol-replication-zero-wal-data">
+        <term>WALDataZeros (B)</term>
+        <listitem>
+         <variablelist>
+          <varlistentry>
+           <term>Byte1('z')</term>
+           <listitem>
+            <para>
+             Identifies a run of zero bytes in the WAL stream.  This
+             message can only be sent if the client requested
+             <literal>WAL_ZEROS</literal>.  It says nothing about the
+             contents of the rest of the segment.
+            </para>
+           </listitem>
+          </varlistentry>
+
+          <varlistentry>
+           <term>Int64</term>
+           <listitem>
+            <para>
+             The starting point of the zero-filled WAL data.
+            </para>
+           </listitem>
+          </varlistentry>
+
+          <varlistentry>
+           <term>Int64</term>
+           <listitem>
+            <para>
+             The current end of WAL on the server.
+            </para>
+           </listitem>
+          </varlistentry>
+
+          <varlistentry>
+           <term>Int64</term>
+           <listitem>
+            <para>
+             The server's system clock at the time of transmission, as
+             microseconds since midnight on 2000-01-01.
+            </para>
+           </listitem>
+          </varlistentry>
+
+          <varlistentry>
+           <term>Int64</term>
+           <listitem>
+            <para>
+             The number of zero bytes to insert into the stream at the
+             specified starting point, from 1 to 1048576 inclusive.
             </para>
            </listitem>
           </varlistentry>
