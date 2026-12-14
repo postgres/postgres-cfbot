@@ -667,6 +667,24 @@
       <row>
        <entry role="func_table_entry"><para role="func_signature">
         <indexterm>
+         <primary>ends_with</primary>
+        </indexterm>
+        <function>ends_with</function> ( <parameter>string</parameter> <type>text</type>, <parameter>suffix</parameter> <type>text</type> )
+        <returnvalue>boolean</returnvalue>
+       </para>
+       <para>
+        Returns true if <parameter>string</parameter> ends
+        with <parameter>suffix</parameter>.
+       </para>
+       <para>
+        <literal>ends_with('alphabet', 'bet')</literal>
+        <returnvalue>t</returnvalue>
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
          <primary>format</primary>
         </indexterm>
         <function>format</function> ( <parameter>formatstr</parameter> <type>text</type>
