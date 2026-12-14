@@ -59,9 +59,10 @@
  * WAL senders too start in ACTIVE state, but switch to WALSENDER once they
  * start streaming the WAL (and they never go back to ACTIVE after that).
  *
- * We also have a shared-memory field that is used for communication in
- * the opposite direction, from postmaster to children: it tells why the
+ * We also have shared-memory fields that are used for communication in
+ * the opposite direction, from postmaster to children: one tells why the
  * postmaster has broadcasted SIGQUIT signals, if indeed it has done so.
+ * The other tells that a smart shutdown is in progress.
  */
 
 #define PM_CHILD_UNUSED		0	/* these values must fit in sig_atomic_t */
@@ -76,6 +77,7 @@ struct PMSignalData
 	volatile sig_atomic_t PMSignalFlags[NUM_PMSIGNALS];
 	/* global flags for signals from postmaster to children */
 	volatile QuitSignalReason sigquit_reason;	/* why SIGQUIT was sent */
+	volatile sig_atomic_t smart_shutdown;	/* smart shutdown in progress? */
 	/* per-child-process flags */
 	int			num_child_flags;	/* # of entries in PMChildFlags[] */
 	pg_attribute_counted_by(num_child_flags) volatile sig_atomic_t PMChildFlags[FLEXIBLE_ARRAY_MEMBER];
@@ -215,6 +217,29 @@ GetQuitSignalReason(void)
 	if (!IsUnderPostmaster || PMSignalState == NULL)
 		return PMQUIT_NOT_SENT;
 	return PMSignalState->sigquit_reason;
+}
+
+/*
+ * SetSmartShutdownInProgress - broadcast that a smart shutdown has started.
+ *
+ * This is a flag instead of a procsignal, because sending those requires
+ * taking spinlocks, which the postmaster should not do.
+ */
+void
+SetSmartShutdownInProgress(void)
+{
+	PMSignalState->smart_shutdown = true;
+}
+
+/*
+ * IsSmartShutdownInProgress - has the postmaster started a smart shutdown?
+ */
+bool
+IsSmartShutdownInProgress(void)
+{
+	if (!IsUnderPostmaster || PMSignalState == NULL)
+		return false;
+	return PMSignalState->smart_shutdown;
 }
 
 

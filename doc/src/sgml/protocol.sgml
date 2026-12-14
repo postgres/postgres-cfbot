@@ -322,8 +322,6 @@
     <title>Supported Protocol Extensions</title>
 
     <tgroup cols="4">
-     <colspec colname="last" colnum="4"/>
-
      <thead>
       <row>
        <entry>Parameter&nbsp;Name</entry>
@@ -335,8 +333,12 @@
 
      <tbody>
       <row>
-       <entry namest="last" align="center" valign="middle">
-        <emphasis>(No supported protocol extensions are currently defined.)</emphasis>
+       <entry><literal>_pq_.goaway</literal></entry>
+       <entry><literal>1</literal></entry>
+       <entry>PostgreSQL 20 and later</entry>
+       <entry>
+        Enables the server to send
+        <link linkend="protocol-async-goaway">GoAway</link> messages.
        </entry>
       </row>
      </tbody>
@@ -696,6 +698,16 @@
         A warning message has been issued.  The frontend should
         display the message but continue listening for ReadyForQuery
         or ErrorResponse.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry>
+      <term>GoAway</term>
+      <listitem>
+       <para>
+        The server asks the client to close the connection when convenient,
+        see <link linkend="protocol-async-goaway">below</link>.
        </para>
       </listitem>
      </varlistentry>
@@ -1447,7 +1459,7 @@ SELCT 1/0;<!-- this typo is intentional -->
    </para>
 
    <para>
-    It is possible for NoticeResponse and ParameterStatus messages to be
+    It is possible for NoticeResponse, ParameterStatus and GoAway messages to be
     interspersed between CopyData messages; frontends must handle these cases,
     and should be prepared for other asynchronous message types as well (see
     <xref linkend="protocol-async"/>).  Otherwise, any message type other than
@@ -1556,6 +1568,29 @@ SELCT 1/0;<!-- this typo is intentional -->
     This set might change in the future, or even become configurable.
     Accordingly, a frontend should simply ignore ParameterStatus for
     parameters that it does not understand or care about.
+   </para>
+
+   <para id="protocol-async-goaway">
+    A GoAway message is sent by the server to politely request the client to
+    disconnect when convenient, and to reconnect when it needs a connection
+    again. This is advisory only: the connection remains fully functional and
+    a client may ignore the message completely. It is mainly intended for
+    clients that maintain a connection pool, which can close such a connection
+    once it is not in use.
+   </para>
+
+   <para>
+    The server only sends GoAway to clients that requested the
+    <literal>goaway</literal> protocol extension by setting
+    <literal>_pq_.goaway</literal> to <literal>1</literal> in the
+    StartupMessage. Such a frontend must be prepared to receive the message
+    at any time after AuthenticationOk, including before the first
+    ReadyForQuery and between the messages of an extended-query
+    sequence. GoAway messages after the first one on a connection have no
+    further meaning. <productname>PostgreSQL</productname> sends GoAway during
+    a smart shutdown (see <xref linkend="server-shutdown"/>) and when
+    <link linkend="functions-admin-signal-table"><function>pg_goaway_backend</function></link>
+    is called for the backend.
    </para>
 
    <para>
@@ -5361,6 +5396,31 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
          The value of the function result, in the format indicated by
          the associated format code.
          <replaceable>n</replaceable> is the above length.
+        </para>
+       </listitem>
+      </varlistentry>
+     </variablelist>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry id="protocol-message-formats-GoAway">
+    <term>GoAway (B)</term>
+    <listitem>
+     <variablelist>
+      <varlistentry>
+       <term>Byte1('g')</term>
+       <listitem>
+        <para>
+         Identifies the message as a polite request for the client to disconnect.
+        </para>
+       </listitem>
+      </varlistentry>
+
+      <varlistentry>
+       <term>Int32(4)</term>
+       <listitem>
+        <para>
+         Length of message contents in bytes, including self.
         </para>
        </listitem>
       </varlistentry>

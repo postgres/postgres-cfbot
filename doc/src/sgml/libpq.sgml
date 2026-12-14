@@ -2231,6 +2231,14 @@ postgresql://%2Fvar%2Flib%2Fpostgresql/dbname
         equivalent to the latest protocol version supported by the libpq
         version being used, which is currently <literal>3.2</literal>.
        </para>
+
+       <para>
+        When requesting protocol version <literal>3.2</literal> or higher,
+        <application>libpq</application> also requests all supported
+        <link linkend="protocol-extensions">protocol extensions</link>
+        from the server, such as <literal>goaway</literal>
+        which enables <xref linkend="libpq-PQgoAwayReceived"/>.
+       </para>
       </listitem>
      </varlistentry>
 
@@ -2987,6 +2995,45 @@ int PQserverVersion(const PGconn *conn);
        by 100 not 10000 to determine a logical major version number.
        In all release series, only the last two digits differ between
        minor releases (bug-fix releases).
+      </para>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry id="libpq-PQgoAwayReceived">
+     <term><function>PQgoAwayReceived</function><indexterm><primary>PQgoAwayReceived</primary></indexterm></term>
+     <listitem>
+      <para>
+       Returns 1 if the server has sent a <literal>GoAway</literal> message on
+       this connection, requesting the client to disconnect when convenient,
+       and 0 otherwise.
+
+<synopsis>
+int PQgoAwayReceived(PGconn *conn);
+</synopsis>
+      </para>
+
+      <para>
+       The request is advisory, the connection remains fully functional (see
+       <link linkend="protocol-async-goaway">GoAway</link>). An application
+       can honor it by
+       disconnecting when possible, such as after completing the current
+       transaction.
+      </para>
+
+      <para>
+       This message is only sent to clients that request the
+       <literal>goaway</literal>
+       <link linkend="protocol-extensions-table">protocol extension</link>
+       in the startup message, which <application>libpq</application> does
+       when requesting protocol version 3.2 or higher (see
+       <xref linkend="libpq-connect-max-protocol-version"/>). Without that
+       this function always returns 0.
+      </para>
+
+      <para>
+       <function>PQgoAwayReceived</function> does not actually read data from
+       the server, so normally you would first call
+       <xref linkend="libpq-PQconsumeInput"/>.
       </para>
      </listitem>
     </varlistentry>

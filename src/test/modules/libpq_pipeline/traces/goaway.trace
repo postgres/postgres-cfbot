@@ -1,0 +1,7 @@
+B	4	GoAway
+F	25	Query	 "SELECT 'still_alive'"
+B	33	RowDescription	 1 "?column?" NNNN 0 NNNN 65535 -1 0
+B	21	DataRow	 1 11 'still_alive'
+B	13	CommandComplete	 "SELECT 1"
+B	5	ReadyForQuery	 I
+F	4	Terminate

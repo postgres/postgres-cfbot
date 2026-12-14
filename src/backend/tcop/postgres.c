@@ -96,6 +96,14 @@ const char *debug_query_string; /* client-supplied query string */
 /* Note: whereToSendOutput is initialized for the bootstrap/standalone case */
 CommandDest whereToSendOutput = DestDebug;
 
+/*
+ * Track whether we've been asked to send GoAway and whether we've sent it.
+ * GoAwayPending is set by the PROCSIG_GOAWAY signal handler.
+ * GoAwaySent tracks whether we've already sent the GoAway message.
+ */
+static volatile sig_atomic_t GoAwayPending = false;
+static bool GoAwaySent = false;
+
 /* flag for logging end of session */
 bool		Log_disconnections = false;
 
@@ -193,6 +201,7 @@ static bool IsTransactionExitStmt(Node *parsetree);
 static bool IsTransactionExitStmtList(List *pstmts);
 static bool IsTransactionStmtList(List *pstmts);
 static void drop_unnamed_stmt(void);
+static void SendGoAwayIfRequested(bool flush);
 static void ProcessRecoveryConflictInterrupts(void);
 static void ProcessRecoveryConflictInterrupt(RecoveryConflictReason reason);
 static void report_recovery_conflict(RecoveryConflictReason reason);
@@ -503,6 +512,33 @@ ReadCommand(StringInfo inBuf)
 }
 
 /*
+ * SendGoAwayIfRequested() - Send a GoAway message to the client if needed
+ *
+ * A GoAway is needed if one was requested for this backend, or if a smart
+ * shutdown is in progress.  Only regular backends send it, and only once.
+ *
+ * If "flush" is true the message is sent right away, otherwise it goes out
+ * with the next flush.
+ */
+static void
+SendGoAwayIfRequested(bool flush)
+{
+	if (GoAwaySent || MyBackendType != B_BACKEND ||
+		whereToSendOutput != DestRemote ||
+		!MyProcPort || !MyProcPort->goaway_negotiated)
+		return;
+
+	if (!GoAwayPending && !IsSmartShutdownInProgress())
+		return;
+
+	pq_putemptymessage(PqMsg_GoAway);
+	if (flush)
+		pq_flush();
+
+	GoAwaySent = true;
+}
+
+/*
  * ProcessClientReadInterrupt() - Process interrupts specific to client reads
  *
  * This is called just before and after low-level reads.
@@ -520,6 +556,9 @@ ProcessClientReadInterrupt(bool blocked)
 	{
 		/* Check for general interrupts that arrived before/while reading */
 		CHECK_FOR_INTERRUPTS();
+
+		/* Send GoAway if it was requested while we were idle */
+		SendGoAwayIfRequested(true);
 
 		/* Process sinval catchup interrupts, if any */
 		if (catchupInterruptPending)
@@ -3198,6 +3237,17 @@ FloatExceptionHandler(SIGNAL_ARGS)
 }
 
 /*
+ * Tell the next ProcessClientReadInterrupt() call to send a GoAway message to
+ * the client.  Runs in a SIGUSR1 handler.
+ */
+void
+HandleGoAwayInterrupt(void)
+{
+	GoAwayPending = true;
+	/* latch will be set by procsignal_sigusr1_handler */
+}
+
+/*
  * Tell the next CHECK_FOR_INTERRUPTS() to process recovery conflicts.  Runs
  * in a SIGUSR1 handler.
  */
@@ -4838,6 +4888,14 @@ PostgresMain(const char *dbname, const char *username)
 
 			/* Report any recently-changed GUC options */
 			ReportChangedGUCOptions();
+
+			/*
+			 * Send a requested GoAway before ReadyForQuery, so that the
+			 * client knows about it by the time it considers the connection
+			 * to be available again.  This includes the first ReadyForQuery,
+			 * for a smart shutdown that started while we were starting up.
+			 */
+			SendGoAwayIfRequested(false);
 
 			/*
 			 * The first time this backend is ready for query, log the

@@ -761,6 +761,12 @@ PrintNotifications(void)
 		PQfreemem(notify);
 		PQconsumeInput(pset.db);
 	}
+
+	if (!pset.goaway_reported && PQgoAwayReceived(pset.db))
+	{
+		pg_log_info("Server requested graceful disconnect when convenient (GoAway).");
+		pset.goaway_reported = true;
+	}
 }
 
 

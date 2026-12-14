@@ -770,6 +770,10 @@ pqTraceOutputMessage(PGconn *conn, const char *message, bool toServer)
 			fprintf(conn->Pfdebug, "NoData");
 			/* No message content */
 			break;
+		case PqMsg_GoAway:
+			fprintf(conn->Pfdebug, "GoAway");
+			/* No message content */
+			break;
 		case PqMsg_NoticeResponse:
 			pqTraceOutput_NoticeResponse(conn->Pfdebug, message, &logCursor, regress);
 			break;

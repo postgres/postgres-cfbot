@@ -727,6 +727,9 @@ procsignal_sigusr1_handler(SIGNAL_ARGS)
 	if (CheckProcSignal(PROCSIG_RECOVERY_CONFLICT))
 		HandleRecoveryConflictInterrupt();
 
+	if (CheckProcSignal(PROCSIG_GOAWAY))
+		HandleGoAwayInterrupt();
+
 	SetLatch(MyLatch);
 }
 
