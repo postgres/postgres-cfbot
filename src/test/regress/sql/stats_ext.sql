@@ -596,6 +596,57 @@ SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY a, (
 DROP STATISTICS s11;
 DROP STATISTICS s12;
 
+-- grouping sets where an expression on a column is nullable by grouping but
+-- the plain column is not, so the column's Var gets different nullingrels
+CREATE STATISTICS s11 (ndistinct) ON a, b FROM ndistinct;
+
+ANALYZE ndistinct;
+
+SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY a, ROLLUP ((a+1))');
+
+SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY GROUPING SETS ((a, (a+1)), (a))');
+
+DROP STATISTICS s11;
+
+-- same, with statistics on the expression
+CREATE STATISTICS s11 (ndistinct) ON a, (a+1) FROM ndistinct;
+
+ANALYZE ndistinct;
+
+SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY a, ROLLUP ((a+1))');
+
+DROP STATISTICS s11;
+
+-- a grouping expression that is nullable by grouping should still be
+-- matched to expression statistics and expression indexes
+CREATE STATISTICS s11 ON (d % 2) FROM ndistinct;
+
+ANALYZE ndistinct;
+
+SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY ROLLUP ((d % 2))');
+
+DROP STATISTICS s11;
+
+CREATE INDEX ndistinct_d_mod_idx ON ndistinct ((d % 2));
+
+ANALYZE ndistinct;
+
+SELECT * FROM check_estimated_rows('SELECT COUNT(*) FROM ndistinct GROUP BY ROLLUP ((d % 2))');
+
+DROP INDEX ndistinct_d_mod_idx;
+
+-- grouping columns that are nullable by grouping should still be recognized
+-- as known equal, even without any extended statistics
+CREATE TABLE gs_a (id int PRIMARY KEY);
+CREATE TABLE gs_b (id int, a_id int);
+INSERT INTO gs_a SELECT g FROM generate_series(1, 1000) g;
+INSERT INTO gs_b SELECT g, g % 1000 + 1 FROM generate_series(1, 3000) g;
+ANALYZE gs_a, gs_b;
+
+SELECT * FROM check_estimated_rows('SELECT gs_a.id, gs_b.a_id, COUNT(*) FROM gs_a JOIN gs_b ON gs_a.id = gs_b.a_id GROUP BY GROUPING SETS ((gs_a.id, gs_b.a_id), ())');
+
+DROP TABLE gs_a, gs_b;
+
 -- functional dependencies tests
 CREATE TABLE functional_dependencies (
     filler1 TEXT,
