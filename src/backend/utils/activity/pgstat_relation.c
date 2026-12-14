@@ -42,7 +42,7 @@ typedef struct TwoPhasePgStatRecord
 } TwoPhasePgStatRecord;
 
 /*
- * Extended 2PC state for the pending live/dead tuple deltas. Keep the
+ * Extended 2PC state for counters affected by truncate/drop. Keep the
  * existing record as the prefix so that prepared transactions created by an
  * older binary remain readable after a minor-version update.
  */
@@ -51,6 +51,8 @@ typedef struct TwoPhasePgStatRecordV2
 	TwoPhasePgStatRecord base;
 	PgStat_Counter delta_live_tuples;
 	PgStat_Counter delta_dead_tuples;
+	PgStat_Counter ins_since_vacuum;
+	PgStat_Counter ins_since_vacuum_pre_truncdrop;
 } TwoPhasePgStatRecordV2;
 
 
@@ -896,6 +898,9 @@ AtPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 		{
 			record.delta_live_tuples = relstat->tab.counts_xact.delta_live_tuples;
 			record.delta_dead_tuples = relstat->tab.counts_xact.delta_dead_tuples;
+			record.ins_since_vacuum = relstat->tab.counts_xact.ins_since_vacuum;
+			record.ins_since_vacuum_pre_truncdrop =
+				trans->ins_since_vacuum_pre_truncdrop;
 
 			RegisterTwoPhaseRecord(TWOPHASE_RM_PGSTAT_ID, 0,
 								   &record, sizeof(TwoPhasePgStatRecordV2));
@@ -935,6 +940,7 @@ PostPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 		{
 			relstat->tab.counts_xact.delta_live_tuples = 0;
 			relstat->tab.counts_xact.delta_dead_tuples = 0;
+			relstat->tab.counts_xact.ins_since_vacuum = 0;
 		}
 		relstat->tab.trans = NULL;
 	}
@@ -951,11 +957,12 @@ pgstat_twophase_postcommit(FullTransactionId fxid, uint16 info,
 						   void *recdata, uint32 len)
 {
 	TwoPhasePgStatRecord *rec = (TwoPhasePgStatRecord *) recdata;
+	TwoPhasePgStatRecordV2 *rec_v2 = (TwoPhasePgStatRecordV2 *) recdata;
 	PgStat_EntryRef *entry_ref;
 	PgStat_RelationStatus *pgstat_info;
+	bool		has_v2_fields = len >= sizeof(TwoPhasePgStatRecordV2);
 
-	Assert(len == sizeof(TwoPhasePgStatRecord) ||
-		   len >= sizeof(TwoPhasePgStatRecordV2));
+	Assert(len == sizeof(TwoPhasePgStatRecord) || has_v2_fields);
 
 	pgstat_info = pgstat_prep_relation_pending(PGSTAT_KIND_RELATION, rec->id,
 											   rec->shared, &entry_ref);
@@ -964,6 +971,8 @@ pgstat_twophase_postcommit(FullTransactionId fxid, uint16 info,
 		apply_truncdrop_shared_counters(entry_ref,
 										rec->tuples_inserted - rec->tuples_deleted,
 										rec->tuples_updated + rec->tuples_deleted,
+										(has_v2_fields ?
+										 rec_v2->ins_since_vacuum : 0) +
 										rec->tuples_inserted);
 
 	/* Same math as in AtEOXact_PgStat, commit case */
@@ -975,6 +984,7 @@ pgstat_twophase_postcommit(FullTransactionId fxid, uint16 info,
 		/* forget live/dead stats seen by backend thus far */
 		pgstat_info->tab.counts_xact.delta_live_tuples = 0;
 		pgstat_info->tab.counts_xact.delta_dead_tuples = 0;
+		pgstat_info->tab.counts_xact.ins_since_vacuum = 0;
 	}
 	else
 	{
@@ -1002,9 +1012,12 @@ pgstat_twophase_postabort(FullTransactionId fxid, uint16 info,
 	TwoPhasePgStatRecord *rec = (TwoPhasePgStatRecord *) recdata;
 	TwoPhasePgStatRecordV2 *rec_v2 = (TwoPhasePgStatRecordV2 *) recdata;
 	PgStat_RelationStatus *pgstat_info;
+	PgStat_Counter ins_since_vacuum;
 	bool		has_v2_fields = len >= sizeof(TwoPhasePgStatRecordV2);
 
 	Assert(len == sizeof(TwoPhasePgStatRecord) || has_v2_fields);
+
+	ins_since_vacuum = rec->tuples_inserted;
 
 	/* Find or create a relstat entry for the rel */
 	pgstat_info = pgstat_prep_relation_pending(PGSTAT_KIND_RELATION, rec->id,
@@ -1018,18 +1031,21 @@ pgstat_twophase_postabort(FullTransactionId fxid, uint16 info,
 		rec->tuples_deleted = rec->deleted_pre_truncdrop;
 		if (has_v2_fields)
 		{
+			ins_since_vacuum = rec_v2->ins_since_vacuum_pre_truncdrop;
 			pgstat_info->tab.counts_xact.delta_live_tuples +=
 				rec_v2->delta_live_tuples;
 			pgstat_info->tab.counts_xact.delta_dead_tuples +=
 				rec_v2->delta_dead_tuples;
 		}
+		else
+			ins_since_vacuum = rec->tuples_inserted;
 	}
 	pgstat_info->tab.counts_xact.tuples_inserted += rec->tuples_inserted;
 	pgstat_info->tab.counts_xact.tuples_updated += rec->tuples_updated;
 	pgstat_info->tab.counts_xact.tuples_deleted += rec->tuples_deleted;
 	pgstat_info->tab.counts_xact.delta_dead_tuples +=
 		rec->tuples_inserted + rec->tuples_updated;
-	pgstat_info->tab.counts_xact.ins_since_vacuum += rec->tuples_inserted;
+	pgstat_info->tab.counts_xact.ins_since_vacuum += ins_since_vacuum;
 }
 
 /*
