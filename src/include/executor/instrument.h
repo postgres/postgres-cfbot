@@ -42,6 +42,19 @@ typedef struct BufferUsage
 } BufferUsage;
 
 /*
+ * StorageIOUsage holds the ru_inblock and ru_oublock counters of getrusage().
+ * The fields are described as they are traditionally defined, but what is
+ * actually counted, and in which unit, is platform-dependent.
+ */
+typedef struct StorageIOUsage
+{
+	int64		inblock;		/* # of times the file system had to perform
+								 * input */
+	int64		outblock;		/* # of times the file system had to perform
+								 * output */
+} StorageIOUsage;
+
+/*
  * WalUsage tracks only WAL activity like WAL records generation that
  * can be measured per query and is displayed by EXPLAIN command,
  * pg_stat_statements extension, etc. It does not track other WAL activity
@@ -152,6 +165,11 @@ extern void InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage);
 extern void InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage);
 extern void BufferUsageAccumDiff(BufferUsage *dst,
 								 const BufferUsage *add, const BufferUsage *sub);
+extern void StorageIOUsageAccumDiff(StorageIOUsage *dst,
+									const StorageIOUsage *add, const StorageIOUsage *sub);
+extern void StorageIOUsageDiff(StorageIOUsage *dst, const StorageIOUsage *sub);
+extern void InstrAccumParallelStorageIO(const StorageIOUsage *usage);
+extern void GetStorageIOUsage(StorageIOUsage *usage);
 extern void WalUsageAccumDiff(WalUsage *dst, const WalUsage *add,
 							  const WalUsage *sub);
 
