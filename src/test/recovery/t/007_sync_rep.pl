@@ -261,6 +261,54 @@ CREATE TABLE takeover (id int);
 	$node_primary->safe_psql('postgres', "SELECT pg_cancel_backend($pid)")
 	  unless $released;
 	$committer->quit;
+
+	# Hold the sender after it has removed the committer from the queue
+	# but before it sets the latch.  Stop the only synchronous standby so
+	# that no later reply can mask a missed wakeup.
+	$node_standby_1->stop;
+	foreach my $func (qw(pg_cancel_backend pg_terminate_backend))
+	{
+		$node_standby_1->start;
+		$node_primary->wait_for_catchup($node_standby_1, 'replay');
+		$node_primary->safe_psql('postgres',
+			'INSERT INTO takeover VALUES (1)');
+		$node_standby_1->safe_psql('postgres',
+			'SELECT pg_wal_replay_pause()');
+
+		my $session = $node_primary->background_psql('postgres');
+		my $backend = $session->query_safe('SELECT pg_backend_pid()');
+		$session->query_until(
+			qr/inserting/, qq(
+\\echo inserting
+SET synchronous_commit = remote_apply;
+INSERT INTO takeover VALUES (2);
+));
+		$node_primary->poll_query_until('postgres',
+			"SELECT wait_event = 'SyncRep' FROM pg_stat_activity WHERE pid = $backend"
+		) or die "commit did not queue";
+		$node_primary->safe_psql('postgres',
+			"SELECT injection_points_attach('syncrep-before-wake', 'wait')");
+		$node_standby_1->safe_psql('postgres',
+			'SELECT pg_wal_replay_resume()');
+		$node_primary->wait_for_event('walsender', 'syncrep-before-wake');
+		$node_standby_1->stop;
+		is( $node_primary->safe_psql(
+				'postgres',
+				"SELECT $func(pid) FROM pg_stat_activity WHERE wait_event = 'syncrep-before-wake'"
+			),
+			't',
+			"$func signaled the sender");
+		my $done = $node_primary->poll_query_until('postgres',
+			"SELECT state = 'idle' FROM pg_stat_activity WHERE pid = $backend"
+		);
+		ok($done, "wake the committer on $func");
+		$node_primary->safe_psql('postgres',
+			"SELECT injection_points_detach('syncrep-before-wake')");
+		$node_primary->safe_psql('postgres',
+			"SELECT pg_cancel_backend($backend)")
+		  unless $done;
+		$session->quit;
+	}
 }
 
 done_testing();
