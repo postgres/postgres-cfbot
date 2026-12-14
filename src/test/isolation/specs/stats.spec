@@ -6,6 +6,9 @@ setup
     INSERT INTO test_stat_tab(key, value) VALUES('k0', 1);
     INSERT INTO test_stat_oid(name, oid) VALUES('test_stat_tab', 'test_stat_tab'::regclass);
 
+    CREATE TABLE test_stat_trunc(value int);
+    INSERT INTO test_stat_oid(name, oid) VALUES('test_stat_trunc', 'test_stat_trunc'::regclass);
+
     -- include 10us sleep to ensure that runtime measures as more than zero
     CREATE FUNCTION test_stat_func() RETURNS VOID LANGUAGE plpgsql AS
       $$BEGIN PERFORM pg_sleep(10e-6); END;$$;
@@ -33,6 +36,7 @@ teardown
     DROP TABLE test_slru_stats;
 
     DROP TABLE IF EXISTS test_stat_tab;
+    DROP TABLE IF EXISTS test_stat_trunc;
     DROP FUNCTION IF EXISTS test_stat_func();
     DROP FUNCTION IF EXISTS test_stat_func2();
     DROP FUNCTION test_stat_func_ifexists();
@@ -97,6 +101,9 @@ step s1_table_update_k2 { UPDATE test_stat_tab SET value = value + 1 WHERE key =
 step s1_table_delete_k1 { DELETE FROM test_stat_tab WHERE key = 'k1';}
 step s1_table_truncate { TRUNCATE test_stat_tab; }
 step s1_table_drop { DROP TABLE test_stat_tab; }
+step s1_trunc_insert_five { INSERT INTO test_stat_trunc SELECT generate_series(1, 5); }
+step s1_trunc_insert_three { INSERT INTO test_stat_trunc SELECT generate_series(1, 3); }
+step s1_trunc_truncate { TRUNCATE test_stat_trunc; }
 
 step s1_table_stats {
     SELECT
@@ -110,6 +117,16 @@ step s1_table_stats {
         pg_stat_get_vacuum_count(tso.oid) AS vacuum_count
     FROM test_stat_oid AS tso
     WHERE tso.name = 'test_stat_tab'
+}
+step s1_trunc_ins_since_vacuum {
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_trunc'
+}
+step s1_trunc_live_tuples {
+    SELECT pg_stat_get_live_tuples(tso.oid) AS n_live_tup
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_trunc'
 }
 
 # SLRU stats steps
@@ -158,6 +175,8 @@ step s2_func_stats {
 # Relation stats steps
 step s2_table_select { SELECT * FROM test_stat_tab ORDER BY key, value; }
 step s2_table_update_k1 { UPDATE test_stat_tab SET value = value + 1 WHERE key = 'k1';}
+step s2_trunc_delete_one { DELETE FROM test_stat_trunc WHERE value = 1; }
+step s2_trunc_insert_one { INSERT INTO test_stat_trunc VALUES (1); }
 
 # SLRU stats steps
 step s2_big_notify { SELECT pg_notify('stats_test_use',
@@ -490,6 +509,34 @@ permutation
   s1_table_update_k1
   s1_ff
   s1_table_stats
+
+
+### A committed truncate reset precedes later transactions
+
+permutation
+  s1_trunc_insert_five
+  s1_ff
+  s1_begin
+  s1_trunc_truncate
+  s1_commit
+  s2_trunc_insert_one
+  s2_ff
+  s1_ff
+  s1_trunc_live_tuples
+  s1_trunc_ins_since_vacuum
+
+# The truncate reset and its tuple counts become visible together
+permutation
+  s1_trunc_insert_five
+  s1_ff
+  s1_begin
+  s1_trunc_truncate
+  s1_trunc_insert_three
+  s1_commit
+  s2_trunc_delete_one
+  s2_ff
+  s1_ff
+  s1_trunc_live_tuples
 
 
 ### 2PC: transactional and non-transactional counters work correctly
