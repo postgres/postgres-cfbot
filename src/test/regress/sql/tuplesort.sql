@@ -47,6 +47,8 @@ SELECT noabort_increasing, noabort_decreasing FROM abbrev_abort_uuids ORDER BY n
 -- bounded sort (disables abbreviated keys)
 SELECT abort_increasing, noabort_increasing FROM abbrev_abort_uuids ORDER BY abort_increasing LIMIT 5;
 SELECT abort_increasing, noabort_increasing FROM abbrev_abort_uuids ORDER BY noabort_increasing NULLS FIRST LIMIT 5;
+SELECT id % 2, id % 3 FROM abbrev_abort_uuids ORDER BY 1, 2 LIMIT 5;
+SELECT id % 2, (id % 2) + 1 FROM abbrev_abort_uuids ORDER BY 1 LIMIT 5;
 
 
 ----
