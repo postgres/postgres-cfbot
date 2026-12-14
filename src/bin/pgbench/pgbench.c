@@ -623,6 +623,7 @@ struct CState
 	pg_time_usec_t txn_begin;	/* used for measuring schedule lag times */
 	pg_time_usec_t stmt_begin;	/* used for measuring statement latencies */
 	pg_time_usec_t con_begin;	/* used for measuring connection time */
+	pg_time_usec_t con_deadline;	/* deadline for a connection attempt */
 
 	/* whether client prepared each command of each script */
 	bool	  **prepared;
@@ -888,6 +889,7 @@ static const char *socket_wait_backend_name(socket_wait_method method);
 static int	wakeup_heap_compare(bh_node_type a, bh_node_type b, void *arg);
 static void wakeup_heap_insert(binaryheap *heap, CState *st, pg_time_usec_t when);
 static pg_time_usec_t wakeup_heap_peek_min(binaryheap *heap);
+static void wakeup_heap_remove(binaryheap *heap, CState *st);
 
 /* callback used to build rows for COPY during data loading */
 typedef void (*initRowMethod) (PQExpBufferData *sql, int64 curr);
@@ -3624,8 +3626,64 @@ static CoroResult metaCommandHandling(RunState *run, CState *st);
 static bool metaCommandAsync(CState *st);
 
 /*
- * Establish a connection to the backend asynchronously.
+ * Return the per-attempt connect_timeout for a connection, in seconds,
+ * reading it from the connection's merged conninfo: libpq may receive the
+ * value from the environment or from a connection string passed as dbname,
+ * and PQconnectPoll() ignores it, as its handling is the application's
+ * responsibility.
  *
+ * Returns 0 when no timeout is set, -1 with an error logged when the
+ * value is invalid; zero or negative means wait indefinitely.
+ */
+static int
+connect_timeout_seconds(PGconn *con)
+{
+	PQconninfoOption *opts = PQconninfo(con);
+	char	   *val = NULL;
+	char	   *end;
+	long		seconds;
+
+	for (PQconninfoOption *o = opts; o->keyword != NULL; o++)
+	{
+		if (strcmp(o->keyword, "connect_timeout") == 0)
+		{
+			/* NULL value means unset; copy it, the options are freed below */
+			if (o->val != NULL)
+				val = pg_strdup(o->val);
+			break;
+		}
+	}
+	PQconninfoFree(opts);
+
+	if (val == NULL)
+		return 0;
+
+	errno = 0;
+	seconds = strtol(val, &end, 10);
+
+	if (end == val || errno != 0 || seconds != (int) seconds)
+		goto error;
+
+	while (*end != '\0' && isspace((unsigned char) *end))
+		end++;
+
+	if (*end != '\0')
+		goto error;
+
+	pg_free(val);
+
+	return seconds > 0 ? (int) seconds : 0;
+
+error:
+	pg_log_error("connection to database \"%s\" failed: "
+				 "invalid integer value \"%s\" for connection "
+				 "option \"connect_timeout\"", dbName, val);
+	pg_free(val);
+	return -1;
+}
+
+/*
+ * Establish a connection to the backend asynchronously.
  * This is a coroutine: the connection is started with PQconnectStartParams()
  * and polled with PQconnectPoll(), suspending in the socket set while the
  * socket is busy, until it is established.
@@ -3637,6 +3695,7 @@ connectHandling(RunState *run, CState *st)
 #define PARAMS_ARRAY_SIZE	7
 	const char *keywords[PARAMS_ARRAY_SIZE];
 	const char *values[PARAMS_ARRAY_SIZE];
+	int			seconds;
 
 	CORO_DISPATCH();
 
@@ -3681,6 +3740,29 @@ connectHandling(RunState *run, CState *st)
 		CORO_ABORT();
 	}
 
+	/*
+	 * Arm the per-attempt deadline for libpq's connect_timeout, which
+	 * PQconnectPoll() ignores.  Unlike the blocking path, the deadline is not
+	 * restarted when libpq moves to the next host or address, and its expiry
+	 * fails the whole connection attempt rather than rolling over to the next
+	 * one: libpq has no API to request the switch.
+	 */
+	seconds = connect_timeout_seconds(st->con);
+
+	if (seconds < 0)
+	{
+		PQfinish(st->con);
+		st->con = NULL;
+		CORO_ABORT();
+	}
+
+	if (seconds > 0)
+	{
+		st->con_deadline = pg_time_now_lazy(run) +
+			(pg_time_usec_t) seconds * 1000000;
+		wakeup_heap_insert(run->wakeup_heap, st, st->con_deadline);
+	}
+
 	add_socket_to_wset(run->sockets, st);
 	goto wait;
 
@@ -3693,19 +3775,40 @@ connectHandling(RunState *run, CState *st)
 	 */
 	for (;;)
 	{
+		/*
+		 * The deadline may have expired while this client's socket was quiet,
+		 * or while it was waiting in the wakeup heap.
+		 */
+		if (st->con_deadline != 0 && pg_time_now_lazy(run) >= st->con_deadline)
+		{
+			wakeup_heap_remove(run->wakeup_heap, st);
+			pg_log_error("client %d aborted while establishing connection: "
+						 "timeout expired", st->id);
+			st->con_deadline = 0;
+			PQfinish(st->con);
+			st->con = NULL;
+			CORO_ABORT();
+		}
+
 		pollres = PQconnectPoll(st->con);
 
 		if (pollres == PGRES_POLLING_FAILED)
 		{
+			wakeup_heap_remove(run->wakeup_heap, st);
 			pg_log_error("client %d aborted while establishing connection: %s",
 						 st->id, PQerrorMessage(st->con));
+			st->con_deadline = 0;
 			PQfinish(st->con);
 			st->con = NULL;
 			CORO_ABORT();
 		}
 
 		if (pollres == PGRES_POLLING_OK)
+		{
+			wakeup_heap_remove(run->wakeup_heap, st);
+			st->con_deadline = 0;
 			CORO_RETURN();
+		}
 
 		/* the connection is still busy */
 		if (pollres == PGRES_POLLING_READING)
@@ -8064,19 +8167,44 @@ threadRun(void *arg)
 
 			if (run.sockets->curfds > 0)
 			{
-				int64		timeout = run.ready == NULL ? PG_INT64_MAX : 0;
-				int			rc = wait_on_socket_set(&run, timeout);
+				int64		timeout;
+				int			rc;
+
+				if (run.ready != NULL)
+					timeout = 0;
+				else
+				{
+					pg_time_usec_t wakeup = wakeup_heap_peek_min(run.wakeup_heap);
+
+					timeout = PG_INT64_MAX;
+					if (wakeup != PG_INT64_MAX)
+					{
+						timeout = wakeup - pg_time_now_lazy(&run);
+						if (timeout < 0)
+							timeout = 0;
+					}
+				}
+
+				rc = wait_on_socket_set(&run, timeout);
 
 				if (rc < 0)
 				{
 					if (errno == EINTR)
+					{
+						run.now = pg_time_now();
 						continue;
+					}
 
 					/* must be something wrong */
 					pg_fatal("%s() failed: %m",
 							 socket_wait_backend_name(run.sockets->method));
 				}
 			}
+
+			/* wake up connections with expired deadlines */
+			run.now = pg_time_now();
+			while (wakeup_heap_peek_min(run.wakeup_heap) <= run.now)
+				ready_add(&run, binaryheap_remove_first(run.wakeup_heap));
 
 			ready = run.ready;
 			run.ready = NULL;
@@ -8385,6 +8513,27 @@ wakeup_heap_peek_min(binaryheap *heap)
 		return PG_INT64_MAX;
 
 	return ((const CState *) binaryheap_first(heap))->when;
+}
+
+/*
+ * Remove a client from the wakeup heap, if it is in the heap.  The heap
+ * holds at most one node per client, so the node is found with a linear
+ * scan; the heap is typically very small.
+ */
+static void
+wakeup_heap_remove(binaryheap *heap, CState *st)
+{
+	if (heap == NULL || binaryheap_empty(heap))
+		return;
+
+	for (int i = 0; i < binaryheap_size(heap); i++)
+	{
+		if ((CState *) binaryheap_get_node(heap, i) == st)
+		{
+			binaryheap_remove_node(heap, i);
+			break;
+		}
+	}
 }
 
 /*
