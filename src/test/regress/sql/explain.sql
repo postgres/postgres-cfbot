@@ -28,6 +28,15 @@ begin
         -- Ignore text-mode "Planning:" line because whether it's output
         -- varies depending on the system state
         CONTINUE WHEN (ln = 'Planning:');
+        -- Ignore "Storage I/O" output of EXPLAIN (IO), because whether it's
+        -- output depends on io_method and the platform.  Text-mode output
+        -- comes one line per row; other formats come as a single row.
+        CONTINUE WHEN (ln ~ '^ *Storage I/O: ');
+        CONTINUE WHEN (ln = 'Execution:');
+        ln := regexp_replace(ln, '\n *<Storage-I-O-(Read|Write)>N</Storage-I-O-\1>', '', 'g');
+        ln := regexp_replace(ln, '\n *<Execution>\n *</Execution>', '', 'g');
+        ln := regexp_replace(ln, '\n *Storage I/O (Read|Write): N', '', 'g');
+        ln := regexp_replace(ln, '\n *Execution: *(?=\n|$)', '', 'g');
         return next ln;
     end loop;
 end;

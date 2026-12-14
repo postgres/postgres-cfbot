@@ -13,6 +13,7 @@
  */
 #include "postgres.h"
 
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "executor/executor.h"
@@ -20,10 +21,19 @@
 #include "executor/tuptable.h"
 #include "nodes/execnodes.h"
 #include "portability/instr_time.h"
+#include "storage/aio_subsys.h"
 #include "utils/guc_hooks.h"
 
 BufferUsage pgBufferUsage;
 static BufferUsage save_pgBufferUsage;
+
+/*
+ * Accumulates the I/O usage sent by parallel workers to the main
+ * process. This does not contain the I/O from the main backend process
+ * itself because the kernel tracks that instead of us.
+ */
+static StorageIOUsage pgStorageIOUsageParallel;
+
 WalUsage	pgWalUsage;
 static WalUsage save_pgWalUsage;
 
@@ -350,6 +360,65 @@ BufferUsageAccumDiff(BufferUsage *dst,
 						  add->temp_blk_read_time, sub->temp_blk_read_time);
 	INSTR_TIME_ACCUM_DIFF(dst->temp_blk_write_time,
 						  add->temp_blk_write_time, sub->temp_blk_write_time);
+}
+
+/* accumulate storage I/O done by a parallel query worker in leader's stats */
+void
+InstrAccumParallelStorageIO(const StorageIOUsage *usage)
+{
+	pgStorageIOUsageParallel.inblock += usage->inblock;
+	pgStorageIOUsageParallel.outblock += usage->outblock;
+}
+
+/* dst += add - sub */
+void
+StorageIOUsageAccumDiff(StorageIOUsage *dst,
+						const StorageIOUsage *add, const StorageIOUsage *sub)
+{
+	dst->inblock += add->inblock - sub->inblock;
+	dst->outblock += add->outblock - sub->outblock;
+}
+
+/* dst -= sub */
+void
+StorageIOUsageDiff(StorageIOUsage *dst, const StorageIOUsage *sub)
+{
+	dst->inblock -= sub->inblock;
+	dst->outblock -= sub->outblock;
+}
+
+/*
+ * Captures the current storage I/O usage statistics
+ *
+ * The result includes the I/O of parallel query workers that has already been
+ * accumulated by InstrAccumParallelStorageIO(), but not that of workers still
+ * running.  The counters only ever increase, so callers should compute the
+ * difference between two calls.
+ */
+void
+GetStorageIOUsage(StorageIOUsage *usage)
+{
+	struct rusage rusage;
+
+	/*
+	 * Since getting the I/O excluding AIO workers underestimates the total
+	 * I/O, don't get the I/O usage statistics when AIO worker is enabled.
+	 */
+	if (pgaio_workers_enabled())
+	{
+		usage->inblock = 0;
+		usage->outblock = 0;
+		return;
+	}
+
+	if (getrusage(RUSAGE_SELF, &rusage))
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_SYSTEM_ERROR),
+				 errmsg("getrusage() failed: %m")));
+	}
+	usage->inblock = rusage.ru_inblock + pgStorageIOUsageParallel.inblock;
+	usage->outblock = rusage.ru_oublock + pgStorageIOUsageParallel.outblock;
 }
 
 /* helper functions for WAL usage accumulation */
