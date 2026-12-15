@@ -1888,6 +1888,35 @@ SELECT stxowner::regrole FROM pg_statistic_ext WHERE stxname = 'tst';
 ALTER TABLE stats_ext_tbl ALTER COLUMN a TYPE bigint;
 SELECT stxowner::regrole FROM pg_statistic_ext WHERE stxname = 'tst';
 
+-- Recreate extended statistics containing a SUBSTRING SIMILAR expression.
+-- This exercises statistics-expression deparsing without pretty-printing
+-- when ALTER TABLE rebuilds the statistics object.
+
+-- Define an operator used in the SUBSTRING SIMILAR expression.
+CREATE FUNCTION stats_ext_op(text, int) RETURNS text
+LANGUAGE sql IMMUTABLE AS 'SELECT $1 || $2';
+
+CREATE OPERATOR < (
+    LEFTARG = text,
+    RIGHTARG = int,
+    FUNCTION = stats_ext_op
+);
+
+-- Create extended statistics containing the expression.
+CREATE TABLE stats_ext_substring (s text, p text, e text, k int);
+
+CREATE STATISTICS stats_ext_substring_stat ON
+    (substring((s < 1) SIMILAR p ESCAPE e)), k
+FROM stats_ext_substring;
+
+-- Changing the column type forces PostgreSQL to rebuild the statistics.
+ALTER TABLE stats_ext_substring ALTER COLUMN k TYPE bigint;
+
+-- Clean up the objects created for this test.
+DROP TABLE stats_ext_substring;
+DROP OPERATOR < (text, int);
+DROP FUNCTION stats_ext_op(text, int);
+
 -- Tidy up
 DROP TABLE stats_ext_tbl;
 DROP ROLE regress_relowner;
