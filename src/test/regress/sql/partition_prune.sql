@@ -1611,3 +1611,21 @@ select * from (select a, b from phv_boolpart) t
   group by grouping sets (a, b);
 
 drop table phv_boolpart;
+
+--
+-- Check that partition key expressions and partition constraints are
+-- simplified using NOT NULL constraints, as query expressions are
+--
+create table coalesce_part (a int not null) partition by range ((coalesce(a, 0)));
+create table coalesce_part1 partition of coalesce_part for values from (0) to (10);
+create table coalesce_part2 partition of coalesce_part for values from (10) to (20);
+
+-- partition pruning
+explain (costs off) select * from coalesce_part where coalesce(a, 0) = 5;
+
+-- constraint exclusion
+set constraint_exclusion to 'on';
+explain (costs off) select * from coalesce_part1 where coalesce(a, 0) = 15;
+reset constraint_exclusion;
+
+drop table coalesce_part;
