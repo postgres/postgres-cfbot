@@ -132,6 +132,20 @@
 #endif
 
 /*
+ * HAVE_RESIZABLE_SHMEM indicates whether resizable shared memory structures are
+ * supported. The implementation requires MAP_NORESERVE, Linux-specific madvise
+ * constants (MADV_REMOVE and MADV_POPULATE_WRITE), and the mprotect() API.
+ *
+ * Resizable shared memory structures can be created only in anonymous memory
+ * segments which can not be used in EXEC_BACKEND mode. Hence they are not
+ * supported in EXEC_BACKEND mode as well.
+ */
+#if HAVE_DECL_MAP_NORESERVE && HAVE_DECL_MADV_REMOVE && \
+	HAVE_DECL_MADV_POPULATE_WRITE && !defined(EXEC_BACKEND)
+#define HAVE_RESIZABLE_SHMEM
+#endif
+
+/*
  * USE_POSIX_FADVISE controls whether Postgres will attempt to use the
  * posix_fadvise() kernel call.  Usually the automatic configure tests are
  * sufficient, but some older Linux distributions had broken versions of
