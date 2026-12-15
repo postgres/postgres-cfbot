@@ -470,7 +470,28 @@ alter domain ddef1 drop default;
 insert into domdeftest default values;
 select * from domdeftest;
 
+-- Check that prepared statements notice changes of the domain's default
+prepare domdefins as insert into domdeftest default values returning *;
+execute domdefins;
+alter domain ddef1 set default 43;
+execute domdefins;
+alter domain ddef1 drop default;
+execute domdefins;
+deallocate domdefins;
+
+-- ... even if a rule redirects the query to a table not using the domain
+create table domdeflog (col1 int);
+create rule domdefrule as on insert to domdeftest
+  do instead insert into domdeflog values (new.col1);
+prepare domdefins as insert into domdeftest default values;
+execute domdefins;
+alter domain ddef1 set default 44;
+execute domdefins;
+select * from domdeflog;
+deallocate domdefins;
+
 drop table domdeftest;
+drop table domdeflog;
 
 -- Test ALTER DOMAIN .. CONSTRAINT ..
 create domain con as integer;
