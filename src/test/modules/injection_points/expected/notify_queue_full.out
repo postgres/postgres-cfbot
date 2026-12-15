@@ -1,6 +1,6 @@
 Parsed test spec with 2 sessions
 
-starting permutation: l_listen l_begin n_fill n_notify l_unlisten n_notify n_usage
+starting permutation: l_listen l_begin n_fill n_small n_notify l_unlisten n_notify n_usage
 step l_listen: LISTEN ch_fill;
 step l_begin: BEGIN;
 step n_fill: 
@@ -15,10 +15,25 @@ step n_fill:
 	$$;
 
 ERROR:  too many notifications in the NOTIFY queue
-step n_notify: NOTIFY ch_other, 'after';
+step n_small: NOTIFY ch_other, 'small';
+step n_notify: 
+	DO $$
+	BEGIN
+		PERFORM pg_notify('ch_other',
+			repeat('x', current_setting('block_size')::int * 3 / 4));
+	END
+	$$;
+
 ERROR:  too many notifications in the NOTIFY queue
 step l_unlisten: UNLISTEN *; COMMIT;
-step n_notify: NOTIFY ch_other, 'after';
+step n_notify: 
+	DO $$
+	BEGIN
+		PERFORM pg_notify('ch_other',
+			repeat('x', current_setting('block_size')::int * 3 / 4));
+	END
+	$$;
+
 step n_usage: SELECT pg_notification_queue_usage() < 0.1 AS mostly_empty;
 mostly_empty
 ------------
@@ -33,7 +48,14 @@ step n_big:
 	  FROM generate_series(1, 66) g;
 
 ERROR:  too many notifications in the NOTIFY queue
-step n_notify: NOTIFY ch_other, 'after';
+step n_notify: 
+	DO $$
+	BEGIN
+		PERFORM pg_notify('ch_other',
+			repeat('x', current_setting('block_size')::int * 3 / 4));
+	END
+	$$;
+
 step n_usage: SELECT pg_notification_queue_usage() < 0.1 AS mostly_empty;
 mostly_empty
 ------------
