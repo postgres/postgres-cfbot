@@ -4064,6 +4064,14 @@ insert into uv_iocu_view (aa) values (1)
  Rejected: ("table default",1,"(1,""table default"")") |  1 | (1,"Rejected: (""table default"",1,""(1,""""table default"""")"")")
 (1 row)
 
+insert into uv_iocu_view (aa) values (1)
+   on conflict (aa) do update set bb = default;
+select * from uv_iocu_view;
+      bb       | aa |         cc          
+---------------+----+---------------------
+ table default |  1 | (1,"table default")
+(1 row)
+
 alter view uv_iocu_view alter column bb set default 'view default';
 insert into uv_iocu_view (aa) values (1)
    on conflict (aa) do update set bb = 'Rejected: '||excluded.*;
@@ -4366,6 +4374,35 @@ select * from base_tab_def order by a, e nulls first;
  3 | View default | Table default | View default | 
  3 | View default | Table default |              | xxx
 (6 rows)
+
+-- Test UPDATE, which should also use table defaults, unless overridden by view
+-- defaults.
+drop rule base_tab_def_view_ins_rule on base_tab_def_view;
+truncate base_tab_def;
+insert into base_tab_def select i, 'x', 'x', 'x', 'x' from generate_series(1, 3) i;
+update base_tab_def_view set b = default, c = default, e = default where a = 1;
+merge into base_tab_def_view t using (values (2)) v(a) on t.a = v.a
+  when matched then update set b = default, c = default, e = default;
+select * from base_tab_def order by a;
+ a |      b       |       c       | d | e 
+---+--------------+---------------+---+---
+ 1 | View default | Table default | x | 
+ 2 | View default | Table default | x | 
+ 3 | x            | x             | x | x
+(3 rows)
+
+-- A DO ALSO rule should see NULLs where there are no view defaults.
+create rule base_tab_def_view_upd_rule as on update to base_tab_def_view
+  do also insert into base_tab_def values (new.a + 10, new.b, new.c, new.d, new.e);
+update base_tab_def_view set b = default, c = default, e = default where a = 3;
+select * from base_tab_def order by a;
+ a  |      b       |       c       | d | e 
+----+--------------+---------------+---+---
+  1 | View default | Table default | x | 
+  2 | View default | Table default | x | 
+  3 | View default | Table default | x | 
+ 13 | View default |               | x | 
+(4 rows)
 
 drop view base_tab_def_view;
 drop table base_tab_def;
