@@ -2868,9 +2868,10 @@ set_baserel_partition_key_exprs(PlannerInfo *root,
 			lc = lnext(partkey->partexprs, lc);
 
 			/*
-			 * After fixing the varno, we need to run the expression through
-			 * const-simplification again, using a valid "root".  This ensures
-			 * that NullTest quals for Vars can be properly reduced.
+			 * The relcache doesn't const-simplify partition key expressions.
+			 * After fixing the varno, simplify the expression using a valid
+			 * "root", the same way as the query expressions it is compared
+			 * to.
 			 */
 			partexpr = (Expr *)
 				eval_const_expressions(root, (Node *) partexpr);
