@@ -102,7 +102,6 @@ hash_xlog_init_bitmap_page(XLogReaderState *record)
 static void
 hash_xlog_insert(XLogReaderState *record)
 {
-	HashMetaPage metap;
 	XLogRecPtr	lsn = record->EndRecPtr;
 	xl_hash_insert *xlrec = (xl_hash_insert *) XLogRecGetData(record);
 	Buffer		buffer;
@@ -117,24 +116,6 @@ hash_xlog_insert(XLogReaderState *record)
 
 		if (PageAddItem(page, datapos, datalen, xlrec->offnum, false, false) == InvalidOffsetNumber)
 			elog(PANIC, "hash_xlog_insert: failed to add item");
-
-		PageSetLSN(page, lsn);
-		MarkBufferDirty(buffer);
-	}
-	if (BufferIsValid(buffer))
-		UnlockReleaseBuffer(buffer);
-
-	if (XLogReadBufferForRedo(record, 1, &buffer) == BLK_NEEDS_REDO)
-	{
-		/*
-		 * Note: in normal operation, we'd update the metapage while still
-		 * holding lock on the page we inserted into.  But during replay it's
-		 * not necessary to hold that lock, since no other index updates can
-		 * be happening concurrently.
-		 */
-		page = BufferGetPage(buffer);
-		metap = HashPageGetMeta(page);
-		metap->hashm_ntuples += 1;
 
 		PageSetLSN(page, lsn);
 		MarkBufferDirty(buffer);

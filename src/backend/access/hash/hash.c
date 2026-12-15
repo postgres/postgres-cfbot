@@ -960,6 +960,19 @@ hashbucketcleanup(Relation rel, Bucket cur_bucket, Buffer bucket_buf,
 				clear_dead_marking = true;
 			}
 
+			/*
+			 * Deleting tuples changes the bucket's contents, so a bucket we
+			 * had marked unsplittable (a run of equal hash codes a split
+			 * could not separate; see _hash_doinsert()) may be splittable
+			 * again.  Clear the mark on the primary page so the overflow
+			 * split signal is reconsidered.  A hash index never merges or
+			 * drops buckets, so this verdict has to be revisited at the
+			 * access method's maintenance points, here and at an actual
+			 * split, or a bucket could stay frozen oversized forever.
+			 */
+			if (buf == bucket_buf && H_BUCKET_UNSPLITTABLE(opaque))
+				opaque->hasho_flag &= ~LH_BUCKET_UNSPLITTABLE;
+
 			MarkBufferDirty(buf);
 
 			/* XLOG stuff */
