@@ -5203,7 +5203,8 @@ jtCopyValue(JsonbIterator **it, JsonbInState *st)
 }
 
 /*
- * Compute the value that an INSERT or REPLACE stores, applying ON NULL.
+ * Compute the value that an INSERT or REPLACE stores, applying ON NULL to
+ * an input expression, or ON EMPTY and ON ERROR to a PATH source.
  *
  * The caller must already have applied the rules about whether the target
  * exists: the standard evaluates the value only once it knows that the
@@ -5218,7 +5219,77 @@ jtComputeValue(JsonTransformExprState *jtstate, JsonbValue *buf,
 {
 	JsonTransformAction *action = jtstate->jsexpr->action;
 
-	if (jtstate->action_value.isnull)
+	if (action->value_is_path)
+	{
+		/*
+		 * "= PATH <jsonpath>" source: derive the value by running the source
+		 * jsonpath against the input document with the PASSING variables.
+		 * Exactly one item is required: zero items trigger ON EMPTY, while
+		 * more than one item, like an evaluation error, triggers ON ERROR.
+		 * (ON NULL does not apply to a PATH source; a JSON null item is a
+		 * value like any other.)
+		 *
+		 * We ask JsonPathQuery() to wrap the items in an array and count them
+		 * ourselves, rather than letting it reject a multi-item result, so
+		 * that the error names JSON_TRANSFORM instead of JSON_QUERY.
+		 */
+		JsonPath   *jp_src = DatumGetJsonPathP(jtstate->source_pathspec.value);
+		bool		throw_error = (action->on_error == JSON_TRANSFORM_BEHAVIOR_ERROR);
+		bool		src_empty = false;
+		bool		src_error = false;
+		Datum		srcval;
+
+		srcval = JsonPathQuery(jtstate->formatted_expr.value, jp_src,
+							   JSW_UNCONDITIONAL, &src_empty,
+							   throw_error ? NULL : &src_error,
+							   jtstate->args, NULL);
+
+		if (!src_error && !src_empty)
+		{
+			Jsonb	   *items = DatumGetJsonbP(srcval);
+
+			if (JsonContainerSize(&items->root) > 1)
+			{
+				if (throw_error)
+					ereport(ERROR,
+							errcode(ERRCODE_MORE_THAN_ONE_SQL_JSON_ITEM),
+							errmsg("JSON_TRANSFORM source path must return a single SQL/JSON item"));
+				src_error = true;
+			}
+			else
+			{
+				*val = getIthJsonbValueFromContainer(&items->root, 0);
+				return JT_VALUE_STORE;
+			}
+		}
+
+		if (src_error)
+		{
+			/* soft error (incl. >1 item); on_error is IGNORE or NULL */
+			if (action->on_error == JSON_TRANSFORM_BEHAVIOR_IGNORE)
+				return JT_VALUE_IGNORE;
+		}
+		else
+		{
+			Assert(src_empty);
+			switch (action->on_empty)
+			{
+				case JSON_TRANSFORM_BEHAVIOR_ERROR:
+					ereport(ERROR,
+							errcode(ERRCODE_NO_SQL_JSON_ITEM),
+							errmsg("no SQL/JSON item found for the JSON_TRANSFORM source path"));
+					break;
+				case JSON_TRANSFORM_BEHAVIOR_IGNORE:
+					return JT_VALUE_IGNORE;
+				default:
+					break;
+			}
+		}
+
+		/* NULL ON ERROR or NULL ON EMPTY: store a JSON null */
+		buf->type = jbvNull;
+	}
+	else if (jtstate->action_value.isnull)
 	{
 		switch (action->on_null)
 		{
@@ -5485,7 +5556,11 @@ jtSetPath(JsonbIterator **it, JsonbInState *st,
  *   jtstate->pathspec       : the compiled target jsonpath Datum (non-null)
  *   jtstate->action_value   : the INSERT/REPLACE value or RENAME's new key
  *                             name (isnull=true for REMOVE, or if the user
- *                             passed NULL)
+ *                             passed NULL; unused for a PATH source)
+ *   jtstate->source_pathspec: the compiled source jsonpath Datum, for the
+ *                             "= PATH <jsonpath>" form (non-null)
+ *   jtstate->args           : the PASSING variables, used only by the PATH
+ *                             source
  *
  * We follow the order in which the SQL standard evaluates the action:
  *
@@ -5494,7 +5569,8 @@ jtSetPath(JsonbIterator **it, JsonbInState *st,
  *    applied to a non-object.  No ON clause suppresses these.
  * 2. Apply ON EXISTING (INSERT) or ON MISSING (the other operations),
  *    depending on whether the path found anything.
- * 3. Only then compute the value, applying ON NULL.
+ * 3. Only then compute the value, applying ON NULL to an input expression
+ *    or ON EMPTY and ON ERROR to a PATH source.
  * 4. Rebuild the document with the action applied.
  *
  * For step 4 we convert the jsonpath to a list of accessor steps (member
@@ -5507,8 +5583,7 @@ jtSetPath(JsonbIterator **it, JsonbInState *st,
  *
  * The per-action behaviors (action->on_existing / on_missing / on_null) are
  * resolved during parse analysis from the user's clauses plus the standard's
- * implicit defaults; here we just honor them.  ON EMPTY / ON ERROR are not
- * yet supported (rejected at parse time).
+ * implicit defaults; here we just honor them.
  */
 void
 ExecEvalJsonTransform(ExprState *state, ExprEvalStep *op,
