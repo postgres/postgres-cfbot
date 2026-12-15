@@ -625,3 +625,138 @@ SELECT JSON_VALUE(x, '$' RETURNING json) FROM (VALUES ('1'::json), ('null'), ('2
 SELECT JSON_VALUE(x, '$.a' RETURNING jsonb) FROM (VALUES ('{"a": 1}'::jsonb), ('{}'), ('{"a": 2}')) v(x);
 SELECT JSON_VALUE(x, 'strict $.a' RETURNING jsonb) FROM (VALUES ('{"a": 1}'::jsonb), ('[]'), ('{"a": 2}')) v(x);
 SELECT JSON_VALUE(x, '$' RETURNING jsonb) FROM (VALUES ('1'::jsonb), (NULL), ('2')) v(x);
+
+-- Test deparsing of a DEFAULT expression that was coerced to a length-limited
+-- RETURNING type.  The assignment cast made by the parser raises an error for
+-- a too long value, so it must not be deparsed as an explicit cast, which
+-- would truncate the value instead.  A cast written by the user must be kept.
+CREATE VIEW queryfuncs_view_default AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING varchar(3)
+				  DEFAULT lower('ABCDEF'::text) ON EMPTY) AS r;
+\sv queryfuncs_view_default;
+SELECT * FROM queryfuncs_view_default;
+SELECT pg_get_viewdef('queryfuncs_view_default'::regclass) AS def \gset
+CREATE VIEW queryfuncs_view_default_re AS :def
+SELECT * FROM queryfuncs_view_default_re;
+CREATE VIEW queryfuncs_view_default_cast AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING varchar(3)
+				  DEFAULT lower('ABCDEF'::text)::varchar(3) ON EMPTY) AS r;
+\sv queryfuncs_view_default_cast;
+SELECT * FROM queryfuncs_view_default_cast;
+-- same for a domain over a length-limited type
+CREATE DOMAIN queryfuncs_d_varchar3 AS varchar(3);
+CREATE VIEW queryfuncs_view_default_dom AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_d_varchar3
+				  DEFAULT lower('ABCDEF'::text) ON EMPTY) AS r;
+\sv queryfuncs_view_default_dom;
+SELECT * FROM queryfuncs_view_default_dom;
+SELECT pg_get_viewdef('queryfuncs_view_default_dom'::regclass) AS def \gset
+CREATE VIEW queryfuncs_view_default_dom_re AS :def
+SELECT * FROM queryfuncs_view_default_dom_re;
+-- same for JSON_QUERY with a bit string type, and for a JSON_TABLE column,
+-- both with ON ERROR
+CREATE VIEW queryfuncs_view_default_bit AS
+SELECT JSON_QUERY(jsonb '{}', 'strict $.a' RETURNING bit(3)
+				  DEFAULT b'10' || b'101' ON ERROR) AS r;
+\sv queryfuncs_view_default_bit;
+SELECT * FROM queryfuncs_view_default_bit;
+SELECT pg_get_viewdef('queryfuncs_view_default_bit'::regclass) AS def \gset
+CREATE VIEW queryfuncs_view_default_bit_re AS :def
+SELECT * FROM queryfuncs_view_default_bit_re;
+CREATE VIEW queryfuncs_view_default_jt AS
+SELECT * FROM JSON_TABLE(jsonb '{}', '$'
+	COLUMNS (r varchar(3) PATH 'strict $.a'
+			 DEFAULT lower('ABCDEF'::text) ON ERROR));
+\sv queryfuncs_view_default_jt;
+SELECT * FROM queryfuncs_view_default_jt;
+SELECT pg_get_viewdef('queryfuncs_view_default_jt'::regclass) AS def \gset
+CREATE VIEW queryfuncs_view_default_jt_re AS :def
+SELECT * FROM queryfuncs_view_default_jt_re;
+-- a string literal for a domain with its own collation must read back
+CREATE DOMAIN queryfuncs_d_coll AS text COLLATE "C";
+CREATE VIEW queryfuncs_view_default_coll AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_d_coll
+				  DEFAULT 'none' ON EMPTY) AS r;
+\sv queryfuncs_view_default_coll;
+SELECT * FROM queryfuncs_view_default_coll;
+SELECT pg_get_viewdef('queryfuncs_view_default_coll'::regclass) AS def \gset
+CREATE VIEW queryfuncs_view_default_coll_re AS :def
+SELECT * FROM queryfuncs_view_default_coll_re;
+CREATE DOMAIN queryfuncs_d_coll3 AS varchar(3) COLLATE "C";
+CREATE VIEW queryfuncs_view_default_coll3 AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_d_coll3
+				  DEFAULT 'ABCDEF' ON EMPTY) AS r;
+\sv queryfuncs_view_default_coll3;
+SELECT * FROM queryfuncs_view_default_coll3;
+SELECT pg_get_viewdef('queryfuncs_view_default_coll3'::regclass) AS def \gset
+CREATE VIEW queryfuncs_view_default_coll3_re AS :def
+SELECT * FROM queryfuncs_view_default_coll3_re;
+-- a literal for a type without a collation must not be read back differently
+SET datestyle = 'ISO, DMY';
+CREATE VIEW queryfuncs_view_default_date AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING date
+				  DEFAULT '01/02/2026' ON EMPTY) AS r;
+SET datestyle = 'ISO, MDY';
+\sv queryfuncs_view_default_date;
+SELECT * FROM queryfuncs_view_default_date;
+RESET datestyle;
+CREATE VIEW queryfuncs_view_default_interval AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING interval minute
+				  DEFAULT '5' ON EMPTY) AS r;
+\sv queryfuncs_view_default_interval;
+SELECT * FROM queryfuncs_view_default_interval;
+-- a COLLATE that the coercion discards must not be printed, as the view does
+-- not depend on the collation
+CREATE COLLATION queryfuncs_coll FROM "C";
+CREATE VIEW queryfuncs_view_default_collate AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING int
+				  DEFAULT '1'::text COLLATE queryfuncs_coll ON EMPTY) AS i,
+	JSON_VALUE(jsonb '{}', '$.a' RETURNING date
+			   DEFAULT '2026-02-01' COLLATE queryfuncs_coll ON EMPTY) AS d,
+	JSON_VALUE(jsonb '{}', '$.a' RETURNING varchar
+			   DEFAULT ('a'::text COLLATE queryfuncs_coll) COLLATE "default" ON EMPTY) AS v;
+\sv queryfuncs_view_default_collate;
+DROP COLLATION queryfuncs_coll;
+SELECT * FROM queryfuncs_view_default_collate;
+-- the collation of DEFAULT before coercion must not affect the result's
+CREATE FUNCTION queryfuncs_f_coll(text) RETURNS queryfuncs_d_coll
+LANGUAGE sql IMMUTABLE RETURN $1::queryfuncs_d_coll;
+SELECT pg_collation_for(JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_d_coll3
+								   DEFAULT queryfuncs_f_coll('abc' COLLATE "POSIX") ON EMPTY));
+-- EXPLAIN must show the argument of an inlined function in DEFAULT
+CREATE FUNCTION queryfuncs_f_param(text) RETURNS text LANGUAGE sql IMMUTABLE
+RETURN JSON_VALUE(jsonb '{}', '$.a' RETURNING text DEFAULT lower($1) ON EMPTY);
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT queryfuncs_f_param(x) FROM (VALUES ('A'), ('B')) v(x);
+
+DROP FUNCTION queryfuncs_f_coll, queryfuncs_f_param;
+DROP VIEW queryfuncs_view_default, queryfuncs_view_default_re,
+	queryfuncs_view_default_cast, queryfuncs_view_default_dom,
+	queryfuncs_view_default_dom_re, queryfuncs_view_default_bit,
+	queryfuncs_view_default_bit_re, queryfuncs_view_default_jt,
+	queryfuncs_view_default_jt_re, queryfuncs_view_default_coll,
+	queryfuncs_view_default_coll_re, queryfuncs_view_default_coll3,
+	queryfuncs_view_default_coll3_re, queryfuncs_view_default_date,
+	queryfuncs_view_default_interval, queryfuncs_view_default_collate;
+DROP DOMAIN queryfuncs_d_varchar3, queryfuncs_d_coll, queryfuncs_d_coll3;
+
+-- Test boolean DEFAULT expressions, which are converted to jsonb first if the
+-- RETURNING type isn't boolean or integer
+SELECT JSON_VALUE(jsonb '{}', '$.a' DEFAULT true ON EMPTY) AS t,
+	JSON_QUERY(jsonb '{}', '$.a' DEFAULT 2 > 1 ON EMPTY) AS e,
+	JSON_VALUE(jsonb '{}', '$.a' DEFAULT NULL::bool ON EMPTY) IS NULL AS n;
+CREATE DOMAIN queryfuncs_d_bool AS bool;
+CREATE VIEW queryfuncs_view_default_bool AS
+SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_d_bool
+				  DEFAULT 'true' ON EMPTY) AS r;
+\sv queryfuncs_view_default_bool;
+SELECT pg_get_viewdef('queryfuncs_view_default_bool'::regclass) AS def \gset
+CREATE VIEW queryfuncs_view_default_bool_re AS :def
+SELECT * FROM queryfuncs_view_default_bool_re;
+-- the conversion must be immutable
+CREATE TABLE queryfuncs_t_bool (j jsonb);
+CREATE INDEX ON queryfuncs_t_bool ((JSON_VALUE(j, '$.a' DEFAULT true ON EMPTY)));
+
+DROP TABLE queryfuncs_t_bool;
+DROP VIEW queryfuncs_view_default_bool, queryfuncs_view_default_bool_re;
+DROP DOMAIN queryfuncs_d_bool;
