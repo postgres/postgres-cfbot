@@ -1851,17 +1851,13 @@ SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING varchar(3)
 				  DEFAULT lower('ABCDEF'::text) ON EMPTY) AS r;
 \sv queryfuncs_view_default;
 CREATE OR REPLACE VIEW public.queryfuncs_view_default AS
- SELECT JSON_VALUE('{}'::jsonb, '$."a"' RETURNING character varying(3) DEFAULT lower('ABCDEF'::text)::character varying(3) ON EMPTY) AS r
+ SELECT JSON_VALUE('{}'::jsonb, '$."a"' RETURNING character varying(3) DEFAULT lower('ABCDEF'::text) ON EMPTY) AS r
 SELECT * FROM queryfuncs_view_default;
 ERROR:  value too long for type character varying(3)
 SELECT pg_get_viewdef('queryfuncs_view_default'::regclass) AS def \gset
 CREATE VIEW queryfuncs_view_default_re AS :def
 SELECT * FROM queryfuncs_view_default_re;
-  r  
------
- abc
-(1 row)
-
+ERROR:  value too long for type character varying(3)
 CREATE VIEW queryfuncs_view_default_cast AS
 SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING varchar(3)
 				  DEFAULT lower('ABCDEF'::text)::varchar(3) ON EMPTY) AS r;
@@ -1881,17 +1877,13 @@ SELECT JSON_VALUE(jsonb '{}', '$.a' RETURNING queryfuncs_d_varchar3
 				  DEFAULT lower('ABCDEF'::text) ON EMPTY) AS r;
 \sv queryfuncs_view_default_dom;
 CREATE OR REPLACE VIEW public.queryfuncs_view_default_dom AS
- SELECT JSON_VALUE('{}'::jsonb, '$."a"' RETURNING queryfuncs_d_varchar3 DEFAULT lower('ABCDEF'::text)::queryfuncs_d_varchar3 ON EMPTY) AS r
+ SELECT JSON_VALUE('{}'::jsonb, '$."a"' RETURNING queryfuncs_d_varchar3 DEFAULT lower('ABCDEF'::text) ON EMPTY) AS r
 SELECT * FROM queryfuncs_view_default_dom;
 ERROR:  value too long for type character varying(3)
 SELECT pg_get_viewdef('queryfuncs_view_default_dom'::regclass) AS def \gset
 CREATE VIEW queryfuncs_view_default_dom_re AS :def
 SELECT * FROM queryfuncs_view_default_dom_re;
-  r  
------
- abc
-(1 row)
-
+ERROR:  value too long for type character varying(3)
 -- same for JSON_QUERY with a bit string type, and for a JSON_TABLE column,
 -- both with ON ERROR
 CREATE VIEW queryfuncs_view_default_bit AS
@@ -1899,17 +1891,13 @@ SELECT JSON_QUERY(jsonb '{}', 'strict $.a' RETURNING bit(3)
 				  DEFAULT b'10' || b'101' ON ERROR) AS r;
 \sv queryfuncs_view_default_bit;
 CREATE OR REPLACE VIEW public.queryfuncs_view_default_bit AS
- SELECT JSON_QUERY('{}'::jsonb, 'strict $."a"' RETURNING bit(3) WITHOUT WRAPPER KEEP QUOTES DEFAULT (('10'::"bit"::bit varying || '101'::"bit"::bit varying))::bit(3) ON ERROR) AS r
+ SELECT JSON_QUERY('{}'::jsonb, 'strict $."a"' RETURNING bit(3) WITHOUT WRAPPER KEEP QUOTES DEFAULT (('10'::"bit"::bit varying || '101'::"bit"::bit varying)) ON ERROR) AS r
 SELECT * FROM queryfuncs_view_default_bit;
 ERROR:  bit string length 5 does not match type bit(3)
 SELECT pg_get_viewdef('queryfuncs_view_default_bit'::regclass) AS def \gset
 CREATE VIEW queryfuncs_view_default_bit_re AS :def
 SELECT * FROM queryfuncs_view_default_bit_re;
-  r  
------
- 101
-(1 row)
-
+ERROR:  bit string length 5 does not match type bit(3)
 CREATE VIEW queryfuncs_view_default_jt AS
 SELECT * FROM JSON_TABLE(jsonb '{}', '$'
 	COLUMNS (r varchar(3) PATH 'strict $.a'
@@ -1920,7 +1908,7 @@ CREATE OR REPLACE VIEW public.queryfuncs_view_default_jt AS
    FROM JSON_TABLE(
             '{}'::jsonb, '$' AS json_table_path_0
             COLUMNS (
-                r character varying(3) PATH 'strict $."a"' DEFAULT lower('ABCDEF'::text)::character varying(3) ON ERROR
+                r character varying(3) PATH 'strict $."a"' DEFAULT lower('ABCDEF'::text) ON ERROR
             )
         )
 SELECT * FROM queryfuncs_view_default_jt;
@@ -1928,11 +1916,7 @@ ERROR:  value too long for type character varying(3)
 SELECT pg_get_viewdef('queryfuncs_view_default_jt'::regclass) AS def \gset
 CREATE VIEW queryfuncs_view_default_jt_re AS :def
 SELECT * FROM queryfuncs_view_default_jt_re;
-  r  
------
- abc
-(1 row)
-
+ERROR:  value too long for type character varying(3)
 DROP VIEW queryfuncs_view_default, queryfuncs_view_default_re,
 	queryfuncs_view_default_cast, queryfuncs_view_default_dom,
 	queryfuncs_view_default_dom_re, queryfuncs_view_default_bit,
