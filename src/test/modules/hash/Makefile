@@ -1,8 +1,8 @@
 # src/test/modules/hash/Makefile
 
-EXTRA_INSTALL = src/test/modules/injection_points
+EXTRA_INSTALL = src/test/modules/injection_points contrib/pageinspect
 
-REGRESS = hash_incomplete_splits
+REGRESS = hash_incomplete_splits hash_overflow_split
 
 ifdef USE_PGXS
 PG_CONFIG = pg_config

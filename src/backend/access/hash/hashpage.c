@@ -644,14 +644,14 @@ restart_expand:
 	metap = HashPageGetMeta(BufferGetPage(metabuf));
 
 	/*
-	 * Check to see if split is still needed; someone else might have already
-	 * done one while we waited for the lock.
-	 *
-	 * Make sure this stays in sync with _hash_doinsert()
+	 * The caller decided a split is wanted because an insert had to allocate
+	 * a new overflow page for a splittable bucket (see _hash_doinsert()).
+	 * There is no longer a tuple-count threshold to re-check here; proceed
+	 * unless maxbucket has reached its ceiling.  A concurrent split that
+	 * already relieved the pressure is harmless: this split just advances
+	 * maxbucket by one, which is self-limiting because each split raises the
+	 * bucket count and so lowers the average load that drives the signal.
 	 */
-	if (metap->hashm_ntuples <=
-		(double) metap->hashm_ffactor * (metap->hashm_maxbucket + 1))
-		goto fail;
 
 	/*
 	 * Can't split anymore if maxbucket has reached its maximum possible
@@ -1094,6 +1094,7 @@ _hash_splitbucket(Relation rel,
 	Size		all_tups_size = 0;
 	int			i;
 	uint16		nitups = 0;
+	uint64		nmoved = 0;		/* tuples moved to the new bucket */
 	XLogRecPtr	recptr;
 
 	bucket_obuf = obuf;
@@ -1212,6 +1213,7 @@ _hash_splitbucket(Relation rel,
 
 				itups[nitups++] = new_itup;
 				all_tups_size += itemsz;
+				nmoved++;
 			}
 			else
 			{
@@ -1285,6 +1287,22 @@ _hash_splitbucket(Relation rel,
 
 	oopaque->hasho_flag &= ~LH_BUCKET_BEING_SPLIT;
 	nopaque->hasho_flag &= ~LH_BUCKET_BEING_POPULATED;
+
+	/*
+	 * Record whether this split could separate the old bucket's tuples.  If
+	 * it moved none, the bucket holds a run of equal hash codes that a split
+	 * cannot divide, so mark it so the overflow-page insert signal stops
+	 * asking to split on its account (see _hash_doinsert()).  If it did move
+	 * tuples, clear any stale mark.  The mark must be revisited like this at
+	 * each split, and at vacuum (see hashbucketcleanup()), because a hash
+	 * index never merges or drops buckets: nothing else would ever lift a
+	 * mark once set, and the bucket would stay frozen oversized even after
+	 * its duplicates were replaced by distinct keys.
+	 */
+	if (nmoved == 0)
+		oopaque->hasho_flag |= LH_BUCKET_UNSPLITTABLE;
+	else
+		oopaque->hasho_flag &= ~LH_BUCKET_UNSPLITTABLE;
 
 	/*
 	 * After the split is finished, mark the old bucket to indicate that it
