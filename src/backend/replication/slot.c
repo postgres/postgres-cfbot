@@ -1269,6 +1269,9 @@ ReplicationSlotsComputeRequiredXmin(bool already_locked)
 		ReplicationSlot *s = &ReplicationSlotCtl->replication_slots[i];
 		TransactionId effective_xmin;
 		TransactionId effective_catalog_xmin;
+#ifdef USE_ASSERT_CHECKING
+		TransactionId catalog_xmin;
+#endif
 		bool		invalidated;
 
 		if (!s->in_use)
@@ -1277,12 +1280,24 @@ ReplicationSlotsComputeRequiredXmin(bool already_locked)
 		SpinLockAcquire(&s->mutex);
 		effective_xmin = s->effective_xmin;
 		effective_catalog_xmin = s->effective_catalog_xmin;
+#ifdef USE_ASSERT_CHECKING
+		catalog_xmin = s->data.catalog_xmin;
+#endif
 		invalidated = s->data.invalidated != RS_INVAL_NONE;
 		SpinLockRelease(&s->mutex);
 
 		/* invalidated slots need not apply */
 		if (invalidated)
 			continue;
+
+		/*
+		 * The effective catalog_xmin must never be ahead of the persisted
+		 * catalog_xmin; otherwise catalog tuples still needed by the slot
+		 * after a restart or a later xmin update could be removed.
+		 */
+		Assert(!TransactionIdIsValid(effective_catalog_xmin) ||
+			   (TransactionIdIsValid(catalog_xmin) &&
+				!TransactionIdFollows(effective_catalog_xmin, catalog_xmin)));
 
 		/* check the data xmin */
 		if (TransactionIdIsValid(effective_xmin) &&
