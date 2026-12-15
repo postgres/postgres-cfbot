@@ -15,6 +15,7 @@
  */
 #include "postgres.h"
 
+#include "access/table.h"
 #include "access/transam.h"
 #include "catalog/pg_type.h"
 #include "nodes/makefuncs.h"
@@ -28,6 +29,8 @@
 #include "parser/parse_relation.h"
 #include "rewrite/rewriteManip.h"
 #include "tcop/utility.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
 #include "utils/syscache.h"
 
 
@@ -213,6 +216,8 @@ static List *set_windowagg_runcondition_references(PlannerInfo *root,
 static void record_elided_node(PlannerGlobal *glob, int plan_node_id,
 							   NodeTag elided_type, Bitmapset *relids,
 							   List *child_append_relid_sets);
+static void record_domain_default_dependencies(PlannerInfo *root,
+											   Query *query);
 
 
 /*****************************************************************************
@@ -3695,11 +3700,12 @@ record_plan_function_dependency(PlannerInfo *root, Oid funcid)
  *
  * This is exported so that eval_const_expressions can record a
  * dependency on a domain that it's removed a CoerceToDomain node for.
+ * Within this module, it's used to record dependencies on domains whose
+ * defaults the rewriter may have inserted into a query.
  *
  * We don't currently need to record dependencies on domains that the
  * plan contains CoerceToDomain nodes for, though that might change in
- * future.  Hence, this isn't actually called in this module, though
- * someday fix_expr_common might call it.
+ * future.  If so, fix_expr_common would be the place to call this.
  */
 void
 record_plan_type_dependency(PlannerInfo *root, Oid typid)
@@ -3726,6 +3732,55 @@ record_plan_type_dependency(PlannerInfo *root, Oid typid)
 }
 
 /*
+ * record_domain_default_dependencies
+ *		Mark the query as depending on the domains that could have supplied
+ *		column defaults for its target relations.
+ *
+ * The rewriter replaces an omitted or DEFAULT column with the default of the
+ * column's domain, if the column has none of its own.  That can't be detected
+ * by looking for the default expression, since if the domain has no default
+ * the rewriter might leave no trace in the query.  Instead, record every domain
+ * used as a column type of a target relation.
+ *
+ * Rule and view expansion can leave a query whose resultRelation isn't the
+ * relation the defaults were taken from.  However, the original target's
+ * permissions must still be checked, so we can identify all such relations by
+ * the permissions they require.  (This also catches SELECT FOR UPDATE, which is
+ * harmless.)
+ */
+static void
+record_domain_default_dependencies(PlannerInfo *root, Query *query)
+{
+	foreach_node(RTEPermissionInfo, perminfo, query->rteperminfos)
+	{
+		Relation	rel;
+		TupleDesc	tupdesc;
+
+		if ((perminfo->requiredPerms & (ACL_INSERT | ACL_UPDATE)) == 0)
+			continue;
+
+		/* The parser or rewriter already locked the relation */
+		rel = table_open(perminfo->relid, NoLock);
+		tupdesc = RelationGetDescr(rel);
+
+		for (int i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+			/* Avoid catalog lookups for built-in types, which we'd ignore */
+			if (att->attisdropped ||
+				att->atttypid < (Oid) FirstUnpinnedObjectId)
+				continue;
+
+			if (get_typtype(att->atttypid) == TYPTYPE_DOMAIN)
+				record_plan_type_dependency(root, att->atttypid);
+		}
+
+		table_close(rel, NoLock);
+	}
+}
+
+/*
  * extract_query_dependencies
  *		Given a rewritten, but not yet planned, query or queries
  *		(i.e. a Query node or list of Query nodes), extract dependencies
@@ -3739,8 +3794,10 @@ record_plan_type_dependency(PlannerInfo *root, Oid typid)
  * reflect its additions of inlined functions and elided CoerceToDomain nodes
  * to the invalItems list.  This is obviously OK for functions, since we'll
  * see them in the original query tree anyway.  For domains, it's OK because
- * we don't care about domains unless they get elided.  That is, a plan might
- * have domain dependencies that the query tree doesn't.
+ * we don't care about domains' constraints unless they get elided.  That is, a
+ * plan might have domain dependencies that the query tree doesn't.  The query
+ * tree does depend on the defaults of domains used as column types of target
+ * relations, though; see record_domain_default_dependencies.
  */
 void
 extract_query_dependencies(Node *query,
@@ -3834,6 +3891,9 @@ extract_query_dependencies_walker(Node *node, PlannerInfo *context)
 				context->glob->relationOids =
 					lappend_oid(context->glob->relationOids, rte->relid);
 		}
+
+		/* Collect domains whose defaults the rewriter may have used */
+		record_domain_default_dependencies(context, query);
 
 		/* And recurse into the query's subexpressions */
 		return query_tree_walker(query, extract_query_dependencies_walker,
