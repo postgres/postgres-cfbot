@@ -135,16 +135,17 @@
  *	  signal is sent to it.
  *
  * 8. While writing notifications, PreCommit_Notify() records the queue head
- *	  position both before and after the write.  Because all writers serialize
- *	  on a cluster-wide heavyweight lock, no other backend can insert entries
- *	  between these two points.  SignalBackends() uses this fact to directly
- *	  advance the queue pointer for any backend that is still positioned at
- *	  the old head, or within the range written, but is not interested in any
- *	  of our notifications.  This avoids unnecessary wakeups for idle
- *	  listeners that have nothing to read.  Backends that are not interested
- *	  in our notifications, but cannot be directly advanced, are signaled only
- *	  if they are far behind the current queue head; that is to ensure that
- *	  we can advance the queue tail without undue delay.
+ *	  position both before and after the write.  Because the writer holds
+ *	  NotifyQueueLock in exclusive mode for its whole insertion, no other
+ *	  backend can insert entries between these two points.  SignalBackends()
+ *	  uses this fact to directly advance the queue pointer for any backend
+ *	  that is still positioned at the old head, or within the range written,
+ *	  but is not interested in any of our notifications.  This avoids
+ *	  unnecessary wakeups for idle listeners that have nothing to read.
+ *	  Backends that are not interested in our notifications, but cannot be
+ *	  directly advanced, are signaled only if they are far behind the current
+ *	  queue head; that is to ensure that we can advance the queue tail without
+ *	  undue delay.
  *
  * An application that listens on the same channel it notifies will get
  * NOTIFY messages for its own NOTIFYs.  These can be ignored, if not useful,
@@ -581,9 +582,9 @@ static bool amRegisteredListener = false;
 
 /*
  * Queue head positions for direct advancement.
- * These are captured during PreCommit_Notify while holding the heavyweight
- * lock on database 0, ensuring no other backend can insert notifications
- * between them.  SignalBackends uses these to advance idle backends.
+ * These are captured during PreCommit_Notify while holding NotifyQueueLock,
+ * ensuring no other backend can insert notifications between them.
+ * SignalBackends uses these to advance idle backends.
  */
 static QueuePosition queueHeadBeforeWrite;
 static QueuePosition queueHeadAfterWrite;
@@ -632,7 +633,8 @@ static void ApplyPendingListenActions(bool isCommit);
 static void CleanupListenersOnExit(void);
 static bool IsListeningOn(const char *channel);
 static void asyncQueueUnregister(void);
-static bool asyncQueueIsFull(void);
+static int	asyncQueueEntryLength(Notification *n);
+static bool asyncQueueHasRoomFor(ListCell *nextNotify);
 static bool asyncQueueAdvance(QueuePosition *position, int entryLength);
 static void asyncQueueNotificationToEntry(Notification *n, AsyncQueueEntry *qe);
 static ListCell *asyncQueueAddEntries(ListCell *nextNotify);
@@ -1243,7 +1245,6 @@ PreCommit_Notify(void)
 	if (pendingNotifies)
 	{
 		ListCell   *nextNotify;
-		bool		firstIteration = true;
 
 		/*
 		 * Build list of unique channel names being notified for use by
@@ -1326,80 +1327,61 @@ PreCommit_Notify(void)
 						 AccessExclusiveLock);
 
 		/*
+		 * Now push the notifications into the queue.
+		 *
 		 * For the direct advancement optimization in SignalBackends(), we
 		 * need to ensure that no other backend can insert queue entries
-		 * between queueHeadBeforeWrite and queueHeadAfterWrite.  The
-		 * heavyweight lock above provides this guarantee, since it serializes
-		 * all writers.
+		 * between queueHeadBeforeWrite and queueHeadAfterWrite.  We hold
+		 * NotifyQueueLock in EXCLUSIVE mode across all our insertions, even
+		 * if they span several pages, so that this doesn't depend on the
+		 * heavyweight lock above serializing all writers.
 		 *
-		 * Note: if the heavyweight lock were ever removed for scalability
-		 * reasons, we could achieve the same guarantee by holding
-		 * NotifyQueueLock in EXCLUSIVE mode across all our insertions, rather
-		 * than releasing and reacquiring it for each page as we do below.
+		 * So we must make sure there is room for all of our entries before we
+		 * add the first one.  A full queue is very uncommon and should really
+		 * not happen, given that we have so much space available in the SLRU
+		 * pages.  Nevertheless we need to deal with this possibility.  Note
+		 * that when we get here we are in the process of committing our
+		 * transaction, but we have not yet committed to clog, so at this
+		 * point in time we can still roll the transaction back.
 		 */
-
-		/* Initialize values to a safe default in case list is empty */
-		SET_QUEUE_POS(queueHeadBeforeWrite, 0, 0);
-		SET_QUEUE_POS(queueHeadAfterWrite, 0, 0);
-
-		/* Now push the notifications into the queue */
 		nextNotify = list_head(pendingNotifies->events);
-		while (nextNotify != NULL)
+		LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
+
+		/*
+		 * The tail is advanced only every QUEUE_CLEANUP_DELAY pages of new
+		 * entries, so it may lag behind, and while the queue is full nobody
+		 * adds entries to advance it.  Before giving up, advance it
+		 * ourselves.
+		 */
+		if (!asyncQueueHasRoomFor(nextNotify))
 		{
-			/*
-			 * Add the pending notifications to the queue.  We acquire and
-			 * release NotifyQueueLock once per page, which might be overkill
-			 * but it does allow readers to get in while we're doing this.
-			 *
-			 * A full queue is very uncommon and should really not happen,
-			 * given that we have so much space available in the SLRU pages.
-			 * Nevertheless we need to deal with this possibility. Note that
-			 * when we get here we are in the process of committing our
-			 * transaction, but we have not yet committed to clog, so at this
-			 * point in time we can still roll the transaction back.
-			 */
-			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
-			if (firstIteration)
-			{
-				queueHeadBeforeWrite = QUEUE_HEAD;
-
-				/*
-				 * Keep the tail from advancing past our entries until we've
-				 * committed or aborted.  Whoever set this before us has
-				 * released the heavyweight lock we now hold, so its
-				 * transaction has been removed from the ProcArray, and its
-				 * entries no longer need this protection.
-				 */
-				QUEUE_UNCOMMITTED_POS = QUEUE_HEAD;
-				QUEUE_HAVE_UNCOMMITTED = true;
-				setUncommittedPos = true;
-
-				firstIteration = false;
-			}
-
-			/*
-			 * The tail is advanced only every QUEUE_CLEANUP_DELAY pages of
-			 * new entries, so it may lag behind, and while the queue is full
-			 * nobody adds entries to advance it.  Before giving up, advance
-			 * it ourselves.  It won't pass our own entries, so a transaction
-			 * that needs more room than the whole queue still fails.
-			 */
-			if (asyncQueueIsFull())
-			{
-				LWLockRelease(NotifyQueueLock);
-				asyncQueueAdvanceTail();
-				LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
-			}
-
-			asyncQueueFillWarning();
-			if (asyncQueueIsFull())
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("too many notifications in the NOTIFY queue")));
-			nextNotify = asyncQueueAddEntries(nextNotify);
-			queueHeadAfterWrite = QUEUE_HEAD;
 			LWLockRelease(NotifyQueueLock);
+			asyncQueueAdvanceTail();
+			LWLockAcquire(NotifyQueueLock, LW_EXCLUSIVE);
 		}
+
+		asyncQueueFillWarning();
+		if (!asyncQueueHasRoomFor(nextNotify))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("too many notifications in the NOTIFY queue")));
+
+		queueHeadBeforeWrite = QUEUE_HEAD;
+
+		/*
+		 * Keep the tail from advancing past our entries until we've committed
+		 * or aborted.  Whoever set this before us has released the
+		 * heavyweight lock we now hold, so its transaction has been removed
+		 * from the ProcArray, and its entries no longer need this protection.
+		 */
+		QUEUE_UNCOMMITTED_POS = QUEUE_HEAD;
+		QUEUE_HAVE_UNCOMMITTED = true;
+		setUncommittedPos = true;
+
+		while (nextNotify != NULL)
+			nextNotify = asyncQueueAddEntries(nextNotify);
+		queueHeadAfterWrite = QUEUE_HEAD;
+		LWLockRelease(NotifyQueueLock);
 
 		/* Note that we don't clear pendingNotifies; AtCommit_Notify will. */
 	}
@@ -1997,18 +1979,46 @@ asyncQueueUnregister(void)
 }
 
 /*
- * Test whether there is room to insert more notification messages.
+ * Return the length of the queue entry for a notification.
+ */
+static int
+asyncQueueEntryLength(Notification *n)
+{
+	/* The terminators are already included in AsyncQueueEntryEmptySize */
+	return QUEUEALIGN(AsyncQueueEntryEmptySize + n->payload_len +
+					  n->channel_len);
+}
+
+/*
+ * Test whether there is room to add the notifications in the list of pending
+ * notifications, starting with the one in nextNotify, at the queue head.
+ *
+ * asyncQueueAddEntries() may write to a page only while it is less than
+ * max_notify_queue_pages ahead of the tail page.  Find the page it would
+ * write the last of them to, laying them out the same way it does.
  *
  * Caller must hold at least shared NotifyQueueLock.
  */
 static bool
-asyncQueueIsFull(void)
+asyncQueueHasRoomFor(ListCell *nextNotify)
 {
-	int64		headPage = QUEUE_POS_PAGE(QUEUE_HEAD);
+	QueuePosition pos = QUEUE_HEAD;
+	int64		lastPage = QUEUE_POS_PAGE(pos);
 	int64		tailPage = QUEUE_POS_PAGE(QUEUE_TAIL);
-	int64		occupied = headPage - tailPage;
+	ListCell   *lc;
 
-	return occupied >= max_notify_queue_pages;
+	for_each_cell(lc, pendingNotifies->events, nextNotify)
+	{
+		int			entryLength = asyncQueueEntryLength(lfirst(lc));
+
+		/* An entry that doesn't fit on the page goes on the next one */
+		if (QUEUE_POS_OFFSET(pos) + entryLength > QUEUE_PAGESIZE)
+			SET_QUEUE_POS(pos, QUEUE_POS_PAGE(pos) + 1, 0);
+		lastPage = QUEUE_POS_PAGE(pos);
+		asyncQueueAdvance(&pos, entryLength);
+	}
+
+	return lastPage - tailPage < max_notify_queue_pages;
 }
 
 /*
@@ -2054,15 +2064,11 @@ asyncQueueNotificationToEntry(Notification *n, AsyncQueueEntry *qe)
 {
 	size_t		channellen = n->channel_len;
 	size_t		payloadlen = n->payload_len;
-	int			entryLength;
 
 	Assert(channellen < NAMEDATALEN);
 	Assert(payloadlen < NOTIFY_PAYLOAD_MAX_LENGTH);
 
-	/* The terminators are already included in AsyncQueueEntryEmptySize */
-	entryLength = AsyncQueueEntryEmptySize + payloadlen + channellen;
-	entryLength = QUEUEALIGN(entryLength);
-	qe->length = entryLength;
+	qe->length = asyncQueueEntryLength(n);
 	qe->dboid = MyDatabaseId;
 	qe->xid = GetCurrentTransactionId();
 	qe->srcPid = MyProcPid;
@@ -2180,8 +2186,8 @@ asyncQueueAddEntries(ListCell *nextNotify)
 			 * with zeroes.  The reason to do this is to ensure that slru.c's
 			 * idea of the head page is always the same as ours, which avoids
 			 * boundary problems in SimpleLruTruncate.  The test in
-			 * asyncQueueIsFull() ensured that there is room to create this
-			 * page without overrunning the queue.
+			 * asyncQueueHasRoomFor() ensured that there is room to create
+			 * this page without overrunning the queue.
 			 */
 			slotno = SimpleLruZeroPage(NotifyCtl, QUEUE_POS_PAGE(queue_head));
 

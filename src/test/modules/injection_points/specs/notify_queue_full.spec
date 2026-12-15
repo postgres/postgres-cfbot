@@ -42,16 +42,26 @@ step n_big
 							lpad(g::text, current_setting('block_size')::int * 3 / 4, 'x')))
 	  FROM generate_series(1, 66) g;
 }
-step n_notify	{ NOTIFY ch_other, 'after'; }
+# A small notification still fits in what is left of the last page.  Three
+# quarters of a page doesn't, so n_notify needs a new page.
+step n_small	{ NOTIFY ch_other, 'small'; }
+step n_notify
+{
+	DO $$
+	BEGIN
+		PERFORM pg_notify('ch_other',
+			repeat('x', current_setting('block_size')::int * 3 / 4));
+	END
+	$$;
+}
 step n_usage	{ SELECT pg_notification_queue_usage() < 0.1 AS mostly_empty; }
 
 # The queue fills up while the listener holds the tail back, and stays full
 # for as long as it does.  After the listener stops listening, notifying
 # works again.
-permutation l_listen l_begin n_fill n_notify l_unlisten n_notify n_usage
+permutation l_listen l_begin n_fill n_small n_notify l_unlisten n_notify n_usage
 
 # A transaction that needs more room than the whole queue fails, even though
-# nobody listens.  Advancing the tail when the queue is full must not move it
-# past the transaction's own entries: a backend that starts listening before
-# the transaction commits has to read all of them.
+# nobody listens.  It fails before adding any of its entries, so notifying
+# works again right away.
 permutation n_big n_notify n_usage
