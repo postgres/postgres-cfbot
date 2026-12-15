@@ -24,7 +24,6 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
-#include "optimizer/optimizer.h"
 #include "partitioning/partbounds.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
@@ -149,15 +148,12 @@ RelationBuildPartitionKey(Relation relation)
 		pfree(exprString);
 
 		/*
-		 * Run the expressions through const-simplification since the planner
-		 * will be comparing them to similarly-processed qual clause operands,
-		 * and may fail to detect valid matches without this step; fix
-		 * opfuncids while at it.  We don't need to bother with
-		 * canonicalize_qual() though, because partition expressions should be
-		 * in canonical form already (ie, no need for OR-merging or constant
-		 * elimination).
+		 * We don't const-simplify the expressions here, because the result
+		 * depends on what the caller knows about the query.  It also depends
+		 * on the current definitions of any functions that get inlined.
+		 * Callers that need simplified expressions must simplify them
+		 * themselves.
 		 */
-		expr = eval_const_expressions(NULL, expr);
 		fix_opfuncids(expr);
 
 		oldcxt = MemoryContextSwitchTo(partkeycxt);
