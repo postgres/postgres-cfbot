@@ -2723,11 +2723,14 @@ dumpTableData_insert(Archive *fout, const void *dcontext)
 							 *
 							 * In reality we only need to defend against
 							 * infinity and NaN, so we need not get too crazy
-							 * about pattern matching here.
+							 * about pattern matching here.  Negative zero
+							 * must be quoted too, since an unquoted -0 is
+							 * read as an integer and loses its sign.
 							 */
 							const char *s = PQgetvalue(res, tuple, field);
 
-							if (strspn(s, "0123456789 +-eE.") == strlen(s))
+							if (strspn(s, "0123456789 +-eE.") == strlen(s) &&
+								strcmp(s, "-0") != 0)
 								archputs(s, fout);
 							else
 								archprintf(fout, "'%s'", s);

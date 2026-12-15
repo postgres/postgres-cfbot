@@ -502,6 +502,18 @@ SELECT id FROM ft_acx WHERE t = ANY (vc);
 DROP FOREIGN TABLE ft_acx;
 DROP TABLE loct_acx;
 
+-- float negative zero constants must keep their sign
+CREATE TABLE loct_nz (id int, f4 float4, f8 float8);
+INSERT INTO loct_nz VALUES (1, 1, 1);
+CREATE FOREIGN TABLE ft_nz (id int, f4 float4, f8 float8)
+  SERVER loopback OPTIONS (table_name 'loct_nz');
+EXPLAIN (VERBOSE, COSTS OFF)
+UPDATE ft_nz SET f4 = '-0', f8 = '-0' WHERE id = 1;
+UPDATE ft_nz SET f4 = '-0', f8 = '-0' WHERE id = 1;
+SELECT * FROM loct_nz;
+DROP FOREIGN TABLE ft_nz;
+DROP TABLE loct_nz;
+
 -- a regconfig constant referring to this text search configuration
 -- is initially unshippable
 CREATE TEXT SEARCH CONFIGURATION public.custom_search
