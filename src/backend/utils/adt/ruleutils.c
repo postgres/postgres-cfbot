@@ -10718,8 +10718,15 @@ get_rule_expr(Node *node, deparse_context *context,
 					else if (jexpr->action->op != TRANSFORM_REMOVE)
 					{
 						appendStringInfoString(buf, " = ");
-						get_json_transform_value(jexpr->action->value_expr,
-												 context, showimplicit);
+						if (jexpr->action->value_is_path)
+						{
+							appendStringInfoString(buf, "PATH ");
+							get_json_path_spec(jexpr->action->source_pathspec,
+											   context, showimplicit);
+						}
+						else
+							get_json_transform_value(jexpr->action->value_expr,
+													 context, showimplicit);
 					}
 
 					get_json_transform_behavior(buf, jexpr->action->on_existing,
@@ -10731,6 +10738,21 @@ get_rule_expr(Node *node, deparse_context *context,
 					get_json_transform_behavior(buf, jexpr->action->on_null,
 												JSON_TRANSFORM_BEHAVIOR_NULL,
 												"NULL");
+
+					/*
+					 * ON EMPTY and ON ERROR only take effect for a PATH
+					 * source, but the standard accepts them with any source,
+					 * and they are part of the node tree, so print them in
+					 * every case.  Leaving one out would make the re-parsed
+					 * expression differ from the original, and an index on it
+					 * would no longer match queries after a dump and restore.
+					 */
+					get_json_transform_behavior(buf, jexpr->action->on_empty,
+												JSON_TRANSFORM_BEHAVIOR_NULL,
+												"EMPTY");
+					get_json_transform_behavior(buf, jexpr->action->on_error,
+												JSON_TRANSFORM_BEHAVIOR_ERROR,
+												"ERROR");
 				}
 				else
 					get_json_path_spec(jexpr->path_spec, context, showimplicit);
