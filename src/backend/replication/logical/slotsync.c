@@ -344,6 +344,17 @@ update_local_synced_slot(RemoteSlot *remote_slot, Oid remote_dbid)
 			slot->data.restart_lsn = remote_slot->restart_lsn;
 			slot->data.confirmed_flush = remote_slot->confirmed_lsn;
 			slot->data.catalog_xmin = remote_slot->catalog_xmin;
+
+			/*
+			 * Clear any stale candidate values left behind by a previously
+			 * interrupted local-decoding sync; otherwise a subsequent
+			 * LogicalConfirmReceivedLocation() could apply them and move
+			 * restart_lsn or catalog_xmin backward.
+			 */
+			slot->candidate_catalog_xmin = InvalidTransactionId;
+			slot->candidate_xmin_lsn = InvalidXLogRecPtr;
+			slot->candidate_restart_lsn = InvalidXLogRecPtr;
+			slot->candidate_restart_valid = InvalidXLogRecPtr;
 			SpinLockRelease(&slot->mutex);
 
 			updated_xmin_or_lsn = true;
