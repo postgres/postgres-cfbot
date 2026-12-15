@@ -959,6 +959,23 @@ static const char32_t LCat_codepoint_ranges[] =
 	0x100000, 0x10FFFD
 };
 
+/*
+ * Original Unicode 3.2 normalization mappings for the five code
+ * points affected by Unicode Normalization Corrigendum #4.
+ */
+static const struct
+{
+	char32_t source;
+	char32_t target;
+} normalization_corrections[] =
+{
+	{0x2F868, 0x2136A},
+	{0x2F874, 0x5F33},
+	{0x2F91F, 0x43AB},
+	{0x2F95F, 0x7AAE},
+	{0x2F9BF, 0x4D57}
+};
+
 /* End of stringprep tables */
 
 
@@ -1049,6 +1066,7 @@ pg_saslprep(const char *input, char **output)
 	char32_t   *input_chars = NULL;
 	char32_t   *output_chars = NULL;
 	int			input_size;
+	int			output_size;
 	char	   *result;
 	int			result_size;
 	int			count;
@@ -1098,6 +1116,14 @@ pg_saslprep(const char *input, char **output)
 	{
 		char32_t	code = input_chars[i];
 
+		/*
+		 * Reject code points unassigned in Unicode 3.2 before normalization.
+		 * The normalizer uses newer Unicode data and may map such code
+		 * points to characters that were already assigned in Unicode 3.2.
+		 */
+		if (IS_CODE_IN_TABLE(code, unassigned_codepoint_ranges))
+			goto prohibited;
+
 		if (IS_CODE_IN_TABLE(code, non_ascii_space_ranges))
 			input_chars[count++] = 0x0020;
 		else if (IS_CODE_IN_TABLE(code, commonly_mapped_to_nothing_ranges))
@@ -1105,7 +1131,27 @@ pg_saslprep(const char *input, char **output)
 			/* map to nothing */
 		}
 		else
+		{
+			/*
+			 * PostgreSQL's Unicode normalization tables include the
+			 * corrections introduced by Unicode Corrigendum #4.
+			 * SASLprep (RFC 4013), however, requires Unicode 3.2
+			 * normalization, which predates these corrections.
+			 * Map the five affected characters to their original Unicode 3.2
+			 * normalization mappings before normalization.
+			 * See Unicode Standard Annex #15, section 11.3 for details.
+			 */
+			for (int j = 0; j < lengthof(normalization_corrections); j++)
+			{
+				if (code == normalization_corrections[j].source)
+				{
+					code = normalization_corrections[j].target;
+					break;
+				}
+			}
+
 			input_chars[count++] = code;
+		}
 	}
 	input_chars[count] = (char32_t) '\0';
 	input_size = count;
@@ -1121,13 +1167,17 @@ pg_saslprep(const char *input, char **output)
 	if (!output_chars)
 		goto oom;
 
+	output_size = 0;
+	for (wp = output_chars; *wp; wp++)
+		output_size++;
+
 	/*
 	 * 3) Prohibit -- Check for any characters that are not allowed in the
 	 * output.  If any are found, return an error.
 	 */
-	for (i = 0; i < input_size; i++)
+	for (i = 0; i < output_size; i++)
 	{
-		char32_t	code = input_chars[i];
+		char32_t	code = output_chars[i];
 
 		if (IS_CODE_IN_TABLE(code, prohibited_output_ranges))
 			goto prohibited;
@@ -1157,9 +1207,9 @@ pg_saslprep(const char *input, char **output)
 	 * MUST be the last character of the string."
 	 */
 	contains_RandALCat = false;
-	for (i = 0; i < input_size; i++)
+	for (i = 0; i < output_size; i++)
 	{
-		char32_t	code = input_chars[i];
+		char32_t	code = output_chars[i];
 
 		if (IS_CODE_IN_TABLE(code, RandALCat_codepoint_ranges))
 		{
@@ -1170,12 +1220,12 @@ pg_saslprep(const char *input, char **output)
 
 	if (contains_RandALCat)
 	{
-		char32_t	first = input_chars[0];
-		char32_t	last = input_chars[input_size - 1];
+		char32_t	first = output_chars[0];
+		char32_t	last = output_chars[output_size - 1];
 
-		for (i = 0; i < input_size; i++)
+		for (i = 0; i < output_size; i++)
 		{
-			char32_t	code = input_chars[i];
+			char32_t	code = output_chars[i];
 
 			if (IS_CODE_IN_TABLE(code, LCat_codepoint_ranges))
 				goto prohibited;
