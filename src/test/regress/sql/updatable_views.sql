@@ -2138,6 +2138,10 @@ select * from uv_iocu_view;
 insert into uv_iocu_view (aa) values (1)
    on conflict (aa) do select returning *;
 
+insert into uv_iocu_view (aa) values (1)
+   on conflict (aa) do update set bb = default;
+select * from uv_iocu_view;
+
 alter view uv_iocu_view alter column bb set default 'view default';
 insert into uv_iocu_view (aa) values (1)
    on conflict (aa) do update set bb = 'Rejected: '||excluded.*;
@@ -2321,6 +2325,22 @@ insert into base_tab_def_view values (1, default, default, default, default);
 insert into base_tab_def_view values (2, default, default, default, default),
                                      (3, default, default, default, default);
 select * from base_tab_def order by a, e nulls first;
+
+-- Test UPDATE, which should also use table defaults, unless overridden by view
+-- defaults.
+drop rule base_tab_def_view_ins_rule on base_tab_def_view;
+truncate base_tab_def;
+insert into base_tab_def select i, 'x', 'x', 'x', 'x' from generate_series(1, 3) i;
+update base_tab_def_view set b = default, c = default, e = default where a = 1;
+merge into base_tab_def_view t using (values (2)) v(a) on t.a = v.a
+  when matched then update set b = default, c = default, e = default;
+select * from base_tab_def order by a;
+
+-- A DO ALSO rule should see NULLs where there are no view defaults.
+create rule base_tab_def_view_upd_rule as on update to base_tab_def_view
+  do also insert into base_tab_def values (new.a + 10, new.b, new.c, new.d, new.e);
+update base_tab_def_view set b = default, c = default, e = default where a = 3;
+select * from base_tab_def order by a;
 
 drop view base_tab_def_view;
 drop table base_tab_def;
