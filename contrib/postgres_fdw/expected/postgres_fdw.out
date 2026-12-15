@@ -11967,6 +11967,19 @@ SELECT COUNT(*) FROM ftable;
     34
 (1 row)
 
+-- EXPLAIN ANALYZE should count only the rows the remote server inserted
+CREATE UNIQUE INDEX ON batch_table (x);
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+INSERT INTO ftable VALUES (34), (35), (36) ON CONFLICT DO NOTHING;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on ftable (actual rows=0.00 loops=1)
+   Conflict Resolution: NOTHING
+   Tuples Inserted: 2
+   Conflicting Tuples: 0
+   ->  Values Scan on "*VALUES*" (actual rows=3.00 loops=1)
+(5 rows)
+
 TRUNCATE batch_table;
 DROP FOREIGN TABLE ftable;
 -- Disable batch insert
