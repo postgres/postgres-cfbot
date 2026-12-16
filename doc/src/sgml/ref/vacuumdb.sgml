@@ -178,7 +178,9 @@ PostgreSQL documentation
         so multiple databases can also be excluded by writing wildcard
         characters in the pattern.  When using wildcards, be careful to
         quote the pattern if needed to prevent shell wildcard expansion.
-        This option can only be used together with
+        If any pattern does not match any database,
+        <application>vacuumdb</application> reports an error and does not
+        process any databases.  This option can only be used together with
         <option>-a</option>/<option>--all</option>.
        </para>
       </listitem>

@@ -81,9 +81,11 @@ $node->command_checks_all(
 
 $node->command_checks_all(
 	[ 'vacuumdb', '--all', '--exclude-database' => 'Regression_Excl_Mixed' ],
-	0,
-	[qr/vacuuming database "Regression_Excl_Mixed"/],
-	[qr//],
+	1,
+	[qr/^$/],
+	[
+		qr/no matching databases were found for pattern "Regression_Excl_Mixed"/
+	],
 	'vacuumdb --all --exclude-database folds unquoted names to lower case');
 
 $node->command_checks_all(
@@ -92,13 +94,13 @@ $node->command_checks_all(
 		'-D' => 'regression_excl_test',
 		'-D' => 'regression_excl_nonexistent'
 	],
-	0,
+	1,
+	[qr/^$/],
 	[
-		qr/^(?!.*vacuuming database "regression_excl_test").*$/s,
-		qr/vacuuming database "regression_excl_test2"/
+		qr/no matching databases were found for pattern "regression_excl_nonexistent"/
 	],
-	[qr//],
-	'vacuumdb --all --exclude-database ignores pattern matching no database');
+	'vacuumdb --all --exclude-database fails for pattern matching no database'
+);
 
 $node->command_checks_all(
 	[ 'vacuumdb', '--all', '--exclude-database' => 'postgres' ],

@@ -547,6 +547,9 @@ vacuum_all_databases(ConnParams *cparams,
 /*
  * Find a list of database names that match the given patterns.
  * See also expand_dbname_patterns() in pg_dumpall.c
+ *
+ * Unlike pg_dumpall, fail if a pattern matches no database, so that a
+ * misspelled name doesn't cause that database to be processed.
  */
 static void
 expand_dbname_patterns(PGconn *conn,
@@ -587,6 +590,14 @@ expand_dbname_patterns(PGconn *conn,
 		}
 
 		res = executeQuery(conn, query->data, echo);
+		if (PQntuples(res) == 0)
+		{
+			pg_log_error("no matching databases were found for pattern \"%s\"",
+						 cell->val);
+			PQfinish(conn);
+			exit(1);
+		}
+
 		for (int i = 0; i < PQntuples(res); i++)
 		{
 			simple_string_list_append(names, PQgetvalue(res, i, 0));
