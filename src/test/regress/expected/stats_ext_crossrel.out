@@ -694,8 +694,7 @@ WHERE stxname = 'join_mcv_join_alias_stats';
 
 DROP STATISTICS join_mcv_join_alias_stats;
 -- a join of three tables is accepted, with a column from each joined table
--- printed with its own table and the tables stored in the order written;
--- ANALYZE warns that such statistics are not built yet
+-- printed with its own table and the tables stored in the order written
 CREATE STATISTICS join_mcv_three_tables_stats (mcv) ON k.keyword, n.note
     FROM join_mcv_movies mk
     JOIN join_mcv_keywords k ON (mk.keyword_id = k.id)
@@ -710,8 +709,6 @@ FROM pg_statistic_ext s WHERE stxname = 'join_mcv_three_tables_stats';
 (1 row)
 
 ANALYZE STATISTICS join_mcv_three_tables_stats;
-WARNING:  statistics object "public.join_mcv_three_tables_stats" could not be computed
-DETAIL:  Statistics can currently be built only for joins of two tables.
 DROP STATISTICS join_mcv_three_tables_stats;
 -- the same join parenthesized: the tables are stored in an order in which
 -- each one is joined to an earlier one, here the notes before the keywords
@@ -2563,7 +2560,6 @@ RESET enable_mergejoin;
 RESET enable_bitmapscan;
 RESET enable_memoize;
 RESET enable_material;
-DROP FUNCTION join_mcv_index_scan_rows(text);
 DROP TABLE join_mcv_two, join_mcv_two_indexed, join_mcv_third,
     join_mcv_param_indexed;
 -- check a foreign key with another condition counts as two conditions
@@ -2773,6 +2769,766 @@ SELECT * FROM check_estimated_rows('
 (1 row)
 
 DROP TABLE join_mcv_semi, join_mcv_semi_indexed;
+-- check join statistics on three tables: a fact table referencing two
+-- dimension tables.  10 of 100 keywords have cat = 1 and 10 of 100 regions
+-- have zone = 1.  Of 1000 facts, 450 reference a cat = 1 keyword and a
+-- zone = 1 region, 150 only a cat = 1 keyword, 50 only a zone = 1 region,
+-- and 350 neither.  src = 1 in the facts after the first 250
+CREATE TABLE join_mcv_kw (id int PRIMARY KEY, cat int, grp int)
+    WITH (autovacuum_enabled = off);
+CREATE TABLE join_mcv_rg (id int PRIMARY KEY, zone int)
+    WITH (autovacuum_enabled = off);
+CREATE TABLE join_mcv_fact3 (kw_id int REFERENCES join_mcv_kw (id),
+                             rg_id int REFERENCES join_mcv_rg (id),
+                             src int)
+    WITH (autovacuum_enabled = off);
+INSERT INTO join_mcv_kw
+SELECT g, (g <= 10)::int, CASE WHEN g <= 8 THEN 1 ELSE 2 + g % 9 END
+FROM generate_series(1, 100) g;
+INSERT INTO join_mcv_rg
+SELECT g, (g <= 10)::int FROM generate_series(1, 100) g;
+INSERT INTO join_mcv_fact3
+SELECT CASE WHEN g <= 600 THEN 1 + g % 10 ELSE 11 + g % 90 END,
+       CASE WHEN g <= 450 OR (g > 600 AND g <= 650) THEN 1 + g % 10
+            ELSE 11 + g % 90 END,
+       (g > 250)::int
+FROM generate_series(1, 1000) g;
+-- keyword groups, joined through the keyword table: keywords 1 to 8 form
+-- group 1, the only one with big = 1, and the other cat = 1 keywords are in
+-- groups with big = 0
+CREATE TABLE join_mcv_kwgroup (id int PRIMARY KEY, big int)
+    WITH (autovacuum_enabled = off);
+INSERT INTO join_mcv_kwgroup
+SELECT g, (g = 1)::int FROM generate_series(1, 10) g;
+ANALYZE join_mcv_kw, join_mcv_rg, join_mcv_fact3, join_mcv_kwgroup;
+-- without join statistics, the filters on the two dimension tables are
+-- taken as independent
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+        10 |    450
+(1 row)
+
+-- join statistics on the three tables, covering both filters.  ANALYZE
+-- samples the facts, looks their keywords up, then their regions by a
+-- column of the facts, carrying the keywords' cat along
+CREATE STATISTICS join_mcv_star_stats (mcv) ON k.cat, r.zone
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id)
+                      JOIN join_mcv_rg r ON (f.rg_id = r.id);
+ANALYZE STATISTICS join_mcv_star_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_star_stats';
+     most_common_vals      |   most_common_freqs   
+---------------------------+-----------------------
+ {{1,1},{0,0},{1,0},{0,1}} | {0.45,0.35,0.15,0.05}
+(1 row)
+
+-- the statistics apply whatever the order of the tables
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_kw k
+      JOIN join_mcv_fact3 f ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_rg r, join_mcv_kw k, join_mcv_fact3 f
+     WHERE f.kw_id = k.id AND f.rg_id = r.id AND k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+-- and whatever the join order: they apply at the step that first joins all
+-- three tables
+SET join_collapse_limit = 1;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_rg r
+      JOIN join_mcv_fact3 f ON (f.rg_id = r.id)
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+RESET join_collapse_limit;
+-- and when a fourth table is joined too
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+-- a parameterized scan of the facts by the regions alone is a join of two of
+-- the tables, so the statistics do not correct it, but they correct the
+-- join above it.  The index is created after ANALYZE STATISTICS, so the
+-- sample is unchanged.
+CREATE INDEX join_mcv_fact3_rg_id_idx ON join_mcv_fact3 (rg_id);
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_bitmapscan = off;
+SET enable_memoize = off;
+SET enable_material = off;
+SELECT * FROM join_mcv_index_scan_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+        10 |     50
+         1 |      0
+(2 rows)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_bitmapscan;
+RESET enable_memoize;
+RESET enable_material;
+DROP INDEX join_mcv_fact3_rg_id_idx;
+-- a filter on one of the dimension tables only
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1');
+ estimated | actual 
+-----------+--------
+       600 |    600
+(1 row)
+
+-- a join of two of the tables is not the join the statistics describe, so
+-- they are not used for it
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+     WHERE k.cat = 1');
+ estimated | actual 
+-----------+--------
+       100 |    600
+(1 row)
+
+-- nor for a join with a further condition between the keywords and the
+-- regions, which the statistics do not join directly
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id AND k.id <= r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+         3 |    450
+(1 row)
+
+-- nor for one the planner turns into a restriction kw_id = rg_id on the
+-- facts
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id AND k.id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+         1 |    450
+(1 row)
+
+-- nor across a left join of the third table, where the facts may join the
+-- keywords before or after the left join, which would bring rows without a
+-- match into the step the statistics correct.  Both orders give the same
+-- estimate.
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      LEFT JOIN join_mcv_rg r ON (f.rg_id = r.id AND r.zone = 1)
+     WHERE k.cat = 1');
+ estimated | actual 
+-----------+--------
+       100 |    600
+(1 row)
+
+SET join_collapse_limit = 1;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      LEFT JOIN join_mcv_rg r ON (f.rg_id = r.id AND r.zone = 1)
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+     WHERE k.cat = 1');
+ estimated | actual 
+-----------+--------
+       100 |    600
+(1 row)
+
+RESET join_collapse_limit;
+-- but across a left join whose sides nothing else joins first, the left
+-- join is the step joining all three tables, and the statistics apply
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_kw k
+      LEFT JOIN (join_mcv_fact3 f
+                 JOIN join_mcv_rg r ON (f.rg_id = r.id AND r.zone = 1))
+        ON (f.kw_id = k.id)
+     WHERE k.cat = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+-- nor across a semi join, which yields each row of its left-hand side once.
+-- A copy of the keywords without a primary key keeps the semi join from
+-- becoming an inner join.  Both orders give the same estimate.
+CREATE TABLE join_mcv_kw2 (id int, cat int) WITH (autovacuum_enabled = off);
+CREATE INDEX ON join_mcv_kw2 (id);
+INSERT INTO join_mcv_kw2 SELECT id, cat FROM join_mcv_kw;
+ANALYZE join_mcv_kw2;
+CREATE STATISTICS join_mcv_star2_stats (mcv) ON k.cat, r.zone
+FROM join_mcv_fact3 f JOIN join_mcv_kw2 k ON (f.kw_id = k.id)
+                      JOIN join_mcv_rg r ON (f.rg_id = r.id);
+ANALYZE STATISTICS join_mcv_star2_stats;
+-- they apply to the inner join
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw2 k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_rg r
+      JOIN (SELECT * FROM join_mcv_fact3 f
+             WHERE f.kw_id IN (SELECT id FROM join_mcv_kw2 k
+                                WHERE k.cat = 1)) ss
+        ON (ss.rg_id = r.id)
+     WHERE r.zone = 1');
+ estimated | actual 
+-----------+--------
+        10 |    450
+(1 row)
+
+SET join_collapse_limit = 1;
+SET from_collapse_limit = 1;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_rg r
+      JOIN (SELECT * FROM join_mcv_fact3 f
+             WHERE f.kw_id IN (SELECT id FROM join_mcv_kw2 k
+                                WHERE k.cat = 1)) ss
+        ON (ss.rg_id = r.id)
+     WHERE r.zone = 1');
+ estimated | actual 
+-----------+--------
+        10 |    450
+(1 row)
+
+RESET join_collapse_limit;
+RESET from_collapse_limit;
+DROP TABLE join_mcv_kw2;
+-- join statistics on two of the tables, in the same query
+DROP STATISTICS join_mcv_star_stats;
+CREATE STATISTICS join_mcv_kw_stats (mcv) ON k.cat
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id);
+ANALYZE STATISTICS join_mcv_kw_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+        60 |    450
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1');
+ estimated | actual 
+-----------+--------
+       600 |    600
+(1 row)
+
+-- both: the statistics on three tables are applied relative to the
+-- correction the statistics on two tables made at the step below
+CREATE STATISTICS join_mcv_star_stats (mcv) ON k.cat, r.zone
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id)
+                      JOIN join_mcv_rg r ON (f.rg_id = r.id);
+ANALYZE STATISTICS join_mcv_star_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+-- in this order both statistics apply at the step joining the keywords, and
+-- the estimate is the same
+SET join_collapse_limit = 1;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_rg r
+      JOIN join_mcv_fact3 f ON (f.rg_id = r.id)
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+     WHERE k.cat = 1 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+       450 |    450
+(1 row)
+
+RESET join_collapse_limit;
+-- the left join again: with the first two tables estimated right by the
+-- statistics on two tables, the rows without a match are too
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      LEFT JOIN join_mcv_rg r ON (f.rg_id = r.id AND r.zone = 1)
+     WHERE k.cat = 1');
+ estimated | actual 
+-----------+--------
+       600 |    600
+(1 row)
+
+-- a value no keyword has: the statistics on two tables estimate no rows,
+-- so the statistics on three tables have nothing to correct
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 2 AND r.zone = 1');
+ estimated | actual 
+-----------+--------
+         1 |      0
+(1 row)
+
+-- XXX statistics on two tables covering a filter the statistics on three
+-- tables do not cover are applied too, so the filter on the keywords both
+-- cover is corrected twice
+CREATE STATISTICS join_mcv_kwsrc_stats (mcv) ON k.cat, f.src
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id);
+ANALYZE STATISTICS join_mcv_kwsrc_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+     WHERE k.cat = 1 AND r.zone = 1 AND f.src = 1');
+ estimated | actual 
+-----------+--------
+      1575 |    200
+(1 row)
+
+DROP STATISTICS join_mcv_kwsrc_stats;
+-- a chain of three tables, the third looked up by a column of the second,
+-- which is not a foreign key.  The statistics have a column of each table,
+-- the facts' carried through both lookups
+DROP STATISTICS join_mcv_star_stats, join_mcv_kw_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE g.big = 1');
+ estimated | actual 
+-----------+--------
+       100 |    480
+(1 row)
+
+CREATE STATISTICS join_mcv_chain_stats (mcv) ON f.src, k.cat, g.big
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id)
+                      JOIN join_mcv_kwgroup g ON (k.grp = g.id);
+ANALYZE STATISTICS join_mcv_chain_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_chain_stats';
+             most_common_vals              |    most_common_freqs     
+-------------------------------------------+--------------------------
+ {{1,0,0},{1,1,1},{0,1,1},{1,1,0},{0,1,0}} | {0.4,0.28,0.2,0.07,0.05}
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE g.big = 1');
+ estimated | actual 
+-----------+--------
+       480 |    480
+(1 row)
+
+-- with a filter on the keywords and on their groups, the join of the first
+-- two tables is estimated too low, and the statistics raise the selectivity
+-- of the last join step above 1 to make up for it
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE k.cat = 1 AND g.big = 1');
+ estimated | actual 
+-----------+--------
+       480 |    480
+(1 row)
+
+-- statistics on the first two tables, correcting the step below, leave the
+-- estimate unchanged
+CREATE STATISTICS join_mcv_kw_stats (mcv) ON k.cat
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id);
+ANALYZE STATISTICS join_mcv_kw_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE k.cat = 1 AND g.big = 1');
+ estimated | actual 
+-----------+--------
+       480 |    480
+(1 row)
+
+DROP STATISTICS join_mcv_chain_stats, join_mcv_kw_stats;
+-- the chain with a second condition at its last step, k.cat = g.big, which
+-- leaves out the facts of the cat = 1 keywords outside group 1.  A filter
+-- outside the condition's class keeps the condition a join clause
+CREATE STATISTICS join_mcv_chain2_stats (mcv) ON k.cat, g.big
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id)
+                      JOIN join_mcv_kwgroup g
+                        ON (k.grp = g.id AND k.cat = g.big);
+ANALYZE STATISTICS join_mcv_chain2_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_chain2_stats';
+ most_common_vals |            most_common_freqs             
+------------------+------------------------------------------
+ {{1,1},{0,0}}    | {0.5454545454545454,0.45454545454545453}
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id AND k.cat = g.big)
+     WHERE g.big > 0');
+ estimated | actual 
+-----------+--------
+       447 |    480
+(1 row)
+
+-- each of the two chains' statistics is not used for the other's join
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE g.big > 0');
+ estimated | actual 
+-----------+--------
+       100 |    480
+(1 row)
+
+DROP STATISTICS join_mcv_chain2_stats;
+CREATE STATISTICS join_mcv_chain_stats (mcv) ON f.src, k.cat, g.big
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id)
+                      JOIN join_mcv_kwgroup g ON (k.grp = g.id);
+ANALYZE STATISTICS join_mcv_chain_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id AND k.cat = g.big)
+     WHERE g.big > 0');
+ estimated | actual 
+-----------+--------
+        82 |    480
+(1 row)
+
+-- statistics on four tables, with statistics on the facts and regions and
+-- on the keywords and their groups inside them: the estimate is the same in
+-- a bushy order and in left-deep orders
+DROP STATISTICS join_mcv_chain_stats;
+CREATE STATISTICS join_mcv_fr_stats (mcv) ON r.zone
+FROM join_mcv_fact3 f JOIN join_mcv_rg r ON (f.rg_id = r.id);
+CREATE STATISTICS join_mcv_kg_stats (mcv) ON k.cat, g.big
+FROM join_mcv_kw k JOIN join_mcv_kwgroup g ON (k.grp = g.id);
+CREATE STATISTICS join_mcv_four_stats (mcv) ON k.cat, r.zone, g.big
+FROM join_mcv_fact3 f JOIN join_mcv_kw k ON (f.kw_id = k.id)
+                      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+                      JOIN join_mcv_kwgroup g ON (k.grp = g.id);
+ANALYZE STATISTICS join_mcv_fr_stats;
+ANALYZE STATISTICS join_mcv_kg_stats;
+ANALYZE STATISTICS join_mcv_four_stats;
+SET join_collapse_limit = 1;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM (join_mcv_fact3 f JOIN join_mcv_rg r ON (f.rg_id = r.id))
+      JOIN (join_mcv_kw k JOIN join_mcv_kwgroup g ON (k.grp = g.id))
+        ON (f.kw_id = k.id)
+     WHERE k.cat = 1 AND r.zone = 1 AND g.big = 1');
+ estimated | actual 
+-----------+--------
+       360 |    360
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE k.cat = 1 AND r.zone = 1 AND g.big = 1');
+ estimated | actual 
+-----------+--------
+       360 |    360
+(1 row)
+
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_fact3 f
+      JOIN join_mcv_kw k ON (f.kw_id = k.id)
+      JOIN join_mcv_rg r ON (f.rg_id = r.id)
+      JOIN join_mcv_kwgroup g ON (k.grp = g.id)
+     WHERE k.cat = 1 AND r.zone = 1 AND g.big = 1');
+ estimated | actual 
+-----------+--------
+       360 |    360
+(1 row)
+
+RESET join_collapse_limit;
+DROP TABLE join_mcv_fact3, join_mcv_kw, join_mcv_rg, join_mcv_kwgroup;
+-- check join statistics on a chain of three instances of one table: a row's
+-- parent and its parent's parent.  The rows form a binary tree, row g the
+-- parent of rows 2g and 2g + 1, and a = 1 in the subtree of row 2 but not in
+-- row 2 itself, so a row and its ancestors mostly have the same a.
+CREATE TABLE join_mcv_tree (id int PRIMARY KEY, parent_id int, a int)
+    WITH (autovacuum_enabled = off);
+CREATE INDEX ON join_mcv_tree (parent_id);
+INSERT INTO join_mcv_tree
+SELECT g, CASE WHEN g > 1 THEN g / 2 END,
+       (g > 2 AND (g >> (floor(log(2, g))::int - 1)) = 2)::int
+FROM generate_series(1, 2000) g;
+ANALYZE join_mcv_tree;
+CREATE STATISTICS join_mcv_tree_stats (mcv) ON t1.a, t2.a, t3.a
+FROM join_mcv_tree t1 JOIN join_mcv_tree t2 ON (t1.parent_id = t2.id)
+                      JOIN join_mcv_tree t3 ON (t2.parent_id = t3.id);
+ANALYZE STATISTICS join_mcv_tree_stats;
+-- of the ways to map the three tables of the statistics to the three
+-- instances, one has the join conditions of the query
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_tree x
+      JOIN join_mcv_tree y ON (x.parent_id = y.id)
+      JOIN join_mcv_tree z ON (y.parent_id = z.id)
+     WHERE x.a = 1 AND y.a = 1 AND z.a = 1');
+ estimated | actual 
+-----------+--------
+      1017 |   1016
+(1 row)
+
+-- XXX four instances: two ways overlap in two instances, and both are
+-- applied, so the filters on those two are corrected twice
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_tree w
+      JOIN join_mcv_tree x ON (w.parent_id = x.id)
+      JOIN join_mcv_tree y ON (x.parent_id = y.id)
+      JOIN join_mcv_tree z ON (y.parent_id = z.id)
+     WHERE w.a = 1 AND x.a = 1 AND y.a = 1 AND z.a = 1');
+ estimated | actual 
+-----------+--------
+      1981 |   1008
+(1 row)
+
+DROP TABLE join_mcv_tree;
+DROP FUNCTION join_mcv_index_scan_rows(text);
+-- check a chain whose first lookup finds several rows for some values and
+-- whose second finds none for some.  Of the 10 values of x, 100 rows each,
+-- values 0 to 4 have one match in join_mcv_fan_mid and values 5 to 9 three,
+-- and only the matches of values 0 to 2 and 5 to 7 have one in
+-- join_mcv_fan_end: 300 rows with k = 0 and 900 with k = 1, and z = k + 10
+CREATE TABLE join_mcv_fan (x int) WITH (autovacuum_enabled = off);
+CREATE TABLE join_mcv_fan_mid (x int, y int, k int)
+    WITH (autovacuum_enabled = off);
+CREATE INDEX ON join_mcv_fan_mid (x);
+CREATE TABLE join_mcv_fan_end (y int PRIMARY KEY, z int)
+    WITH (autovacuum_enabled = off);
+INSERT INTO join_mcv_fan SELECT g % 10 FROM generate_series(1, 1000) g;
+INSERT INTO join_mcv_fan_mid
+SELECT v, CASE WHEN v < 5 THEN v ELSE v * 10 + j END, (v >= 5)::int
+FROM generate_series(0, 9) v, generate_series(0, 2) j
+WHERE v >= 5 OR j = 0;
+INSERT INTO join_mcv_fan_end
+SELECT y, 10 + (y >= 50)::int
+FROM unnest('{0,1,2,50,51,52,60,61,62,70,71,72}'::int[]) y;
+ANALYZE join_mcv_fan, join_mcv_fan_mid, join_mcv_fan_end;
+CREATE STATISTICS join_mcv_fan_stats (mcv) ON m.k, e.z
+FROM join_mcv_fan s JOIN join_mcv_fan_mid m ON (s.x = m.x)
+                    JOIN join_mcv_fan_end e ON (m.y = e.y);
+ANALYZE STATISTICS join_mcv_fan_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_fan_stats';
+ most_common_vals | most_common_freqs 
+------------------+-------------------
+ {{1,11},{0,10}}  | {0.75,0.25}
+(1 row)
+
+-- with 10 times the rows and statistics target 10, ANALYZE samples 3000 of
+-- the 10000 rows, the first lookup finds about 6000 matches and keeps 3000,
+-- and the second looks those up, finding about 1800 and keeping 1000, so
+-- the frequencies vary from run to run.  z, looked up by the second lookup,
+-- is k + 10, k carried from the first, in every item, and the share of
+-- k = 1 is far from 0.5, the share a lookup keeping one match per row would
+-- give
+INSERT INTO join_mcv_fan SELECT x FROM join_mcv_fan, generate_series(1, 9);
+ANALYZE join_mcv_fan;
+ALTER STATISTICS join_mcv_fan_stats SET STATISTICS 10;
+ANALYZE STATISTICS join_mcv_fan_stats;
+SELECT count(*) AS items,
+       bool_and(m.values[2]::int = m.values[1]::int + 10) AS z_is_k_plus_10,
+       bool_and(m.values[1] = '0' OR m.frequency BETWEEN 0.6 AND 0.9)
+           AS k1_share
+FROM pg_statistic_ext s
+JOIN pg_statistic_ext_data d ON (s.oid = d.stxoid)
+CROSS JOIN LATERAL pg_mcv_list_items(d.stxdmcv) AS m
+WHERE s.stxname = 'join_mcv_fan_stats';
+ items | z_is_k_plus_10 | k1_share 
+-------+----------------+----------
+     2 | t              | t
+(1 row)
+
+DROP TABLE join_mcv_fan, join_mcv_fan_mid, join_mcv_fan_end;
+-- check text values carried through two lookups, with sampled rows replaced
+-- at both, and a NULL join value at the second.  Each x has three rows in
+-- join_mcv_txt_mid, one with a NULL t, and each t two rows in
+-- join_mcv_txt_end, whose z has the digit of k, so the 7 items have k and z
+-- of the same digit
+CREATE TABLE join_mcv_txt (x int) WITH (autovacuum_enabled = off);
+CREATE TABLE join_mcv_txt_mid (x int, t text, k text)
+    WITH (autovacuum_enabled = off);
+CREATE INDEX ON join_mcv_txt_mid (x);
+CREATE TABLE join_mcv_txt_end (t text, z text)
+    WITH (autovacuum_enabled = off);
+CREATE INDEX ON join_mcv_txt_end (t);
+INSERT INTO join_mcv_txt SELECT g % 100 FROM generate_series(1, 20000) g;
+INSERT INTO join_mcv_txt_mid
+SELECT v,
+       CASE WHEN j > 0 THEN 'key-' || v || '-' || j || repeat('p', 60) END,
+       'k' || v % 7 || repeat('q', 80)
+FROM generate_series(0, 99) v, generate_series(0, 2) j;
+INSERT INTO join_mcv_txt_end
+SELECT 'key-' || v || '-' || j || repeat('p', 60),
+       'z' || v % 7 || repeat('r', 80)
+FROM generate_series(0, 99) v, generate_series(1, 2) j,
+     generate_series(1, 2) r;
+ANALYZE join_mcv_txt, join_mcv_txt_mid, join_mcv_txt_end;
+CREATE STATISTICS join_mcv_txt_stats (mcv) ON m.k, e.z
+FROM join_mcv_txt s JOIN join_mcv_txt_mid m ON (s.x = m.x)
+                    JOIN join_mcv_txt_end e ON (m.t = e.t);
+ALTER STATISTICS join_mcv_txt_stats SET STATISTICS 10;
+ANALYZE STATISTICS join_mcv_txt_stats;
+SELECT count(*) AS items,
+       bool_and(substr(m.values[1], 2, 1) = substr(m.values[2], 2, 1))
+           AS same_digit,
+       bool_and(m.values[1] ~ '^k[0-6]q{80}$' AND
+                m.values[2] ~ '^z[0-6]r{80}$') AS intact
+FROM pg_statistic_ext s
+JOIN pg_statistic_ext_data d ON (s.oid = d.stxoid)
+CROSS JOIN LATERAL pg_mcv_list_items(d.stxdmcv) AS m
+WHERE s.stxname = 'join_mcv_txt_stats';
+ items | same_digit | intact 
+-------+------------+--------
+     7 | t          | t
+(1 row)
+
+DROP TABLE join_mcv_txt, join_mcv_txt_mid, join_mcv_txt_end;
+-- check a cycle: join_mcv_tri_c is looked up by a key of join_mcv_tri_b and
+-- its rows checked against a key of join_mcv_tri_a, of a column no index
+-- has.  Two in three rows of join_mcv_tri_a pass, and none with flag = 1.
+-- The join has fewer than the rows sampled, so the frequencies are exact.
+CREATE TABLE join_mcv_tri_a (id int PRIMARY KEY, bid int, cid int, x int,
+                             flag int)
+    WITH (autovacuum_enabled = off);
+CREATE TABLE join_mcv_tri_b (id int PRIMARY KEY, cid int, y int)
+    WITH (autovacuum_enabled = off);
+CREATE TABLE join_mcv_tri_c (id int PRIMARY KEY, ref int, z int)
+    WITH (autovacuum_enabled = off);
+INSERT INTO join_mcv_tri_b SELECT g, g, g % 3 FROM generate_series(1, 100) g;
+INSERT INTO join_mcv_tri_c SELECT g, g, g % 5 FROM generate_series(1, 100) g;
+INSERT INTO join_mcv_tri_a
+SELECT g, 1 + g % 100, 1 + (g + (g % 3 = 0)::int) % 100, g % 2,
+       (g % 3 = 0)::int
+FROM generate_series(1, 5000) g;
+ANALYZE join_mcv_tri_a, join_mcv_tri_b, join_mcv_tri_c;
+-- without join statistics, the flag is taken as independent of the join
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_tri_a a
+      JOIN join_mcv_tri_b b ON (a.bid = b.id)
+      JOIN join_mcv_tri_c c ON (b.cid = c.id AND a.cid = c.ref)
+     WHERE a.flag = 1');
+ estimated | actual 
+-----------+--------
+        17 |      0
+(1 row)
+
+CREATE STATISTICS join_mcv_tri_stats (mcv) ON a.x, a.flag, b.y, c.z
+FROM join_mcv_tri_a a
+     JOIN join_mcv_tri_b b ON (a.bid = b.id)
+     JOIN join_mcv_tri_c c ON (b.cid = c.id AND a.cid = c.ref);
+ANALYZE STATISTICS join_mcv_tri_stats;
+WITH j AS (
+    SELECT a.x, a.flag, b.y, c.z
+    FROM join_mcv_tri_a a JOIN join_mcv_tri_b b ON (a.bid = b.id)
+      JOIN join_mcv_tri_c c ON (b.cid = c.id AND a.cid = c.ref)
+), truth AS (
+    SELECT ARRAY[x::text, flag::text, y::text, z::text] AS vals,
+           count(*)::float8 / (SELECT count(*) FROM j) AS freq
+    FROM j GROUP BY x, flag, y, z
+)
+SELECT (SELECT count(*) FROM j) AS join_rows,
+       count(*) AS items,
+       count(t.vals) AS matched,
+       (SELECT count(*) FROM truth) AS true_items,
+       bool_and(abs(m.frequency - t.freq) < 1e-9) AS exact
+FROM pg_statistic_ext s
+JOIN pg_statistic_ext_data d ON (s.oid = d.stxoid)
+CROSS JOIN LATERAL pg_mcv_list_items(d.stxdmcv) AS m
+LEFT JOIN truth t ON (t.vals = m.values)
+WHERE s.stxname = 'join_mcv_tri_stats';
+ join_rows | items | matched | true_items | exact 
+-----------+-------+---------+------------+-------
+      3334 |    30 |      30 |         30 | t
+(1 row)
+
+-- the statistics know no joined row has the flag
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_tri_a a
+      JOIN join_mcv_tri_b b ON (a.bid = b.id)
+      JOIN join_mcv_tri_c c ON (b.cid = c.id AND a.cid = c.ref)
+     WHERE a.flag = 1');
+ estimated | actual 
+-----------+--------
+         1 |      0
+(1 row)
+
+DROP TABLE join_mcv_tri_a, join_mcv_tri_b, join_mcv_tri_c;
 -- check join statistics on the partitions are used in a partitionwise join
 CREATE TABLE join_mcv_part (a int) PARTITION BY RANGE (a);
 CREATE TABLE join_mcv_part_1 PARTITION OF join_mcv_part
@@ -3908,8 +4664,8 @@ CREATE STATISTICS (mcv) ON a2.e, a2.f
 
 -- Leave join_mcv_auto1, join_mcv_auto2 and their statistics in place for
 -- pg_upgrade testing.
--- Join statistics of a nested join of three tables, not built yet, and on
--- several conditions between two tables
+-- Join statistics of a nested join of three tables, and on several
+-- conditions between two tables
 CREATE TABLE join_mcv_shape (id INTEGER PRIMARY KEY, dim1_id INTEGER);
 CREATE TABLE join_mcv_shape_dim1 (id INTEGER PRIMARY KEY, val TEXT);
 CREATE TABLE join_mcv_shape_dim2 (id INTEGER PRIMARY KEY, label TEXT);

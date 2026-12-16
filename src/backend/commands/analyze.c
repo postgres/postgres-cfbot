@@ -331,9 +331,10 @@ out:
  * for reporting failure to lock the object, as analyze_rel() uses its
  * relation.
  *
- * The rows of the first table are sampled, and the rows of the other table
- * they join to are looked up through an index.  This runs as the owner of
- * the statistics object, as analyze_rel() runs as the owner of the table.
+ * The rows of one table are sampled, and the rows of each other table they
+ * join to are looked up through an index, one table after another.  This
+ * runs as the owner of the statistics object, as analyze_rel() runs as the
+ * owner of the table.
  */
 void
 analyze_join_statistics(Oid stxoid, List *stxname,

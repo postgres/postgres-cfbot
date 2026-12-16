@@ -1419,6 +1419,7 @@ JoinMCVFilter
 JoinPath
 JoinPathExtraData
 JoinReservoir
+JoinSample
 JoinSampleColumn
 JoinScanGroup
 JoinScanTable_hash

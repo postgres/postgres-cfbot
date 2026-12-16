@@ -29,6 +29,7 @@
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
+#include "common/int.h"
 #include "commands/vacuum.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
@@ -74,49 +75,70 @@ typedef struct JoinStatRel
 } JoinStatRel;
 
 /*
- * One join condition of a join statistics object between two relations, the
- * stat's first table and the other, as the planner matches it.
+ * One join condition of a join statistics object between two of its
+ * relations, the first numbered before the other in the stat's definition,
+ * as the planner matches it.
  */
 typedef struct JoinStatCond
 {
-	AttrNumber	first_key;		/* the first table's column */
-	AttrNumber	other_key;		/* the other table's column */
+	Index		first_varno;	/* the first relation, by position */
+	Index		other_varno;	/* the other relation, by position */
+	AttrNumber	first_key;		/* the first relation's column */
+	AttrNumber	other_key;		/* the other relation's column */
 	Oid			opno;			/* operator for the (first, other) order */
 	Oid			collid;			/* the condition's collation */
 } JoinStatCond;
 
 /*
- * Where sample_index() takes a column of the join sample from.
+ * A column of the join samples statext_join_mcv_build() draws: a column of
+ * the stat, or the column of an earlier table in a condition a lookup
+ * checks.  The columns are ordered by the step their table joins at, so
+ * the sample of each step has a prefix of them.
  */
 typedef struct JoinSampleColumn
 {
-	bool		sampled;		/* is it a column of the sampled table? */
+	Index		varno;			/* its table, by position */
 	AttrNumber	attnum;			/* its attnum in its table */
 	int16		typlen;
 	bool		typbyval;
 } JoinSampleColumn;
 
 /*
+ * A sample of the join of the tables joined after some steps, stored by
+ * column, the first ncols of the columns of the build.  A row's values are
+ * values[col][row].  totalrows is the estimated number of rows of the join
+ * the sample is drawn from, as acquire_sample_rows() returns a table's.
+ */
+typedef struct JoinSample
+{
+	int			numrows;
+	int			ncols;
+	Datum	  **values;
+	bool	  **nulls;
+	double		totalrows;
+} JoinSample;
+
+/*
  * Entries in the simplehash hash table JoinKeysTable, used by sample_index()
- * to group the sample tuples by their join values, one per key of the
- * lookup.
+ * to group the rows of its input sample by their join values, one per key of
+ * the lookup.
  */
 typedef struct JoinKeysGroup
 {
 	Datum	   *values;			/* the join values */
-	List	   *rows;			/* indexes of the sample tuples having them */
+	List	   *rows;			/* indexes of the input rows having them */
 	uint32		hash;			/* hash code for the values */
 	char		status;			/* status code used by simplehash.h */
 } JoinKeysGroup;
 
 /*
  * The private data of the JoinKeysTable and JoinScanTable hash tables: the
- * sampled table's column of each of their first nkeys keys.
+ * input sample's column of each of their first nkeys keys.
  */
 typedef struct JoinKeysAttrs
 {
 	int			nkeys;
-	CompactAttribute **cols;
+	JoinSampleColumn **cols;
 } JoinKeysAttrs;
 
 /*
@@ -137,7 +159,8 @@ typedef struct JoinScanGroup
  */
 typedef struct JoinReservoir
 {
-	StatsBuildData *data;		/* the sample, at most n rows */
+	JoinSample *in;				/* the sample whose rows are looked up */
+	JoinSample *out;			/* the join sample, at most n rows */
 	int			n;
 	ReservoirStateData rstate;
 	double		samplerows;		/* join rows seen so far */
@@ -149,7 +172,7 @@ typedef struct JoinKeysTable_hash JoinKeysTable_hash;
 typedef struct JoinScanTable_hash JoinScanTable_hash;
 
 static bool conds_equate_eclass(EquivalenceClass *ec,
-								RelOptInfo *first_rel, RelOptInfo *other_rel,
+								JoinStatRel *first, JoinStatRel *other,
 								JoinStatCond *conds, Node **matches,
 								int nconds);
 static bool join_stats_order_from(Relation *rels, int nrels,
@@ -674,8 +697,8 @@ hash_join_values(JoinKeysAttrs *attrs, Datum *values)
 	for (key = 0; key < attrs->nkeys; key++)
 		hash = hash_combine(hash,
 							datum_image_hash(values[key],
-											 attrs->cols[key]->attbyval,
-											 attrs->cols[key]->attlen));
+											 attrs->cols[key]->typbyval,
+											 attrs->cols[key]->typlen));
 
 	return hash;
 }
@@ -688,8 +711,8 @@ join_values_equal(JoinKeysAttrs *attrs, Datum *values0, Datum *values1)
 	for (key = 0; key < attrs->nkeys; key++)
 	{
 		if (!datum_image_eq(values0[key], values1[key],
-							attrs->cols[key]->attbyval,
-							attrs->cols[key]->attlen))
+							attrs->cols[key]->typbyval,
+							attrs->cols[key]->typlen))
 			return false;
 	}
 
@@ -698,38 +721,40 @@ join_values_equal(JoinKeysAttrs *attrs, Datum *values0, Datum *values1)
 
 /*
  * store_join_row
- *		Store a pair of the join sample built by sample_index() as its row k.
+ *		Store a row of the join sample built by sample_index() as row k of
+ *		out.
  *
- * The pair is the sample tuple sampled_tuple and the probed row in
- * slot.  Values already stored in row k are freed first, as the reservoir
- * replaces rows.
+ * The row is row number row of in, joined to the row of the looked-up table
+ * in slot.  The values from in belong to in, so they are not copied, and
+ * not freed.  The values from slot are copied, and those already stored in
+ * row k are freed first, as the reservoir replaces rows.
  */
 static void
-store_join_row(StatsBuildData *data, int k, JoinSampleColumn *cols,
-			   HeapTuple sampled_tuple, TupleDesc sampled_desc,
-			   TupleTableSlot *slot)
+store_join_row(JoinSample *out, int k, JoinSampleColumn *cols,
+			   JoinSample *in, int row, TupleTableSlot *slot)
 {
-	int			f;
+	int			col;
 
-	for (f = 0; f < data->nattnums; f++)
+	for (col = 0; col < in->ncols; col++)
+	{
+		out->values[col][k] = in->values[col][row];
+		out->nulls[col][k] = in->nulls[col][row];
+	}
+
+	for (col = in->ncols; col < out->ncols; col++)
 	{
 		Datum		value;
 		bool		isnull;
 
-		if (k < data->numrows && !data->nulls[f][k] && !cols[f].typbyval)
-			pfree(DatumGetPointer(data->values[f][k]));
+		if (k < out->numrows && !out->nulls[col][k] && !cols[col].typbyval)
+			pfree(DatumGetPointer(out->values[col][k]));
 
-		if (cols[f].sampled)
-			value = heap_getattr(sampled_tuple, cols[f].attnum, sampled_desc,
-								 &isnull);
-		else
-			value = slot_getattr(slot, cols[f].attnum, &isnull);
+		value = slot_getattr(slot, cols[col].attnum, &isnull);
+		if (!isnull && !cols[col].typbyval)
+			value = datumCopy(value, false, cols[col].typlen);
 
-		if (!isnull && !cols[f].typbyval)
-			value = datumCopy(value, false, cols[f].typlen);
-
-		data->values[f][k] = value;
-		data->nulls[f][k] = isnull;
+		out->values[col][k] = value;
+		out->nulls[col][k] = isnull;
 	}
 }
 
@@ -786,7 +811,7 @@ join_row_matches(TupleTableSlot *slot, JoinStatsLookup *lookup,
 
 /*
  * add_join_pairs
- *		Add the pairs of the row in slot with the sample tuples numbered in
+ *		Add the pairs of the row in slot with the rows of res->in numbered in
  *		rows to the reservoir res.
  *
  * The pairs fill the reservoir first.  After that, each pair the sampler
@@ -794,8 +819,7 @@ join_row_matches(TupleTableSlot *slot, JoinStatsLookup *lookup,
  * are skipped without being looked at.
  */
 static void
-add_join_pairs(JoinReservoir *res, List *rows, HeapTuple *sample_tuples,
-			   TupleDesc sample_desc, TupleTableSlot *slot,
+add_join_pairs(JoinReservoir *res, List *rows, TupleTableSlot *slot,
 			   JoinSampleColumn *cols)
 {
 	int			nrows = list_length(rows);
@@ -805,12 +829,11 @@ add_join_pairs(JoinReservoir *res, List *rows, HeapTuple *sample_tuples,
 	{
 		int			k;
 
-		if (res->data->numrows < res->n)
+		if (res->out->numrows < res->n)
 		{
-			store_join_row(res->data, res->data->numrows, cols,
-						   sample_tuples[list_nth_int(rows, j)],
-						   sample_desc, slot);
-			res->data->numrows++;
+			store_join_row(res->out, res->out->numrows, cols, res->in,
+						   list_nth_int(rows, j), slot);
+			res->out->numrows++;
 		}
 		else
 		{
@@ -838,9 +861,8 @@ add_join_pairs(JoinReservoir *res, List *rows, HeapTuple *sample_tuples,
 
 			k = (int) (res->n * sampler_random_fract(&res->rstate.randstate));
 			Assert(k >= 0 && k < res->n);
-			store_join_row(res->data, k, cols,
-						   sample_tuples[list_nth_int(rows, j)],
-						   sample_desc, slot);
+			store_join_row(res->out, k, cols, res->in,
+						   list_nth_int(rows, j), slot);
 		}
 
 		j++;
@@ -852,22 +874,23 @@ add_join_pairs(JoinReservoir *res, List *rows, HeapTuple *sample_tuples,
  * sample_index
  *		Build a random sample of the join result using an index.
  *
- * Given sample tuples S from one table and an index I on the other table,
- * this produces a sample of the join of S with the other table, as
- * Algorithm 1 from Leis et al., CIDR 2017, Section 3.1 does: if the join has
- * N rows and the caller asks for at most n, it is a random sample of
- * min(N, n) of them, drawn without replacement.  lookup is the other table
- * and the conditions joining it to S, its keys.  The rows are looked up in I
- * by its scan keys and checked against the other keys.
+ * Given a sample S of a table, or of the join of the tables joined so far,
+ * and an index I on another table, this produces a sample of the join of S
+ * with the other table, as Algorithm 1 from Leis et al., CIDR 2017, Section
+ * 3.1 does: if the join has N rows and the caller asks for at most n, it is
+ * a random sample of min(N, n) of them, drawn without replacement.  lookup
+ * is the other table and the conditions joining it to S, its keys, whose
+ * values in S are in its columns keycols[].  The rows are looked up in I by
+ * its scan keys and checked against the other keys.
  *
- * Many tuples of S may have the same join values, and they all join the same
- * rows of the other table.  So rather than probing I once per tuple of S, we
- * group the tuples of S by join values, and the groups by the values of the
+ * Many rows of S may have the same join values, and they all join the same
+ * rows of the other table.  So rather than probing I once per row of S, we
+ * group the rows of S by join values, and the groups by the values of the
  * scan keys, and probe I once per scan key values, reading each matching row
  * only once.  Each row is checked against the other keys once per group.
- * Tuples with a NULL join value join nothing and are skipped.
+ * Rows with a NULL join value join nothing and are skipped.
  *
- * The tuples are grouped by the bytes of their join values (datum_image_eq),
+ * The rows are grouped by the bytes of their join values (datum_image_eq),
  * not by equality operators, so grouping can never disagree with the
  * operators.  Values that are equal but stored differently, such as numeric
  * 1.0 and 1.00, form separate groups, which costs extra work but does not
@@ -875,20 +898,20 @@ add_join_pairs(JoinReservoir *res, List *rows, HeapTuple *sample_tuples,
  *
  * The join is sampled in one pass with reservoir sampling, as
  * acquire_sample_rows() samples a table.  A row read from the other table
- * pairs with every tuple of each group it matches, and a skip drawn from
+ * pairs with every row of S in each group it matches, and a skip drawn from
  * Vitter's Algorithm Z passes over all those pairs in one step.  So the work
  * grows with the rows read from the other table and the groups they are
  * checked against, not with the size of the join.
  *
- * Returns the sample, with the ncols columns cols in order, or NULL if no
- * tuple of S joins.  *result_joinrows is set to the number of join rows the
- * tuples of S make, of which the sample is drawn.
+ * Returns the sample, with the first ncols of the columns cols, those of S
+ * followed by the other table's, or NULL if no row of S joins.  Its
+ * totalrows scales the join rows the rows of S make up to the join S is
+ * drawn from, as acquire_sample_rows() scales up a table's sampled rows.
  */
-static StatsBuildData *
-sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
+static JoinSample *
+sample_index(JoinSample *in, JoinSampleColumn *cols, int ncols, int *keycols,
 			 JoinStatsLookup *lookup,
-			 Relation heap_rel, Relation idx_rel, int n,
-			 JoinSampleColumn *cols, int ncols, double *result_joinrows)
+			 Relation heap_rel, Relation idx_rel, int n)
 {
 	IndexScanDesc iscan;
 	ScanKeyData *skeys;
@@ -898,7 +921,7 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 	int			key;
 	int			i;
 
-	/* the tuples of S grouped by join values, and those by the scan keys' */
+	/* the rows of S grouped by join values, and those by the scan keys' */
 	JoinKeysAttrs keyattrs;
 	JoinKeysAttrs scanattrs;
 	JoinKeysTable_hash *keygroups;
@@ -912,30 +935,31 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 	JoinReservoir res;
 
 	keyattrs.nkeys = lookup->nkeys;
-	keyattrs.cols = palloc_array(CompactAttribute *, lookup->nkeys);
+	keyattrs.cols = palloc_array(JoinSampleColumn *, lookup->nkeys);
 	key_fns = palloc_array(FmgrInfo, lookup->nkeys);
 	for (key = 0; key < lookup->nkeys; key++)
 	{
-		keyattrs.cols[key] =
-			TupleDescCompactAttr(sample_desc, lookup->outer_attnums[key] - 1);
+		Assert(keycols[key] < in->ncols);
+		keyattrs.cols[key] = &cols[keycols[key]];
 		fmgr_info(get_opcode(lookup->opnos[key]), &key_fns[key]);
 	}
 	scanattrs.nkeys = lookup->nscankeys;
 	scanattrs.cols = keyattrs.cols;
 
-	keygroups = JoinKeysTable_create(CurrentMemoryContext, nsample,
+	keygroups = JoinKeysTable_create(CurrentMemoryContext, in->numrows,
 									 &keyattrs);
 
 	values = palloc_array(Datum, lookup->nkeys);
-	for (i = 0; i < nsample; i++)
+	for (i = 0; i < in->numrows; i++)
 	{
 		bool		isnull = false;
 		bool		found;
 
 		for (key = 0; key < lookup->nkeys && !isnull; key++)
-			values[key] = heap_getattr(sample_tuples[i],
-									   lookup->outer_attnums[key],
-									   sample_desc, &isnull);
+		{
+			values[key] = in->values[keycols[key]][i];
+			isnull = in->nulls[keycols[key]][i];
+		}
 		if (isnull)
 			continue;
 
@@ -950,7 +974,7 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 			keygroup->values = palloc_array(Datum, lookup->nkeys);
 			for (key = 0; key < lookup->nkeys; key++)
 			{
-				if (keyattrs.cols[key]->attlen == -1)
+				if (keyattrs.cols[key]->typlen == -1)
 					keygroup->values[key] =
 						PointerGetDatum(PG_DETOAST_DATUM(values[key]));
 				else
@@ -962,7 +986,7 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 	}
 	pfree(values);
 
-	/* Done if every tuple has a NULL join value */
+	/* Done if every row has a NULL join value */
 	if (keygroups->members == 0)
 		return NULL;
 
@@ -1019,23 +1043,16 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 									   ALLOCSET_SMALL_SIZES);
 
 	/* The reservoir: at most n join rows */
-	res.data = palloc(sizeof(StatsBuildData));
-	res.data->nattnums = ncols;
-	res.data->numrows = 0;
-	res.data->attnums = palloc_array(AttrNumber, ncols);
-	res.data->stats = palloc0_array(VacAttrStats *, ncols);
-	res.data->values = palloc_array(Datum *, ncols);
-	res.data->nulls = palloc_array(bool *, ncols);
-
+	res.in = in;
+	res.out = palloc_object(JoinSample);
+	res.out->numrows = 0;
+	res.out->ncols = ncols;
+	res.out->values = palloc_array(Datum *, ncols);
+	res.out->nulls = palloc_array(bool *, ncols);
 	for (i = 0; i < ncols; i++)
 	{
-		/*
-		 * The columns come from two tables, so their attnums can collide.
-		 * Number them by their position instead.
-		 */
-		res.data->attnums[i] = i + 1;
-		res.data->values[i] = palloc_array(Datum, n);
-		res.data->nulls[i] = palloc_array(bool, n);
+		res.out->values[i] = palloc_array(Datum, n);
+		res.out->nulls[i] = palloc_array(bool, n);
 	}
 
 	res.n = n;
@@ -1048,7 +1065,7 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 	{
 		ListCell   *lc;
 
-		/* I.lookup(t), for every tuple t of the groups */
+		/* I.lookup(t), for every row t of the groups */
 		for (key = 0; key < lookup->nscankeys; key++)
 			skeys[key].sk_argument = group->values[key];
 		index_rescan(iscan, skeys, lookup->nscankeys, NULL, 0);
@@ -1070,8 +1087,7 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 				if (join_row_matches(slot, lookup, key_fns, keygroup->values,
 									 lookup->nscankeys, lookup->nkeys,
 									 rowcontext))
-					add_join_pairs(&res, keygroup->rows, sample_tuples,
-								   sample_desc, slot, cols);
+					add_join_pairs(&res, keygroup->rows, slot, cols);
 			}
 		}
 
@@ -1086,11 +1102,39 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 	index_endscan(iscan);
 	ExecDropSingleTupleTableSlot(slot);
 
-	if (res.data->numrows == 0)
+	if (res.out->numrows == 0)
 		return NULL;
 
-	*result_joinrows = res.samplerows;
-	return res.data;
+	res.out->totalrows = in->totalrows * res.samplerows / in->numrows;
+	return res.out;
+}
+
+/*
+ * add_join_sample_column
+ *		Add column attnum of the table numbered varno to the columns cols of
+ *		the join samples, unless there, and return its position.
+ */
+static int
+add_join_sample_column(JoinSampleColumn *cols, int *ncols, Relation *rels,
+					   Index varno, AttrNumber attnum)
+{
+	Form_pg_attribute attr;
+	int			col;
+
+	for (col = 0; col < *ncols; col++)
+	{
+		if (cols[col].varno == varno && cols[col].attnum == attnum)
+			return col;
+	}
+
+	attr = TupleDescAttr(RelationGetDescr(rels[varno - 1]), attnum - 1);
+	cols[col].varno = varno;
+	cols[col].attnum = attnum;
+	cols[col].typlen = attr->attlen;
+	cols[col].typbyval = attr->attbyval;
+	(*ncols)++;
+
+	return col;
 }
 
 /*
@@ -1098,13 +1142,21 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
  *		Build join MCV statistics using index-based join sampling.
  *
  * Samples the join of the sample rows of sampled_rel, the table order starts
- * from, with the other table, looking its rows up as order says, and builds
- * an MCV list from the sample.
+ * from, with the other tables, looking their rows up one table per step as
+ * order says, and builds an MCV list from the sample of the last step.
  *
  * relids and exprs are the stat's tables, by position, and its columns, and
  * order is as join_stats_sampling_order() found it.  rows are the numrows
  * rows sampled from sampled_rel, and totalrows the estimated number of its
  * rows.
+ *
+ * The samples carry the stat's columns of the tables joined so far, and the
+ * columns later steps look tables up by.  Each step's sample is drawn from
+ * the previous one, so it is not exactly a sample of its join: a row of the
+ * previous sample stands for the rows of the previous join, which may have
+ * different numbers of matches.  Each step's estimate of the size of its
+ * join is unbiased, as each scales its join rows by the share of the
+ * previous join the previous sample is.
  *
  * Returns NULL if no MCV list is built, as when the join is empty.
  */
@@ -1117,72 +1169,170 @@ statext_join_mcv_build(Relation sampled_rel,
 					   double totalrows,
 					   VacAttrStats ***result_stats)
 {
-	JoinStatsLookup *lookup = &order->lookups[0];
-	int			ncols = list_length(exprs);
+	int			nrels = list_length(relids);
+	int			nexprs = list_length(exprs);
 	TupleDesc	sampled_desc = RelationGetDescr(sampled_rel);
-	Relation	other_rel;
-	TupleDesc	other_desc;
-	Relation	idx_rel;
+	Relation   *rels;
 	JoinSampleColumn *cols;
+	int			ncols = 0;
+	int			maxcols = nexprs;
+	int		   *stepcols;
+	int		   *statcols;
+	int		  **keycols;
+	JoinSample *sample;
 	StatsBuildData *data;
-	double		joinrows;
 	MCVList    *mcv;
+	int			step;
 	int			key;
+	int			col;
 	int			i;
 
-	/* the caller skips the shapes that cannot be built yet */
-	Assert(order->nlookups == 1);
-
-	/* sample_index() reads every key's join value from the sampled rows */
-	for (key = 0; key < lookup->nkeys; key++)
-		Assert(lookup->outer_varnos[key] == order->start);
-
-	/* the caller locked the table and the index */
-	other_rel = table_open(list_nth_oid(relids, lookup->varno - 1), NoLock);
-	other_desc = RelationGetDescr(other_rel);
-	idx_rel = index_open(lookup->indexoid, NoLock);
-
-	cols = palloc_array(JoinSampleColumn, ncols);
-	foreach_node(Var, var, exprs)
+	/* the caller locked the tables, and the indexes */
+	rels = palloc_array(Relation, nrels);
+	rels[order->start - 1] = sampled_rel;
+	for (step = 0; step < order->nlookups; step++)
 	{
-		Form_pg_attribute attr;
+		Index		varno = order->lookups[step].varno;
 
-		i = foreach_current_index(var);
-		cols[i].sampled = (var->varno == order->start);
-		cols[i].attnum = var->varattno;
-		attr = TupleDescAttr(cols[i].sampled ? sampled_desc : other_desc,
-							 var->varattno - 1);
-		cols[i].typlen = attr->attlen;
-		cols[i].typbyval = attr->attbyval;
+		rels[varno - 1] = table_open(list_nth_oid(relids, varno - 1),
+									 NoLock);
+		maxcols += order->lookups[step].nkeys;
 	}
 
 	/*
-	 * XXX ANALYZE samples 300 rows per unit of statistics target for
-	 * single-table statistics.  Whether the join sample should match is open.
+	 * The columns, those of the table joined at each step, step 0 the sampled
+	 * table, after those of the tables joined before.  stepcols[step] is the
+	 * number of columns of the tables joined by then.
 	 */
-	data = sample_index(rows, numrows, sampled_desc, lookup,
-						other_rel, idx_rel, stattarget * 100,
-						cols, ncols, &joinrows);
-
-	index_close(idx_rel, NoLock);
-
-	if (data == NULL)
+	cols = palloc_array(JoinSampleColumn, maxcols);
+	stepcols = palloc_array(int, order->nlookups + 1);
+	statcols = palloc_array(int, nexprs);
+	keycols = palloc_array(int *, order->nlookups);
+	for (step = 0; step <= order->nlookups; step++)
 	{
-		table_close(other_rel, NoLock);
+		Index		varno;
+		int			later;
+
+		varno = (step == 0) ? order->start : order->lookups[step - 1].varno;
+
+		foreach_node(Var, var, exprs)
+		{
+			if (var->varno == varno)
+				statcols[foreach_current_index(var)] =
+					add_join_sample_column(cols, &ncols, rels, varno,
+										   var->varattno);
+		}
+
+		for (later = step; later < order->nlookups; later++)
+		{
+			JoinStatsLookup *lookup = &order->lookups[later];
+
+			for (key = 0; key < lookup->nkeys; key++)
+			{
+				if (lookup->outer_varnos[key] == varno)
+					add_join_sample_column(cols, &ncols, rels, varno,
+										   lookup->outer_attnums[key]);
+			}
+		}
+
+		stepcols[step] = ncols;
+	}
+
+	for (step = 0; step < order->nlookups; step++)
+	{
+		JoinStatsLookup *lookup = &order->lookups[step];
+
+		/* the columns are there, so they are found, not added */
+		keycols[step] = palloc_array(int, lookup->nkeys);
+		for (key = 0; key < lookup->nkeys; key++)
+		{
+			keycols[step][key] =
+				add_join_sample_column(cols, &ncols, rels,
+									   lookup->outer_varnos[key],
+									   lookup->outer_attnums[key]);
+		}
+	}
+
+	/*
+	 * The sample of step 0, the sampled rows.  The values point into the
+	 * rows, which outlive the build.
+	 */
+	sample = palloc_object(JoinSample);
+	sample->numrows = numrows;
+	sample->ncols = stepcols[0];
+	sample->values = palloc_array(Datum *, sample->ncols);
+	sample->nulls = palloc_array(bool *, sample->ncols);
+	sample->totalrows = totalrows;
+	for (col = 0; col < sample->ncols; col++)
+	{
+		int			row;
+
+		sample->values[col] = palloc_array(Datum, numrows);
+		sample->nulls[col] = palloc_array(bool, numrows);
+		for (row = 0; row < numrows; row++)
+			sample->values[col][row] = heap_getattr(rows[row],
+													cols[col].attnum,
+													sampled_desc,
+													&sample->nulls[col][row]);
+	}
+
+	/*
+	 * Each step but the last keeps as many rows as step 0 samples, so that
+	 * steps losing rows to unmatched join values still leave the last step
+	 * enough input.
+	 *
+	 * XXX ANALYZE samples 300 rows per unit of statistics target for
+	 * single-table statistics, and the last step keeps 100.  Whether the join
+	 * sample should match is open.
+	 */
+	for (step = 0; step < order->nlookups && sample != NULL; step++)
+	{
+		JoinStatsLookup *lookup = &order->lookups[step];
+		Relation	idx_rel = index_open(lookup->indexoid, NoLock);
+
+		sample = sample_index(sample, cols, stepcols[step + 1],
+							  keycols[step], lookup,
+							  rels[lookup->varno - 1], idx_rel,
+							  (step + 1 < order->nlookups) ?
+							  stattarget * 300 : stattarget * 100);
+		index_close(idx_rel, NoLock);
+	}
+
+	if (sample == NULL)
+	{
+		for (step = 0; step < order->nlookups; step++)
+			table_close(rels[order->lookups[step].varno - 1], NoLock);
 		return NULL;
 	}
 
 	/*
+	 * The stat's columns of the last sample.  The columns come from several
+	 * tables, so their attnums can collide.  Number them by their position
+	 * instead.
+	 *
 	 * statext_mcv_build() and statext_mcv_serialize() need an array of
 	 * pointers to VacAttrStats records, but only a few fields within those
 	 * records have to be filled out.
 	 */
-	for (i = 0; i < ncols; i++)
+	data = palloc_object(StatsBuildData);
+	data->nattnums = nexprs;
+	data->numrows = sample->numrows;
+	data->attnums = palloc_array(AttrNumber, nexprs);
+	data->stats = palloc0_array(VacAttrStats *, nexprs);
+	data->values = palloc_array(Datum *, nexprs);
+	data->nulls = palloc_array(bool *, nexprs);
+	foreach_node(Var, var, exprs)
 	{
-		TupleDesc	desc = cols[i].sampled ? sampled_desc : other_desc;
-		Form_pg_attribute attr = TupleDescAttr(desc, cols[i].attnum - 1);
+		Form_pg_attribute attr;
 		HeapTuple	typtuple;
 
+		i = foreach_current_index(var);
+		data->attnums[i] = i + 1;
+		data->values[i] = sample->values[statcols[i]];
+		data->nulls[i] = sample->nulls[statcols[i]];
+
+		attr = TupleDescAttr(RelationGetDescr(rels[var->varno - 1]),
+							 var->varattno - 1);
 		typtuple = SearchSysCacheCopy1(TYPEOID,
 									   ObjectIdGetDatum(attr->atttypid));
 		if (!HeapTupleIsValid(typtuple))
@@ -1194,15 +1344,11 @@ statext_join_mcv_build(Relation sampled_rel,
 		data->stats[i]->attrcollid = attr->attcollation;
 	}
 
-	/*
-	 * statext_mcv_build() needs the number of rows the sample was drawn from,
-	 * the size of the join.  Estimate it as acquire_sample_rows() estimates a
-	 * table's size, scaling up from the sampled rows.
-	 */
-	mcv = statext_mcv_build(data, joinrows * totalrows / numrows,
-							stattarget);
+	for (step = 0; step < order->nlookups; step++)
+		table_close(rels[order->lookups[step].varno - 1], NoLock);
 
-	table_close(other_rel, NoLock);
+	/* the size of the join, of which the last sample is drawn */
+	mcv = statext_mcv_build(data, sample->totalrows, stattarget);
 
 	*result_stats = data->stats;
 	return mcv;
@@ -1654,27 +1800,36 @@ find_join_condition(List *clauses,
 
 /*
  * stat_join_conditions -
- *	  Can a stat describe the join of first_rel and other_rel?
+ *	  Can a stat describe the join of its nrels relations rels, as the query
+ *	  joins them?
  *
- * The query must join the two relations on the stat's conditions and on no
- * other.  Each condition is a clause of the query, as for an outer join, or
- * an equality of an EquivalenceClass, which may be implied by others.
- * Conditions on the same column of one relation are equalities of one
- * class, as in the query, which generates one join clause for the class and
- * restricts the other relation to rows where its columns are equal.
+ * The query must join each pair of the relations on the stat's conditions
+ * between them and on no other, so a pair the stat does not join directly
+ * must have no join clause.  Each condition is a clause of the query, as for
+ * an outer join, or an equality of an EquivalenceClass, which may be implied
+ * by others.  Conditions on the same column of one relation are equalities
+ * of one class, as in the query, which generates one join clause for the
+ * class and restricts the other relation to rows where its columns are
+ * equal.
+ *
+ * XXX A class equating columns of three of the relations generates a join
+ * clause between each pair of them.  A stat with conditions between two of
+ * the pairs implies the third, but is not used, as that pair has a join
+ * clause and no condition.
  *
  * Sets *conds to the stat's *nconds conditions.
  */
 static bool
 stat_join_conditions(PlannerInfo *root,
 					 StatisticExtInfo *stat,
-					 RelOptInfo *first_rel,
-					 RelOptInfo *other_rel,
+					 JoinStatRel *rels,
+					 int nrels,
 					 JoinStatCond **conds,
 					 int *nconds)
 {
 	Node	  **matches;
-	List	   *matched = NIL;
+	Index		first_varno;
+	Index		other_varno;
 	ListCell   *lc;
 
 	*nconds = list_length(stat->joinconds);
@@ -1685,23 +1840,31 @@ stat_join_conditions(PlannerInfo *root,
 	{
 		OpExpr	   *stat_cond = lfirst_node(OpExpr, lc);
 		JoinStatCond *cond = &(*conds)[foreach_current_index(lc)];
+		Var		   *lvar;
+		Var		   *rvar;
 		Var		   *first_var;
 		Var		   *other_var;
+		RelOptInfo *first_rel;
+		RelOptInfo *other_rel;
 		Node	   *match;
 		int			i;
 
 		/* the operator for the (first, other) order */
-		if (!join_stats_cond_orient(stat_cond, 1, &first_var, &other_var,
-									&cond->opno))
+		if (!join_stats_cond_vars((Node *) stat_cond, &lvar, &rvar) ||
+			!join_stats_cond_orient(stat_cond, Min(lvar->varno, rvar->varno),
+									&first_var, &other_var, &cond->opno))
 			elog(ERROR, "unexpected join statistics condition");
-		Assert(other_var->varno == 2);
 		if (!OidIsValid(cond->opno))
 			return false;
 
+		cond->first_varno = first_var->varno;
+		cond->other_varno = other_var->varno;
 		cond->first_key = first_var->varattno;
 		cond->other_key = other_var->varattno;
 		cond->collid = stat_cond->inputcollid;
 
+		first_rel = rels[cond->first_varno - 1].rel;
+		other_rel = rels[cond->other_varno - 1].rel;
 		match = find_join_condition(first_rel->joininfo, first_rel,
 									other_rel, cond);
 		i = -1;
@@ -1718,21 +1881,42 @@ stat_join_conditions(PlannerInfo *root,
 		if (match == NULL)
 			return false;
 		matches[foreach_current_index(lc)] = match;
-		matched = list_append_unique_ptr(matched, match);
 	}
 
-	/* the conditions are all the join clauses of the two relations */
-	if (list_length(matched) !=
-		count_relevant_joinclauses(root, first_rel, other_rel))
-		return false;
-
-	/* and equate all that their classes equate on the two relations */
-	foreach(lc, matched)
+	for (first_varno = 1; first_varno <= nrels; first_varno++)
 	{
-		if (IsA(lfirst(lc), EquivalenceClass) &&
-			!conds_equate_eclass((EquivalenceClass *) lfirst(lc), first_rel,
-								 other_rel, *conds, matches, *nconds))
-			return false;
+		for (other_varno = first_varno + 1; other_varno <= nrels;
+			 other_varno++)
+		{
+			RelOptInfo *first_rel = rels[first_varno - 1].rel;
+			RelOptInfo *other_rel = rels[other_varno - 1].rel;
+			List	   *matched = NIL;
+			int			i;
+
+			for (i = 0; i < *nconds; i++)
+			{
+				if ((*conds)[i].first_varno == first_varno &&
+					(*conds)[i].other_varno == other_varno)
+					matched = list_append_unique_ptr(matched, matches[i]);
+			}
+
+			/* the conditions are all the join clauses of the two relations */
+			if (list_length(matched) !=
+				count_relevant_joinclauses(root, first_rel, other_rel))
+				return false;
+
+			/* and equate all that their classes equate on the two relations */
+			foreach_ptr(Node, match, matched)
+			{
+				if (IsA(match, EquivalenceClass) &&
+					!conds_equate_eclass((EquivalenceClass *) match,
+										 &rels[first_varno - 1],
+										 &rels[other_varno - 1],
+										 *conds, matches, *nconds))
+					return false;
+			}
+			list_free(matched);
+		}
 	}
 
 	return true;
@@ -1740,8 +1924,8 @@ stat_join_conditions(PlannerInfo *root,
 
 /*
  * conds_equate_eclass -
- *	  Do the conditions of a stat matched to an EquivalenceClass equate all
- *	  that the class equates on first_rel and other_rel?
+ *	  Do the conditions of a stat between first and other matched to an
+ *	  EquivalenceClass equate all that the class equates on the two?
  *
  * matches[i] is what conds[i] matched.  The class equates all its members,
  * so a class with another column of the two relations, or an expression on
@@ -1751,9 +1935,11 @@ stat_join_conditions(PlannerInfo *root,
  */
 static bool
 conds_equate_eclass(EquivalenceClass *ec,
-					RelOptInfo *first_rel, RelOptInfo *other_rel,
+					JoinStatRel *first, JoinStatRel *other,
 					JoinStatCond *conds, Node **matches, int nconds)
 {
+	RelOptInfo *first_rel = first->rel;
+	RelOptInfo *other_rel = other->rel;
 	EquivalenceMemberIterator it;
 	EquivalenceMember *em;
 	Relids		join_relids;
@@ -1804,7 +1990,9 @@ conds_equate_eclass(EquivalenceClass *ec,
 			int			first_bit;
 			int			other_bit;
 
-			if (matches[i] != (Node *) ec)
+			if (matches[i] != (Node *) ec ||
+				cond->first_varno != first->stat_varno ||
+				cond->other_varno != other->stat_varno)
 				continue;
 
 			first_bit = cond->first_key - FirstLowInvalidHeapAttributeNumber;
@@ -1826,18 +2014,28 @@ conds_equate_eclass(EquivalenceClass *ec,
 
 /*
  * clauses_have_join_conditions -
- *	  Do the join clauses estimated at a join step enforce all the
- *	  conditions of a stat between first_rel and other_rel?
+ *	  Do the join clauses estimated at a join step enforce the conditions of
+ *	  a stat between its relations rels on the two sides of the step?
+ *
+ * outer_relids are the relations of one side.  A condition between two
+ * relations on one side was enforced at a step below.
  */
 static bool
-clauses_have_join_conditions(List *clauses,
-							 RelOptInfo *first_rel, RelOptInfo *other_rel,
-							 JoinStatCond *conds, int nconds)
+clauses_have_join_conditions(List *clauses, RelOptInfo **rels,
+							 JoinStatCond *conds, int nconds,
+							 Relids outer_relids)
 {
 	int			i;
 
 	for (i = 0; i < nconds; i++)
 	{
+		RelOptInfo *first_rel = rels[conds[i].first_varno - 1];
+		RelOptInfo *other_rel = rels[conds[i].other_varno - 1];
+
+		if (bms_is_subset(first_rel->relids, outer_relids) ==
+			bms_is_subset(other_rel->relids, outer_relids))
+			continue;
+
 		if (find_join_condition(clauses, first_rel, other_rel,
 								&conds[i]) == NULL)
 			return false;
@@ -1872,8 +2070,7 @@ clauses_have_join_conditions(List *clauses,
  *     sel = join_sel * covered_join_sel / covered_rels_sel
  *
  * The quotient is 1 if the filters are unrelated to the join.  The result is
- * not clamped, as the caller applies the corrections of all its pairs and
- * clamps once.
+ * not clamped (see join_mcv_join_selectivity()).
  */
 static Selectivity
 join_mcv_combine_selectivities(Selectivity join_sel,
@@ -1886,29 +2083,34 @@ join_mcv_combine_selectivities(Selectivity join_sel,
 }
 
 /*
- * A join stat that may correct the join of first_rel with other_rel, with
- * everything about it that does not depend on the join step: the filters it
- * covers and their selectivities.  Whether a step's clauses enforce its join
- * conditions is left to check at each step.
+ * A join stat that may correct the join of its relations, as the query joins
+ * them, with everything about it that does not depend on the join step: the
+ * filters it covers and their selectivities.  Whether a step's clauses
+ * enforce its join conditions is left to check at each step.
  */
 typedef struct JoinMCVCandidate
 {
-	Relids		relids;			/* first_rel and other_rel */
-	RelOptInfo *first_rel;
-	RelOptInfo *other_rel;
+	Relids		relids;			/* the relations' relids */
+	int			nrels;
+	RelOptInfo **rels;			/* the relations, by position in the stat */
 	int			nconds;			/* number of the stat's join conditions */
 	JoinStatCond *conds;		/* the conditions */
-	bool		full;			/* covers all filters of both relations */
+	List	   *filters;		/* the RestrictInfos of the filters covered */
+	bool		full;			/* covers all filters of its relations */
 	bool		usable_partial; /* not ruled out by the one-row floor */
 	int			ncovered;		/* number of filters covered */
 	Selectivity covered_join_sel;
 	Selectivity covered_rels_sel;
+	int			seq;			/* the order it was built in */
+	bool		chosen;			/* the one used for its relations */
+	Selectivity replaced;		/* the corrections it replaces */
 } JoinMCVCandidate;
 
 /*
  * build_join_mcv_candidate
- *		Compute whether a join stat may correct the join of first_rel, as its
- *		first table, with other_rel, at any join step.
+ *		Compute whether a join stat may correct the join of the relations
+ *		rels, the one at rels[i] as its table numbered i + 1, at any join
+ *		step.
  *
  * Returns NULL if it cannot.  The candidate is allocated in cxt.  Scratch
  * allocations stay in the current memory context.
@@ -1916,13 +2118,12 @@ typedef struct JoinMCVCandidate
 static JoinMCVCandidate *
 build_join_mcv_candidate(PlannerInfo *root,
 						 StatisticExtInfo *stat,
-						 RelOptInfo *first_rel,
-						 RelOptInfo *other_rel,
+						 RelOptInfo **rels,
 						 MemoryContext cxt)
 {
-	RangeTblEntry *first_rte = root->simple_rte_array[first_rel->relid];
-	RangeTblEntry *other_rte = root->simple_rte_array[other_rel->relid];
-	JoinStatRel statrels[2];
+	int			nrels = list_length(stat->joinrels);
+	Relids		relids;
+	JoinStatRel *statrels;
 	List	   *filters;
 	Selectivity covered_join_sel;
 	Selectivity covered_rels_sel;
@@ -1931,55 +2132,74 @@ build_join_mcv_candidate(PlannerInfo *root,
 	JoinStatCond *conds;
 	int			nconds;
 	int			ncovered;		/* number of filters the stat covers */
-	int			nfilters;		/* total baserestrictinfo clauses on both rels */
+	int			nfilters;		/* total filters on the relations */
+	bool		floored = false;	/* is a relation at the one-row floor? */
 	int			i;
 	MemoryContext oldcxt;
 	JoinMCVCandidate *cand;
 
-	/* Skip non-join and non-MCV stats */
-	if (stat->joinrels == NIL || stat->kind != STATS_EXT_MCV)
-		return NULL;
-
 	/*
 	 * Skip statistics with mismatching stxdinherit value.  The data describe
-	 * every table of the join, so both must match.
+	 * every table of the join, so all must match.
 	 */
-	if (stat->inherit != first_rte->inh ||
-		stat->inherit != other_rte->inh)
-		return NULL;
+	for (i = 0; i < nrels; i++)
+	{
+		if (stat->inherit != root->simple_rte_array[rels[i]->relid]->inh)
+			return NULL;
+	}
+
+	relids = NULL;
+	for (i = 0; i < nrels; i++)
+		relids = bms_add_members(relids, rels[i]->relids);
 
 	/*
-	 * Check that this stat joins first_rel, as its first table, to other_rel.
-	 * It is in the statlists of both, so it is checked once in each order,
-	 * and only one can match unless the two are the same table.
+	 * Not across a semi or anti join, whose right-hand side may be made
+	 * unique before the join and whose selectivity is no join frequency.  A
+	 * stat on relations within its right-hand side is fine.
+	 *
+	 * Across an outer join, only if all the relations are in the outer join's
+	 * minimum sides.  Then none joins either side below the outer join, so
+	 * the outer join is the step joining them all, and no null-extended rows
+	 * enter that step.
 	 */
-	if (list_length(stat->joinrels) != 2 ||
-		linitial_oid(stat->joinrels) != first_rte->relid ||
-		lsecond_oid(stat->joinrels) != other_rte->relid)
+	foreach_node(SpecialJoinInfo, sjinfo, root->join_info_list)
+	{
+		if (!bms_overlap(relids, sjinfo->syn_righthand) ||
+			bms_is_subset(relids, sjinfo->syn_righthand))
+			continue;
+
+		if (sjinfo->jointype == JOIN_SEMI || sjinfo->jointype == JOIN_ANTI)
+			return NULL;
+
+		if (bms_overlap(relids, sjinfo->syn_lefthand) &&
+			!bms_is_subset(relids, bms_union(sjinfo->min_lefthand,
+											 sjinfo->min_righthand)))
+			return NULL;
+	}
+
+	/* the stat's definition numbers the relation at rels[i] i + 1 */
+	statrels = palloc_array(JoinStatRel, nrels);
+	for (i = 0; i < nrels; i++)
+	{
+		statrels[i].rel = rels[i];
+		statrels[i].stat_varno = i + 1;
+		statrels[i].joinkeys = NULL;
+	}
+
+	if (!stat_join_conditions(root, stat, statrels, nrels, &conds, &nconds))
 		return NULL;
 
-	if (!stat_join_conditions(root, stat, first_rel, other_rel, &conds,
-							  &nconds))
-		return NULL;
-
-	/* the stat's definition numbers first_rel 1, the other table 2 */
-	statrels[0].rel = first_rel;
-	statrels[0].stat_varno = 1;
-	statrels[0].joinkeys = NULL;
-	statrels[1].rel = other_rel;
-	statrels[1].stat_varno = 2;
-	statrels[1].joinkeys = NULL;
 	for (i = 0; i < nconds; i++)
 	{
-		int			first_attidx;
-		int			other_attidx;
+		JoinStatRel *first = &statrels[conds[i].first_varno - 1];
+		JoinStatRel *other = &statrels[conds[i].other_varno - 1];
 
-		first_attidx = conds[i].first_key - FirstLowInvalidHeapAttributeNumber;
-		other_attidx = conds[i].other_key - FirstLowInvalidHeapAttributeNumber;
-		statrels[0].joinkeys = bms_add_member(statrels[0].joinkeys,
-											  first_attidx);
-		statrels[1].joinkeys = bms_add_member(statrels[1].joinkeys,
-											  other_attidx);
+		first->joinkeys = bms_add_member(first->joinkeys,
+										 conds[i].first_key -
+										 FirstLowInvalidHeapAttributeNumber);
+		other->joinkeys = bms_add_member(other->joinkeys,
+										 conds[i].other_key -
+										 FirstLowInvalidHeapAttributeNumber);
 	}
 
 	/*
@@ -1987,9 +2207,9 @@ build_join_mcv_candidate(PlannerInfo *root,
 	 * improve on the standard join selectivity estimate.
 	 */
 	filters = NIL;
-	for (i = 0; i < lengthof(statrels); i++)
-		match_filters_for_rel(root, stat, statrels, lengthof(statrels),
-							  &statrels[i], &filters);
+	for (i = 0; i < nrels; i++)
+		match_filters_for_rel(root, stat, statrels, nrels, &statrels[i],
+							  &filters);
 	if (filters == NIL)
 		return NULL;
 	ncovered = list_length(filters);
@@ -1997,10 +2217,10 @@ build_join_mcv_candidate(PlannerInfo *root,
 	/*
 	 * A restriction a class generates from a join condition, as s.a = s.b for
 	 * (s.a = i.a AND s.b = i.a), is part of the join the stat measures, so it
-	 * is no filter.  The stat's conditions equate all such classes.  Such a
-	 * restriction is not redundant, so it has the class as left_ec and
-	 * right_ec, not as parent_ec, as
-	 * generate_base_implied_equalities_no_const() marks it.
+	 * is no filter.  The stat's conditions equate all such classes, those
+	 * equating columns of two of its relations.  Such a restriction is not
+	 * redundant, so it has the class as left_ec and right_ec, not as
+	 * parent_ec, as generate_base_implied_equalities_no_const() marks it.
 	 *
 	 * covered_rels_sel is the selectivity of each relation's covered filters,
 	 * through clauselist_selectivity() so that single-table extended
@@ -2014,7 +2234,7 @@ build_join_mcv_candidate(PlannerInfo *root,
 	 */
 	nfilters = 0;
 	covered_rels_sel = 1.0;
-	for (i = 0; i < lengthof(statrels); i++)
+	for (i = 0; i < nrels; i++)
 	{
 		RelOptInfo *rel = statrels[i].rel;
 		List	   *rinfos = NIL;
@@ -2025,10 +2245,19 @@ build_join_mcv_candidate(PlannerInfo *root,
 		foreach_node(RestrictInfo, rinfo, rel->baserestrictinfo)
 		{
 			EquivalenceClass *ec = rinfo->left_ec;
+			int			nspanned = 0;
+			int			j;
 
-			if (ec == NULL || ec != rinfo->right_ec || ec->ec_has_const ||
-				!bms_overlap(ec->ec_relids, first_rel->relids) ||
-				!bms_overlap(ec->ec_relids, other_rel->relids))
+			if (ec != NULL && ec == rinfo->right_ec && !ec->ec_has_const)
+			{
+				for (j = 0; j < nrels; j++)
+				{
+					if (bms_overlap(ec->ec_relids, statrels[j].rel->relids))
+						nspanned++;
+				}
+			}
+
+			if (nspanned < 2)
 				nfilters++;
 			else
 				joinrinfos = lappend(joinrinfos, rinfo);
@@ -2048,6 +2277,9 @@ build_join_mcv_candidate(PlannerInfo *root,
 			sel = clauselist_selectivity(root, rinfos, 0, JOIN_INNER, NULL);
 		covered_rels_sel *= Max(sel, 1.0 / rel->tuples) /
 			Max(join_restrict_sel, 1.0 / rel->tuples);
+
+		if (rel->rows <= 1.0)
+			floored = true;
 	}
 
 	/*
@@ -2058,8 +2290,7 @@ build_join_mcv_candidate(PlannerInfo *root,
 	 * filters select if they are unrelated to it.
 	 */
 	covered_join_sel = join_mcv_clauselist_selectivity(root, stat,
-													   statrels,
-													   lengthof(statrels),
+													   statrels, nrels,
 													   filters,
 													   &mcv_basesel,
 													   &mcv_totalsel);
@@ -2070,18 +2301,25 @@ build_join_mcv_candidate(PlannerInfo *root,
 
 	oldcxt = MemoryContextSwitchTo(cxt);
 	cand = palloc_object(JoinMCVCandidate);
-	cand->relids = bms_union(first_rel->relids, other_rel->relids);
+	cand->relids = bms_copy(relids);
+	cand->rels = palloc_array(RelOptInfo *, nrels);
+	memcpy(cand->rels, rels, nrels * sizeof(RelOptInfo *));
 	cand->conds = palloc_array(JoinStatCond, nconds);
 	memcpy(cand->conds, conds, nconds * sizeof(JoinStatCond));
+	cand->filters = NIL;
+	foreach_ptr(JoinMCVFilter, filter, filters)
+		cand->filters = lappend(cand->filters, filter->rinfo);
 	MemoryContextSwitchTo(oldcxt);
 
-	cand->first_rel = first_rel;
-	cand->other_rel = other_rel;
+	cand->nrels = nrels;
 	cand->nconds = nconds;
 	cand->ncovered = ncovered;
 	cand->full = (ncovered >= nfilters);
 	cand->covered_join_sel = covered_join_sel;
 	cand->covered_rels_sel = covered_rels_sel;
+	cand->seq = 0;
+	cand->chosen = false;
+	cand->replaced = 1.0;
 
 	/*
 	 * With a relation's rows at the one-row floor, the uncovered filters are
@@ -2090,9 +2328,7 @@ build_join_mcv_candidate(PlannerInfo *root,
 	 * A result that lowers the estimate is kept: adding the uncovered filters
 	 * cannot make the covered ones more common in the join.
 	 */
-	cand->usable_partial = !(covered_join_sel > covered_rels_sel &&
-							 (other_rel->rows <= 1.0 ||
-							  first_rel->rows <= 1.0));
+	cand->usable_partial = !(covered_join_sel > covered_rels_sel && floored);
 
 	return cand;
 }
@@ -2114,24 +2350,222 @@ has_join_stats(List *stats)
 }
 
 /*
+ * join_stats_tables_joined
+ *		Does the query join rel, for the stat's table numbered nassigned + 1,
+ *		to each relation assigned to a table the stat joins that one to?
+ */
+static bool
+join_stats_tables_joined(PlannerInfo *root, StatisticExtInfo *stat,
+						 RelOptInfo **assigned, int nassigned,
+						 RelOptInfo *rel)
+{
+	foreach_node(OpExpr, stat_cond, stat->joinconds)
+	{
+		Var		   *lvar;
+		Var		   *rvar;
+		Index		earlier;
+
+		if (!join_stats_cond_vars((Node *) stat_cond, &lvar, &rvar))
+			elog(ERROR, "unexpected join statistics condition");
+
+		if (lvar->varno == nassigned + 1 && rvar->varno <= nassigned)
+			earlier = rvar->varno;
+		else if (rvar->varno == nassigned + 1 && lvar->varno <= nassigned)
+			earlier = lvar->varno;
+		else
+			continue;
+
+		/* have_relevant_joinclause() looks at the classes of base rels only */
+		if (rel->reloptkind == RELOPT_BASEREL &&
+			assigned[earlier - 1]->reloptkind == RELOPT_BASEREL &&
+			!have_relevant_joinclause(root, assigned[earlier - 1], rel))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * add_join_mcv_candidates
+ *		Add the candidates of a join stat for each way of assigning its
+ *		tables numbered nassigned + 1 and on to relations among rels.
+ *
+ * assigned[i] is the relation assigned to the stat's table numbered i + 1.
+ * A table may be any relation of the query on it not assigned yet, so a
+ * self-join may give several ways.  A relation is skipped if the query has
+ * no join clause between it and a relation assigned to a table the stat
+ * joins it to, so the ways tried grow with the joins of the query, not with
+ * its relations.
+ */
+static void
+add_join_mcv_candidates(PlannerInfo *root, StatisticExtInfo *stat,
+						List *rels, RelOptInfo **assigned, int nassigned)
+{
+	Oid			relid;
+
+	if (nassigned == list_length(stat->joinrels))
+	{
+		JoinMCVCandidate *cand;
+		MemoryContext oldcxt;
+
+		cand = build_join_mcv_candidate(root, stat, assigned,
+										root->planner_cxt);
+		if (cand == NULL)
+			return;
+
+		oldcxt = MemoryContextSwitchTo(root->planner_cxt);
+		cand->seq = list_length(root->join_mcv_candidates);
+		root->join_mcv_candidates = lappend(root->join_mcv_candidates, cand);
+		MemoryContextSwitchTo(oldcxt);
+		return;
+	}
+
+	relid = list_nth_oid(stat->joinrels, nassigned);
+	foreach_ptr(RelOptInfo, rel, rels)
+	{
+		bool		used = false;
+		int			i;
+
+		if (root->simple_rte_array[rel->relid]->relid != relid)
+			continue;
+		for (i = 0; i < nassigned; i++)
+		{
+			if (assigned[i] == rel)
+				used = true;
+		}
+		if (used || !join_stats_tables_joined(root, stat, assigned, nassigned,
+											  rel))
+			continue;
+
+		assigned[nassigned] = rel;
+		add_join_mcv_candidates(root, stat, rels, assigned, nassigned + 1);
+	}
+}
+
+/*
+ * cmp_join_mcv_candidates
+ *		list_sort comparator putting the candidates for the same relations
+ *		next to each other, in the order built.
+ */
+static int
+cmp_join_mcv_candidates(const ListCell *a, const ListCell *b)
+{
+	JoinMCVCandidate *ca = (JoinMCVCandidate *) lfirst(a);
+	JoinMCVCandidate *cb = (JoinMCVCandidate *) lfirst(b);
+	int			cmp = bms_compare(ca->relids, cb->relids);
+
+	if (cmp != 0)
+		return cmp;
+	return pg_cmp_s32(ca->seq, cb->seq);
+}
+
+/*
+ * choose_join_mcv_candidates
+ *		Choose the candidate used for each set of relations, and compute the
+ *		corrections each candidate replaces.
+ *
+ * Of the candidates for the same relations, one covering all the filters is
+ * used, and otherwise the one covering the most.  Ties go to the first.
+ *
+ * A candidate chosen for some of the relations of a larger one is applied
+ * once at a step below or at the step the larger one is, whatever the join
+ * order.  If the larger one covers all the filters the smaller one covers,
+ * its correction is the whole correction of those filters, so it divides out
+ * what the smaller one applied: the smaller one's correction, less what that
+ * one replaced in turn.  Smaller candidates covering a filter the larger one
+ * does not are left alone.
+ *
+ * XXX Those then correct for the correlation of the filters both cover a
+ * second time.  So do two chosen candidates sharing some relations, neither
+ * a subset of the other, for the filters on the relations they share.
+ */
+static void
+choose_join_mcv_candidates(List *cands)
+{
+	JoinMCVCandidate *best = NULL;
+	int			maxrels = 0;
+	int			nrels;
+
+	foreach_ptr(JoinMCVCandidate, cand, cands)
+	{
+		if (best != NULL && !bms_equal(cand->relids, best->relids))
+		{
+			best->chosen = true;
+			best = NULL;
+		}
+
+		/* Full coverage, or partial coverage better than the previous best */
+		if ((best == NULL || !best->full) &&
+			(cand->full ||
+			 (cand->usable_partial &&
+			  (best == NULL || cand->ncovered > best->ncovered))))
+			best = cand;
+
+		maxrels = Max(maxrels, cand->nrels);
+	}
+	if (best != NULL)
+		best->chosen = true;
+
+	/* smaller candidates first, as larger ones use what they replaced */
+	for (nrels = 3; nrels <= maxrels; nrels++)
+	{
+		foreach_ptr(JoinMCVCandidate, cand, cands)
+		{
+			if (cand->nrels != nrels)
+				continue;
+
+			foreach_ptr(JoinMCVCandidate, sub, cands)
+			{
+				bool		subsumed = true;
+
+				if (!sub->chosen || sub->nrels >= nrels ||
+					!bms_is_subset(sub->relids, cand->relids))
+					continue;
+
+				foreach_ptr(RestrictInfo, rinfo, sub->filters)
+				{
+					if (!list_member_ptr(cand->filters, rinfo))
+						subsumed = false;
+				}
+				if (!subsumed)
+					continue;
+
+				/*
+				 * A smaller one estimating no rows leaves nothing to divide
+				 * out, and nothing for the larger one to correct.
+				 */
+				if (sub->covered_join_sel <= 0)
+				{
+					cand->chosen = false;
+					break;
+				}
+
+				cand->replaced *= sub->covered_join_sel /
+					(sub->covered_rels_sel * sub->replaced);
+			}
+		}
+	}
+}
+
+/*
  * get_join_mcv_candidates
- *		Return the candidates for every pair of relations, computing and
- *		remembering them on first use.
+ *		Return the candidates for every set of relations a join stat may
+ *		describe, computing and remembering them on first use.
  *
  * Nothing the candidates depend on changes during the join search: the base
  * relations' restrictions, sizes and statlists are fixed by then.  The list
  * lives in the planner's own context, so GEQO, which builds each plan it
  * evaluates in a context it then resets, reuses it.
  *
- * The candidates for a pair of relations are next to each other, those with
- * the lower relid as their first table first, each in statlist order.
+ * Each stat is in the statlist of each of its tables.  Its candidates are
+ * built from the relations its first table may be, so each is built once.
+ * The candidates for the same relations are next to each other, in the order
+ * built.
  */
 static List *
 get_join_mcv_candidates(PlannerInfo *root)
 {
 	List	   *rels = NIL;
-	ListCell   *lc1;
-	ListCell   *lc2;
 
 	if (root->joinMCVCandidatesBuilt)
 		return root->join_mcv_candidates;
@@ -2155,36 +2589,28 @@ get_join_mcv_candidates(PlannerInfo *root)
 		rels = lappend(rels, rel);
 	}
 
-	foreach(lc1, rels)
+	foreach_ptr(RelOptInfo, rel, rels)
 	{
-		for_each_from(lc2, rels, foreach_current_index(lc1) + 1)
+		Oid			relid = root->simple_rte_array[rel->relid]->relid;
+
+		foreach_ptr(StatisticExtInfo, stat, rel->statlist)
 		{
-			RelOptInfo *pair[2];
+			RelOptInfo **assigned;
 
-			pair[0] = (RelOptInfo *) lfirst(lc1);
-			pair[1] = (RelOptInfo *) lfirst(lc2);
+			if (stat->joinrels == NIL || stat->kind != STATS_EXT_MCV ||
+				linitial_oid(stat->joinrels) != relid)
+				continue;
 
-			for (int r = 0; r < 2; r++)
-			{
-				foreach_ptr(StatisticExtInfo, stat, pair[r]->statlist)
-				{
-					JoinMCVCandidate *cand;
-					MemoryContext oldcxt;
-
-					cand = build_join_mcv_candidate(root, stat, pair[r],
-													pair[1 - r],
-													root->planner_cxt);
-					if (cand == NULL)
-						continue;
-
-					oldcxt = MemoryContextSwitchTo(root->planner_cxt);
-					root->join_mcv_candidates =
-						lappend(root->join_mcv_candidates, cand);
-					MemoryContextSwitchTo(oldcxt);
-				}
-			}
+			assigned = palloc_array(RelOptInfo *,
+									list_length(stat->joinrels));
+			assigned[0] = rel;
+			add_join_mcv_candidates(root, stat, rels, assigned, 1);
+			pfree(assigned);
 		}
 	}
+
+	list_sort(root->join_mcv_candidates, cmp_join_mcv_candidates);
+	choose_join_mcv_candidates(root->join_mcv_candidates);
 
 	root->joinMCVCandidatesBuilt = true;
 
@@ -2200,21 +2626,30 @@ get_join_mcv_candidates(PlannerInfo *root)
  * foreign key accounts for), and join_sel the planner's estimate of those
  * clauses: the product of their standard selectivities and of any foreign
  * key's, or their estimate as restrictions for a parameterized scan.  For
- * each pair of base relations across the two sides whose join a stat
+ * each set of base relations across the two sides whose join a stat
  * describes, join_sel is corrected for the filters the stat covers, with
  * join_mcv_combine_selectivities().  Returns the corrected selectivity.
  *
- * A stat is applied at the step whose clauses enforce its join conditions,
- * so its correction enters the join's estimate once, whatever the join order
- * and however the conditions appear: as clauses of the step, removed by a
+ * A stat is applied at the step first joining all its relations, whose
+ * clauses enforce its join conditions across the two sides, so its
+ * correction enters the join's estimate once, whatever the join order and
+ * however the conditions appear: as clauses of the step, removed by a
  * foreign key, generated by EquivalenceClasses, or pushed down into a
  * parameterized scan, which is then corrected instead of the join above it.
- * The corrections of the pairs are multiplied and the result clamped once.
+ * The corrections of the sets are multiplied.
  *
- * Of the candidates for one pair, one covering all the filters is used, and
- * otherwise the one covering the most.  Ties go to the first in the list,
- * whose order does not depend on the step, so the estimate of a join
- * relation does not depend on the pair of inputs it is estimated for.
+ * The result is not clamped to 1.  A join of inputs estimated too low by
+ * the planner, as the join of two of a stat's relations is when the stat
+ * corrects only the join of all of them, may need more rows than the product
+ * of its inputs' rows.  Clamping would drop the excess at one join order and
+ * not at another.  calc_joinrel_size_estimate() keeps the result for an inner
+ * join, and for an outer join raises the rows to at least those of its
+ * non-nullable side.
+ *
+ * The candidate used for a set of relations, and the corrections of smaller
+ * ones it replaces, were chosen with the candidates, independent of the
+ * step, so the estimate of a join relation does not depend on the pair of
+ * inputs it is estimated for.
  */
 Selectivity
 join_mcv_join_selectivity(PlannerInfo *root,
@@ -2225,7 +2660,6 @@ join_mcv_join_selectivity(PlannerInfo *root,
 {
 	List	   *cands;
 	Relids		join_relids;
-	JoinMCVCandidate *best = NULL;
 
 	/* Nothing to search for if no relation of the query has join stats */
 	if (!root->hasJoinStats)
@@ -2239,42 +2673,25 @@ join_mcv_join_selectivity(PlannerInfo *root,
 
 	foreach_ptr(JoinMCVCandidate, cand, cands)
 	{
-		/* only at a step joining the candidate's relations to each other */
+		if (!cand->chosen)
+			continue;
+
+		/* only at the step first joining the candidate's relations */
 		if (!bms_is_subset(cand->relids, join_relids) ||
 			bms_is_subset(cand->relids, outer_relids) ||
 			bms_is_subset(cand->relids, inner_relids))
 			continue;
 
-		if (!clauses_have_join_conditions(clauses, cand->first_rel,
-										  cand->other_rel, cand->conds,
-										  cand->nconds))
+		if (!clauses_have_join_conditions(clauses, cand->rels, cand->conds,
+										  cand->nconds, outer_relids))
 			continue;
 
-		/* At the first candidate of the next pair, apply the previous pair's */
-		if (best != NULL && !bms_equal(cand->relids, best->relids))
-		{
-			join_sel = join_mcv_combine_selectivities(join_sel,
-													  best->covered_join_sel,
-													  best->covered_rels_sel);
-			best = NULL;
-		}
-
-		/* Full coverage: nothing better for this pair */
-		if (best != NULL && best->full)
-			continue;
-
-		/* Full coverage, or partial coverage better than the previous best */
-		if (cand->full ||
-			(cand->usable_partial &&
-			 (best == NULL || cand->ncovered > best->ncovered)))
-			best = cand;
-	}
-
-	if (best != NULL)
+		/* dividing out the corrections it replaces */
 		join_sel = join_mcv_combine_selectivities(join_sel,
-												  best->covered_join_sel,
-												  best->covered_rels_sel);
-	CLAMP_PROBABILITY(join_sel);
+												  cand->covered_join_sel,
+												  cand->covered_rels_sel *
+												  cand->replaced);
+	}
 
 	return join_sel;
 }
@@ -2291,12 +2708,10 @@ join_mcv_join_selectivity(PlannerInfo *root,
  * the join clauses, those also mentioning other relations, show the joins
  * the scan enforces.  Their join statistics apply here, to sel.  The join
  * above the scan does not see the clauses and does not correct for them
- * again.
+ * again.  The result, a selectivity of the scan's rows, is clamped to 1.
  *
- * Not when the relation is the left-hand side of a semi join whose
- * right-hand side supplies the parameters.  That side is made unique before
- * the join, so the scan's outer rows are not joined rows, of which the
- * statistics' frequencies are fractions.
+ * No candidate spans the two sides of a semi join, whose right-hand side
+ * may be made unique before the join (see build_join_mcv_candidate()).
  */
 Selectivity
 join_mcv_restriction_selectivity(PlannerInfo *root,
@@ -2332,16 +2747,9 @@ join_mcv_restriction_selectivity(PlannerInfo *root,
 		return sel;
 	outer_relids = bms_del_members(outer_relids, rel->relids);
 
-	foreach(lc, root->join_info_list)
-	{
-		SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) lfirst(lc);
+	sel = join_mcv_join_selectivity(root, outer_relids, rel->relids,
+									joinclauses, sel);
+	CLAMP_PROBABILITY(sel);
 
-		if (sjinfo->jointype == JOIN_SEMI &&
-			bms_is_member(varRelid, sjinfo->syn_lefthand) &&
-			bms_overlap(outer_relids, sjinfo->syn_righthand))
-			return sel;
-	}
-
-	return join_mcv_join_selectivity(root, outer_relids, rel->relids,
-									 joinclauses, sel);
+	return sel;
 }
