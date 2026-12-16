@@ -3656,29 +3656,73 @@ matchingjoinsel(PG_FUNCTION_ARGS)
 }
 
 
-/*
- * Helper routine for estimate_num_groups: add an item to a list of
- * GroupVarInfos, but only if it's not known equal to any of the existing
- * entries.
- */
+/* One grouping expression considered by estimate_num_groups(). */
 typedef struct
 {
 	Node	   *var;			/* might be an expression, not just a Var */
 	RelOptInfo *rel;			/* relation it belongs to */
 	double		ndistinct;		/* # distinct values */
 	bool		isdefault;		/* true if DEFAULT_NUM_DISTINCT was used */
+	bool		eclasses_valid; /* has eclasses been computed? */
+	List	   *eclasses;		/* multi-member ECs containing var */
 } GroupVarInfo;
 
+/*
+ * Get the ECs that could prove varinfo's expression equal to another one,
+ * computing them on first use.
+ */
+static List *
+group_var_eclasses(PlannerInfo *root, GroupVarInfo *varinfo)
+{
+	if (varinfo->eclasses_valid)
+		return varinfo->eclasses;
+
+	foreach_ptr(EquivalenceClass, ec, root->eq_classes)
+	{
+		/* A single-member EC can't prove two different expressions equal */
+		if (ec->ec_has_volatile || list_length(ec->ec_members) <= 1)
+			continue;
+
+		foreach_ptr(EquivalenceMember, em, ec->ec_members)
+		{
+			if (equal(varinfo->var, em->em_expr))
+			{
+				varinfo->eclasses = lappend(varinfo->eclasses, ec);
+				break;
+			}
+		}
+	}
+	varinfo->eclasses_valid = true;
+	return varinfo->eclasses;
+}
+
+/* Do the expressions of two GroupVarInfos share an EC? */
+static bool
+group_vars_known_equal(PlannerInfo *root, GroupVarInfo *varinfo1,
+					   GroupVarInfo *varinfo2)
+{
+	foreach_ptr(EquivalenceClass, ec, group_var_eclasses(root, varinfo1))
+	{
+		if (list_member_ptr(group_var_eclasses(root, varinfo2), ec))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Helper routine for estimate_num_groups: add an item to a list of
+ * GroupVarInfos, but only if it's not known equal to any of the existing
+ * entries.
+ */
 static List *
 add_unique_group_var(PlannerInfo *root, List *varinfos,
 					 Node *var, VariableStatData *vardata)
 {
+	GroupVarInfo newinfo = {0};
 	GroupVarInfo *varinfo;
-	double		ndistinct;
-	bool		isdefault;
 	ListCell   *lc;
 
-	ndistinct = get_variable_numdistinct(vardata, &isdefault);
+	newinfo.ndistinct = get_variable_numdistinct(vardata, &newinfo.isdefault);
 
 	/*
 	 * The nullingrels bits within the var could cause the same var to be
@@ -3687,14 +3731,15 @@ add_unique_group_var(PlannerInfo *root, List *varinfos,
 	 * extended statistics (see estimate_multivariate_ndistinct).  So strip
 	 * them out first.
 	 */
-	var = remove_nulling_relids(var, root->outer_join_rels, NULL);
+	newinfo.var = remove_nulling_relids(var, root->outer_join_rels, NULL);
+	newinfo.rel = vardata->rel;
 
 	foreach(lc, varinfos)
 	{
 		varinfo = (GroupVarInfo *) lfirst(lc);
 
 		/* Drop exact duplicates */
-		if (equal(var, varinfo->var))
+		if (equal(newinfo.var, varinfo->var))
 			return varinfos;
 
 		/*
@@ -3702,10 +3747,10 @@ add_unique_group_var(PlannerInfo *root, List *varinfos,
 		 * relations (see comments for estimate_num_groups).  We aren't too
 		 * fussy about the semantics of "equal" here.
 		 */
-		if (vardata->rel != varinfo->rel &&
-			exprs_known_equal(root, var, varinfo->var, InvalidOid))
+		if (newinfo.rel != varinfo->rel &&
+			group_vars_known_equal(root, &newinfo, varinfo))
 		{
-			if (varinfo->ndistinct <= ndistinct)
+			if (varinfo->ndistinct <= newinfo.ndistinct)
 			{
 				/* Keep older item, forget new one */
 				return varinfos;
@@ -3719,11 +3764,7 @@ add_unique_group_var(PlannerInfo *root, List *varinfos,
 	}
 
 	varinfo = palloc_object(GroupVarInfo);
-
-	varinfo->var = var;
-	varinfo->rel = vardata->rel;
-	varinfo->ndistinct = ndistinct;
-	varinfo->isdefault = isdefault;
+	*varinfo = newinfo;
 	varinfos = lappend(varinfos, varinfo);
 	return varinfos;
 }
