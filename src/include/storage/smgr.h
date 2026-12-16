@@ -46,6 +46,12 @@ typedef struct SMgrRelationData
 	BlockNumber smgr_targblock; /* current insertion target block */
 	BlockNumber smgr_cached_nblocks[MAX_FORKNUM + 1];	/* last known size */
 
+	/*
+	 * Where pgstat_count_smgr_io_op_time() counts block I/O on the relation,
+	 * or NULL if it has not looked for that yet.
+	 */
+	struct PgStat_PendingIO *smgr_pending_io;
+
 	/* additional public fields may someday exist here */
 
 	/*
