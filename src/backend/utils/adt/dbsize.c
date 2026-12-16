@@ -397,28 +397,26 @@ calculate_toast_table_size(Oid toastrelid)
 {
 	int64		size = 0;
 	Relation	toastRel;
-	ForkNumber	forkNum;
 	ListCell   *lc;
 	List	   *indexlist;
 
 	toastRel = relation_open(toastrelid, AccessShareLock);
 
-	/* toast heap size, including FSM and VM size */
-	for (forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
+	/* toast heap size, including all forks */
+	for (ForkNumber forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
 		size += calculate_relation_size(&(toastRel->rd_locator),
 										toastRel->rd_backend, forkNum);
 
-	/* toast index size, including FSM and VM size */
+	/* toast index size, including all forks */
 	indexlist = RelationGetIndexList(toastRel);
 
-	/* Size is calculated using all the indexes available */
 	foreach(lc, indexlist)
 	{
 		Relation	toastIdxRel;
 
 		toastIdxRel = relation_open(lfirst_oid(lc),
 									AccessShareLock);
-		for (forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
+		for (ForkNumber forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
 			size += calculate_relation_size(&(toastIdxRel->rd_locator),
 											toastIdxRel->rd_backend, forkNum);
 
@@ -431,8 +429,8 @@ calculate_toast_table_size(Oid toastrelid)
 }
 
 /*
- * Calculate total on-disk size of a given table,
- * including FSM and VM, plus TOAST table if any.
+ * Calculate the total on-disk size of all forks of the given table,
+ * plus its TOAST table, if any.
  * Indexes other than the TOAST table's index are not included.
  *
  * Note that this also behaves sanely if applied to an index or toast table;
@@ -442,12 +440,9 @@ static int64
 calculate_table_size(Relation rel)
 {
 	int64		size = 0;
-	ForkNumber	forkNum;
 
-	/*
-	 * heap size, including FSM and VM
-	 */
-	for (forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
+	/* heap size, including all forks */
+	for (ForkNumber forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
 		size += calculate_relation_size(&(rel->rd_locator), rel->rd_backend,
 										forkNum);
 
@@ -482,11 +477,10 @@ calculate_indexes_size(Relation rel)
 		{
 			Oid			idxOid = lfirst_oid(cell);
 			Relation	idxRel;
-			ForkNumber	forkNum;
 
 			idxRel = relation_open(idxOid, AccessShareLock);
 
-			for (forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
+			for (ForkNumber forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
 				size += calculate_relation_size(&(idxRel->rd_locator),
 												idxRel->rd_backend,
 												forkNum);
@@ -539,8 +533,8 @@ pg_indexes_size(PG_FUNCTION_ARGS)
 }
 
 /*
- *	Compute the on-disk size of all files for the relation,
- *	including heap data, index data, toast data, FSM, VM.
+ *	Compute the on-disk size of all forks of the relation, its TOAST
+ *	table, and their indexes.
  */
 static int64
 calculate_total_relation_size(Relation rel)
@@ -549,7 +543,7 @@ calculate_total_relation_size(Relation rel)
 
 	/*
 	 * Aggregate the table size, this includes size of the heap, toast and
-	 * toast index with free space and visibility map
+	 * toast index with all forks.
 	 */
 	size = calculate_table_size(rel);
 
