@@ -317,20 +317,6 @@ ComputeJoinExtStatisticsRows(Oid statOid, Oid *sampled_relid,
 	ListCell   *lc;
 
 	/*
-	 * Only a join of two tables can be built so far, although CREATE
-	 * STATISTICS accepts joins of more.
-	 */
-	if (list_length(stat->joinrels) != 2)
-	{
-		ereport(WARNING,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("statistics object \"%s.%s\" could not be computed",
-						stat->schema, stat->name),
-				 errdetail("Statistics can currently be built only for joins of two tables.")));
-		return 0;
-	}
-
-	/*
 	 * Skip the statistics while one of their tables has inheritance children,
 	 * as the sampling does not cover them.  This uses
 	 * find_inheritance_children() rather than has_subclass(), which stays
