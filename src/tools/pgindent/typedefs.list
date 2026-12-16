@@ -925,6 +925,7 @@ FormData_pg_inherits
 FormData_pg_language
 FormData_pg_largeobject
 FormData_pg_largeobject_metadata
+FormData_pg_matview_stat
 FormData_pg_namespace
 FormData_pg_opclass
 FormData_pg_operator
@@ -985,6 +986,7 @@ Form_pg_inherits
 Form_pg_language
 Form_pg_largeobject
 Form_pg_largeobject_metadata
+Form_pg_matview_stat
 Form_pg_namespace
 Form_pg_opclass
 Form_pg_operator

@@ -47,6 +47,7 @@
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_foreign_table.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_matview_stat.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_partitioned_table.h"
@@ -2087,6 +2088,7 @@ heap_drop_with_catalog(Oid relid)
 {
 	Relation	rel;
 	HeapTuple	tuple;
+	char		relkind;
 	Oid			parentOid = InvalidOid,
 				defaultPartOid = InvalidOid;
 
@@ -2128,6 +2130,7 @@ heap_drop_with_catalog(Oid relid)
 	 * Open and lock the relation.
 	 */
 	rel = relation_open(relid, AccessExclusiveLock);
+	relkind = rel->rd_rel->relkind;
 
 	/*
 	 * There can no longer be anyone *else* touching the relation, but we
@@ -2221,6 +2224,12 @@ heap_drop_with_catalog(Oid relid)
 	 * delete statistics
 	 */
 	RemoveStatistics(relid, 0);
+
+	/*
+	 * delete any recorded materialized view refresh statistics
+	 */
+	if (relkind == RELKIND_MATVIEW)
+		RemoveMatViewStat(relid);
 
 	/*
 	 * delete attribute tuples
@@ -3876,6 +3885,38 @@ RemoveStatistics(Oid relid, AttrNumber attnum)
 	systable_endscan(scan);
 
 	table_close(pgstatistic, RowExclusiveLock);
+}
+
+/*
+ * RemoveMatViewStat --- remove the pg_matview_stat entry for a matview
+ *
+ * There is no entry until the materialized view has first been populated
+ * with real data, so it is not an error if none is found.
+ */
+void
+RemoveMatViewStat(Oid relid)
+{
+	Relation	matviewstat;
+	SysScanDesc scan;
+	ScanKeyData key;
+	HeapTuple	tuple;
+
+	matviewstat = table_open(MatViewStatRelationId, RowExclusiveLock);
+
+	ScanKeyInit(&key,
+				Anum_pg_matview_stat_mvrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relid));
+
+	scan = systable_beginscan(matviewstat, MatViewStatRelidIndexId, true,
+							  NULL, 1, &key);
+
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		CatalogTupleDelete(matviewstat, &tuple->t_self);
+
+	systable_endscan(scan);
+
+	table_close(matviewstat, RowExclusiveLock);
 }
 
 
