@@ -314,7 +314,8 @@ ProcessSyncRequests(void)
 	 * race condition that could occur is that a buffer that must be written
 	 * and fsync'd for the checkpoint could have been dumped by a backend just
 	 * before it was visited by BufferSync().  We know the backend will have
-	 * queued an fsync request before clearing the buffer's dirtybit, so we
+	 * queued an fsync request before clearing the buffer's dirtybit, or will
+	 * have skipped it because the one it queued earlier still stands, so we
 	 * are safe as long as we do an Absorb after completing BufferSync().
 	 */
 	AbsorbSyncRequests();
@@ -617,4 +618,34 @@ RegisterSyncRequest(const FileTag *ftag, SyncRequestType type,
 	}
 
 	return ret;
+}
+
+/*
+ * Same as RegisterSyncRequest() for a sync request, but for callers that
+ * repeat it on every write to a file. Return true if we succeeded, or false
+ * if there wasn't space in the queue.
+ *
+ * queue_generation is the caller's state for the file, to be initialized to
+ * zero. The request is skipped while the one sent earlier for the file still
+ * stands.
+ */
+bool
+RegisterSyncRequestOnce(const FileTag *ftag, uint64 *queue_generation)
+{
+	uint64		generation;
+
+	/* Requests remembered locally do not go through the queue */
+	if (pendingOps != NULL)
+		return RegisterSyncRequest(ftag, SYNC_REQUEST, false);
+
+	/* Read it first, a change in between only costs an extra request */
+	generation = GetSyncRequestQueueGeneration();
+	if (*queue_generation == generation)
+		return true;
+
+	if (!RegisterSyncRequest(ftag, SYNC_REQUEST, false))
+		return false;
+
+	*queue_generation = generation;
+	return true;
 }
