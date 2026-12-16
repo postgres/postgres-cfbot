@@ -1836,6 +1836,35 @@ SELECT ft1.c1 FROM ft1 JOIN ft2 on ft1.c1 = ft2.c1 WHERE
 		SELECT ft2.c1 FROM ft2 JOIN ft4 ON ft2.c1 = ft4.c1)
 	ORDER BY ft1.c1 LIMIT 5;
 
+-- Can't push down semi-join with a non-shippable join clause, as semi-join
+-- quals are evaluated inside the EXISTS() subquery
+CREATE FUNCTION f_noship(int) RETURNS int LANGUAGE plpgsql IMMUTABLE
+  AS $$ BEGIN RETURN $1; END $$;
+SET enable_hashjoin TO off;
+SET enable_mergejoin TO off;
+SET enable_hashagg TO off;
+SET enable_sort TO off;
+EXPLAIN (verbose, costs off)
+SELECT count(*) FROM ft2
+  WHERE EXISTS (SELECT 1 FROM ft4 WHERE ft4.c1 = f_noship(ft2.c1));
+SELECT count(*) FROM ft2
+  WHERE EXISTS (SELECT 1 FROM ft4 WHERE ft4.c1 = f_noship(ft2.c1));
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_hashagg;
+RESET enable_sort;
+DROP FUNCTION f_noship(int);
+-- But a non-shippable pseudoconstant qual doesn't prevent pushing down a
+-- semi-join, as it's evaluated by a gating Result node above the join
+CREATE FUNCTION f_stable() RETURNS int LANGUAGE plpgsql STABLE
+  AS $$ BEGIN RETURN 1; END $$;
+EXPLAIN (verbose, costs off)
+SELECT count(*) FROM ft2
+  WHERE EXISTS (SELECT 1 FROM ft4 WHERE ft4.c1 = ft2.c1) AND f_stable() = 1;
+SELECT count(*) FROM ft2
+  WHERE EXISTS (SELECT 1 FROM ft4 WHERE ft4.c1 = ft2.c1) AND f_stable() = 1;
+DROP FUNCTION f_stable();
+
 -- ===================================================================
 -- test writable foreign table stuff
 -- ===================================================================
