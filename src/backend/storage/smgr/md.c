@@ -151,6 +151,8 @@ static void register_dirty_segment(SMgrRelation reln, ForkNumber forknum,
 static void register_unlink_tombstone(RelFileLocatorBackend rlocator);
 static void register_forget_request(RelFileLocatorBackend rlocator, ForkNumber forknum,
 									BlockNumber segno);
+static void register_forget_fork_request(RelFileLocatorBackend rlocator,
+										 ForkNumber forknum);
 static void _fdvec_resize(SMgrRelation reln,
 						  ForkNumber forknum,
 						  int nseg);
@@ -391,9 +393,18 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 			/* Prevent other backends' fds from holding on to the disk space */
 			ret = do_truncate(path.str);
 
-			/* Forget any pending sync requests for the first segment */
+			/*
+			 * Forget any pending sync requests for the first segment.  If the
+			 * main fork is already gone, forget them for all segments, as in
+			 * the branch below.  Other forks are often missing, and a filter
+			 * request has to scan all pending requests, so don't do it for
+			 * them.
+			 */
 			save_errno = errno;
-			register_forget_request(rlocator, forknum, 0 /* first seg */ );
+			if (ret < 0 && save_errno == ENOENT && forknum == MAIN_FORKNUM)
+				register_forget_fork_request(rlocator, forknum);
+			else
+				register_forget_request(rlocator, forknum, 0 /* first seg */ );
 			errno = save_errno;
 		}
 		else
@@ -418,8 +429,18 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 		/* Prevent other backends' fds from holding on to the disk space */
 		ret = do_truncate(path.str);
 
-		/* Register request to unlink first segment later */
+		/*
+		 * If the file is already gone, nothing is left to sync, so forget any
+		 * pending sync requests.  Otherwise the next checkpoint would fail to
+		 * fsync it and PANIC.  Forget them for all segments, since the loop
+		 * below skips the later segments in this case.  This has to come
+		 * before the tombstone, because the filter also cancels unlinks.
+		 */
 		save_errno = errno;
+		if (ret < 0 && save_errno == ENOENT)
+			register_forget_fork_request(rlocator, forknum);
+
+		/* Register request to unlink first segment later */
 		register_unlink_tombstone(rlocator);
 		errno = save_errno;
 	}
@@ -1590,6 +1611,21 @@ register_forget_request(RelFileLocatorBackend rlocator, ForkNumber forknum,
 }
 
 /*
+ * register_forget_fork_request() -- forget any fsyncs and unlinks for all
+ * segments of a relation fork
+ */
+static void
+register_forget_fork_request(RelFileLocatorBackend rlocator,
+							 ForkNumber forknum)
+{
+	FileTag		tag;
+
+	INIT_MD_FILETAG(tag, rlocator.locator, forknum, InvalidBlockNumber);
+
+	RegisterSyncRequest(&tag, SYNC_FILTER_REQUEST, true /* retryOnError */ );
+}
+
+/*
  * ForgetDatabaseSyncRequests -- forget any fsyncs and unlinks for a DB
  */
 void
@@ -1600,7 +1636,7 @@ ForgetDatabaseSyncRequests(Oid dbid)
 
 	rlocator.dbOid = dbid;
 	rlocator.spcOid = 0;
-	rlocator.relNumber = 0;
+	rlocator.relNumber = InvalidRelFileNumber;
 
 	INIT_MD_FILETAG(tag, rlocator, InvalidForkNumber, InvalidBlockNumber);
 
@@ -1976,11 +2012,16 @@ mdunlinkfiletag(const FileTag *ftag, char *path)
 bool
 mdfiletagmatches(const FileTag *ftag, const FileTag *candidate)
 {
+	/* A filter that names a relation matches all segments of that fork. */
+	if (RelFileNumberIsValid(ftag->rlocator.relNumber))
+		return RelFileLocatorEquals(ftag->rlocator, candidate->rlocator) &&
+			ftag->forknum == candidate->forknum;
+
 	/*
-	 * For now we only use filter requests as a way to drop all scheduled
-	 * callbacks relating to a given database, when dropping the database.
-	 * We'll return true for all candidates that have the same database OID as
-	 * the ftag from the SYNC_FILTER_REQUEST request, so they're forgotten.
+	 * Otherwise the filter drops all scheduled callbacks relating to a given
+	 * database, when dropping the database.  We'll return true for all
+	 * candidates that have the same database OID as the ftag from the
+	 * SYNC_FILTER_REQUEST request, so they're forgotten.
 	 */
 	return ftag->rlocator.dbOid == candidate->rlocator.dbOid;
 }
