@@ -7950,7 +7950,7 @@
   proname => 'pg_size_bytes', prorettype => 'int8', proargtypes => 'text',
   prosrc => 'pg_size_bytes' },
 { oid => '2997',
-  descr => 'disk space usage for the specified table, including TOAST, free space and visibility map',
+  descr => 'disk space usage for the specified table, including TOAST and all forks',
   proname => 'pg_table_size', provolatile => 'v', prorettype => 'int8',
   proargtypes => 'regclass', prosrc => 'pg_table_size' },
 { oid => '2998',
