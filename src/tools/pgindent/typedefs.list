@@ -3198,6 +3198,7 @@ TidScanState
 TidStore
 TidStoreIter
 TidStoreIterResult
+TidStoreLookupCache
 TimeADT
 TimeLineHistoryCmd
 TimeLineHistoryEntry
@@ -3347,6 +3348,7 @@ VacAttrStatsP
 VacDeadItemsInfo
 VacErrPhase
 VacOptValue
+VacTidReapedState
 VacuumCutoffs
 VacuumParams
 VacuumRelation
