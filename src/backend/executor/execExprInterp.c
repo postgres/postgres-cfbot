@@ -4503,9 +4503,11 @@ ExecEvalConstraintCheck(ExprState *state, ExprEvalStep *op)
 				(errcode(ERRCODE_CHECK_VIOLATION),
 				 errmsg("value for domain %s violates check constraint \"%s\"",
 						format_type_be(op->d.domaincheck.resulttype),
-						op->d.domaincheck.constraintname),
+						op->d.domaincheck.constraint->name),
+				 errdetail("The value must satisfy the check constraint expression %s.",
+						   op->d.domaincheck.constraint->check_expr_string),
 				 errdomainconstraint(op->d.domaincheck.resulttype,
-									 op->d.domaincheck.constraintname)));
+									 op->d.domaincheck.constraint->name)));
 }
 
 /*

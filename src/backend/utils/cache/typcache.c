@@ -71,6 +71,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/ruleutils.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -1138,6 +1139,7 @@ load_domaintype_info(TypeCacheEntry *typentry)
 			Datum		val;
 			bool		isNull;
 			char	   *constring;
+			char	   *check_expr_string;
 			Expr	   *check_expr;
 			DomainConstraintState *r;
 
@@ -1170,6 +1172,8 @@ load_domaintype_info(TypeCacheEntry *typentry)
 			/* Convert conbin to a node tree, still in caller's context */
 			constring = TextDatumGetCString(val);
 			check_expr = (Expr *) stringToNode(constring);
+			check_expr_string = deparse_expression((Node *) check_expr, NIL,
+												   false, false);
 
 			/*
 			 * Plan the expression, since ExecInitExpr will expect that.
@@ -1189,6 +1193,7 @@ load_domaintype_info(TypeCacheEntry *typentry)
 			r = makeNode(DomainConstraintState);
 			r->constrainttype = DOM_CONSTRAINT_CHECK;
 			r->name = pstrdup(NameStr(c->conname));
+			r->check_expr_string = pstrdup(check_expr_string);
 			r->check_expr = copyObject(check_expr);
 			r->check_exprstate = NULL;
 
@@ -1266,6 +1271,7 @@ load_domaintype_info(TypeCacheEntry *typentry)
 
 		r->constrainttype = DOM_CONSTRAINT_NOTNULL;
 		r->name = pstrdup("NOT NULL");
+		r->check_expr_string = NULL;
 		r->check_expr = NULL;
 		r->check_exprstate = NULL;
 
@@ -1355,6 +1361,7 @@ prep_domain_constraints(List *constraints, MemoryContext execctx)
 		newr = makeNode(DomainConstraintState);
 		newr->constrainttype = r->constrainttype;
 		newr->name = r->name;
+		newr->check_expr_string = r->check_expr_string;
 		newr->check_expr = r->check_expr;
 		newr->check_exprstate = ExecInitExpr(r->check_expr, NULL);
 
