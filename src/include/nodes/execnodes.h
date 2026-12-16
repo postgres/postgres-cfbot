@@ -1505,6 +1505,48 @@ typedef struct ModifyTableState
  */
 
 struct AppendState;
+
+/* ----------------
+ *	 DeferredChildRescan information
+ *
+ *		Append and MergeAppend have to do changed-parameter signaling to
+ *		their child plans themselves when they are rescanned.  Doing that
+ *		eagerly costs O(number of children) per rescan, which is wasteful
+ *		when run-time partition pruning means that only a few of the
+ *		children will actually be executed before the next rescan, such as
+ *		on the inner side of a parameterized nested loop.  This struct lets
+ *		such nodes defer the signaling of each child until just before that
+ *		child is next executed; see ExecDeferChildRescan().
+ *
+ *		This works because the signaling is idempotent: a child that misses
+ *		several rescans in a row, all with the same chgParam set, ends up in
+ *		the same state whether it is signaled once per rescan or just once
+ *		before it next runs.  So for each child we only need to know whether
+ *		it has missed any rescans, and which chgParam set they had.
+ *
+ *		generation			a clock, incremented on every rescan of the
+ *							parent.
+ *		child_generation	per child, the value of generation when that
+ *							child was last signaled.  A child is "up to
+ *							date" when this equals generation, and
+ *							"lagging" (it has missed at least one rescan)
+ *							otherwise.  Incrementing generation thus makes
+ *							all children lagging without touching any of
+ *							them.
+ *		pending_chgparam	the chgParam set of the rescans that lagging
+ *							children have missed.  One set suffices because
+ *							all of those rescans used the same set: a rescan
+ *							with a different set first brings all lagging
+ *							children up to date using the old one.
+ * ----------------
+ */
+typedef struct DeferredChildRescan
+{
+	uint64		generation;
+	uint64	   *child_generation;
+	Bitmapset  *pending_chgparam;
+} DeferredChildRescan;
+
 typedef struct AppendState AppendState;
 struct ParallelAppendState;
 typedef struct ParallelAppendState ParallelAppendState;
@@ -1536,6 +1578,7 @@ struct AppendState
 	bool		as_valid_subplans_identified;	/* is as_valid_subplans valid? */
 	Bitmapset  *as_valid_subplans;
 	Bitmapset  *as_valid_asyncplans;	/* valid asynchronous plans indexes */
+	DeferredChildRescan as_child_rescan;	/* deferred rescan of subplans */
 	bool		(*choose_next_subplan) (AppendState *);
 };
 
@@ -1572,6 +1615,7 @@ typedef struct MergeAppendState
 	Bitmapset  *ms_asyncpending;	/* async plans with an outstanding request */
 	struct WaitEventSet *ms_eventset;	/* WaitEventSet used to configure file
 										 * descriptor wait events */
+	DeferredChildRescan ms_child_rescan;	/* deferred rescan of subplans */
 } MergeAppendState;
 
 /* ----------------
