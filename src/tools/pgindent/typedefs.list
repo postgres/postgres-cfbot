@@ -215,6 +215,7 @@ BTDeletedPageData
 BTIndexStat
 BTInsertState
 BTInsertStateData
+BTItemBuf
 BTLeader
 BTMetaPageData
 BTOneVacInfo
@@ -226,6 +227,15 @@ BTPageStat
 BTPageState
 BTParallelScanDesc
 BTPendingFSM
+BTPrefixAnchor
+BTPrefixAnchorDisk
+BTPrefixAttr
+BTPrefixCode
+BTPrefixDir
+BTPrefixDirHdr
+BTPrefixPageEst
+BTPrefixSplice
+BTPrefixSplit
 BTReadPageState
 BTScanInsert
 BTScanInsertData
