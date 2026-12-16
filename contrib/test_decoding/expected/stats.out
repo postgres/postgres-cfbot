@@ -37,12 +37,12 @@ SELECT pg_stat_force_next_flush();
  
 (1 row)
 
-SELECT slot_name, spill_txns = 0 AS spill_txns, spill_count = 0 AS spill_count, total_txns > 0 AS total_txns, total_bytes > 0 AS total_bytes, mem_exceeded_count = 0 AS mem_exceeded_count FROM pg_stat_replication_slots ORDER BY slot_name;
-       slot_name        | spill_txns | spill_count | total_txns | total_bytes | mem_exceeded_count 
-------------------------+------------+-------------+------------+-------------+--------------------
- regression_slot_stats1 | t          | t           | t          | t           | t
- regression_slot_stats2 | t          | t           | t          | t           | t
- regression_slot_stats3 | t          | t           | t          | t           | t
+SELECT slot_name, spill_txns = 0 AS spill_txns, spill_count = 0 AS spill_count, total_txns > 0 AS total_txns, total_bytes > 0 AS total_bytes, mem_exceeded_count = 0 AS mem_exceeded_count, aborted_txns = 0 AS aborted_txns, aborted_bytes = 0 AS aborted_bytes FROM pg_stat_replication_slots ORDER BY slot_name;
+       slot_name        | spill_txns | spill_count | total_txns | total_bytes | mem_exceeded_count | aborted_txns | aborted_bytes 
+------------------------+------------+-------------+------------+-------------+--------------------+--------------+---------------
+ regression_slot_stats1 | t          | t           | t          | t           | t                  | t            | t
+ regression_slot_stats2 | t          | t           | t          | t           | t                  | t            | t
+ regression_slot_stats3 | t          | t           | t          | t           | t                  | t            | t
 (3 rows)
 
 RESET logical_decoding_work_mem;
@@ -53,12 +53,12 @@ SELECT pg_stat_reset_replication_slot('regression_slot_stats1');
  
 (1 row)
 
-SELECT slot_name, spill_txns = 0 AS spill_txns, spill_count = 0 AS spill_count, total_txns > 0 AS total_txns, total_bytes > 0 AS total_bytes, mem_exceeded_count = 0 AS mem_exceeded_count FROM pg_stat_replication_slots ORDER BY slot_name;
-       slot_name        | spill_txns | spill_count | total_txns | total_bytes | mem_exceeded_count 
-------------------------+------------+-------------+------------+-------------+--------------------
- regression_slot_stats1 | t          | t           | f          | f           | t
- regression_slot_stats2 | t          | t           | t          | t           | t
- regression_slot_stats3 | t          | t           | t          | t           | t
+SELECT slot_name, spill_txns = 0 AS spill_txns, spill_count = 0 AS spill_count, total_txns > 0 AS total_txns, total_bytes > 0 AS total_bytes, mem_exceeded_count = 0 AS mem_exceeded_count, aborted_txns = 0 AS aborted_txns, aborted_bytes = 0 AS aborted_bytes FROM pg_stat_replication_slots ORDER BY slot_name;
+       slot_name        | spill_txns | spill_count | total_txns | total_bytes | mem_exceeded_count | aborted_txns | aborted_bytes 
+------------------------+------------+-------------+------------+-------------+--------------------+--------------+---------------
+ regression_slot_stats1 | t          | t           | f          | f           | t                  | t            | t
+ regression_slot_stats2 | t          | t           | t          | t           | t                  | t            | t
+ regression_slot_stats3 | t          | t           | t          | t           | t                  | t            | t
 (3 rows)
 
 -- reset stats for all slots
@@ -68,27 +68,27 @@ SELECT pg_stat_reset_replication_slot(NULL);
  
 (1 row)
 
-SELECT slot_name, spill_txns = 0 AS spill_txns, spill_count = 0 AS spill_count, total_txns > 0 AS total_txns, total_bytes > 0 AS total_bytes, mem_exceeded_count = 0 AS mem_exceeded_count FROM pg_stat_replication_slots ORDER BY slot_name;
-       slot_name        | spill_txns | spill_count | total_txns | total_bytes | mem_exceeded_count 
-------------------------+------------+-------------+------------+-------------+--------------------
- regression_slot_stats1 | t          | t           | f          | f           | t
- regression_slot_stats2 | t          | t           | f          | f           | t
- regression_slot_stats3 | t          | t           | f          | f           | t
+SELECT slot_name, spill_txns = 0 AS spill_txns, spill_count = 0 AS spill_count, total_txns > 0 AS total_txns, total_bytes > 0 AS total_bytes, mem_exceeded_count = 0 AS mem_exceeded_count, aborted_txns = 0 AS aborted_txns, aborted_bytes = 0 AS aborted_bytes FROM pg_stat_replication_slots ORDER BY slot_name;
+       slot_name        | spill_txns | spill_count | total_txns | total_bytes | mem_exceeded_count | aborted_txns | aborted_bytes 
+------------------------+------------+-------------+------------+-------------+--------------------+--------------+---------------
+ regression_slot_stats1 | t          | t           | f          | f           | t                  | t            | t
+ regression_slot_stats2 | t          | t           | f          | f           | t                  | t            | t
+ regression_slot_stats3 | t          | t           | f          | f           | t                  | t            | t
 (3 rows)
 
 -- verify accessing/resetting stats for non-existent slot does something reasonable
 SELECT * FROM pg_stat_get_replication_slot('do-not-exist');
-  slot_name   | spill_txns | spill_count | spill_bytes | stream_txns | stream_count | stream_bytes | mem_exceeded_count | total_txns | total_bytes | slotsync_skip_count | slotsync_last_skip | stats_reset 
---------------+------------+-------------+-------------+-------------+--------------+--------------+--------------------+------------+-------------+---------------------+--------------------+-------------
- do-not-exist |          0 |           0 |           0 |           0 |            0 |            0 |                  0 |          0 |           0 |                   0 |                    | 
+  slot_name   | spill_txns | spill_count | spill_bytes | stream_txns | stream_count | stream_bytes | mem_exceeded_count | total_txns | total_bytes | aborted_txns | aborted_bytes | slotsync_skip_count | slotsync_last_skip | stats_reset 
+--------------+------------+-------------+-------------+-------------+--------------+--------------+--------------------+------------+-------------+--------------+---------------+---------------------+--------------------+-------------
+ do-not-exist |          0 |           0 |           0 |           0 |            0 |            0 |                  0 |          0 |           0 |            0 |             0 |                   0 |                    | 
 (1 row)
 
 SELECT pg_stat_reset_replication_slot('do-not-exist');
 ERROR:  replication slot "do-not-exist" does not exist
 SELECT * FROM pg_stat_get_replication_slot('do-not-exist');
-  slot_name   | spill_txns | spill_count | spill_bytes | stream_txns | stream_count | stream_bytes | mem_exceeded_count | total_txns | total_bytes | slotsync_skip_count | slotsync_last_skip | stats_reset 
---------------+------------+-------------+-------------+-------------+--------------+--------------+--------------------+------------+-------------+---------------------+--------------------+-------------
- do-not-exist |          0 |           0 |           0 |           0 |            0 |            0 |                  0 |          0 |           0 |                   0 |                    | 
+  slot_name   | spill_txns | spill_count | spill_bytes | stream_txns | stream_count | stream_bytes | mem_exceeded_count | total_txns | total_bytes | aborted_txns | aborted_bytes | slotsync_skip_count | slotsync_last_skip | stats_reset 
+--------------+------------+-------------+-------------+-------------+--------------+--------------+--------------------+------------+-------------+--------------+---------------+---------------------+--------------------+-------------
+ do-not-exist |          0 |           0 |           0 |           0 |            0 |            0 |                  0 |          0 |           0 |            0 |             0 |                   0 |                    | 
 (1 row)
 
 -- spilling the xact
@@ -168,12 +168,255 @@ SELECT pg_stat_force_next_flush();
  
 (1 row)
 
-SELECT slot_name, spill_txns, spill_count, mem_exceeded_count > 0 as mem_exceeded_count FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats4_twophase';
-            slot_name            | spill_txns | spill_count | mem_exceeded_count 
----------------------------------+------------+-------------+--------------------
- regression_slot_stats4_twophase |          0 |           0 | t
+SELECT slot_name, spill_txns, spill_count, mem_exceeded_count > 0 AS mem_exceeded_count, aborted_txns > 0 AS aborted_txns, aborted_bytes > 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats4_twophase';
+            slot_name            | spill_txns | spill_count | mem_exceeded_count | aborted_txns | aborted_bytes 
+---------------------------------+------------+-------------+--------------------+--------------+---------------
+ regression_slot_stats4_twophase |          0 |           0 | t                  | t            | t
 (1 row)
 
+-- aborted transaction stats (reuse regression_slot_stats3)
+SET logical_decoding_work_mem = '64MB';
+SELECT count(*) > 0 FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'skip-empty-xacts', '1');
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT pg_stat_reset_replication_slot('regression_slot_stats3');
+ pg_stat_reset_replication_slot 
+--------------------------------
+ 
+(1 row)
+
+-- rollback with no decodable changes (DDL only) should not bump aborted stats
+BEGIN;
+CREATE TABLE stats_ddl_abort(data text);
+ROLLBACK;
+INSERT INTO stats_test VALUES ('flush-ddl-abort');
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'skip-empty-xacts', '1');
+ count 
+-------
+     3
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT slot_name, aborted_txns = 0 AS aborted_txns, aborted_bytes = 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | aborted_txns | aborted_bytes 
+------------------------+--------------+---------------
+ regression_slot_stats3 | t            | t
+(1 row)
+
+-- in-memory rollback (CHECKPOINT flushes the ABORT record without a committed xact)
+SELECT pg_stat_reset_replication_slot('regression_slot_stats3');
+ pg_stat_reset_replication_slot 
+--------------------------------
+ 
+(1 row)
+
+BEGIN;
+INSERT INTO stats_test VALUES ('abort-in-mem');
+ROLLBACK;
+CHECKPOINT;
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'skip-empty-xacts', '1');
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT slot_name, spill_txns = 0 AS spill_txns, total_txns = 0 AS total_txns, aborted_txns, aborted_bytes > 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | spill_txns | total_txns | aborted_txns | aborted_bytes 
+------------------------+------------+------------+--------------+---------------
+ regression_slot_stats3 | t          | t          |            1 | t
+(1 row)
+
+-- reset clears aborted stats
+SELECT pg_stat_reset_replication_slot('regression_slot_stats3');
+ pg_stat_reset_replication_slot 
+--------------------------------
+ 
+(1 row)
+
+SELECT slot_name, aborted_txns = 0 AS aborted_txns, aborted_bytes = 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | aborted_txns | aborted_bytes 
+------------------------+--------------+---------------
+ regression_slot_stats3 | t            | t
+(1 row)
+
+-- savepoint rollback inside committed xact bumps both total and aborted stats
+BEGIN;
+INSERT INTO stats_test VALUES ('top-commit');
+SAVEPOINT s1;
+INSERT INTO stats_test VALUES ('sub-abort');
+ROLLBACK TO SAVEPOINT s1;
+COMMIT;
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'skip-empty-xacts', '1');
+ count 
+-------
+     3
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT slot_name, total_txns > 0 AS total_txns, aborted_txns, aborted_bytes > 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | total_txns | aborted_txns | aborted_bytes 
+------------------------+------------+--------------+---------------
+ regression_slot_stats3 | t          |            1 | t
+(1 row)
+
+-- stopping decoding after early abort discard but before ABORT must not
+-- double-count when resumed, and must match an identical in-memory rollback
+SELECT pg_stat_reset_replication_slot('regression_slot_stats3');
+ pg_stat_reset_replication_slot 
+--------------------------------
+ 
+(1 row)
+
+BEGIN;
+INSERT INTO stats_test SELECT repeat('x', 100) FROM generate_series(1, 1000);
+ROLLBACK;
+CHECKPOINT;
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'skip-empty-xacts', '1');
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT aborted_bytes AS expected_aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3' \gset
+SELECT slot_name, aborted_txns, aborted_bytes > 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | aborted_txns | aborted_bytes 
+------------------------+--------------+---------------
+ regression_slot_stats3 |            1 | t
+(1 row)
+
+SELECT pg_stat_reset_replication_slot('regression_slot_stats3');
+ pg_stat_reset_replication_slot 
+--------------------------------
+ 
+(1 row)
+
+RESET logical_decoding_work_mem;
+BEGIN;
+INSERT INTO stats_test SELECT repeat('x', 100) FROM generate_series(1, 1000);
+SELECT pg_current_wal_insert_lsn() AS mid_lsn \gset
+ROLLBACK;
+CHECKPOINT;
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', :'mid_lsn', NULL, 'skip-empty-xacts', '1');
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT slot_name, spill_txns, mem_exceeded_count > 0 AS mem_exceeded_count, aborted_txns, aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | spill_txns | mem_exceeded_count | aborted_txns | aborted_bytes 
+------------------------+------------+--------------------+--------------+---------------
+ regression_slot_stats3 |          0 | t                  |            0 |             0
+(1 row)
+
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'skip-empty-xacts', '1');
+ count 
+-------
+     0
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT slot_name, spill_txns, aborted_txns, aborted_bytes = :expected_aborted_bytes AS exact_aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | spill_txns | aborted_txns | exact_aborted_bytes 
+------------------------+------------+--------------+---------------------
+ regression_slot_stats3 |          0 |            1 | t
+(1 row)
+
+-- spilled-then-aborted xact (immediate mode forces spilling before abort)
+SELECT pg_stat_reset_replication_slot('regression_slot_stats3');
+ pg_stat_reset_replication_slot 
+--------------------------------
+ 
+(1 row)
+
+SET debug_logical_replication_streaming = 'immediate';
+BEGIN;
+INSERT INTO stats_test SELECT 'abort-spill-' || g.i FROM generate_series(1, 50) g(i);
+ROLLBACK;
+INSERT INTO stats_test VALUES ('flush-abort-spill');
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'skip-empty-xacts', '1');
+ count 
+-------
+     3
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT slot_name, spill_txns > 0 AS spill_txns, aborted_txns, aborted_bytes > 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | spill_txns | aborted_txns | aborted_bytes 
+------------------------+------------+--------------+---------------
+ regression_slot_stats3 | t          |            1 | t
+(1 row)
+
+-- streamed-then-aborted xact
+SELECT pg_stat_reset_replication_slot('regression_slot_stats3');
+ pg_stat_reset_replication_slot 
+--------------------------------
+ 
+(1 row)
+
+BEGIN;
+INSERT INTO stats_test SELECT 'abort-stream-' || g.i FROM generate_series(1, 50) g(i);
+ROLLBACK;
+INSERT INTO stats_test VALUES ('flush-abort-stream');
+SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot_stats3', NULL, NULL, 'stream-changes', '1', 'skip-empty-xacts', '1');
+ count 
+-------
+     4
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT slot_name, stream_txns > 0 AS stream_txns, aborted_txns, aborted_bytes > 0 AS aborted_bytes FROM pg_stat_replication_slots WHERE slot_name = 'regression_slot_stats3';
+       slot_name        | stream_txns | aborted_txns | aborted_bytes 
+------------------------+-------------+--------------+---------------
+ regression_slot_stats3 | t           |            1 | t
+(1 row)
+
+RESET debug_logical_replication_streaming;
 DROP TABLE stats_test;
 SELECT pg_drop_replication_slot('regression_slot_stats1'),
     pg_drop_replication_slot('regression_slot_stats2'),
