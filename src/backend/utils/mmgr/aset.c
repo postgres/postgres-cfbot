@@ -1019,9 +1019,9 @@ AllocSetAllocFromNewBlock(MemoryContext context, Size size, int flags,
  *		on allocation failure, or returns NULL when flags contains
  *		MCXT_ALLOC_NO_OOM.
  *
- * No request may exceed:
- *		MAXALIGN_DOWN(SIZE_MAX) - ALLOC_BLOCKHDRSZ - ALLOC_CHUNKHDRSZ
- * All callers use a much-lower limit.
+ * mcxt.c does not necessarily check the request size before calling this
+ * function.  Any size above allocChunkLimit, valid or not, must be passed to
+ * AllocSetAllocLarge(), which rejects invalid sizes.
  *
  * Note: when using valgrind, it doesn't matter how the returned allocation
  * is marked, as mcxt.c will set it to UNDEFINED.  In some paths we will
