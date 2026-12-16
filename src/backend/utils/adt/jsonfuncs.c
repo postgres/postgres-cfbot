@@ -458,7 +458,8 @@ static Datum populate_record_field(ColumnIOData *col, Oid typid, int32 typmod,
 								   JsValue *jsv, bool *isnull, Node *escontext,
 								   bool omit_scalar_quotes);
 static RecordIOData *allocate_record_info(MemoryContext mcxt, int ncolumns);
-static bool JsObjectGetField(JsObject *obj, char *field, JsValue *jsv);
+static bool JsObjectGetField(JsObject *obj, char *field, JsValue *jsv,
+							 JsonbValue *jbvbuf);
 static void populate_recordset_record(PopulateRecordsetState *state, JsObject *obj);
 static bool populate_array_json(PopulateArrayContext *ctx, const char *json, int len);
 static bool populate_array_dim_jsonb(PopulateArrayContext *ctx, JsonbValue *jbv,
@@ -3183,7 +3184,13 @@ populate_scalar(ScalarIOData *io, Oid typid, int32 typmod, JsValue *jsv,
 			str = JsonbToCString(NULL, &jsonb->root, VARSIZE(jsonb));
 		}
 		else if (jbv->type == jbvString)	/* quotes are stripped */
+		{
+			/* Avoid a NUL-terminated copy just for textin() to copy again. */
+			if (typid == TEXTOID)
+				return PointerGetDatum(JsonbValueAsText(jbv));
+
 			str = pnstrdup(jbv->val.string.val, jbv->val.string.len);
+		}
 		else if (jbv->type == jbvBool)
 			str = pstrdup(jbv->val.boolean ? "true" : "false");
 		else if (jbv->type == jbvNumeric)
@@ -3496,8 +3503,9 @@ allocate_record_info(MemoryContext mcxt, int ncolumns)
 	return data;
 }
 
+/* For a jsonb hit, jsv->val.jsonb points to the caller's jbvbuf. */
 static bool
-JsObjectGetField(JsObject *obj, char *field, JsValue *jsv)
+JsObjectGetField(JsObject *obj, char *field, JsValue *jsv, JsonbValue *jbvbuf)
 {
 	jsv->is_json = obj->is_json;
 
@@ -3517,7 +3525,7 @@ JsObjectGetField(JsObject *obj, char *field, JsValue *jsv)
 	{
 		jsv->val.jsonb = !obj->val.jsonb_cont ? NULL :
 			getKeyJsonValueFromContainer(obj->val.jsonb_cont, field, strlen(field),
-										 NULL);
+										 jbvbuf);
 
 		return jsv->val.jsonb != NULL;
 	}
@@ -3603,6 +3611,7 @@ populate_record(TupleDesc tupdesc,
 		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
 		char	   *colname = NameStr(att->attname);
 		JsValue		field = {0};
+		JsonbValue	fieldbuf;
 		bool		found;
 
 		/* Ignore dropped columns in datatype */
@@ -3612,7 +3621,7 @@ populate_record(TupleDesc tupdesc,
 			continue;
 		}
 
-		found = JsObjectGetField(obj, colname, &field);
+		found = JsObjectGetField(obj, colname, &field, &fieldbuf);
 
 		/*
 		 * we can't just skip here if the key wasn't found since we might have
