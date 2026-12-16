@@ -2153,6 +2153,7 @@ ParallelHashJoinBatch
 ParallelHashJoinBatchAccessor
 ParallelHashJoinState
 ParallelIndexScanDesc
+ParallelLVDeadPage
 ParallelLVShared
 ParallelLVState
 ParallelSlot

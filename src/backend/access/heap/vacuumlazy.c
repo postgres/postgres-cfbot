@@ -255,6 +255,14 @@
 					(BITS_PER_BYTE / BITS_PER_HEAPBLOCK)))
 
 /*
+ * Number of pages whose dead items a process keeps to itself before adding
+ * them to the shared dead_items, so that it takes its lock once for many
+ * pages instead of once per page. A larger batch does not make the scan
+ * faster.
+ */
+#define PARALLEL_LV_BATCH_PAGES		64
+
+/*
  * Macros to check if we are in a parallel vacuum. If true, we are in the
  * parallel mode and the DSM segment is initialized. The first is for the index
  * phases, the second for the heap scan; both can be true.
@@ -372,11 +380,23 @@ typedef struct ParallelLVShared
 	pg_atomic_uint64 nallocated;
 } ParallelLVShared;
 
+/* Dead items of one page, as a process of a parallel heap scan holds them */
+typedef struct ParallelLVDeadPage
+{
+	BlockNumber blkno;
+	int			nitems;
+	OffsetNumber offsets[MaxHeapTuplesPerPage];
+} ParallelLVDeadPage;
+
 /* Per-process state for parallel heap vacuum, in the leader and workers */
 typedef struct ParallelLVState
 {
 	ParallelLVShared *shared;
 	int64		unreported_dead_items;	/* workers: not yet sent to the leader */
+
+	/* Dead items found and not yet added to dead_items */
+	int			ndead_pages;
+	ParallelLVDeadPage dead_pages[PARALLEL_LV_BATCH_PAGES];
 
 	/* Fields below are set and used only by the leader */
 	ParallelContext *pcxt;
@@ -597,6 +617,7 @@ static BlockNumber count_nondeletable_pages(LVRelState *vacrel,
 static void dead_items_alloc(LVRelState *vacrel, int nworkers);
 static void dead_items_add(LVRelState *vacrel, BlockNumber blkno, OffsetNumber *offsets,
 						   int num_offsets);
+static void dead_items_flush(LVRelState *vacrel);
 static bool dead_items_check_memory_limit(LVRelState *vacrel);
 static void dead_items_reset(LVRelState *vacrel);
 static void dead_items_cleanup(LVRelState *vacrel);
@@ -3833,12 +3854,24 @@ static void
 dead_items_add(LVRelState *vacrel, BlockNumber blkno, OffsetNumber *offsets,
 			   int num_offsets)
 {
-	/* The processes of a parallel heap scan share the store */
 	if (ParallelLVIsActive(vacrel))
-		TidStoreLockExclusive(vacrel->dead_items);
-	TidStoreSetBlockOffsets(vacrel->dead_items, blkno, offsets, num_offsets);
-	if (ParallelLVIsActive(vacrel))
-		TidStoreUnlock(vacrel->dead_items);
+	{
+		ParallelLVState *plvstate = vacrel->plvstate;
+		ParallelLVDeadPage *page;
+
+		Assert(num_offsets <= MaxHeapTuplesPerPage);
+		Assert(plvstate->ndead_pages < PARALLEL_LV_BATCH_PAGES);
+
+		page = &plvstate->dead_pages[plvstate->ndead_pages++];
+		page->blkno = blkno;
+		page->nitems = num_offsets;
+		memcpy(page->offsets, offsets, num_offsets * sizeof(OffsetNumber));
+
+		if (plvstate->ndead_pages == PARALLEL_LV_BATCH_PAGES)
+			dead_items_flush(vacrel);
+	}
+	else
+		TidStoreSetBlockOffsets(vacrel->dead_items, blkno, offsets, num_offsets);
 
 	/* Each process counts its own; the leader adds the workers' at the end */
 	vacrel->dead_items_info->num_items += num_offsets;
@@ -3864,6 +3897,36 @@ dead_items_add(LVRelState *vacrel, BlockNumber blkno, OffsetNumber *offsets,
 }
 
 /*
+ * Add the batch this process is holding to the shared dead_items.
+ */
+static void
+dead_items_flush(LVRelState *vacrel)
+{
+	ParallelLVState *plvstate;
+
+	/* Only a parallel heap scan batches */
+	if (!ParallelLVIsActive(vacrel))
+		return;
+
+	plvstate = vacrel->plvstate;
+
+	if (plvstate->ndead_pages == 0)
+		return;
+
+	TidStoreLockExclusive(vacrel->dead_items);
+	for (int i = 0; i < plvstate->ndead_pages; i++)
+	{
+		ParallelLVDeadPage *page = &plvstate->dead_pages[i];
+
+		TidStoreSetBlockOffsets(vacrel->dead_items, page->blkno,
+								page->offsets, page->nitems);
+	}
+	TidStoreUnlock(vacrel->dead_items);
+
+	plvstate->ndead_pages = 0;
+}
+
+/*
  * Have the dead items outgrown the memory limit? Let's force at least one
  * page-worth of tuples to be stored as to ensure we do at least some work
  * when the memory configured is so low that we run out before storing
@@ -3879,6 +3942,9 @@ dead_items_check_memory_limit(LVRelState *vacrel)
 	if (ParallelLVIsActive(vacrel) &&
 		pg_atomic_read_u32(&vacrel->plvstate->shared->dead_items_full) != 0)
 		return true;
+
+	/* The batch we hold counts towards the limit too */
+	dead_items_flush(vacrel);
 
 	if (vacrel->dead_items_info->num_items > 0 &&
 		TidStoreMemoryUsage(vacrel->dead_items) > vacrel->dead_items_info->max_bytes)
@@ -3902,6 +3968,10 @@ dead_items_reset(LVRelState *vacrel)
 		PROGRESS_VACUUM_DEAD_TUPLE_BYTES
 	};
 	const int64 prog_val[2] = {0, 0};
+
+	/* The store is reset only after the batch has gone into it */
+	Assert(!ParallelLVIsActive(vacrel) ||
+		   vacrel->plvstate->ndead_pages == 0);
 
 	/* Update statistics for dead items */
 	vacrel->num_dead_items_resets++;
@@ -4407,6 +4477,9 @@ parallel_lazy_scan_chunks(LVRelState *vacrel)
 		pg_atomic_add_fetch_u32(VacuumActiveNWorkers, 1);
 
 	do_lazy_scan_heap(vacrel);
+
+	/* The leader vacuums the indexes next, so leave nothing behind */
+	dead_items_flush(vacrel);
 
 	if (VacuumActiveNWorkers)
 		pg_atomic_sub_fetch_u32(VacuumActiveNWorkers, 1);
