@@ -317,16 +317,16 @@ ComputeJoinExtStatisticsRows(Oid statOid, Oid *sampled_relid,
 	ListCell   *lc;
 
 	/*
-	 * Only a join of two tables on a single condition can be built so far,
-	 * although CREATE STATISTICS accepts other shapes.
+	 * Only a join of two tables can be built so far, although CREATE
+	 * STATISTICS accepts joins of more.
 	 */
-	if (list_length(stat->joinrels) != 2 || list_length(stat->joinconds) != 1)
+	if (list_length(stat->joinrels) != 2)
 	{
 		ereport(WARNING,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("statistics object \"%s.%s\" could not be computed",
 						stat->schema, stat->name),
-				 errdetail("Statistics can currently be built only for joins of two tables on a single equality condition.")));
+				 errdetail("Statistics can currently be built only for joins of two tables.")));
 		return 0;
 	}
 
@@ -430,17 +430,22 @@ BuildJoinExtStatistics(Oid statOid, JoinStatsOrder *order, Relation rel,
 	Var		   *skipped_var;
 	MCVList    *mcv;
 	VacAttrStats **mcv_stats = NULL;
+	int			nkeys PG_USED_FOR_ASSERTS_ONLY;
+	int			step PG_USED_FOR_ASSERTS_ONLY;
 
 	if (!join_stats_target(stat, &stattarget, &skipped_var))
 		elog(ERROR, "column of statistics object %u cannot be analyzed", statOid);
 	Assert(RelationGetRelid(rel) == list_nth_oid(stat->joinrels,
 												 order->start - 1));
 
-	/*
-	 * Every condition looks up a table, so none is left out of the sample:
-	 * the caller skips the shapes where some condition would be.
-	 */
-	Assert(list_length(stat->joinconds) == order->nlookups);
+#ifdef USE_ASSERT_CHECKING
+	nkeys = 0;
+	for (step = 0; step < order->nlookups; step++)
+		nkeys += order->lookups[step].nkeys;
+
+	/* Every condition is a key of a lookup, so the sample meets them all */
+	Assert(nkeys == list_length(stat->joinconds));
+#endif
 
 	mcv = statext_join_mcv_build(rel, stat->joinrels, stat->exprs, order,
 								 stattarget, numrows, rows, totalrows,

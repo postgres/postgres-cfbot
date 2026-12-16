@@ -28,6 +28,7 @@
 #include "catalog/pg_index.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "commands/vacuum.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
@@ -67,8 +68,22 @@ typedef struct JoinStatRel
 {
 	RelOptInfo *rel;			/* the relation in the query */
 	Index		stat_varno;		/* its varno in the stat's definition */
-	AttrNumber	joinkey;		/* its column in the stat's join condition */
+	Bitmapset  *joinkeys;		/* its columns in the stat's join conditions,
+								 * offset by
+								 * FirstLowInvalidHeapAttributeNumber */
 } JoinStatRel;
+
+/*
+ * One join condition of a join statistics object between two relations, the
+ * stat's first table and the other, as the planner matches it.
+ */
+typedef struct JoinStatCond
+{
+	AttrNumber	first_key;		/* the first table's column */
+	AttrNumber	other_key;		/* the other table's column */
+	Oid			opno;			/* operator for the (first, other) order */
+	Oid			collid;			/* the condition's collation */
+} JoinStatCond;
 
 /*
  * Where sample_index() takes a column of the join sample from.
@@ -82,34 +97,98 @@ typedef struct JoinSampleColumn
 } JoinSampleColumn;
 
 /*
- * Entries in the simplehash hash table used by sample_index() to group the
- * sample tuples by join value.
+ * Entries in the simplehash hash table JoinKeysTable, used by sample_index()
+ * to group the sample tuples by their join values, one per key of the
+ * lookup.
  */
-typedef struct JoinValueGroup
+typedef struct JoinKeysGroup
 {
-	Datum		value;			/* the join value */
-	List	   *rows;			/* indexes of the sample tuples having it */
-	uint32		hash;			/* hash code for the Datum */
+	Datum	   *values;			/* the join values */
+	List	   *rows;			/* indexes of the sample tuples having them */
+	uint32		hash;			/* hash code for the values */
 	char		status;			/* status code used by simplehash.h */
-} JoinValueGroup;
+} JoinKeysGroup;
 
-/* forward reference */
-typedef struct JoinValueTable_hash JoinValueTable_hash;
+/*
+ * The private data of the JoinKeysTable and JoinScanTable hash tables: the
+ * sampled table's column of each of their first nkeys keys.
+ */
+typedef struct JoinKeysAttrs
+{
+	int			nkeys;
+	CompactAttribute **cols;
+} JoinKeysAttrs;
 
+/*
+ * Entries in the simplehash hash table JoinScanTable, used by sample_index()
+ * to group the JoinKeysGroups by the values of the scan keys, which the
+ * index is probed with.
+ */
+typedef struct JoinScanGroup
+{
+	Datum	   *values;			/* the values of the scan keys */
+	List	   *keygroups;		/* the JoinKeysGroups having them */
+	uint32		hash;			/* hash code for the values */
+	char		status;			/* status code used by simplehash.h */
+} JoinScanGroup;
+
+/*
+ * The reservoir that sample_index() draws the join sample into.
+ */
+typedef struct JoinReservoir
+{
+	StatsBuildData *data;		/* the sample, at most n rows */
+	int			n;
+	ReservoirStateData rstate;
+	double		samplerows;		/* join rows seen so far */
+	double		rowstoskip;		/* -1 means not set yet */
+} JoinReservoir;
+
+/* forward references */
+typedef struct JoinKeysTable_hash JoinKeysTable_hash;
+typedef struct JoinScanTable_hash JoinScanTable_hash;
+
+static bool conds_equate_eclass(EquivalenceClass *ec,
+								RelOptInfo *first_rel, RelOptInfo *other_rel,
+								JoinStatCond *conds, Node **matches,
+								int nconds);
 static bool join_stats_order_from(Relation *rels, int nrels,
 								  List *joinconds, Index start,
 								  JoinStatsOrder *order, Var **missing);
-static uint32 hash_join_value(JoinValueTable_hash *tab, Datum key);
-static bool join_values_equal(JoinValueTable_hash *tab, Datum key0,
-							  Datum key1);
+static Oid	find_index_for_conds(Relation rel, Index varno, List *conds,
+								 AttrNumber *indexcols);
+static void fill_join_stats_lookup(JoinStatsLookup *lookup, Index varno,
+								   List *conds, Oid indexoid,
+								   AttrNumber *indexcols);
+static void add_join_stats_key(JoinStatsLookup *lookup, OpExpr *cond,
+							   AttrNumber indexcol);
+static uint32 hash_join_values(JoinKeysAttrs *attrs, Datum *values);
+static bool join_values_equal(JoinKeysAttrs *attrs, Datum *values0,
+							  Datum *values1);
 
-/* Define support routines for the join value hash table */
-#define SH_PREFIX				JoinValueTable
-#define SH_ELEMENT_TYPE			JoinValueGroup
-#define SH_KEY_TYPE				Datum
-#define SH_KEY					value
-#define SH_HASH_KEY(tab,key)	hash_join_value(tab, key)
-#define SH_EQUAL(tab,key0,key1)	join_values_equal(tab, key0, key1)
+/* Define support routines for the join values hash table */
+#define SH_PREFIX				JoinKeysTable
+#define SH_ELEMENT_TYPE			JoinKeysGroup
+#define SH_KEY_TYPE				Datum *
+#define SH_KEY					values
+#define SH_HASH_KEY(tab,key)	hash_join_values((tab)->private_data, key)
+#define SH_EQUAL(tab,key0,key1) \
+	join_values_equal((tab)->private_data, key0, key1)
+#define SH_SCOPE				static inline
+#define SH_STORE_HASH
+#define SH_GET_HASH(tab,ent)	(ent)->hash
+#define SH_DEFINE
+#define SH_DECLARE
+#include "lib/simplehash.h"
+
+/* Define support routines for the scan key values hash table */
+#define SH_PREFIX				JoinScanTable
+#define SH_ELEMENT_TYPE			JoinScanGroup
+#define SH_KEY_TYPE				Datum *
+#define SH_KEY					values
+#define SH_HASH_KEY(tab,key)	hash_join_values((tab)->private_data, key)
+#define SH_EQUAL(tab,key0,key1) \
+	join_values_equal((tab)->private_data, key0, key1)
 #define SH_SCOPE				static inline
 #define SH_STORE_HASH
 #define SH_GET_HASH(tab,ent)	(ent)->hash
@@ -119,26 +198,44 @@ static bool join_values_equal(JoinValueTable_hash *tab, Datum key0,
 
 
 /*
- * find_index_for_operator
- *		Find an index that supports lookup on the given column using
- *		the specified operator, compared with collation collid.
+ * find_index_for_conds
+ *		Find the index to look up the rows of the table numbered varno in, by
+ *		the conditions conds joining it to tables joined before.
  *
- * The operator must have the column as its left operand, as an index scan
- * key does.
+ * A condition can be looked up in the index if its column is a key column
+ * of the index, with the condition's operator in that column's operator
+ * family, as an index scan key needs the column on the left of the operator,
+ * and if the index has a collation, the condition has the same collation,
+ * as IndexCollMatchesExprColl() requires in the planner.  The index needs
+ * such a condition on its first column.  A partial index would bias the
+ * sample, as it has only the rows matching its predicate.
  *
- * Returns InvalidOid if there is none.  A unique index is preferred, then
- * one with fewer key columns.  Each index examined is left locked with
- * AccessShareLock, so the caller can use the index without locking it again.
+ * An index unique on the columns looked up is chosen first, as it finds at
+ * most one row per lookup, then the one with the most conditions looked up,
+ * then one whose first column's condition is written first, then one with
+ * fewer key columns.  An index unique on further columns does not count as
+ * unique, as relation_has_unique_index_for() requires all key columns to be
+ * matched.  Which condition is more selective is not known here, so the
+ * order written decides between indexes on different columns.  Sets
+ * indexcols[i] to the index column of the i-th condition of conds, or 0 if
+ * it is not looked up.
+ *
+ * Returns InvalidOid if there is no such index.  Each index examined is left
+ * locked with AccessShareLock, so the caller can use the index without
+ * locking it again.
  */
-Oid
-find_index_for_operator(Relation rel, AttrNumber attnum, Oid eq_op,
-						Oid collid)
+static Oid
+find_index_for_conds(Relation rel, Index varno, List *conds,
+					 AttrNumber *indexcols)
 {
 	List	   *indexlist;
 	ListCell   *lc;
 	Oid			best_idx = InvalidOid;
+	int			best_nscankeys = 0;
 	bool		best_is_unique = false;
 	int			best_nattnums = INT_MAX;
+	int			best_first_cond = INT_MAX;
+	AttrNumber *cols = palloc_array(AttrNumber, list_length(conds));
 
 	indexlist = RelationGetIndexList(rel);
 
@@ -147,8 +244,10 @@ find_index_for_operator(Relation rel, AttrNumber attnum, Oid eq_op,
 		Oid			indexoid = lfirst_oid(lc);
 		Relation	idxrel;
 		Form_pg_index idxform;
-		Oid			opfamily;
-		Oid			idxcollation;
+		int			nscankeys = 0;
+		int			first_cond = INT_MAX;
+		Bitmapset  *lookup_cols = NULL;
+		bool		is_unique;
 
 		idxrel = index_open(indexoid, AccessShareLock);
 		idxform = idxrel->rd_index;
@@ -165,45 +264,83 @@ find_index_for_operator(Relation rel, AttrNumber attnum, Oid eq_op,
 			continue;
 		}
 
-		/*
-		 * A partial index would bias the sample, as it has only the rows
-		 * matching its predicate.
-		 */
-		if (idxform->indisvalid && idxform->indisready &&
-			idxform->indislive &&
-			heap_attisnull(idxrel->rd_indextuple, Anum_pg_index_indpred, NULL) &&
-			idxform->indnkeyatts >= 1 &&
-			idxform->indkey.values[0] == attnum &&
-			(idxrel->rd_indam->amgetbatch != NULL ||
-			 idxrel->rd_indam->amgettuple != NULL))
+		if (!idxform->indisvalid || !idxform->indisready ||
+			!idxform->indislive ||
+			!heap_attisnull(idxrel->rd_indextuple, Anum_pg_index_indpred,
+							NULL) ||
+			(idxrel->rd_indam->amgetbatch == NULL &&
+			 idxrel->rd_indam->amgettuple == NULL))
 		{
-			opfamily = idxrel->rd_opfamily[0];
-			idxcollation = idxrel->rd_indcollation[0];
+			index_close(idxrel, NoLock);
+			continue;
+		}
 
-			/*
-			 * If the index has a collation, the condition must have the same
-			 * collation, as IndexCollMatchesExprColl() requires in the
-			 * planner.
-			 */
-			if ((idxcollation == InvalidOid || idxcollation == collid) &&
-				op_in_opfamily(eq_op, opfamily))
+		foreach_node(OpExpr, cond, conds)
+		{
+			int			i = foreach_current_index(cond);
+			Var		   *lookup_var;
+			Var		   *outer_var;
+			Oid			opno;
+			int			col;
+
+			cols[i] = 0;
+			join_stats_cond_orient(cond, varno, &lookup_var, &outer_var,
+								   &opno);
+			if (!OidIsValid(opno))
+				continue;
+
+			for (col = 0; col < idxform->indnkeyatts && cols[i] == 0; col++)
 			{
-				if (!OidIsValid(best_idx) ||
-					(!best_is_unique && idxform->indisunique) ||
-					(idxform->indisunique == best_is_unique &&
-					 idxform->indnkeyatts < best_nattnums))
-				{
-					best_idx = indexoid;
-					best_is_unique = idxform->indisunique;
-					best_nattnums = idxform->indnkeyatts;
-				}
+				Oid			idxcollation = idxrel->rd_indcollation[col];
+
+				if (idxform->indkey.values[col] == lookup_var->varattno &&
+					(idxcollation == InvalidOid ||
+					 idxcollation == cond->inputcollid) &&
+					op_in_opfamily(opno, idxrel->rd_opfamily[col]))
+					cols[i] = col + 1;
 			}
+
+			if (cols[i] != 0)
+			{
+				nscankeys++;
+				lookup_cols = bms_add_member(lookup_cols, cols[i]);
+			}
+			if (cols[i] == 1)
+				first_cond = Min(first_cond, i);
+		}
+
+		is_unique = idxform->indisunique &&
+			bms_num_members(lookup_cols) == idxform->indnkeyatts;
+		bms_free(lookup_cols);
+
+		/* the index needs a condition on its first column */
+		if (first_cond == INT_MAX)
+		{
+			index_close(idxrel, NoLock);
+			continue;
+		}
+
+		if ((is_unique && !best_is_unique) ||
+			(is_unique == best_is_unique &&
+			 (nscankeys > best_nscankeys ||
+			  (nscankeys == best_nscankeys &&
+			   (first_cond < best_first_cond ||
+				(first_cond == best_first_cond &&
+				 idxform->indnkeyatts < best_nattnums))))))
+		{
+			best_idx = indexoid;
+			best_nscankeys = nscankeys;
+			best_is_unique = is_unique;
+			best_nattnums = idxform->indnkeyatts;
+			best_first_cond = first_cond;
+			memcpy(indexcols, cols, list_length(conds) * sizeof(AttrNumber));
 		}
 
 		index_close(idxrel, NoLock);
 	}
 
 	list_free(indexlist);
+	pfree(cols);
 	return best_idx;
 }
 
@@ -291,7 +428,7 @@ join_stats_cond_orient(OpExpr *cond, Index varno, Var **this_var,
  *		Find an order in which ANALYZE can sample the join of join statistics:
  *		the first table's rows are sampled, and each later table's rows are
  *		looked up through an index on its column in a condition joining it
- *		to an earlier table.
+ *		to an earlier table, and checked against the other such conditions.
  *
  * relids and joinconds are the stat's tables, by position, and its join
  * conditions.  The order written is kept when it can be sampled.  Otherwise
@@ -312,11 +449,12 @@ join_stats_cond_orient(OpExpr *cond, Index varno, Var **this_var,
  * so the order written is preferred.
  *
  * Returns true and fills in *order if there is such an order.  Otherwise
- * returns false and sets *missing to the column that has no suitable index
- * in the first condition found to have none when starting from the first
- * table written, the index that would let the order written proceed.
+ * returns false and sets *missing to a column that needs a suitable index
+ * to let the order written proceed: in the first table found with none when
+ * starting from the first table written, its column in the first condition
+ * joining it to the tables before.
  *
- * The caller has locked the tables.  find_index_for_operator() leaves every
+ * The caller has locked the tables.  find_index_for_conds() leaves every
  * index it examines locked, including those of the orders not taken.
  */
 bool
@@ -376,50 +514,50 @@ join_stats_order_from(Relation *rels, int nrels, List *joinconds, Index start,
 
 		for (varno = 1; varno <= nrels && !added; varno++)
 		{
+			List	   *conds = NIL;
+			AttrNumber *indexcols;
+			Oid			indexoid;
 			ListCell   *lc;
 
 			if (bms_is_member(varno, joined))
 				continue;
 
+			/* the conditions joining this table to a joined one */
 			foreach(lc, joinconds)
 			{
 				OpExpr	   *cond = lfirst_node(OpExpr, lc);
 				Var		   *lookup_var;
 				Var		   *outer_var;
 				Oid			opno;
-				Oid			indexoid;
-				JoinStatsLookup *lookup;
 
-				/* only a condition joining this table to a joined one */
-				if (!join_stats_cond_orient(cond, varno, &lookup_var,
-											&outer_var, &opno))
-					continue;
-				if (!bms_is_member(outer_var->varno, joined))
-					continue;
-
-				indexoid = find_index_for_operator(rels[varno - 1],
-												   lookup_var->varattno,
-												   opno,
-												   cond->inputcollid);
-				if (!OidIsValid(indexoid))
-				{
-					if (missing != NULL && *missing == NULL)
-						*missing = lookup_var;
-					continue;
-				}
-
-				lookup = &order->lookups[order->nlookups++];
-				lookup->varno = varno;
-				lookup->attnum = lookup_var->varattno;
-				lookup->outer_varno = outer_var->varno;
-				lookup->outer_attnum = outer_var->varattno;
-				lookup->opno = opno;
-				lookup->collid = cond->inputcollid;
-				lookup->indexoid = indexoid;
-				joined = bms_add_member(joined, varno);
-				added = true;
-				break;
+				if (join_stats_cond_orient(cond, varno, &lookup_var,
+										   &outer_var, &opno) &&
+					bms_is_member(outer_var->varno, joined))
+					conds = lappend(conds, cond);
 			}
+			if (conds == NIL)
+				continue;
+
+			indexcols = palloc_array(AttrNumber, list_length(conds));
+			indexoid = find_index_for_conds(rels[varno - 1], varno, conds,
+											indexcols);
+			if (!OidIsValid(indexoid))
+			{
+				if (missing != NULL && *missing == NULL)
+				{
+					Var		   *outer_var;
+					Oid			opno;
+
+					join_stats_cond_orient(linitial(conds), varno, missing,
+										   &outer_var, &opno);
+				}
+				continue;
+			}
+
+			fill_join_stats_lookup(&order->lookups[order->nlookups++],
+								   varno, conds, indexoid, indexcols);
+			joined = bms_add_member(joined, varno);
+			added = true;
 		}
 
 		if (!added)
@@ -430,23 +568,132 @@ join_stats_order_from(Relation *rels, int nrels, List *joinconds, Index start,
 }
 
 /*
- * Support functions for the JoinValueTable hash table, which groups join
- * values by their bytes.  private_data is the join column's CompactAttribute.
+ * fill_join_stats_lookup
+ *		Fill in the lookup of the table numbered varno, whose keys are the
+ *		conditions conds, through index indexoid.
+ *
+ * indexcols[i] is the index column of the i-th condition of conds, or 0 if
+ * it is not looked up in the index.  The conditions looked up come first, in
+ * the order of their index columns, as an index scan needs its scan keys,
+ * and the others follow in the order written.
+ *
+ * XXX When the table has indexes on the columns of different conditions,
+ * the one looking up the most is used.  An index on a more selective column
+ * would read fewer rows, but which is more selective is not known here.
+ * A poor choice costs more than the extra rows read, as each row read is
+ * checked against every group of sampled rows looking it up.
+ */
+static void
+fill_join_stats_lookup(JoinStatsLookup *lookup, Index varno, List *conds,
+					   Oid indexoid, AttrNumber *indexcols)
+{
+	int			maxkeys = list_length(conds);
+	AttrNumber	maxcol = 0;
+	AttrNumber	col;
+	int			i;
+
+	lookup->varno = varno;
+	lookup->nkeys = 0;
+	lookup->nscankeys = 0;
+	lookup->attnums = palloc_array(AttrNumber, maxkeys);
+	lookup->outer_varnos = palloc_array(Index, maxkeys);
+	lookup->outer_attnums = palloc_array(AttrNumber, maxkeys);
+	lookup->opnos = palloc_array(Oid, maxkeys);
+	lookup->commuted = palloc_array(bool, maxkeys);
+	lookup->collids = palloc_array(Oid, maxkeys);
+	lookup->indexoid = indexoid;
+	lookup->indexcols = palloc_array(AttrNumber, maxkeys);
+	lookup->index_opnos = palloc_array(Oid, maxkeys);
+
+	for (i = 0; i < maxkeys; i++)
+		maxcol = Max(maxcol, indexcols[i]);
+
+	/* the scan keys, by index column, and then the others */
+	for (col = 1; col <= maxcol; col++)
+	{
+		foreach_node(OpExpr, cond, conds)
+		{
+			if (indexcols[foreach_current_index(cond)] == col)
+				add_join_stats_key(lookup, cond, col);
+		}
+	}
+	lookup->nscankeys = lookup->nkeys;
+	foreach_node(OpExpr, cond, conds)
+	{
+		if (indexcols[foreach_current_index(cond)] == 0)
+			add_join_stats_key(lookup, cond, 0);
+	}
+}
+
+/*
+ * add_join_stats_key
+ *		Add condition cond as the next key of lookup, looked up on index
+ *		column indexcol, or checked on the rows found if indexcol is 0.
+ */
+static void
+add_join_stats_key(JoinStatsLookup *lookup, OpExpr *cond, AttrNumber indexcol)
+{
+	Var		   *lookup_var;
+	Var		   *outer_var;
+	Oid			opno;
+	int			key = lookup->nkeys++;
+
+	join_stats_cond_orient(cond, lookup->varno, &lookup_var, &outer_var,
+						   &opno);
+	lookup->attnums[key] = lookup_var->varattno;
+	lookup->outer_varnos[key] = outer_var->varno;
+	lookup->outer_attnums[key] = outer_var->varattno;
+	lookup->opnos[key] = cond->opno;
+	lookup->collids[key] = cond->inputcollid;
+
+	/*
+	 * The operator is called with the table's column first unless commuted,
+	 * so with the operands as written.  An operator that is its own
+	 * commutator has the same type on both sides and may be given them either
+	 * way.
+	 */
+	lookup->commuted[key] = (opno != cond->opno);
+
+	if (indexcol != 0)
+	{
+		lookup->indexcols[key] = indexcol;
+		lookup->index_opnos[key] = opno;
+	}
+}
+
+/*
+ * Support functions for the JoinKeysTable and JoinScanTable hash tables,
+ * which group join values by their bytes.  attrs is their private data.
  */
 static uint32
-hash_join_value(JoinValueTable_hash *tab, Datum key)
+hash_join_values(JoinKeysAttrs *attrs, Datum *values)
 {
-	CompactAttribute *attr = (CompactAttribute *) tab->private_data;
+	uint32		hash = 0;
+	int			key;
 
-	return datum_image_hash(key, attr->attbyval, attr->attlen);
+	for (key = 0; key < attrs->nkeys; key++)
+		hash = hash_combine(hash,
+							datum_image_hash(values[key],
+											 attrs->cols[key]->attbyval,
+											 attrs->cols[key]->attlen));
+
+	return hash;
 }
 
 static bool
-join_values_equal(JoinValueTable_hash *tab, Datum key0, Datum key1)
+join_values_equal(JoinKeysAttrs *attrs, Datum *values0, Datum *values1)
 {
-	CompactAttribute *attr = (CompactAttribute *) tab->private_data;
+	int			key;
 
-	return datum_image_eq(key0, key1, attr->attbyval, attr->attlen);
+	for (key = 0; key < attrs->nkeys; key++)
+	{
+		if (!datum_image_eq(values0[key], values1[key],
+							attrs->cols[key]->attbyval,
+							attrs->cols[key]->attlen))
+			return false;
+	}
+
+	return true;
 }
 
 /*
@@ -487,33 +734,151 @@ store_join_row(StatsBuildData *data, int k, JoinSampleColumn *cols,
 }
 
 /*
+ * join_row_matches
+ *		Does the row in slot meet keys first_key up to end_key of lookup,
+ *		compared with the join values values?
+ *
+ * key_fns are the functions of the keys' operators.  The comparisons may
+ * leak, so they run in rowcontext, which is reset first.
+ */
+static bool
+join_row_matches(TupleTableSlot *slot, JoinStatsLookup *lookup,
+				 FmgrInfo *key_fns, Datum *values, int first_key,
+				 int end_key, MemoryContext rowcontext)
+{
+	MemoryContext oldcontext;
+	bool		matches = true;
+	int			key;
+
+	MemoryContextReset(rowcontext);
+	oldcontext = MemoryContextSwitchTo(rowcontext);
+
+	for (key = first_key; key < end_key; key++)
+	{
+		Datum		value;
+		bool		isnull;
+		Datum		result;
+
+		value = slot_getattr(slot, lookup->attnums[key], &isnull);
+		if (isnull)
+		{
+			matches = false;
+			break;
+		}
+
+		if (lookup->commuted[key])
+			result = FunctionCall2Coll(&key_fns[key], lookup->collids[key],
+									   values[key], value);
+		else
+			result = FunctionCall2Coll(&key_fns[key], lookup->collids[key],
+									   value, values[key]);
+		if (!DatumGetBool(result))
+		{
+			matches = false;
+			break;
+		}
+	}
+
+	MemoryContextSwitchTo(oldcontext);
+
+	return matches;
+}
+
+/*
+ * add_join_pairs
+ *		Add the pairs of the row in slot with the sample tuples numbered in
+ *		rows to the reservoir res.
+ *
+ * The pairs fill the reservoir first.  After that, each pair the sampler
+ * selects replaces a random one in the reservoir, and the pairs in between
+ * are skipped without being looked at.
+ */
+static void
+add_join_pairs(JoinReservoir *res, List *rows, HeapTuple *sample_tuples,
+			   TupleDesc sample_desc, TupleTableSlot *slot,
+			   JoinSampleColumn *cols)
+{
+	int			nrows = list_length(rows);
+	int			j = 0;
+
+	while (j < nrows)
+	{
+		int			k;
+
+		if (res->data->numrows < res->n)
+		{
+			store_join_row(res->data, res->data->numrows, cols,
+						   sample_tuples[list_nth_int(rows, j)],
+						   sample_desc, slot);
+			res->data->numrows++;
+		}
+		else
+		{
+			/*
+			 * t in Vitter's paper is the number of records already processed,
+			 * here samplerows, all the pairs before the j-th pair of this
+			 * row.
+			 */
+			if (res->rowstoskip < 0)
+				res->rowstoskip = reservoir_get_next_S(&res->rstate,
+													   res->samplerows,
+													   res->n);
+
+			/* Skip the rest of this row's pairs? */
+			if (res->rowstoskip >= nrows - j)
+			{
+				res->rowstoskip -= nrows - j;
+				res->samplerows += nrows - j;
+				break;
+			}
+
+			j += (int) res->rowstoskip;
+			res->samplerows += res->rowstoskip;
+			res->rowstoskip = -1;
+
+			k = (int) (res->n * sampler_random_fract(&res->rstate.randstate));
+			Assert(k >= 0 && k < res->n);
+			store_join_row(res->data, k, cols,
+						   sample_tuples[list_nth_int(rows, j)],
+						   sample_desc, slot);
+		}
+
+		j++;
+		res->samplerows += 1;
+	}
+}
+
+/*
  * sample_index
  *		Build a random sample of the join result using an index.
  *
- * Given sample tuples S from one table and an index I on the other table's
- * join column, this produces a sample of the join of S with the other table,
- * as Algorithm 1 from Leis et al., CIDR 2017, Section 3.1 does: if the join
- * has N rows and the caller asks for at most n, it is a random sample of
+ * Given sample tuples S from one table and an index I on the other table,
+ * this produces a sample of the join of S with the other table, as
+ * Algorithm 1 from Leis et al., CIDR 2017, Section 3.1 does: if the join has
+ * N rows and the caller asks for at most n, it is a random sample of
  * min(N, n) of them, drawn without replacement.  lookup is the other table
- * and the condition joining it to S.
+ * and the conditions joining it to S, its keys.  The rows are looked up in I
+ * by its scan keys and checked against the other keys.
  *
- * Many tuples of S may have the same join value, and they all join the same
+ * Many tuples of S may have the same join values, and they all join the same
  * rows of the other table.  So rather than probing I once per tuple of S, we
- * group the tuples of S by join value and probe I once per group, reading
- * each matching row only once.  Tuples whose join value is NULL join nothing
- * and are skipped.
+ * group the tuples of S by join values, and the groups by the values of the
+ * scan keys, and probe I once per scan key values, reading each matching row
+ * only once.  Each row is checked against the other keys once per group.
+ * Tuples with a NULL join value join nothing and are skipped.
  *
- * The tuples are grouped by the bytes of their join value (datum_image_eq),
- * not by an equality operator, so grouping can never disagree with the
- * index's own equality.  Values that are equal but stored differently, such
- * as numeric 1.0 and 1.00, form separate groups, which costs an extra probe
- * but does not change the sample.
+ * The tuples are grouped by the bytes of their join values (datum_image_eq),
+ * not by equality operators, so grouping can never disagree with the
+ * operators.  Values that are equal but stored differently, such as numeric
+ * 1.0 and 1.00, form separate groups, which costs extra work but does not
+ * change the sample.
  *
  * The join is sampled in one pass with reservoir sampling, as
  * acquire_sample_rows() samples a table.  A row read from the other table
- * pairs with every tuple of its group, and a skip drawn from Vitter's
- * Algorithm Z passes over all those pairs in one step.  So the work grows
- * with the rows read from the other table, not with the size of the join.
+ * pairs with every tuple of each group it matches, and a skip drawn from
+ * Vitter's Algorithm Z passes over all those pairs in one step.  So the work
+ * grows with the rows read from the other table and the groups they are
+ * checked against, not with the size of the join.
  *
  * Returns the sample, with the ncols columns cols in order, or NULL if no
  * tuple of S joins.  *result_joinrows is set to the number of join rows the
@@ -526,70 +891,120 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 			 JoinSampleColumn *cols, int ncols, double *result_joinrows)
 {
 	IndexScanDesc iscan;
-	ScanKeyData skey[1];
+	ScanKeyData *skeys;
+	FmgrInfo   *key_fns;
 	TupleTableSlot *slot;
 	MemoryContext rowcontext;
-	MemoryContext oldcontext;
-	int			idx_strategy;
-	Oid			idx_lefttype;
-	Oid			idx_righttype;
+	int			key;
 	int			i;
 
-	/* the tuples of S grouped by join value */
-	JoinValueTable_hash *groups;
-	JoinValueTable_iterator iter;
-	JoinValueGroup *group;
+	/* the tuples of S grouped by join values, and those by the scan keys' */
+	JoinKeysAttrs keyattrs;
+	JoinKeysAttrs scanattrs;
+	JoinKeysTable_hash *keygroups;
+	JoinKeysTable_iterator keyiter;
+	JoinKeysGroup *keygroup;
+	JoinScanTable_hash *groups;
+	JoinScanTable_iterator iter;
+	JoinScanGroup *group;
+	Datum	   *values;
 
-	/* reservoir sampling of the join rows */
-	ReservoirStateData rstate;
-	double		samplerows = 0; /* join rows seen so far */
-	double		rowstoskip = -1;	/* -1 means not set yet */
+	JoinReservoir res;
 
-	StatsBuildData *result_data;
+	keyattrs.nkeys = lookup->nkeys;
+	keyattrs.cols = palloc_array(CompactAttribute *, lookup->nkeys);
+	key_fns = palloc_array(FmgrInfo, lookup->nkeys);
+	for (key = 0; key < lookup->nkeys; key++)
+	{
+		keyattrs.cols[key] =
+			TupleDescCompactAttr(sample_desc, lookup->outer_attnums[key] - 1);
+		fmgr_info(get_opcode(lookup->opnos[key]), &key_fns[key]);
+	}
+	scanattrs.nkeys = lookup->nscankeys;
+	scanattrs.cols = keyattrs.cols;
 
-	CompactAttribute *joinkey_attr;
+	keygroups = JoinKeysTable_create(CurrentMemoryContext, nsample,
+									 &keyattrs);
 
-	/*
-	 * The scan key compares the index column with the sampled join value by
-	 * the join condition's operator, as ExecIndexBuildScanKeys() builds a
-	 * scan key from an index qual.
-	 */
-	get_op_opfamily_properties(lookup->opno, idx_rel->rd_opfamily[0], false,
-							   &idx_strategy, &idx_lefttype, &idx_righttype);
-
-	joinkey_attr = TupleDescCompactAttr(sample_desc, lookup->outer_attnum - 1);
-	groups = JoinValueTable_create(CurrentMemoryContext, nsample,
-								   joinkey_attr);
-
+	values = palloc_array(Datum, lookup->nkeys);
 	for (i = 0; i < nsample; i++)
 	{
-		Datum		joinkey_value;
-		bool		joinkey_isnull;
+		bool		isnull = false;
 		bool		found;
 
-		joinkey_value = heap_getattr(sample_tuples[i], lookup->outer_attnum,
-									 sample_desc, &joinkey_isnull);
-		if (joinkey_isnull)
+		for (key = 0; key < lookup->nkeys && !isnull; key++)
+			values[key] = heap_getattr(sample_tuples[i],
+									   lookup->outer_attnums[key],
+									   sample_desc, &isnull);
+		if (isnull)
 			continue;
 
-		group = JoinValueTable_insert(groups, joinkey_value, &found);
+		keygroup = JoinKeysTable_insert(keygroups, values, &found);
 		if (!found)
 		{
 			/*
-			 * Detoast once here rather than in every index comparison, as
+			 * Detoast once here rather than in every comparison, as
 			 * ExecIndexEvalRuntimeKeys() does.  The bytes, and so the group,
 			 * stay the same.
 			 */
-			if (joinkey_attr->attlen == -1)
-				group->value = PointerGetDatum(PG_DETOAST_DATUM(joinkey_value));
-			group->rows = NIL;
+			keygroup->values = palloc_array(Datum, lookup->nkeys);
+			for (key = 0; key < lookup->nkeys; key++)
+			{
+				if (keyattrs.cols[key]->attlen == -1)
+					keygroup->values[key] =
+						PointerGetDatum(PG_DETOAST_DATUM(values[key]));
+				else
+					keygroup->values[key] = values[key];
+			}
+			keygroup->rows = NIL;
 		}
-		group->rows = lappend_int(group->rows, i);
+		keygroup->rows = lappend_int(keygroup->rows, i);
+	}
+	pfree(values);
+
+	/* Done if every tuple has a NULL join value */
+	if (keygroups->members == 0)
+		return NULL;
+
+	/*
+	 * Groups that differ only in the keys not looked up join rows with the
+	 * same values of the scan keys, so group them by those values.  No more
+	 * groups are added, so they no longer move in their table.
+	 */
+	groups = JoinScanTable_create(CurrentMemoryContext, keygroups->members,
+								  &scanattrs);
+	JoinKeysTable_start_iterate(keygroups, &keyiter);
+	while ((keygroup = JoinKeysTable_iterate(keygroups, &keyiter)) != NULL)
+	{
+		bool		found;
+
+		group = JoinScanTable_insert(groups, keygroup->values, &found);
+		if (!found)
+			group->keygroups = NIL;
+		group->keygroups = lappend(group->keygroups, keygroup);
 	}
 
-	/* Done if every join value is NULL */
-	if (groups->members == 0)
-		return NULL;
+	/*
+	 * Each scan key compares its index column with a sampled join value by
+	 * the join condition's operator, as ExecIndexBuildScanKeys() builds a
+	 * scan key from an index qual.  Only their arguments change per group.
+	 */
+	skeys = palloc_array(ScanKeyData, lookup->nscankeys);
+	for (key = 0; key < lookup->nscankeys; key++)
+	{
+		AttrNumber	indexcol = lookup->indexcols[key];
+		int			strategy;
+		Oid			lefttype;
+		Oid			righttype;
+
+		get_op_opfamily_properties(lookup->index_opnos[key],
+								   idx_rel->rd_opfamily[indexcol - 1], false,
+								   &strategy, &lefttype, &righttype);
+		ScanKeyEntryInitialize(&skeys[key], 0, indexcol, strategy, righttype,
+							   lookup->collids[key],
+							   get_opcode(lookup->index_opnos[key]),
+							   (Datum) 0);
+	}
 
 	/* ANALYZE runs with an active snapshot, which the index scan uses */
 	Assert(ActiveSnapshotSet());
@@ -597,29 +1012,20 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 	slot = MakeSingleTupleTableSlot(RelationGetDescr(heap_rel),
 									&TTSOpsBufferHeapTuple);
 	iscan = index_beginscan(heap_rel, idx_rel, false, GetActiveSnapshot(),
-							NULL, 1, 0, 0);
+							NULL, lookup->nscankeys, 0, 0);
 
-	/* I.lookup(t): only the argument of the scan key changes per group */
-	ScanKeyEntryInitialize(&skey[0], 0, 1, idx_strategy, idx_righttype,
-						   lookup->collid, get_opcode(lookup->opno),
-						   (Datum) 0);
-
-	/*
-	 * The rows I returns are rechecked in this context, as an equality
-	 * function need not free its detoasted copies, and range_eq() does not.
-	 */
 	rowcontext = AllocSetContextCreate(CurrentMemoryContext,
 									   "join sample row",
 									   ALLOCSET_SMALL_SIZES);
 
 	/* The reservoir: at most n join rows */
-	result_data = palloc(sizeof(StatsBuildData));
-	result_data->nattnums = ncols;
-	result_data->numrows = 0;
-	result_data->attnums = palloc_array(AttrNumber, ncols);
-	result_data->stats = palloc0_array(VacAttrStats *, ncols);
-	result_data->values = palloc_array(Datum *, ncols);
-	result_data->nulls = palloc_array(bool *, ncols);
+	res.data = palloc(sizeof(StatsBuildData));
+	res.data->nattnums = ncols;
+	res.data->numrows = 0;
+	res.data->attnums = palloc_array(AttrNumber, ncols);
+	res.data->stats = palloc0_array(VacAttrStats *, ncols);
+	res.data->values = palloc_array(Datum *, ncols);
+	res.data->nulls = palloc_array(bool *, ncols);
 
 	for (i = 0; i < ncols; i++)
 	{
@@ -627,115 +1033,64 @@ sample_index(HeapTuple *sample_tuples, int nsample, TupleDesc sample_desc,
 		 * The columns come from two tables, so their attnums can collide.
 		 * Number them by their position instead.
 		 */
-		result_data->attnums[i] = i + 1;
-		result_data->values[i] = palloc_array(Datum, n);
-		result_data->nulls[i] = palloc_array(bool, n);
+		res.data->attnums[i] = i + 1;
+		res.data->values[i] = palloc_array(Datum, n);
+		res.data->nulls[i] = palloc_array(bool, n);
 	}
 
-	reservoir_init_selection_state(&rstate, n);
+	res.n = n;
+	reservoir_init_selection_state(&res.rstate, n);
+	res.samplerows = 0;
+	res.rowstoskip = -1;
 
-	JoinValueTable_start_iterate(groups, &iter);
-	while ((group = JoinValueTable_iterate(groups, &iter)) != NULL)
+	JoinScanTable_start_iterate(groups, &iter);
+	while ((group = JoinScanTable_iterate(groups, &iter)) != NULL)
 	{
-		int			nrows = list_length(group->rows);
+		ListCell   *lc;
 
-		/* I.lookup(t), for every tuple t of the group */
-		skey[0].sk_argument = group->value;
-		index_rescan(iscan, skey, 1, NULL, 0);
+		/* I.lookup(t), for every tuple t of the groups */
+		for (key = 0; key < lookup->nscankeys; key++)
+			skeys[key].sk_argument = group->values[key];
+		index_rescan(iscan, skeys, lookup->nscankeys, NULL, 0);
 
 		while (table_index_getnext_slot(iscan, ForwardScanDirection, slot))
 		{
-			int			j;
-
 			vacuum_delay_point(true);
 
 			/* a lossy index, such as hash, returns rows to recheck */
-			if (iscan->xs_recheck)
+			if (iscan->xs_recheck &&
+				!join_row_matches(slot, lookup, key_fns, group->values, 0,
+								  lookup->nscankeys, rowcontext))
+				continue;
+
+			foreach(lc, group->keygroups)
 			{
-				Datum		val;
-				bool		isnull;
-				bool		matches;
+				keygroup = (JoinKeysGroup *) lfirst(lc);
 
-				val = slot_getattr(slot, lookup->attnum, &isnull);
-				if (isnull)
-					continue;
-
-				MemoryContextReset(rowcontext);
-				oldcontext = MemoryContextSwitchTo(rowcontext);
-				matches = DatumGetBool(FunctionCall2Coll(&skey[0].sk_func,
-														 skey[0].sk_collation,
-														 val,
-														 skey[0].sk_argument));
-				MemoryContextSwitchTo(oldcontext);
-				if (!matches)
-					continue;
-			}
-
-			/*
-			 * The row pairs with each of the nrows tuples of the group.  The
-			 * pairs fill the reservoir first.  After that, each pair the
-			 * sampler selects replaces a random one in the reservoir, and the
-			 * pairs in between are skipped without being looked at.
-			 */
-			j = 0;
-			while (j < nrows)
-			{
-				int			k;
-
-				if (result_data->numrows < n)
-				{
-					store_join_row(result_data, result_data->numrows, cols,
-								   sample_tuples[list_nth_int(group->rows, j)],
-								   sample_desc, slot);
-					result_data->numrows++;
-				}
-				else
-				{
-					/*
-					 * t in Vitter's paper is the number of records already
-					 * processed, here samplerows, all the pairs before the
-					 * j-th pair of this row.
-					 */
-					if (rowstoskip < 0)
-						rowstoskip = reservoir_get_next_S(&rstate, samplerows, n);
-
-					/* Skip the rest of this row's pairs? */
-					if (rowstoskip >= nrows - j)
-					{
-						rowstoskip -= nrows - j;
-						samplerows += nrows - j;
-						break;
-					}
-
-					j += (int) rowstoskip;
-					samplerows += rowstoskip;
-					rowstoskip = -1;
-
-					k = (int) (n * sampler_random_fract(&rstate.randstate));
-					Assert(k >= 0 && k < n);
-					store_join_row(result_data, k, cols,
-								   sample_tuples[list_nth_int(group->rows, j)],
-								   sample_desc, slot);
-				}
-
-				j++;
-				samplerows += 1;
+				if (join_row_matches(slot, lookup, key_fns, keygroup->values,
+									 lookup->nscankeys, lookup->nkeys,
+									 rowcontext))
+					add_join_pairs(&res, keygroup->rows, sample_tuples,
+								   sample_desc, slot, cols);
 			}
 		}
 
-		list_free(group->rows);
+		foreach(lc, group->keygroups)
+			list_free(((JoinKeysGroup *) lfirst(lc))->rows);
+		list_free(group->keygroups);
 	}
 
-	JoinValueTable_destroy(groups);
+	JoinScanTable_destroy(groups);
+	JoinKeysTable_destroy(keygroups);
 	MemoryContextDelete(rowcontext);
 	index_endscan(iscan);
 	ExecDropSingleTupleTableSlot(slot);
 
-	if (result_data->numrows == 0)
+	if (res.data->numrows == 0)
 		return NULL;
 
-	*result_joinrows = samplerows;
-	return result_data;
+	*result_joinrows = res.samplerows;
+	return res.data;
 }
 
 /*
@@ -763,7 +1118,7 @@ statext_join_mcv_build(Relation sampled_rel,
 					   VacAttrStats ***result_stats)
 {
 	JoinStatsLookup *lookup = &order->lookups[0];
-	int			nkeys = list_length(exprs);
+	int			ncols = list_length(exprs);
 	TupleDesc	sampled_desc = RelationGetDescr(sampled_rel);
 	Relation	other_rel;
 	TupleDesc	other_desc;
@@ -772,18 +1127,22 @@ statext_join_mcv_build(Relation sampled_rel,
 	StatsBuildData *data;
 	double		joinrows;
 	MCVList    *mcv;
+	int			key;
 	int			i;
 
 	/* the caller skips the shapes that cannot be built yet */
 	Assert(order->nlookups == 1);
-	Assert(lookup->outer_varno == order->start);
+
+	/* sample_index() reads every key's join value from the sampled rows */
+	for (key = 0; key < lookup->nkeys; key++)
+		Assert(lookup->outer_varnos[key] == order->start);
 
 	/* the caller locked the table and the index */
 	other_rel = table_open(list_nth_oid(relids, lookup->varno - 1), NoLock);
 	other_desc = RelationGetDescr(other_rel);
 	idx_rel = index_open(lookup->indexoid, NoLock);
 
-	cols = palloc_array(JoinSampleColumn, nkeys);
+	cols = palloc_array(JoinSampleColumn, ncols);
 	foreach_node(Var, var, exprs)
 	{
 		Form_pg_attribute attr;
@@ -803,7 +1162,7 @@ statext_join_mcv_build(Relation sampled_rel,
 	 */
 	data = sample_index(rows, numrows, sampled_desc, lookup,
 						other_rel, idx_rel, stattarget * 100,
-						cols, nkeys, &joinrows);
+						cols, ncols, &joinrows);
 
 	index_close(idx_rel, NoLock);
 
@@ -818,7 +1177,7 @@ statext_join_mcv_build(Relation sampled_rel,
 	 * pointers to VacAttrStats records, but only a few fields within those
 	 * records have to be filled out.
 	 */
-	for (i = 0; i < nkeys; i++)
+	for (i = 0; i < ncols; i++)
 	{
 		TupleDesc	desc = cols[i].sampled ? sampled_desc : other_desc;
 		Form_pg_attribute attr = TupleDescAttr(desc, cols[i].attnum - 1);
@@ -1014,7 +1373,7 @@ join_mcv_clauselist_selectivity(PlannerInfo *root,
  *	  Could the user read the rows that a filter's join MCV values come from?
  *
  * Those values come from the rows of the relations that join, so the user
- * must be able to read every relation's join key and filter_attnums, the
+ * must be able to read every relation's join keys and filter_attnums, the
  * plain attnums of the filtered columns of filter_rel, with no RLS or
  * security barrier quals on any of the relations.  This is the join
  * counterpart of the all_rows_selectable() check in
@@ -1031,8 +1390,7 @@ filter_rows_selectable(PlannerInfo *root, JoinStatRel *rels, int nrels,
 		Bitmapset  *attnums;
 		bool		selectable;
 
-		attnums = bms_make_singleton(rels[i].joinkey -
-									 FirstLowInvalidHeapAttributeNumber);
+		attnums = bms_copy(rels[i].joinkeys);
 		if (&rels[i] == filter_rel)
 			attnums = bms_join(attnums,
 							   bms_offset_members(bms_copy(filter_attnums),
@@ -1154,8 +1512,7 @@ match_filters_for_rel(PlannerInfo *root,
 static bool
 clause_is_join_condition(Expr *clause,
 						 Relids first_relids, Relids other_relids,
-						 AttrNumber first_key, AttrNumber other_key,
-						 Oid opno, Oid collid)
+						 JoinStatCond *cond)
 {
 	Var		   *lvar;
 	Var		   *rvar;
@@ -1177,10 +1534,11 @@ clause_is_join_condition(Expr *clause,
 
 	return bms_is_member(lvar->varno, first_relids) &&
 		bms_is_member(rvar->varno, other_relids) &&
-		lvar->varattno == first_key &&
-		rvar->varattno == other_key &&
-		clause_opno == opno &&
-		collations_agree_on_equality(((OpExpr *) clause)->inputcollid, collid);
+		lvar->varattno == cond->first_key &&
+		rvar->varattno == cond->other_key &&
+		clause_opno == cond->opno &&
+		collations_agree_on_equality(((OpExpr *) clause)->inputcollid,
+									 cond->collid);
 }
 
 /*
@@ -1191,26 +1549,26 @@ clause_is_join_condition(Expr *clause,
  * and attno (nulling bits are ignored), and the class's operator families
  * must be those of the condition's operator, as
  * match_eclasses_to_foreign_key_col() matches a foreign key column.
- *
- * The class must equate nothing else of the two relations.  The class
- * equates all its members, so another column or expression of either would
- * join them on a further condition, or restrict one of them, as for
- * (s.a = i.a AND s.b = i.a), which the stat's join does not.
  */
 static bool
 ec_has_join_condition(EquivalenceClass *ec,
 					  RelOptInfo *first_rel, RelOptInfo *other_rel,
-					  AttrNumber first_key, AttrNumber other_key,
-					  Oid opno, Oid collid)
+					  JoinStatCond *cond)
 {
 	EquivalenceMemberIterator it;
 	EquivalenceMember *em;
 	Relids		join_relids;
 	bool		first_found = false;
 	bool		other_found = false;
-	bool		other_member = false;
 
-	if (!collations_agree_on_equality(ec->ec_collation, collid))
+	/*
+	 * A class with a constant generates restrictions instead of join clauses,
+	 * as generate_join_implied_equalities() skips it.
+	 */
+	if (ec->ec_has_const)
+		return false;
+
+	if (!collations_agree_on_equality(ec->ec_collation, cond->collid))
 		return false;
 
 	join_relids = bms_union(first_rel->relids, other_rel->relids);
@@ -1219,46 +1577,42 @@ ec_has_join_condition(EquivalenceClass *ec,
 	{
 		Var		   *var = (Var *) em->em_expr;
 
-		if (!bms_overlap(em->em_relids, join_relids))
-			continue;
-
 		while (var && IsA(var, RelabelType))
 			var = (Var *) ((RelabelType *) var)->arg;
+		if (!(var && IsA(var, Var)))
+			continue;
 
-		if (var && IsA(var, Var) &&
-			bms_is_member(var->varno, first_rel->relids) &&
-			var->varattno == first_key)
+		if (bms_is_member(var->varno, first_rel->relids) &&
+			var->varattno == cond->first_key)
 			first_found = true;
-		else if (var && IsA(var, Var) &&
-				 bms_is_member(var->varno, other_rel->relids) &&
-				 var->varattno == other_key)
+		else if (bms_is_member(var->varno, other_rel->relids) &&
+				 var->varattno == cond->other_key)
 			other_found = true;
-		else
-			other_member = true;
 	}
 	bms_free(join_relids);
 
-	if (!first_found || !other_found || other_member)
+	if (!first_found || !other_found)
 		return false;
 
-	return equal(get_mergejoin_opfamilies(opno), ec->ec_opfamilies);
+	return equal(get_mergejoin_opfamilies(cond->opno), ec->ec_opfamilies);
 }
 
 /*
- * clauses_have_join_condition -
- *	  Do the join clauses estimated at a join step enforce a stat's join
- *	  condition between first_rel and other_rel?
+ * find_join_condition -
+ *	  Find the clause, or the EquivalenceClass of a clause, among clauses
+ *	  that enforces a stat's join condition between first_rel and other_rel.
  *
  * A clause enforces the condition if it is the condition itself, or comes
  * from an EquivalenceClass equating the two columns.  For a join the planner
  * generates one clause per class, between whichever two members it picks, so
- * the class rather than the clause shows the condition holds at this step.
+ * the class rather than the clause shows the condition holds.
+ *
+ * Returns the clause's RestrictInfo or the class, or NULL if there is none.
  */
-static bool
-clauses_have_join_condition(List *clauses,
-							RelOptInfo *first_rel, RelOptInfo *other_rel,
-							AttrNumber first_key, AttrNumber other_key,
-							Oid opno, Oid collid)
+static Node *
+find_join_condition(List *clauses,
+					RelOptInfo *first_rel, RelOptInfo *other_rel,
+					JoinStatCond *cond)
 {
 	ListCell   *lc;
 
@@ -1286,91 +1640,210 @@ clauses_have_join_condition(List *clauses,
 		{
 			while (ec->ec_merged)
 				ec = ec->ec_merged;
-			if (ec_has_join_condition(ec, first_rel, other_rel,
-									  first_key, other_key, opno, collid))
-				return true;
+			if (ec_has_join_condition(ec, first_rel, other_rel, cond))
+				return (Node *) ec;
 		}
 		else if (clause_is_join_condition(rinfo->clause,
 										  first_rel->relids,
-										  other_rel->relids,
-										  first_key, other_key, opno,
-										  collid))
-			return true;
+										  other_rel->relids, cond))
+			return (Node *) rinfo;
 	}
 
-	return false;
+	return NULL;
 }
 
 /*
- * stat_join_condition -
+ * stat_join_conditions -
  *	  Can a stat describe the join of first_rel and other_rel?
  *
- * The query must join the two relations on the stat's condition and on no
- * other.
+ * The query must join the two relations on the stat's conditions and on no
+ * other.  Each condition is a clause of the query, as for an outer join, or
+ * an equality of an EquivalenceClass, which may be implied by others.
+ * Conditions on the same column of one relation are equalities of one
+ * class, as in the query, which generates one join clause for the class and
+ * restricts the other relation to rows where its columns are equal.
  *
- * Sets *first_key and *other_key to the columns of the stat's condition,
- * *opno to its operator for the (first, other) order, and *collid to its
- * collation.
- *
- * XXX Several conditions would need each of the stat's conditions matched to
- * a distinct join condition of the query, and composite key lookups in
- * ANALYZE.
+ * Sets *conds to the stat's *nconds conditions.
  */
 static bool
-stat_join_condition(PlannerInfo *root,
-					StatisticExtInfo *stat,
-					RelOptInfo *first_rel,
-					RelOptInfo *other_rel,
-					AttrNumber *first_key,
-					AttrNumber *other_key,
-					Oid *opno,
-					Oid *collid)
+stat_join_conditions(PlannerInfo *root,
+					 StatisticExtInfo *stat,
+					 RelOptInfo *first_rel,
+					 RelOptInfo *other_rel,
+					 JoinStatCond **conds,
+					 int *nconds)
 {
-	OpExpr	   *cond;
-	Var		   *first_var;
-	Var		   *other_var;
-	int			i;
+	Node	  **matches;
+	List	   *matched = NIL;
+	ListCell   *lc;
 
-	if (list_length(stat->joinconds) != 1)
-		return false;
+	*nconds = list_length(stat->joinconds);
+	*conds = palloc_array(JoinStatCond, *nconds);
+	matches = palloc_array(Node *, *nconds);
 
-	cond = linitial_node(OpExpr, stat->joinconds);
-
-	/* the operator for the (first, other) order */
-	if (!join_stats_cond_orient(cond, 1, &first_var, &other_var, opno))
-		elog(ERROR, "unexpected join statistics condition");
-	Assert(other_var->varno == 2);
-	if (!OidIsValid(*opno))
-		return false;
-
-	*collid = cond->inputcollid;
-	*first_key = first_var->varattno;
-	*other_key = other_var->varattno;
-
-	if (count_relevant_joinclauses(root, first_rel, other_rel) != 1)
-		return false;
-
-	/*
-	 * Without the stat's condition no join step can use the stat, so reject
-	 * it before its MCV list is read.  The condition is a clause of the
-	 * query, as for an outer join, or an equality of an EquivalenceClass,
-	 * which may be implied by others.
-	 */
-	if (clauses_have_join_condition(first_rel->joininfo, first_rel, other_rel,
-									*first_key, *other_key, *opno, *collid))
-		return true;
-	i = -1;
-	while ((i = bms_next_member(first_rel->eclass_indexes, i)) >= 0)
+	foreach(lc, stat->joinconds)
 	{
-		EquivalenceClass *ec = list_nth_node(EquivalenceClass,
-											 root->eq_classes, i);
+		OpExpr	   *stat_cond = lfirst_node(OpExpr, lc);
+		JoinStatCond *cond = &(*conds)[foreach_current_index(lc)];
+		Var		   *first_var;
+		Var		   *other_var;
+		Node	   *match;
+		int			i;
 
-		if (ec_has_join_condition(ec, first_rel, other_rel, *first_key,
-								  *other_key, *opno, *collid))
-			return true;
+		/* the operator for the (first, other) order */
+		if (!join_stats_cond_orient(stat_cond, 1, &first_var, &other_var,
+									&cond->opno))
+			elog(ERROR, "unexpected join statistics condition");
+		Assert(other_var->varno == 2);
+		if (!OidIsValid(cond->opno))
+			return false;
+
+		cond->first_key = first_var->varattno;
+		cond->other_key = other_var->varattno;
+		cond->collid = stat_cond->inputcollid;
+
+		match = find_join_condition(first_rel->joininfo, first_rel,
+									other_rel, cond);
+		i = -1;
+		while (match == NULL &&
+			   (i = bms_next_member(first_rel->eclass_indexes, i)) >= 0)
+		{
+			EquivalenceClass *ec = list_nth_node(EquivalenceClass,
+												 root->eq_classes, i);
+
+			if (ec_has_join_condition(ec, first_rel, other_rel, cond))
+				match = (Node *) ec;
+		}
+
+		if (match == NULL)
+			return false;
+		matches[foreach_current_index(lc)] = match;
+		matched = list_append_unique_ptr(matched, match);
 	}
 
-	return false;
+	/* the conditions are all the join clauses of the two relations */
+	if (list_length(matched) !=
+		count_relevant_joinclauses(root, first_rel, other_rel))
+		return false;
+
+	/* and equate all that their classes equate on the two relations */
+	foreach(lc, matched)
+	{
+		if (IsA(lfirst(lc), EquivalenceClass) &&
+			!conds_equate_eclass((EquivalenceClass *) lfirst(lc), first_rel,
+								 other_rel, *conds, matches, *nconds))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * conds_equate_eclass -
+ *	  Do the conditions of a stat matched to an EquivalenceClass equate all
+ *	  that the class equates on first_rel and other_rel?
+ *
+ * matches[i] is what conds[i] matched.  The class equates all its members,
+ * so a class with another column of the two relations, or an expression on
+ * them, joins them on a further condition or restricts one of them, which
+ * the stat's join does not.  The conditions must connect all the columns, as
+ * a chain of equalities does.
+ */
+static bool
+conds_equate_eclass(EquivalenceClass *ec,
+					RelOptInfo *first_rel, RelOptInfo *other_rel,
+					JoinStatCond *conds, Node **matches, int nconds)
+{
+	EquivalenceMemberIterator it;
+	EquivalenceMember *em;
+	Relids		join_relids;
+	Bitmapset  *first_cols = NULL;
+	Bitmapset  *other_cols = NULL;
+	Bitmapset  *first_reached = NULL;
+	Bitmapset  *other_reached = NULL;
+	bool		changed = true;
+	int			i;
+
+	/* the columns of the two relations the class equates */
+	join_relids = bms_union(first_rel->relids, other_rel->relids);
+	setup_eclass_member_iterator(&it, ec, join_relids);
+	while ((em = eclass_member_iterator_next(&it)) != NULL)
+	{
+		Var		   *var = (Var *) em->em_expr;
+		bool		on_first = bms_overlap(em->em_relids, first_rel->relids);
+		bool		on_other = bms_overlap(em->em_relids, other_rel->relids);
+
+		if (!on_first && !on_other)
+			continue;
+
+		while (var && IsA(var, RelabelType))
+			var = (Var *) ((RelabelType *) var)->arg;
+		if (!(var && IsA(var, Var)) || (on_first && on_other))
+			return false;
+
+		if (on_first)
+			first_cols = bms_add_member(first_cols, var->varattno -
+										FirstLowInvalidHeapAttributeNumber);
+		else
+			other_cols = bms_add_member(other_cols, var->varattno -
+										FirstLowInvalidHeapAttributeNumber);
+	}
+	bms_free(join_relids);
+
+	/*
+	 * The columns the conditions connect, from those of the first: add the
+	 * columns of a condition with a column already reached until none is
+	 * left.
+	 */
+	while (changed)
+	{
+		changed = false;
+		for (i = 0; i < nconds; i++)
+		{
+			JoinStatCond *cond = &conds[i];
+			int			first_bit;
+			int			other_bit;
+
+			if (matches[i] != (Node *) ec)
+				continue;
+
+			first_bit = cond->first_key - FirstLowInvalidHeapAttributeNumber;
+			other_bit = cond->other_key - FirstLowInvalidHeapAttributeNumber;
+			if (first_reached != NULL &&
+				bms_is_member(first_bit, first_reached) ==
+				bms_is_member(other_bit, other_reached))
+				continue;
+
+			first_reached = bms_add_member(first_reached, first_bit);
+			other_reached = bms_add_member(other_reached, other_bit);
+			changed = true;
+		}
+	}
+
+	return bms_equal(first_reached, first_cols) &&
+		bms_equal(other_reached, other_cols);
+}
+
+/*
+ * clauses_have_join_conditions -
+ *	  Do the join clauses estimated at a join step enforce all the
+ *	  conditions of a stat between first_rel and other_rel?
+ */
+static bool
+clauses_have_join_conditions(List *clauses,
+							 RelOptInfo *first_rel, RelOptInfo *other_rel,
+							 JoinStatCond *conds, int nconds)
+{
+	int			i;
+
+	for (i = 0; i < nconds; i++)
+	{
+		if (find_join_condition(clauses, first_rel, other_rel,
+								&conds[i]) == NULL)
+			return false;
+	}
+
+	return true;
 }
 
 /*
@@ -1416,17 +1889,15 @@ join_mcv_combine_selectivities(Selectivity join_sel,
  * A join stat that may correct the join of first_rel with other_rel, with
  * everything about it that does not depend on the join step: the filters it
  * covers and their selectivities.  Whether a step's clauses enforce its join
- * condition is left to check at each step.
+ * conditions is left to check at each step.
  */
 typedef struct JoinMCVCandidate
 {
 	Relids		relids;			/* first_rel and other_rel */
 	RelOptInfo *first_rel;
 	RelOptInfo *other_rel;
-	AttrNumber	first_key;		/* columns of the stat's join condition */
-	AttrNumber	other_key;
-	Oid			opno;			/* its operator, for the (first, other) order */
-	Oid			collid;			/* and its collation */
+	int			nconds;			/* number of the stat's join conditions */
+	JoinStatCond *conds;		/* the conditions */
 	bool		full;			/* covers all filters of both relations */
 	bool		usable_partial; /* not ruled out by the one-row floor */
 	int			ncovered;		/* number of filters covered */
@@ -1457,10 +1928,8 @@ build_join_mcv_candidate(PlannerInfo *root,
 	Selectivity covered_rels_sel;
 	Selectivity mcv_basesel;
 	Selectivity mcv_totalsel;
-	AttrNumber	first_key;
-	AttrNumber	other_key;
-	Oid			opno;
-	Oid			collid;
+	JoinStatCond *conds;
+	int			nconds;
 	int			ncovered;		/* number of filters the stat covers */
 	int			nfilters;		/* total baserestrictinfo clauses on both rels */
 	int			i;
@@ -1489,17 +1958,29 @@ build_join_mcv_candidate(PlannerInfo *root,
 		lsecond_oid(stat->joinrels) != other_rte->relid)
 		return NULL;
 
-	if (!stat_join_condition(root, stat, first_rel, other_rel,
-							 &first_key, &other_key, &opno, &collid))
+	if (!stat_join_conditions(root, stat, first_rel, other_rel, &conds,
+							  &nconds))
 		return NULL;
 
 	/* the stat's definition numbers first_rel 1, the other table 2 */
 	statrels[0].rel = first_rel;
 	statrels[0].stat_varno = 1;
-	statrels[0].joinkey = first_key;
+	statrels[0].joinkeys = NULL;
 	statrels[1].rel = other_rel;
 	statrels[1].stat_varno = 2;
-	statrels[1].joinkey = other_key;
+	statrels[1].joinkeys = NULL;
+	for (i = 0; i < nconds; i++)
+	{
+		int			first_attidx;
+		int			other_attidx;
+
+		first_attidx = conds[i].first_key - FirstLowInvalidHeapAttributeNumber;
+		other_attidx = conds[i].other_key - FirstLowInvalidHeapAttributeNumber;
+		statrels[0].joinkeys = bms_add_member(statrels[0].joinkeys,
+											  first_attidx);
+		statrels[1].joinkeys = bms_add_member(statrels[1].joinkeys,
+											  other_attidx);
+	}
 
 	/*
 	 * Which filters does it cover?  Without at least one, the stat cannot
@@ -1512,31 +1993,61 @@ build_join_mcv_candidate(PlannerInfo *root,
 	if (filters == NIL)
 		return NULL;
 	ncovered = list_length(filters);
-	nfilters = list_length(other_rel->baserestrictinfo) +
-		list_length(first_rel->baserestrictinfo);
 
 	/*
-	 * The selectivity of each relation's covered filters, through
-	 * clauselist_selectivity() so that single-table extended statistics are
-	 * used, as they were for the relation's rows.  It is at least one row, as
-	 * set_baserel_size_estimates() clamps the rows to at least one.  When the
-	 * covered filters are all of the relation's restrictions, this is that
-	 * clamp exactly.
+	 * A restriction a class generates from a join condition, as s.a = s.b for
+	 * (s.a = i.a AND s.b = i.a), is part of the join the stat measures, so it
+	 * is no filter.  The stat's conditions equate all such classes.  Such a
+	 * restriction is not redundant, so it has the class as left_ec and
+	 * right_ec, not as parent_ec, as
+	 * generate_base_implied_equalities_no_const() marks it.
+	 *
+	 * covered_rels_sel is the selectivity of each relation's covered filters,
+	 * through clauselist_selectivity() so that single-table extended
+	 * statistics are used, as they were for the relation's rows.  It is at
+	 * least one row, as set_baserel_size_estimates() clamps the rows to at
+	 * least one.  The restrictions of the join are in the relation's rows
+	 * too, so the clamp applies to them and the covered filters together, and
+	 * their own selectivity is divided out.  When the covered filters and the
+	 * restrictions of the join are all of the relation's restrictions, this
+	 * is that clamp exactly.
 	 */
+	nfilters = 0;
 	covered_rels_sel = 1.0;
 	for (i = 0; i < lengthof(statrels); i++)
 	{
+		RelOptInfo *rel = statrels[i].rel;
 		List	   *rinfos = NIL;
+		List	   *joinrinfos = NIL;
 		Selectivity sel = 1.0;
+		Selectivity join_restrict_sel = 1.0;
+
+		foreach_node(RestrictInfo, rinfo, rel->baserestrictinfo)
+		{
+			EquivalenceClass *ec = rinfo->left_ec;
+
+			if (ec == NULL || ec != rinfo->right_ec || ec->ec_has_const ||
+				!bms_overlap(ec->ec_relids, first_rel->relids) ||
+				!bms_overlap(ec->ec_relids, other_rel->relids))
+				nfilters++;
+			else
+				joinrinfos = lappend(joinrinfos, rinfo);
+		}
 
 		foreach_ptr(JoinMCVFilter, filter, filters)
 		{
-			if (filter->rel == statrels[i].rel)
+			if (filter->rel == rel)
 				rinfos = lappend(rinfos, filter->rinfo);
 		}
+
+		if (joinrinfos != NIL)
+			join_restrict_sel = clauselist_selectivity(root, joinrinfos, 0,
+													   JOIN_INNER, NULL);
+		rinfos = list_concat(rinfos, joinrinfos);
 		if (rinfos != NIL)
 			sel = clauselist_selectivity(root, rinfos, 0, JOIN_INNER, NULL);
-		covered_rels_sel *= Max(sel, 1.0 / statrels[i].rel->tuples);
+		covered_rels_sel *= Max(sel, 1.0 / rel->tuples) /
+			Max(join_restrict_sel, 1.0 / rel->tuples);
 	}
 
 	/*
@@ -1560,14 +2071,13 @@ build_join_mcv_candidate(PlannerInfo *root,
 	oldcxt = MemoryContextSwitchTo(cxt);
 	cand = palloc_object(JoinMCVCandidate);
 	cand->relids = bms_union(first_rel->relids, other_rel->relids);
+	cand->conds = palloc_array(JoinStatCond, nconds);
+	memcpy(cand->conds, conds, nconds * sizeof(JoinStatCond));
 	MemoryContextSwitchTo(oldcxt);
 
 	cand->first_rel = first_rel;
 	cand->other_rel = other_rel;
-	cand->first_key = first_key;
-	cand->other_key = other_key;
-	cand->opno = opno;
-	cand->collid = collid;
+	cand->nconds = nconds;
 	cand->ncovered = ncovered;
 	cand->full = (ncovered >= nfilters);
 	cand->covered_join_sel = covered_join_sel;
@@ -1694,10 +2204,10 @@ get_join_mcv_candidates(PlannerInfo *root)
  * describes, join_sel is corrected for the filters the stat covers, with
  * join_mcv_combine_selectivities().  Returns the corrected selectivity.
  *
- * A stat is applied at the step whose clauses enforce its join condition,
+ * A stat is applied at the step whose clauses enforce its join conditions,
  * so its correction enters the join's estimate once, whatever the join order
- * and however the condition appears: as a clause of the step, removed by a
- * foreign key, generated by an EquivalenceClass, or pushed down into a
+ * and however the conditions appear: as clauses of the step, removed by a
+ * foreign key, generated by EquivalenceClasses, or pushed down into a
  * parameterized scan, which is then corrected instead of the join above it.
  * The corrections of the pairs are multiplied and the result clamped once.
  *
@@ -1735,10 +2245,9 @@ join_mcv_join_selectivity(PlannerInfo *root,
 			bms_is_subset(cand->relids, inner_relids))
 			continue;
 
-		if (!clauses_have_join_condition(clauses, cand->first_rel,
-										 cand->other_rel, cand->first_key,
-										 cand->other_key, cand->opno,
-										 cand->collid))
+		if (!clauses_have_join_conditions(clauses, cand->first_rel,
+										  cand->other_rel, cand->conds,
+										  cand->nconds))
 			continue;
 
 		/* At the first candidate of the next pair, apply the previous pair's */
@@ -1772,14 +2281,17 @@ join_mcv_join_selectivity(PlannerInfo *root,
 
 /*
  * join_mcv_restriction_selectivity
- *		Correct the selectivity of a join clause estimated as a restriction.
+ *		Correct the selectivity of join clauses estimated as restrictions.
  *
- * A join clause is estimated as a restriction on varRelid when a scan of
- * that relation applies it, parameterized by the other relations the clause
- * mentions: get_parameterized_baserel_size() estimates the scan's rows that
- * way, and the index cost estimators the quals of its indexes.  The scan
- * enforces the clause, so its join statistics apply here, to sel.  The join
- * above the scan does not see the clause and does not correct for it again.
+ * Join clauses are estimated as restrictions on varRelid when a scan of
+ * that relation applies them, parameterized by the other relations they
+ * mention: get_parameterized_baserel_size() estimates the scan's rows that
+ * way, and the index cost estimators the quals of its indexes.  sel is the
+ * estimate of clauses, which may hold restrictions on varRelid too, but only
+ * the join clauses, those also mentioning other relations, show the joins
+ * the scan enforces.  Their join statistics apply here, to sel.  The join
+ * above the scan does not see the clauses and does not correct for them
+ * again.
  *
  * Not when the relation is the left-hand side of a semi join whose
  * right-hand side supplies the parameters.  That side is made unique before
@@ -1788,12 +2300,13 @@ join_mcv_join_selectivity(PlannerInfo *root,
  */
 Selectivity
 join_mcv_restriction_selectivity(PlannerInfo *root,
-								 RestrictInfo *rinfo,
+								 List *clauses,
 								 int varRelid,
 								 Selectivity sel)
 {
 	RelOptInfo *rel;
-	Relids		outer_relids;
+	List	   *joinclauses = NIL;
+	Relids		outer_relids = NULL;
 	ListCell   *lc;
 
 	if (!root->hasJoinStats)
@@ -1803,7 +2316,21 @@ join_mcv_restriction_selectivity(PlannerInfo *root,
 	if (rel == NULL)
 		return sel;
 
-	outer_relids = bms_del_member(bms_copy(rinfo->clause_relids), varRelid);
+	foreach(lc, clauses)
+	{
+		RestrictInfo *rinfo;
+
+		if (!IsA(lfirst(lc), RestrictInfo))
+			continue;
+		rinfo = (RestrictInfo *) lfirst(lc);
+		if (bms_is_subset(rinfo->clause_relids, rel->relids))
+			continue;
+		joinclauses = lappend(joinclauses, rinfo);
+		outer_relids = bms_add_members(outer_relids, rinfo->clause_relids);
+	}
+	if (joinclauses == NIL)
+		return sel;
+	outer_relids = bms_del_members(outer_relids, rel->relids);
 
 	foreach(lc, root->join_info_list)
 	{
@@ -1816,5 +2343,5 @@ join_mcv_restriction_selectivity(PlannerInfo *root,
 	}
 
 	return join_mcv_join_selectivity(root, outer_relids, rel->relids,
-									 list_make1(rinfo), sel);
+									 joinclauses, sel);
 }

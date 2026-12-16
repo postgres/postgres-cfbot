@@ -410,16 +410,12 @@ CREATE STATISTICS join_mcv_bad_unconnected (mcv) ON k.keyword, n.note
     FROM join_mcv_movies mk
     JOIN join_mcv_keywords k ON (mk.keyword_id = k.id)
     JOIN join_mcv_keyword_notes n ON (mk.movie_id = k.id);
--- several conditions between the same two tables are accepted, but not
--- built yet either: ANALYZE skips them
+-- several conditions between the same two tables are accepted
 CREATE STATISTICS join_mcv_multiclause_stats (mcv) ON k.keyword
 FROM join_mcv_movies mk
      JOIN join_mcv_keywords k ON (mk.keyword_id = k.id AND mk.movie_id = k.id);
 SELECT pg_get_statisticsobjdef_body(oid) FROM pg_statistic_ext
 WHERE stxname = 'join_mcv_multiclause_stats';
-ANALYZE STATISTICS join_mcv_multiclause_stats;
-SELECT most_common_vals FROM pg_stats_ext
-WHERE statistics_name = 'join_mcv_multiclause_stats';
 DROP STATISTICS join_mcv_multiclause_stats;
 -- conditions in a nested AND, such as a row comparison next to another
 -- condition, are split too
@@ -1476,7 +1472,207 @@ SELECT * FROM check_estimated_rows('
       LEFT JOIN join_mcv_two s ON (t.k = s.a)
       LEFT JOIN join_mcv_two_indexed i ON (s.a = i.a AND i.y = 1)');
 
-DROP TABLE join_mcv_two, join_mcv_two_indexed, join_mcv_third;
+-- check join statistics on both conditions are used for exactly that join.
+-- The planner estimates the join itself well, but takes y = 1 to be as rare
+-- among the joined rows as in join_mcv_two_indexed.  With y = 1 at (1, 1),
+-- in half the rows with a = 1 and in half the rows with b = 1, the join on
+-- both conditions and the join on each one differ in how often y = 1
+TRUNCATE join_mcv_two_indexed;
+INSERT INTO join_mcv_two_indexed
+SELECT a, b, ((a = 1 AND b <= 5) OR (b = 1 AND a <= 5))::int
+FROM generate_series(1, 10) a, generate_series(1, 10) b;
+ANALYZE join_mcv_two_indexed;
+ANALYZE STATISTICS join_mcv_two_a_stats;
+CREATE STATISTICS join_mcv_two_ab_stats (mcv) ON i.y
+FROM join_mcv_two s
+     JOIN join_mcv_two_indexed i ON (s.a = i.a AND s.b = i.b);
+ANALYZE STATISTICS join_mcv_two_ab_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_two_ab_stats';
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_two_indexed i ON (s.a = i.a AND s.b = i.b)
+     WHERE i.y = 1');
+
+-- The conditions in the other order, and commuted
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_two_indexed i ON (i.b = s.b AND i.a = s.a)
+     WHERE i.y = 1');
+
+-- A join on one of the conditions uses the statistics on that condition
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_two_indexed i ON (s.a = i.a)
+     WHERE i.y = 1');
+
+-- A condition equal to a constant is a restriction, so the join is on the
+-- other condition alone, and the statistics on both are not used
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_two_indexed i ON (s.a = i.a AND s.b = i.b)
+     WHERE i.y = 1 AND i.b = 1');
+
+-- A join on a third condition is a different join, so neither statistics
+-- object is used.  The condition is an expression, so it stays a join
+-- condition of its own
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_two_indexed i
+        ON (s.a = i.a AND s.b = i.b AND s.a + s.b = i.a + i.b)
+     WHERE i.y = 1');
+
+-- An index on both join columns looks both conditions up, in the order of
+-- its columns
+CREATE INDEX join_mcv_two_indexed_b_a ON join_mcv_two_indexed (b, a);
+ANALYZE STATISTICS join_mcv_two_ab_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_two_ab_stats';
+
+-- An index on one of the join columns is enough to sample the join: the
+-- other condition is checked on the rows it returns
+DROP INDEX join_mcv_two_indexed_b_a, join_mcv_two_indexed_a_idx;
+ANALYZE STATISTICS join_mcv_two_ab_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_two_ab_stats';
+
+-- With no index on either join column, ANALYZE warns
+DROP INDEX join_mcv_two_indexed_b_idx;
+ANALYZE STATISTICS join_mcv_two_ab_stats;
+DROP STATISTICS join_mcv_two_ab_stats;
+
+-- check join statistics on two conditions on the same column of
+-- join_mcv_two_indexed: the planner turns the conditions into one join
+-- condition and a restriction a = b on join_mcv_two, and the statistics
+-- describe that join.  They correct how often y = 1 among the joined rows,
+-- but not the size of the join, which the default selectivity of a = b
+-- underestimates
+CREATE INDEX ON join_mcv_two_indexed (a, b);
+CREATE STATISTICS join_mcv_two_same_stats (mcv) ON i.y
+FROM join_mcv_two s
+     JOIN join_mcv_two_indexed i ON (s.a = i.a AND s.b = i.a);
+ANALYZE STATISTICS join_mcv_two_same_stats;
+SELECT most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_name = 'join_mcv_two_same_stats';
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_two_indexed i ON (s.a = i.a AND s.b = i.a)
+     WHERE i.y = 1');
+
+-- On the same column of join_mcv_two instead, the restriction a = b falls on
+-- join_mcv_two_indexed, whose rows where y = 1 are estimated at one.  The
+-- restriction is part of the join the statistics describe, so the estimate
+-- is their share of y = 1, 0.9, of the join without y = 1, whose rows of
+-- join_mcv_two_indexed are clamped to one too
+CREATE STATISTICS join_mcv_two_same_i_stats (mcv) ON i.y
+FROM join_mcv_two s
+     JOIN join_mcv_two_indexed i ON (s.a = i.a AND s.a = i.b);
+ANALYZE STATISTICS join_mcv_two_same_i_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_two_indexed i ON (s.a = i.a AND s.a = i.b)
+     WHERE i.y = 1');
+DROP STATISTICS join_mcv_two_same_i_stats;
+
+-- The restriction a = b is in the one row join_mcv_floor_indexed is clamped
+-- to.  The statistics have y = 1 in all of the join, so the estimate is that
+-- of the join without y = 1, not the clamped row divided by the share of
+-- y = 1 alone
+CREATE TABLE join_mcv_floor (a int) WITH (autovacuum_enabled = off);
+CREATE TABLE join_mcv_floor_indexed (a int, b int, y int)
+    WITH (autovacuum_enabled = off);
+CREATE INDEX ON join_mcv_floor_indexed (a);
+INSERT INTO join_mcv_floor SELECT g % 1000 FROM generate_series(1, 10000) g;
+-- a = b in two rows, where y = 1, as in 18 others
+INSERT INTO join_mcv_floor_indexed
+SELECT g % 1000, g % 1000 + (g > 2)::int, (g <= 20)::int
+FROM generate_series(1, 2000) g;
+ANALYZE join_mcv_floor, join_mcv_floor_indexed;
+CREATE STATISTICS join_mcv_floor_stats (mcv) ON i.y
+FROM join_mcv_floor s
+     JOIN join_mcv_floor_indexed i ON (s.a = i.a AND s.a = i.b);
+ANALYZE STATISTICS join_mcv_floor_stats;
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_floor s
+      JOIN join_mcv_floor_indexed i ON (s.a = i.a AND s.a = i.b)
+     WHERE i.y = 1');
+DROP TABLE join_mcv_floor, join_mcv_floor_indexed;
+
+-- check a parameterized scan applying both conditions has its rows
+-- corrected by the join statistics on both, as the join's rows are.  The
+-- probed side has the rows of join_mcv_two_indexed 10 times each, so the
+-- join has 10000 rows, which the default join sample holds
+CREATE TABLE join_mcv_param_indexed (a int, b int, y int)
+    WITH (autovacuum_enabled = off);
+CREATE INDEX ON join_mcv_param_indexed (a, b);
+INSERT INTO join_mcv_param_indexed
+SELECT a, b, y FROM join_mcv_two_indexed, generate_series(1, 10) r;
+ANALYZE join_mcv_param_indexed;
+
+-- the estimated and actual rows per loop of the index scan in a plan
+CREATE FUNCTION join_mcv_index_scan_rows(text)
+RETURNS TABLE (estimated int, actual int)
+LANGUAGE plpgsql AS
+$$
+DECLARE
+    ln text;
+    tmp text[];
+BEGIN
+    FOR ln IN
+        EXECUTE format('EXPLAIN (ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) %s', $1)
+    LOOP
+        IF ln ~ 'Index Scan' THEN
+            tmp := regexp_match(ln, 'rows=(\d*) .* rows=(\d*)');
+            RETURN QUERY SELECT tmp[1]::int, tmp[2]::int;
+        END IF;
+    END LOOP;
+END;
+$$;
+
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_bitmapscan = off;
+SET enable_memoize = off;
+SET enable_material = off;
+
+-- Without join statistics
+SELECT * FROM join_mcv_index_scan_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_param_indexed i ON (s.a = i.a AND s.b = i.b)
+     WHERE i.y = 1');
+
+-- With join statistics on both conditions
+CREATE STATISTICS join_mcv_param_stats (mcv) ON i.y
+FROM join_mcv_two s
+     JOIN join_mcv_param_indexed i ON (s.a = i.a AND s.b = i.b);
+ANALYZE STATISTICS join_mcv_param_stats;
+SELECT * FROM join_mcv_index_scan_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_param_indexed i ON (s.a = i.a AND s.b = i.b)
+     WHERE i.y = 1');
+SELECT * FROM check_estimated_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_param_indexed i ON (s.a = i.a AND s.b = i.b)
+     WHERE i.y = 1');
+
+-- A scan looking up one of the conditions in the index applies the other as
+-- a filter, so it is corrected too
+DROP INDEX join_mcv_param_indexed_a_b_idx;
+CREATE INDEX ON join_mcv_param_indexed (a);
+SELECT * FROM join_mcv_index_scan_rows('
+    SELECT * FROM join_mcv_two s
+      JOIN join_mcv_param_indexed i ON (s.a = i.a AND s.b = i.b)
+     WHERE i.y = 1');
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_bitmapscan;
+RESET enable_memoize;
+RESET enable_material;
+DROP FUNCTION join_mcv_index_scan_rows(text);
+
+DROP TABLE join_mcv_two, join_mcv_two_indexed, join_mcv_third,
+    join_mcv_param_indexed;
 
 -- check a foreign key with another condition counts as two conditions
 CREATE TABLE join_mcv_fk_indexed (id int PRIMARY KEY, b int, y int)
@@ -2520,8 +2716,8 @@ CREATE STATISTICS (mcv) ON a2.e, a2.f
 -- Leave join_mcv_auto1, join_mcv_auto2 and their statistics in place for
 -- pg_upgrade testing.
 
--- Join statistics of two shapes not built yet, a nested join of three tables
--- and several conditions between two tables
+-- Join statistics of a nested join of three tables, not built yet, and on
+-- several conditions between two tables
 CREATE TABLE join_mcv_shape (id INTEGER PRIMARY KEY, dim1_id INTEGER);
 CREATE TABLE join_mcv_shape_dim1 (id INTEGER PRIMARY KEY, val TEXT);
 CREATE TABLE join_mcv_shape_dim2 (id INTEGER PRIMARY KEY, label TEXT);
