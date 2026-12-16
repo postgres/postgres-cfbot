@@ -386,7 +386,8 @@ AllocSetContextCreateInternal(MemoryContext parent,
 							  const char *name,
 							  Size minContextSize,
 							  Size initBlockSize,
-							  Size maxBlockSize)
+							  Size maxBlockSize,
+							  int flags)
 {
 	int			freeListIndex;
 	Size		firstBlockSize;
