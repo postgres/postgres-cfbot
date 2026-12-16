@@ -1,0 +1,39 @@
+Parsed test spec with 5 sessions
+
+starting permutation: h_lock l1_lock l2_lock r_nowait w_lock r_worker h_commit w_commit l1_commit
+step h_lock: BEGIN; LOCK TABLE child IN ACCESS SHARE MODE;
+step l1_lock: BEGIN; LOCK TABLE child LOW PRIORITY; <waiting ...>
+step l2_lock: BEGIN; LOCK TABLE parent IN ACCESS EXCLUSIVE MODE LOW PRIORITY; COMMIT; <waiting ...>
+step r_nowait: BEGIN; LOCK TABLE child IN ACCESS SHARE MODE NOWAIT; COMMIT;
+step w_lock: BEGIN; LOCK TABLE child; <waiting ...>
+step r_worker: SET debug_parallel_query = on; SET max_parallel_workers_per_gather = 1; SET max_parallel_workers = 1; SELECT FROM lock_child(); <waiting ...>
+step h_commit: COMMIT;
+step w_lock: <... completed>
+step w_commit: COMMIT;
+step l1_lock: <... completed>
+step l1_commit: COMMIT;
+step l2_lock: <... completed>
+step r_worker: <... completed>
+
+starting permutation: h_lock l2_view r_nowait h_commit
+step h_lock: BEGIN; LOCK TABLE child IN ACCESS SHARE MODE;
+step l2_view: BEGIN; LOCK TABLE v2 LOW PRIORITY; COMMIT; <waiting ...>
+step r_nowait: BEGIN; LOCK TABLE child IN ACCESS SHARE MODE NOWAIT; COMMIT;
+step h_commit: COMMIT;
+step l2_view: <... completed>
+
+starting permutation: h_lock l1_upgrade w_share h_commit
+step h_lock: BEGIN; LOCK TABLE child IN ACCESS SHARE MODE;
+step l1_upgrade: BEGIN; SET LOCAL deadlock_timeout = '100s'; LOCK TABLE child IN ROW EXCLUSIVE MODE; LOCK TABLE child LOW PRIORITY; COMMIT; <waiting ...>
+step w_share: BEGIN; SET LOCAL deadlock_timeout = '100s'; SET LOCAL lock_timeout = '30s'; LOCK TABLE child IN SHARE MODE; COMMIT; <waiting ...>
+step h_commit: COMMIT;
+step l1_upgrade: <... completed>
+step w_share: <... completed>
+
+starting permutation: h_lock l1_timeout l1_rollback h_commit
+step h_lock: BEGIN; LOCK TABLE child IN ACCESS SHARE MODE;
+step l1_timeout: BEGIN; SET LOCAL lock_timeout = '10ms'; LOCK TABLE child LOW PRIORITY; <waiting ...>
+step l1_timeout: <... completed>
+ERROR:  canceling statement due to lock timeout
+step l1_rollback: ROLLBACK;
+step h_commit: COMMIT;
