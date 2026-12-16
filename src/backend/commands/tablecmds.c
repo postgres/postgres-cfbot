@@ -135,6 +135,13 @@ typedef struct OnCommitItem
 
 static List *on_commits = NIL;
 
+/*
+ * True if a transaction that touched temporary tables has aborted, and the
+ * ON COMMIT DELETE ROWS tables have not been truncated since.
+ */
+static bool on_commit_truncate_pending = false;
+static bool on_commit_truncate_running = false;
+
 
 /*
  * State information for ALTER TABLE
@@ -20866,6 +20873,41 @@ PreCommit_on_commit_actions(void)
 }
 
 /*
+ * Truncate ON COMMIT DELETE ROWS tables after an abort.
+ *
+ * An aborted transaction does not truncate these tables, so the rows it
+ * inserted stay in the files until the next commit that touches a temporary
+ * table.  Truncate them at the start of the next transaction instead.  We do
+ * not do this during abort processing because truncation can fail.
+ */
+void
+TruncateOnCommitTablesAfterAbort(void)
+{
+	List	   *oids = NIL;
+	ListCell   *l;
+
+	if (!on_commit_truncate_pending)
+		return;
+	on_commit_truncate_pending = false;
+
+	foreach(l, on_commits)
+	{
+		OnCommitItem *oc = (OnCommitItem *) lfirst(l);
+
+		if (oc->oncommit == ONCOMMIT_DELETE_ROWS &&
+			oc->deleting_subid == InvalidSubTransactionId)
+			oids = lappend_oid(oids, oc->relid);
+	}
+
+	if (oids != NIL)
+	{
+		on_commit_truncate_running = true;
+		heap_truncate(oids);
+		on_commit_truncate_running = false;
+	}
+}
+
+/*
  * Post-commit or post-abort cleanup for ON COMMIT management.
  *
  * All we do here is remove no-longer-needed OnCommitItem entries.
@@ -20877,10 +20919,26 @@ void
 AtEOXact_on_commit_actions(bool isCommit)
 {
 	ListCell   *cur_item;
+	bool		was_running = on_commit_truncate_running;
+
+	on_commit_truncate_running = false;
 
 	foreach(cur_item, on_commits)
 	{
 		OnCommitItem *oc = (OnCommitItem *) lfirst(cur_item);
+
+		/*
+		 * If we abort after touching temporary tables, an ON COMMIT DELETE
+		 * ROWS table that survives may still contain the rows of the aborted
+		 * transaction, or be half-truncated.  Remember to truncate it when the
+		 * next transaction starts.  Do not do it again if the abort happened
+		 * while doing that, to avoid failing forever.
+		 */
+		if (!isCommit && !was_running &&
+			oc->oncommit == ONCOMMIT_DELETE_ROWS &&
+			oc->creating_subid == InvalidSubTransactionId &&
+			(MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
+			on_commit_truncate_pending = true;
 
 		if (isCommit ? oc->deleting_subid != InvalidSubTransactionId :
 			oc->creating_subid != InvalidSubTransactionId)
