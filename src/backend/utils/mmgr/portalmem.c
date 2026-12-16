@@ -406,6 +406,19 @@ MarkPortalActive(Portal portal)
 }
 
 /*
+ * Release the Bind snapshot before the portal loses its resource owner.
+ */
+void
+PortalReleaseBoundSnapshot(Portal portal)
+{
+	Snapshot	snapshot = portal->boundSnapshot;
+
+	portal->boundSnapshot = NULL;
+	if (snapshot != NULL && portal->resowner != NULL)
+		UnregisterSnapshotFromOwner(snapshot, portal->resowner);
+}
+
+/*
  * MarkPortalDone
  *		Transition a portal from ACTIVE to DONE state.
  *
@@ -756,6 +769,7 @@ PreCommit_Portals(bool isPrepare)
 		 */
 		if (portal->status == PORTAL_ACTIVE)
 		{
+			PortalReleaseBoundSnapshot(portal);
 			if (portal->holdSnapshot)
 			{
 				if (portal->resowner)

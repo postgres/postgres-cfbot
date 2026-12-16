@@ -74,6 +74,10 @@ extern PGDLLIMPORT SnapshotData SnapshotToastData;
 #define IsMVCCLikeSnapshot(snapshot)  \
 	(IsMVCCSnapshot(snapshot) || IsHistoricMVCCSnapshot(snapshot))
 
+extern Snapshot GetPinnedQuerySnapshot(uint64 wire_snap_id, bool create);
+extern void ReleasePinnedQuerySnapshots(int count, const uint64 *wire_snap_ids);
+extern bool XactHasPinnedQuerySnapshots(void);
+
 extern Snapshot GetTransactionSnapshot(void);
 extern Snapshot GetLatestSnapshot(void);
 extern Snapshot GetSecondarySnapshot(void);
@@ -87,6 +91,7 @@ extern void InvalidateCatalogSnapshotConditionally(void);
 extern void PushActiveSnapshot(Snapshot snapshot);
 extern void PushActiveSnapshotWithLevel(Snapshot snapshot, int snap_level);
 extern void PushCopiedSnapshot(Snapshot snapshot);
+extern void PushCopiedSnapshotWithLevel(Snapshot snapshot, int snap_level);
 extern void UpdateActiveSnapshotCommandId(void);
 extern void PopActiveSnapshot(void);
 extern Snapshot GetActiveSnapshot(void);
