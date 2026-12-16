@@ -98,19 +98,29 @@ extern Datum statext_mcv_import(int elevel, int numattrs, Oid *atttypids,
 
 /*
  * A table whose rows ANALYZE looks up while sampling the join of join
- * statistics: the rows joining those found so far, by the condition
- * comparing its column attnum with column outer_attnum of the table
- * numbered outer_varno, an earlier one, through index indexoid on attnum.
+ * statistics: the rows joining those found so far.  The nkeys conditions
+ * joining it to earlier tables are its keys.  Key i compares its column
+ * attnums[i] with column outer_attnums[i] of the table numbered
+ * outer_varnos[i] by operator opnos[i], with collation collids[i].  The
+ * operator has the table's column on its left unless commuted[i].  The rows
+ * are looked up through index indexoid by the first nscankeys keys, key i on
+ * index column indexcols[i] by operator index_opnos[i], and checked against
+ * the other keys.
  */
 typedef struct JoinStatsLookup
 {
 	Index		varno;			/* the table looked up */
-	AttrNumber	attnum;			/* its column in the condition */
-	Index		outer_varno;	/* the earlier table it is joined to */
-	AttrNumber	outer_attnum;	/* that table's column in the condition */
-	Oid			opno;			/* the operator, attnum on its left */
-	Oid			collid;			/* the condition's collation */
-	Oid			indexoid;		/* the index it is looked up in */
+	int			nkeys;			/* the number of conditions joining it */
+	int			nscankeys;		/* the number of them looked up in the index */
+	AttrNumber *attnums;		/* its column in each condition */
+	Index	   *outer_varnos;	/* the earlier table of each condition */
+	AttrNumber *outer_attnums;	/* that table's column in the condition */
+	Oid		   *opnos;			/* the condition's operator */
+	bool	   *commuted;		/* is attnums[i] its right operand? */
+	Oid		   *collids;		/* the condition's collation */
+	Oid			indexoid;		/* the index the rows are looked up in */
+	AttrNumber *indexcols;		/* the index column of each scan key */
+	Oid		   *index_opnos;	/* opnos[i], attnums[i] on its left */
 } JoinStatsLookup;
 
 /*
@@ -126,8 +136,6 @@ typedef struct JoinStatsOrder
 	JoinStatsLookup *lookups;	/* the other tables, in the order looked up */
 } JoinStatsOrder;
 
-extern Oid	find_index_for_operator(Relation rel, AttrNumber attnum,
-									Oid eq_op, Oid collid);
 extern bool join_stats_sampling_order(List *relids, List *joinconds,
 									  JoinStatsOrder *order, Var **missing);
 

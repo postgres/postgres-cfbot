@@ -180,7 +180,7 @@ extern Selectivity join_mcv_join_selectivity(PlannerInfo *root,
 											 List *clauses,
 											 Selectivity join_sel);
 extern Selectivity join_mcv_restriction_selectivity(PlannerInfo *root,
-													RestrictInfo *rinfo,
+													List *clauses,
 													int varRelid,
 													Selectivity sel);
 

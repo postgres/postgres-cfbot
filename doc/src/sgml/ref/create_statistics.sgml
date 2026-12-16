@@ -248,13 +248,16 @@ CREATE STATISTICS [ [ IF NOT EXISTS ] <replaceable class="parameter">statistics_
 
   <para>
    <command>ANALYZE</command> currently builds join statistics only for a join
-   of two tables on a single condition, and skips other definitions with a
-   warning.  It samples the rows of one table and finds the joining rows of
-   the other through an index, so one of the tables needs a non-partial index
-   whose first column is its join column, with an operator class and
-   collation that match the join condition, of an index type that can fetch
-   single rows, such as B-tree.  The first table is sampled if the second has
-   such an index, and otherwise the second if the first has one.
+   of two tables, and skips other definitions with a warning.  It samples the
+   rows of one table and finds the joining rows of the other through an
+   index, so one of the tables needs a non-partial index whose first column
+   is one of its join columns, with an operator class and collation that
+   match that column's join condition, of an index type that can fetch single
+   rows, such as B-tree.  An index unique on the join columns it looks up is
+   preferred, then the one that looks up the most join conditions, and the
+   rows found are checked against the others.
+   The first table is sampled if the second has such an index, and otherwise
+   the second if the first has one.
    <command>CREATE STATISTICS</command> warns when neither has one, and
    <command>ANALYZE</command> skips the statistics object, keeping any
    existing data, until one exists.  The statistics object does not depend on
@@ -265,12 +268,16 @@ CREATE STATISTICS [ [ IF NOT EXISTS ] <replaceable class="parameter">statistics_
    Join statistics correct the planner's estimate of a join for the query's
    restrictions on their columns.  The estimate of the join itself still
    comes from the per-column statistics of the join columns, or from a
-   foreign key constraint between them.  The statistics are
-   used for a join of their tables on exactly the condition they were built
-   on, outer joins included, but not for a join on further conditions, nor
-   for semi and anti joins such as <literal>EXISTS</literal> and
+   foreign key constraint between them.  The statistics are used for a join
+   of their tables on exactly the conditions they were built on, outer joins
+   included, but not for a join on fewer or further conditions, nor for semi
+   and anti joins such as <literal>EXISTS</literal> and
    <literal>NOT EXISTS</literal> subqueries, whose estimate depends on which
-   rows have a match, which the statistics do not record.
+   rows have a match, which the statistics do not record.  An equality of
+   a join column to another column of the same table, as
+   <literal>WHERE s.a = s.b</literal> with a join on
+   <literal>s.a = i.a</literal>, makes <literal>s.b = i.a</literal> a
+   further condition.
   </para>
  </refsect1>
 
