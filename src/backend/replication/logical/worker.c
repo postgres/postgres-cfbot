@@ -566,6 +566,9 @@ typedef struct ApplySubXactData
 
 static ApplySubXactData subxact_data = {0, 0, InvalidTransactionId, NULL};
 
+/* Hook for plugins to get control in handling logical decoding messages */
+LogicalRepMessageHandle_hook_type LogicalRepMessageHandle_hook = NULL;
+
 static inline void subxact_filename(char *path, Oid subid, TransactionId xid);
 static inline void changes_filename(char *path, Oid subid, TransactionId xid);
 
@@ -1725,6 +1728,134 @@ apply_handle_origin(StringInfo s)
 }
 
 /*
+ * Handle MESSAGE message.
+ *
+ * Invoke a hook function if set.
+ */
+static void
+apply_handle_message(StringInfo s)
+{
+	LogicalRepMessageData msg;
+	bool		skip = false;
+
+	/*
+	 * The publisher must not send a message that this worker did not ask for;
+	 * see set_stream_options().  Parallel apply workers are exempt from the
+	 * messages check: one may re-read the subscription before the leader does
+	 * and, since it doesn't exit on a parameter change, then receive a
+	 * message that the leader has already forwarded to it.
+	 */
+	if (am_tablesync_worker() || !LogicalRepMessageHandle_hook ||
+		(!MySubscription->messages && !am_parallel_apply_worker()))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg_internal("MESSAGE message received but messages are not enabled for this worker")));
+
+	if (is_skipping_changes() ||
+		handle_streamed_transaction(LOGICAL_REP_MSG_MESSAGE, s))
+		return;
+
+	begin_replication_step();
+
+	logicalrep_read_message(s, &msg);
+
+	/*
+	 * The publisher sends a non-transactional message on its own, never
+	 * inside a transaction or a streamed block; see
+	 * ReorderBufferQueueMessage(). Reject one that arrives inside a
+	 * transaction before calling the handler, as the commit below would
+	 * otherwise split the remote transaction in two.
+	 */
+	if (!msg.transactional &&
+		(in_remote_transaction || in_streamed_transaction))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg_internal("non-transactional MESSAGE message received inside a transaction")));
+
+	if (!msg.transactional)
+	{
+		/*
+		 * A transactional message is applied within a remote transaction
+		 * whose BEGIN already reported the worker as running. A
+		 * non-transactional one arrives while the worker is reported idle, so
+		 * report it here, or a handler blocked on a lock would show up as
+		 * idle in pg_stat_activity.
+		 */
+		pgstat_report_activity(STATE_RUNNING, NULL);
+
+		/* Have the error context name the message by its LSN. */
+		set_remote_transaction_info(InvalidTransactionId, msg.lsn, 0);
+
+		/*
+		 * A non-transactional message belongs to no transaction that ALTER
+		 * SUBSCRIPTION ... SKIP could name, so it is skipped by its own LSN.
+		 * The commit below still happens, so that the origin moves past the
+		 * message.
+		 */
+		if (unlikely(XLogRecPtrIsValid(MySubscription->skiplsn) &&
+					 MySubscription->skiplsn == msg.lsn))
+		{
+			ereport(LOG,
+					errmsg("logical replication skipped non-transactional message at LSN %X/%08X",
+						   LSN_FORMAT_ARGS(msg.lsn)));
+			clear_subscription_skip_lsn(msg.lsn);
+			skip = true;
+		}
+	}
+
+	if (!skip)
+		(*LogicalRepMessageHandle_hook) (&msg);
+
+	end_replication_step();
+
+	/*
+	 * A transactional message is applied as a step of the remote transaction
+	 * that emitted it, and is committed together with it when applying the
+	 * commit message. A non-transactional message belongs to no remote
+	 * transaction, so commit it here.
+	 */
+	if (!msg.transactional)
+	{
+		/*
+		 * Record the message's LSN as the origin position, as the commit
+		 * message does with the end LSN of its transaction, so that the apply
+		 * worker resumes after this message when it restarts. Otherwise it
+		 * would resume before the message and the handler would run again,
+		 * until the feedback reporting this commit as flushed reaches the
+		 * publisher. The message belongs to no remote transaction, so there
+		 * is no remote commit timestamp; set it to zero so that the commit
+		 * uses the local time instead of the timestamp left over by the
+		 * previously applied transaction.
+		 */
+		replorigin_xact_state.origin_lsn = msg.lsn;
+		replorigin_xact_state.origin_timestamp = 0;
+
+		CommitTransactionCommand();
+
+		/*
+		 * The handler may have written nothing, in which case the commit
+		 * didn't advance the origin; see apply_handle_commit_internal().
+		 */
+		replorigin_session_advance(msg.lsn, InvalidXLogRecPtr);
+
+		pgstat_report_stat(false);
+
+		/*
+		 * Report the flush position only after the local commit is durable.
+		 * Otherwise send_feedback() would report everything received so far
+		 * as flushed, the publisher would advance confirmed_flush_lsn past
+		 * this message, and a crash before the commit reaches disk would lose
+		 * the handler's work without the message ever being sent again.
+		 */
+		store_flush_position(msg.lsn, XactLastCommitEnd);
+
+		pgstat_report_activity(STATE_IDLE, NULL);
+
+		set_remote_transaction_info(InvalidTransactionId, InvalidXLogRecPtr, 0);
+	}
+}
+
+/*
  * Initialize fileset (if not already done).
  *
  * Create a new file when first_segment is true, otherwise open the existing
@@ -2592,6 +2723,21 @@ apply_handle_commit_internal(LogicalRepCommitData *commit_data)
 			EndTransactionBlock(false);
 			CommitTransactionCommand();
 		}
+
+		/*
+		 * The commit advances the origin only if the transaction has an XID.
+		 * One that wrote nothing locally has none: a transaction whose
+		 * changes were all filtered out, or whose only change was a message
+		 * that the handler ignored or acted on outside the database. The
+		 * origin would then stay behind, and after a restart the worker would
+		 * resume before that data and receive it again, until the publisher
+		 * has been told that it was flushed. That is harmless for filtered
+		 * changes but not for a handler with effects outside the database, so
+		 * advance the origin here. This only moves it forward, so it's a
+		 * no-op after a commit that did write WAL, and there is no local WAL
+		 * to wait for, so the local LSN is left alone.
+		 */
+		replorigin_session_advance(commit_data->end_lsn, InvalidXLogRecPtr);
 
 		pgstat_report_stat(false);
 
@@ -3940,12 +4086,7 @@ apply_dispatch(StringInfo s)
 			break;
 
 		case LOGICAL_REP_MSG_MESSAGE:
-
-			/*
-			 * Logical replication does not use generic logical messages yet.
-			 * Although, it could be used by other applications that use this
-			 * output plugin.
-			 */
+			apply_handle_message(s);
 			break;
 
 		case LOGICAL_REP_MSG_STREAM_START:
@@ -5236,7 +5377,8 @@ maybe_reread_subscription(void)
 		newsub->passwordrequired != MySubscription->passwordrequired ||
 		strcmp(newsub->origin, MySubscription->origin) != 0 ||
 		newsub->owner != MySubscription->owner ||
-		!equal(newsub->publications, MySubscription->publications))
+		!equal(newsub->publications, MySubscription->publications) ||
+		newsub->messages != MySubscription->messages)
 	{
 		if (am_parallel_apply_worker())
 			ereport(LOG,
@@ -5727,6 +5869,15 @@ set_stream_options(WalRcvStreamOptions *options,
 
 	options->proto.logical.twophase = false;
 	options->proto.logical.origin = pstrdup(MySubscription->origin);
+
+	/*
+	 * Logical messages are relation-agnostic, so they don't map cleanly onto
+	 * the tablesync worker of a particular relation, and there would be no
+	 * well-defined ordering between a message and the initial copy. Leave
+	 * them to the (parallel) apply workers.
+	 */
+	options->proto.logical.messages = (MySubscription->messages &&
+									   !am_tablesync_worker());
 }
 
 /*
@@ -5814,6 +5965,18 @@ run_apply_worker(void)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("subscription has no replication slot set")));
+
+	/*
+	 * Refuse to run with messages enabled but no handler to pass them to. The
+	 * hook can only be installed from shared_preload_libraries so this can't
+	 * change while the worker runs.
+	 */
+	if (MySubscription->messages && !LogicalRepMessageHandle_hook)
+		ereport(ERROR,
+				errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				errmsg("cannot enable messages for subscription \"%s\" because no message handler is installed",
+					   MySubscription->name),
+				errhint("Load an extension that installs a handler, or disable the messages option."));
 
 	/* Setup replication origin tracking. */
 	ReplicationOriginNameForLogicalRep(MySubscription->oid, InvalidOid,
@@ -6398,9 +6561,18 @@ apply_error_callback(void *arg)
 	if (ctx->rel == NULL)
 	{
 		if (!TransactionIdIsValid(ctx->remote_xid))
-			errcontext("processing remote data for replication origin \"%s\" during message type \"%s\"",
-					   ctx->origin_name,
-					   logicalrep_message_type(ctx->command));
+		{
+			/* A non-transactional message is identified by its own LSN */
+			if (!XLogRecPtrIsValid(ctx->finish_lsn))
+				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\"",
+						   ctx->origin_name,
+						   logicalrep_message_type(ctx->command));
+			else
+				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" at LSN %X/%08X",
+						   ctx->origin_name,
+						   logicalrep_message_type(ctx->command),
+						   LSN_FORMAT_ARGS(ctx->finish_lsn));
+		}
 		else if (!XLogRecPtrIsValid(ctx->finish_lsn))
 			errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" in transaction %u",
 					   ctx->origin_name,
