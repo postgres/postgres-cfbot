@@ -62,6 +62,7 @@ CREATE TABLE trunc_stats_test12(id serial);
 CREATE TABLE trunc_stats_test13(id serial);
 CREATE TABLE trunc_stats_test14(id serial);
 CREATE TABLE trunc_stats_test15(id serial);
+CREATE TABLE trunc_stats_test16(id serial);
 CREATE TABLE trunc_stats_test17(id serial);
 CREATE TABLE trunc_stats_test_reset(id serial);
 CREATE TABLE drop_trunc_stats_test(id serial);
@@ -266,6 +267,16 @@ ROLLBACK TO SAVEPOINT p2;
 RELEASE SAVEPOINT p2;
 RELEASE SAVEPOINT p1;
 ROLLBACK;
+
+-- an aborted drop after a truncate restores the pre-truncate counters
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test16 SELECT generate_series(1, 2);
+TRUNCATE trunc_stats_test16;
+INSERT INTO trunc_stats_test16 SELECT generate_series(1, 3);
+DROP TABLE trunc_stats_test16;
+ROLLBACK TO SAVEPOINT p1;
+COMMIT;
 
 -- an outer abort restores inserts preceding a subtransaction truncate
 BEGIN;
@@ -531,8 +542,8 @@ DROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2,
            trunc_stats_test6, trunc_stats_test7, trunc_stats_test8,
            trunc_stats_test9, trunc_stats_test10,
            trunc_stats_test11, trunc_stats_test12, trunc_stats_test13,
-           trunc_stats_test14, trunc_stats_test15, trunc_stats_test17,
-           trunc_stats_test_reset;
+           trunc_stats_test14, trunc_stats_test15, trunc_stats_test16,
+           trunc_stats_test17, trunc_stats_test_reset;
 DROP TABLE drop_trunc_stats_test;
 DROP TABLE dead_drop_stats_test, dead_subxact_stats_test;
 DROP TABLE prevstats;
