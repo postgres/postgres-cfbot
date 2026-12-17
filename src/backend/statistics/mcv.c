@@ -2045,17 +2045,23 @@ mcv_combine_selectivities(Selectivity simple_sel,
  * per-column statistics) to produce an overall selectivity estimate that
  * makes use of both per-column and multi-column statistics --- see
  * mcv_combine_selectivities().
+ *
+ * *cap is set to the minimum frequency in the MCV list (clamped to [0, 1])
+ * when no MCV items match, or 1.0 otherwise.
  */
 Selectivity
 mcv_clauselist_selectivity(PlannerInfo *root, StatisticExtInfo *stat,
 						   List *clauses, int varRelid,
 						   JoinType jointype, SpecialJoinInfo *sjinfo,
 						   RelOptInfo *rel,
-						   Selectivity *basesel, Selectivity *totalsel)
+						   Selectivity *basesel, Selectivity *totalsel,
+						   Selectivity *cap)
 {
 	MCVList    *mcv;
 	Selectivity s = 0.0;
+	Selectivity minfreq = 1.0;
 	RangeTblEntry *rte = root->simple_rte_array[rel->relid];
+	bool		matched = false;
 
 	/* match/mismatch bitmap for each MCV item */
 	bool	   *matches = NULL;
@@ -2073,13 +2079,18 @@ mcv_clauselist_selectivity(PlannerInfo *root, StatisticExtInfo *stat,
 	for (uint32 i = 0; i < mcv->nitems; i++)
 	{
 		*totalsel += mcv->items[i].frequency;
+		minfreq = Min(mcv->items[i].frequency, minfreq);
 
 		if (matches[i] != false)
 		{
 			*basesel += mcv->items[i].base_frequency;
 			s += mcv->items[i].frequency;
+			matched = true;
 		}
 	}
+
+	*cap = matched ? 1.0 : minfreq;
+	CLAMP_PROBABILITY(*cap);
 
 	return s;
 }
