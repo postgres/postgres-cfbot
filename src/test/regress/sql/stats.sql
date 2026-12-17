@@ -59,6 +59,14 @@ CREATE TABLE trunc_stats_test9(id serial);
 CREATE TABLE trunc_stats_test10(id serial);
 CREATE TABLE trunc_stats_test11(id serial);
 CREATE TABLE trunc_stats_test12(id serial);
+CREATE TABLE trunc_stats_test13(id serial);
+CREATE TABLE trunc_stats_test14(id serial);
+CREATE TABLE trunc_stats_test15(id serial);
+CREATE TABLE trunc_stats_test16(id serial);
+CREATE TABLE trunc_stats_test17(id serial);
+CREATE TABLE trunc_stats_test18(id serial);
+CREATE TABLE trunc_stats_test19(id serial);
+CREATE TABLE trunc_stats_test20(id serial);
 
 -- check that n_live_tup is reset to 0 after truncate
 INSERT INTO trunc_stats_test DEFAULT VALUES;
@@ -175,6 +183,102 @@ TRUNCATE trunc_stats_test12;
 RELEASE SAVEPOINT p1;
 ROLLBACK;
 
+-- aborted inserts after an aborted truncate leave no dead tuples
+BEGIN;
+TRUNCATE trunc_stats_test13;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test13 SELECT generate_series(1, 5);
+ROLLBACK TO SAVEPOINT p1;
+ROLLBACK;
+
+-- a committed repeated truncate preserves only subsequent dead tuples
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test14 SELECT generate_series(1, 2);
+ROLLBACK TO SAVEPOINT p1;
+RELEASE SAVEPOINT p1;
+TRUNCATE trunc_stats_test14;
+SAVEPOINT p2;
+INSERT INTO trunc_stats_test14 SELECT generate_series(1, 3);
+ROLLBACK TO SAVEPOINT p2;
+RELEASE SAVEPOINT p2;
+TRUNCATE trunc_stats_test14;
+SAVEPOINT p3;
+INSERT INTO trunc_stats_test14 SELECT generate_series(1, 4);
+ROLLBACK TO SAVEPOINT p3;
+COMMIT;
+
+-- an aborted repeated truncate preserves only preceding dead tuples
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test15 SELECT generate_series(1, 2);
+ROLLBACK TO SAVEPOINT p1;
+RELEASE SAVEPOINT p1;
+TRUNCATE trunc_stats_test15;
+SAVEPOINT p2;
+INSERT INTO trunc_stats_test15 SELECT generate_series(1, 3);
+ROLLBACK TO SAVEPOINT p2;
+RELEASE SAVEPOINT p2;
+TRUNCATE trunc_stats_test15;
+SAVEPOINT p3;
+INSERT INTO trunc_stats_test15 SELECT generate_series(1, 4);
+ROLLBACK TO SAVEPOINT p3;
+ROLLBACK;
+
+-- an aborted update after a committed truncate leaves a dead tuple
+BEGIN;
+TRUNCATE trunc_stats_test16;
+INSERT INTO trunc_stats_test16 VALUES (1);
+SAVEPOINT p1;
+UPDATE trunc_stats_test16 SET id = 2;
+ROLLBACK TO SAVEPOINT p1;
+COMMIT;
+
+-- an aborted update after an aborted truncate leaves no dead tuple
+BEGIN;
+TRUNCATE trunc_stats_test17;
+INSERT INTO trunc_stats_test17 VALUES (1);
+SAVEPOINT p1;
+UPDATE trunc_stats_test17 SET id = 2;
+ROLLBACK TO SAVEPOINT p1;
+ROLLBACK;
+
+-- a committed subtransaction keeps dead tuples after its truncate
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test18 SELECT generate_series(1, 2);
+TRUNCATE trunc_stats_test18;
+SAVEPOINT p2;
+INSERT INTO trunc_stats_test18 SELECT generate_series(1, 3);
+ROLLBACK TO SAVEPOINT p2;
+RELEASE SAVEPOINT p2;
+RELEASE SAVEPOINT p1;
+COMMIT;
+
+-- an aborted subtransaction restores dead tuples from before its truncate
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test19 SELECT generate_series(1, 2);
+TRUNCATE trunc_stats_test19;
+SAVEPOINT p2;
+INSERT INTO trunc_stats_test19 SELECT generate_series(1, 3);
+ROLLBACK TO SAVEPOINT p2;
+RELEASE SAVEPOINT p2;
+ROLLBACK TO SAVEPOINT p1;
+COMMIT;
+
+-- an outer abort restores dead tuples from a committed subtransaction
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test20 SELECT generate_series(1, 2);
+TRUNCATE trunc_stats_test20;
+SAVEPOINT p2;
+INSERT INTO trunc_stats_test20 SELECT generate_series(1, 3);
+ROLLBACK TO SAVEPOINT p2;
+RELEASE SAVEPOINT p2;
+RELEASE SAVEPOINT p1;
+ROLLBACK;
+
 -- a pending truncate reset survives a later transaction
 INSERT INTO trunc_stats_test8 DEFAULT VALUES;
 SELECT pg_stat_force_next_flush();
@@ -201,7 +305,6 @@ SET LOCAL stats_fetch_consistency = snapshot;
 SELECT relname, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup
   FROM pg_stat_user_tables
  WHERE relname like 'trunc_stats_test%'
-   AND relname <> 'trunc_stats_test6'
  ORDER BY relname;
 
 SELECT relname, n_ins_since_vacuum
@@ -210,7 +313,11 @@ SELECT relname, n_ins_since_vacuum
                    'trunc_stats_test5', 'trunc_stats_test6',
                    'trunc_stats_test7', 'trunc_stats_test8',
                    'trunc_stats_test9', 'trunc_stats_test10',
-                   'trunc_stats_test11', 'trunc_stats_test12')
+                   'trunc_stats_test11', 'trunc_stats_test12',
+                   'trunc_stats_test13', 'trunc_stats_test14',
+                   'trunc_stats_test15', 'trunc_stats_test16',
+                   'trunc_stats_test17', 'trunc_stats_test18',
+                   'trunc_stats_test19', 'trunc_stats_test20')
  ORDER BY relname;
 
 SELECT st.seq_scan >= pr.seq_scan + 1,
@@ -502,7 +609,9 @@ DROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2,
            trunc_stats_test3, trunc_stats_test4, trunc_stats_test5,
            trunc_stats_test6, trunc_stats_test7, trunc_stats_test8,
            trunc_stats_test9, trunc_stats_test10, trunc_stats_test11,
-           trunc_stats_test12;
+           trunc_stats_test12, trunc_stats_test13, trunc_stats_test14,
+           trunc_stats_test15, trunc_stats_test16, trunc_stats_test17,
+           trunc_stats_test18, trunc_stats_test19, trunc_stats_test20;
 DROP TABLE prevstats;
 
 
