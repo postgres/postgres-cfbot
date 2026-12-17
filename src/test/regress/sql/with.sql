@@ -746,6 +746,16 @@ with recursive t(x) as (
 ) cycle x set m using p
 select * from t;
 
+-- cyclic rows must be discarded before the recursive term's DISTINCT
+with recursive e(src, y_req, dst, y_next) as (
+	values (0, 1, 99, 2), (1, 1, 99, 2), (0, 0, 0, 1), (0, 0, 1, 1)
+), t(x, y) as (
+	select 0, 0
+	union all
+	select distinct e.dst, e.y_next from t join e on t.x = e.src and t.y = e.y_req
+) cycle x set m using p
+select x, y, m from t order by x, y;
+
 -- various syntax errors
 with recursive search_graph(f, t, label) as (
 	select * from graph g
