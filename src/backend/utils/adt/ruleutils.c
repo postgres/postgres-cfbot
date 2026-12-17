@@ -166,6 +166,7 @@ typedef struct
 	List	   *rtable_columns; /* Parallel list of deparse_columns structs */
 	List	   *subplans;		/* List of Plan trees for SubPlans */
 	List	   *ctes;			/* List of CommonTableExpr nodes */
+	Node	   *setops;			/* Query's set-operation tree, or NULL */
 	AppendRelInfo **appendrels; /* Array of AppendRelInfo nodes, or NULL */
 	char	   *ret_old_alias;	/* alias for OLD in RETURNING list */
 	char	   *ret_new_alias;	/* alias for NEW in RETURNING list */
@@ -4049,6 +4050,7 @@ set_deparse_for_query(deparse_namespace *dpns, Query *query,
 	dpns->rtable = query->rtable;
 	dpns->subplans = NIL;
 	dpns->ctes = query->cteList;
+	dpns->setops = query->setOperations;
 	dpns->appendrels = NULL;
 	dpns->ret_old_alias = query->returningOldAlias;
 	dpns->ret_new_alias = query->returningNewAlias;
@@ -8482,6 +8484,39 @@ get_name_for_var_field(Var *var, int fieldno,
 			 * expressions.
 			 */
 			break;
+		case RTE_SETOP:
+			{
+				/*
+				 * Set operation output: in a query tree, the field names are
+				 * those of the matching output column of the set operation's
+				 * leftmost leaf query, so inspect that one instead.
+				 */
+				Index		leafrti = get_setop_leftmost_leaf(dpns->setops,
+															  varno);
+				char	   *dummy_name;
+
+				if (leafrti != 0)
+				{
+					Var		   *leafvar = copyObject(var);
+
+					leafvar->varno = leafrti;
+					leafvar->varnosyn = leafrti;
+					return get_name_for_var_field(leafvar, fieldno,
+												  levelsup, context);
+				}
+
+				/*
+				 * We're deparsing a Plan tree, where we can get here only for
+				 * a dummy Result node that replaced a set operation that was
+				 * proven empty.  The Result has no child plan to get the name
+				 * from, so as in the similar SUBQUERY case above, make up a
+				 * field name.
+				 */
+				Assert(dpns->plan && IsA(dpns->plan, Result));
+				dummy_name = palloc(32);
+				snprintf(dummy_name, 32, "f%d", fieldno);
+				return dummy_name;
+			}
 	}
 
 	/*

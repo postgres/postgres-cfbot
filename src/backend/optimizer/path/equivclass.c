@@ -81,6 +81,11 @@ static bool reconsider_outer_join_clause(PlannerInfo *root,
 static bool reconsider_full_join_clause(PlannerInfo *root,
 										OuterJoinClauseInfo *ojcinfo);
 static JoinDomain *find_join_domain(PlannerInfo *root, Relids relids);
+static RelOptInfo *find_sort_expr_rel(PlannerInfo *root, Expr *expr);
+static bool sort_expr_matches_eclass(EquivalenceClass *ec, Expr *expr,
+									 List *opfamilies, Oid opcintype,
+									 Oid collation, Index sortref,
+									 Relids relids, JoinDomain *jdomain);
 static Bitmapset *get_eclass_indexes_for_relids(PlannerInfo *root,
 												Relids relids);
 static Bitmapset *get_common_eclass_indexes(PlannerInfo *root, Relids relids1,
@@ -745,6 +750,8 @@ get_eclass_for_sort_expr(PlannerInfo *root,
 {
 	JoinDomain *jdomain;
 	Relids		expr_relids;
+	RelOptInfo *expr_rel;
+	EquivalenceClass *match_ec = NULL;
 	EquivalenceClass *newec;
 	EquivalenceMember *newem;
 	ListCell   *lc1;
@@ -762,49 +769,65 @@ get_eclass_for_sort_expr(PlannerInfo *root,
 	jdomain = linitial_node(JoinDomain, root->join_domains);
 
 	/*
-	 * Scan through the existing EquivalenceClasses for a match
+	 * Scan through the existing EquivalenceClasses for a match.  If the
+	 * expression is a Var of a base relation whose eclass_indexes are valid,
+	 * it suffices to look at the ECs listed there.  That matters when there
+	 * are many ECs, as in a query with many set operations, which are all
+	 * planned in the same PlannerInfo.  It is slower than a plain scan if the
+	 * relation is in all the ECs, so don't do it then.
 	 */
-	foreach(lc1, root->eq_classes)
+	expr_rel = find_sort_expr_rel(root, expr);
+	if (expr_rel != NULL &&
+		bms_num_members(expr_rel->eclass_indexes) < list_length(root->eq_classes))
 	{
-		EquivalenceClass *cur_ec = (EquivalenceClass *) lfirst(lc1);
-		EquivalenceMemberIterator it;
-		EquivalenceMember *cur_em;
+		int			i = -1;
 
-		/*
-		 * Never match to a volatile EC, except when we are looking at another
-		 * reference to the same volatile SortGroupClause.
-		 */
-		if (cur_ec->ec_has_volatile &&
-			(sortref == 0 || sortref != cur_ec->ec_sortref))
-			continue;
-
-		if (collation != cur_ec->ec_collation)
-			continue;
-		if (!equal(opfamilies, cur_ec->ec_opfamilies))
-			continue;
-
-		setup_eclass_member_iterator(&it, cur_ec, relids);
-		while ((cur_em = eclass_member_iterator_next(&it)) != NULL)
+		while ((i = bms_next_member(expr_rel->eclass_indexes, i)) >= 0)
 		{
-			/*
-			 * Ignore child members unless they match the request.
-			 */
-			if (cur_em->em_is_child &&
-				!bms_equal(cur_em->em_relids, relids))
-				continue;
+			EquivalenceClass *cur_ec = list_nth_node(EquivalenceClass,
+													 root->eq_classes, i);
 
-			/*
-			 * Match constants only within the same JoinDomain (see
-			 * optimizer/README).
-			 */
-			if (cur_em->em_is_const && cur_em->em_jdomain != jdomain)
-				continue;
+			if (sort_expr_matches_eclass(cur_ec, expr, opfamilies, opcintype,
+										 collation, sortref, relids, jdomain))
+			{
+				match_ec = cur_ec;
+				break;
+			}
+		}
 
-			if (opcintype == cur_em->em_datatype &&
-				equal(expr, cur_em->em_expr))
-				return cur_ec;	/* Match! */
+#ifdef USE_ASSERT_CHECKING
+		/* A scan of all the ECs must find the same one */
+		foreach(lc1, root->eq_classes)
+		{
+			EquivalenceClass *cur_ec = (EquivalenceClass *) lfirst(lc1);
+
+			if (sort_expr_matches_eclass(cur_ec, expr, opfamilies, opcintype,
+										 collation, sortref, relids, jdomain))
+			{
+				Assert(cur_ec == match_ec);
+				break;
+			}
+		}
+		Assert(lc1 != NULL || match_ec == NULL);
+#endif
+	}
+	else
+	{
+		foreach(lc1, root->eq_classes)
+		{
+			EquivalenceClass *cur_ec = (EquivalenceClass *) lfirst(lc1);
+
+			if (sort_expr_matches_eclass(cur_ec, expr, opfamilies, opcintype,
+										 collation, sortref, relids, jdomain))
+			{
+				match_ec = cur_ec;
+				break;
+			}
 		}
 	}
+
+	if (match_ec != NULL)
+		return match_ec;		/* Match! */
 
 	/* No match; does caller want a NULL result? */
 	if (!create_it)
@@ -899,6 +922,98 @@ get_eclass_for_sort_expr(PlannerInfo *root,
 	MemoryContextSwitchTo(oldcontext);
 
 	return newec;
+}
+
+/*
+ * find_sort_expr_rel
+ *	  If all ECs that could match the canonicalized 'expr' are listed in the
+ *	  eclass_indexes of one relation, return that relation, else NULL.
+ *
+ * That holds for a Var of a base relation once EC merging is done.  It does
+ * not hold for an "other member" relation, whose child EC members need not
+ * be recorded in its eclass_indexes; see add_child_rel_pathkey_equivalences.
+ */
+static RelOptInfo *
+find_sort_expr_rel(PlannerInfo *root, Expr *expr)
+{
+	Var		   *var;
+	RelOptInfo *rel;
+
+	if (!root->ec_merging_done || root->simple_rel_array == NULL)
+		return NULL;
+
+	/* Look through any RelabelType added by canonicalization */
+	while (IsA(expr, RelabelType))
+		expr = ((RelabelType *) expr)->arg;
+	if (!IsA(expr, Var))
+		return NULL;
+	var = (Var *) expr;
+	if (var->varlevelsup != 0 || IS_SPECIAL_VARNO(var->varno))
+		return NULL;
+
+	Assert(var->varno < root->simple_rel_array_size);
+
+	/*
+	 * There is no RelOptInfo for the RTE_GROUP entry, nor for a set operation
+	 * that was merged into its parent UNION.
+	 */
+	rel = root->simple_rel_array[var->varno];
+	if (rel == NULL || rel->reloptkind != RELOPT_BASEREL)
+		return NULL;
+
+	return rel;
+}
+
+/*
+ * sort_expr_matches_eclass
+ *	  Per-EC test of get_eclass_for_sort_expr: does 'ec' have a member
+ *	  matching the already-canonicalized 'expr'?
+ */
+static pg_always_inline bool
+sort_expr_matches_eclass(EquivalenceClass *ec, Expr *expr,
+						 List *opfamilies, Oid opcintype,
+						 Oid collation, Index sortref,
+						 Relids relids, JoinDomain *jdomain)
+{
+	EquivalenceMemberIterator it;
+	EquivalenceMember *cur_em;
+
+	/*
+	 * Never match to a volatile EC, except when we are looking at another
+	 * reference to the same volatile SortGroupClause.
+	 */
+	if (ec->ec_has_volatile &&
+		(sortref == 0 || sortref != ec->ec_sortref))
+		return false;
+
+	if (collation != ec->ec_collation)
+		return false;
+	if (!equal(opfamilies, ec->ec_opfamilies))
+		return false;
+
+	setup_eclass_member_iterator(&it, ec, relids);
+	while ((cur_em = eclass_member_iterator_next(&it)) != NULL)
+	{
+		/*
+		 * Ignore child members unless they match the request.
+		 */
+		if (cur_em->em_is_child &&
+			!bms_equal(cur_em->em_relids, relids))
+			continue;
+
+		/*
+		 * Match constants only within the same JoinDomain (see
+		 * optimizer/README).
+		 */
+		if (cur_em->em_is_const && cur_em->em_jdomain != jdomain)
+			continue;
+
+		if (opcintype == cur_em->em_datatype &&
+			equal(expr, cur_em->em_expr))
+			return true;
+	}
+
+	return false;
 }
 
 /*
@@ -3179,7 +3294,8 @@ add_child_rel_pathkey_equivalences(PlannerInfo *root, RelOptInfo *child_rel,
  *
  * 'root' is the PlannerInfo belonging to the top-level set operation.
  * 'child_rel' is the RelOptInfo of the child relation we're adding
- * EquivalenceMembers for.
+ * EquivalenceMembers for.  This is either a leaf subquery or a set operation
+ * nested below the one being planned.
  * 'child_tlist' is the target list for the setop child relation.  The target
  * list expressions are what we add as EquivalenceMembers.
  * 'setop_pathkeys' is a list of PathKeys which must contain an entry for each
@@ -3196,7 +3312,9 @@ add_setop_child_rel_equivalences(PlannerInfo *root, RelOptInfo *child_rel,
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
 		EquivalenceMember *parent_em;
+		RelOptInfo *parent_rel;
 		PathKey    *pk;
+		int			ec_index;
 
 		if (tle->resjunk)
 			continue;
@@ -3208,33 +3326,49 @@ add_setop_child_rel_equivalences(PlannerInfo *root, RelOptInfo *child_rel,
 		parent_em = linitial(pk->pk_eclass->ec_members);
 
 		/*
+		 * Find the EC's index, so that add_child_eq_member can record it in
+		 * the child rel's eclass_indexes.  The parent member is an output
+		 * column of the set operation the EC was made for, so the EC must be
+		 * listed in that rel's eclass_indexes.
+		 */
+		parent_rel = find_base_rel(root,
+								   bms_singleton_member(parent_em->em_relids));
+		ec_index = -1;
+		while ((ec_index = bms_next_member(parent_rel->eclass_indexes,
+										   ec_index)) >= 0)
+		{
+			if (list_nth(root->eq_classes, ec_index) == pk->pk_eclass)
+				break;
+		}
+		if (ec_index < 0)
+			elog(ERROR, "could not find EquivalenceClass of set operation pathkey");
+
+		/*
 		 * We can safely pass the parent member as the first member in the
 		 * ec_members list as this is added first in generate_union_paths,
 		 * likewise, the JoinDomain can be that of the initial member of the
-		 * Pathkey's EquivalenceClass.  We pass -1 for ec_index since we
-		 * maintain the eclass_indexes for the child_rel after the loop.
+		 * Pathkey's EquivalenceClass.
+		 *
+		 * The child member must look like the ones get_eclass_for_sort_expr
+		 * makes, since convert_subquery_pathkeys looks for it that way.  So
+		 * use its parent's em_datatype, which is the input type of the sort
+		 * opclass, for example anyarray for an int[] column or text for a
+		 * varchar column, and relabel the expression to match.
 		 */
 		add_child_eq_member(root,
 							pk->pk_eclass,
-							-1,
-							tle->expr,
+							ec_index,
+							canonicalize_ec_expression(tle->expr,
+													   parent_em->em_datatype,
+													   pk->pk_eclass->ec_collation),
 							child_rel->relids,
 							parent_em->em_jdomain,
 							parent_em,
-							exprType((Node *) tle->expr),
+							parent_em->em_datatype,
 							child_rel->relid);
 
 		lc2 = lnext(setop_pathkeys, lc2);
 	}
-
-	/*
-	 * transformSetOperationStmt() ensures that the targetlist never contains
-	 * any resjunk columns, so all eclasses that exist in 'root' must have
-	 * received a new member in the loop above.  Add them to the child_rel's
-	 * eclass_indexes.
-	 */
-	child_rel->eclass_indexes = bms_add_range(child_rel->eclass_indexes, 0,
-											  list_length(root->eq_classes) - 1);
 }
 
 /*

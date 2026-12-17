@@ -1353,7 +1353,6 @@ RelOptInfos are mostly dummy, but their pathlist lists hold all the Paths
 considered useful for each step.  Currently, we may create these types of
 additional RelOptInfos during upper-level planning:
 
-UPPERREL_SETOP		result of UNION/INTERSECT/EXCEPT, if any
 UPPERREL_PARTIAL_GROUP_AGG	result of partial grouping/aggregation, if any
 UPPERREL_GROUP_AGG	result of grouping/aggregation, if any
 UPPERREL_WINDOW		result of window functions, if any
@@ -1372,9 +1371,14 @@ above, plus a relids set, which allows there to be more than one upperrel
 of the same kind.  We use NULL for the relids if there's no need for more
 than one upperrel of the same kind.  Currently, in fact, the relids set
 is vestigial because it's always NULL, but that's expected to change in
-the future.  For example, in planning set operations, we might need the
-relids to denote which subset of the leaf SELECTs has been combined in a
-particular group of Paths that are competing with each other.
+the future.
+
+The results of set operations (UNION/INTERSECT/EXCEPT) are not upper
+relations.  Each set operation has an RTE_SETOP range table entry, and its
+Paths are stored in the base relation built for that entry.  There is still
+an UPPERREL_SETOP enum value, but it is only used to tell
+create_upper_paths_hook that it is being called for a set operation's
+relation, which is passed as output_rel.
 
 The result of subquery_planner() is always returned as a set of Paths
 stored in the UPPERREL_FINAL rel with NULL relids.  The other types of

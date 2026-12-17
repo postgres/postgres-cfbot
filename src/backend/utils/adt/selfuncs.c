@@ -2266,18 +2266,6 @@ estimate_array_length(PlannerInfo *root, Node *arrayexpr)
 		AttStatsSlot sslot;
 		double		nelem = 0;
 
-		/*
-		 * Skip calling examine_variable for Var with varno 0, which has no
-		 * valid relation entry and would error in find_base_rel.  Such a Var
-		 * can appear when a nested set operation's output type doesn't match
-		 * the parent's expected type, because recurse_set_operations builds a
-		 * projection target list using generate_setop_tlist with varno 0, and
-		 * if the required type coercion involves an ArrayCoerceExpr, we can
-		 * be called on that Var.
-		 */
-		if (IsA(arrayexpr, Var) && ((Var *) arrayexpr)->varno == 0)
-			return 10;			/* default guess, should match scalararraysel */
-
 		examine_variable(root, arrayexpr, 0, &vardata);
 		if (HeapTupleIsValid(vardata.statsTuple))
 		{
@@ -6199,10 +6187,10 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 
 		/*
 		 * Punt if subquery uses set operations or grouping sets, as these
-		 * will mash underlying columns' stats beyond recognition.  (Set ops
-		 * are particularly nasty; if we forged ahead, we would return stats
-		 * relevant to only the leftmost subselect...)	DISTINCT and GROUP BY
-		 * are also problematic, but we check those later because there is a
+		 * will mash underlying columns' stats beyond recognition.  (With set
+		 * ops, the subquery's output Vars reference an RTE_SETOP entry, which
+		 * has no stats of its own.)  DISTINCT and GROUP BY are also
+		 * problematic, but we check those later because there is a
 		 * possibility of learning something even with them: we can detect
 		 * uniqueness for single-column cases, and for key columns that are
 		 * simple Vars, we can obtain a useful stadistinct from the underlying

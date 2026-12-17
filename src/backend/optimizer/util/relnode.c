@@ -373,15 +373,18 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 		case RTE_VALUES:
 		case RTE_CTE:
 		case RTE_NAMEDTUPLESTORE:
+		case RTE_SETOP:
 
 			/*
-			 * Subquery, function, tablefunc, values list, CTE, or ENR --- set
-			 * up attr range and arrays
+			 * Subquery, function, tablefunc, values list, CTE, ENR, or set
+			 * operation --- set up attr range and arrays
 			 *
 			 * Note: 0 is included in range to support whole-row Vars
 			 */
 			rel->min_attr = 0;
 			rel->max_attr = list_length(rte->eref->colnames);
+			Assert(rte->rtekind != RTE_SETOP ||
+				   list_length(rte->coltypes) == rel->max_attr);
 			rel->attr_needed = (Relids *)
 				palloc0_array(Relids, rel->max_attr - rel->min_attr + 1);
 			rel->attr_widths = (int32 *)
