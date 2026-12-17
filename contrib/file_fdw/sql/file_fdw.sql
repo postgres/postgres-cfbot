@@ -323,6 +323,25 @@ SET ROLE regress_file_fdw_user;
 ALTER FOREIGN TABLE agg_text OPTIONS (SET format 'text');
 SET ROLE regress_file_fdw_superuser;
 
+-- A cursor whose executor shutdown fails must not remain usable after the
+-- error is rolled back to a savepoint
+CREATE FOREIGN TABLE program_fail (a int) SERVER file_server
+OPTIONS (program 'exit 1');
+BEGIN;
+DECLARE c CURSOR FOR SELECT * FROM program_fail;
+SAVEPOINT s;
+CLOSE c;
+ROLLBACK TO s;
+FETCH c;
+ROLLBACK;
+BEGIN;
+DECLARE c CURSOR WITH HOLD FOR SELECT * FROM program_fail;
+SAVEPOINT s;
+CLOSE c;
+ROLLBACK TO s;
+COMMIT;
+DROP FOREIGN TABLE program_fail;
+
 -- cleanup
 RESET ROLE;
 DROP EXTENSION file_fdw CASCADE;
