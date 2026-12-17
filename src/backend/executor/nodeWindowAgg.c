@@ -1154,6 +1154,9 @@ prepare_tuplestore(WindowAggState *winstate)
 	/* Create new tuplestore */
 	winstate->buffer = tuplestore_begin_heap(false, false, work_mem);
 
+	/* Frames and window functions often move to rows far away */
+	tuplestore_use_position_index(winstate->buffer);
+
 	/*
 	 * Set up read pointers for the tuplestore.  The current pointer doesn't
 	 * need BACKWARD capability, but the per-window-function read pointers do,
@@ -1163,6 +1166,13 @@ prepare_tuplestore(WindowAggState *winstate)
 
 	/* reset default REWIND capability bit for current ptr */
 	tuplestore_set_eflags(winstate->buffer, 0);
+
+	/*
+	 * Window functions and frames fetch rows by position, so keep the spare
+	 * buffers of a spilled store for the blocks they jump to, rather than for
+	 * the blocks a pointer reads through in order.
+	 */
+	tuplestore_use_stepping_stones(winstate->buffer);
 
 	/* create read pointers for aggregates, if needed */
 	if (winstate->numaggs > 0)
@@ -1384,17 +1394,6 @@ spool_tuples(WindowAggState *winstate, int64 pos)
 
 		pos = -1;
 	}
-
-	/*
-	 * If the tuplestore has spilled to disk, alternate reading and writing
-	 * becomes quite expensive due to frequent buffer flushes.  It's cheaper
-	 * to force the entire partition to get spooled in one go.
-	 *
-	 * XXX this is a horrid kluge --- it'd be better to fix the performance
-	 * problem inside tuplestore.  FIXME
-	 */
-	else if (!tuplestore_in_memory(winstate->buffer))
-		pos = -1;
 
 	outerPlan = outerPlanState(winstate);
 

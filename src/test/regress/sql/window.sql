@@ -2349,3 +2349,14 @@ SELECT last_value FROM null_treatment_seq;
 
 --cleanup
 DROP TABLE planets CASCADE;
+
+-- A spilled partition is read only as far as the frame needs
+CREATE TEMP SEQUENCE window_rows_read;
+SET work_mem = '64kB';
+SELECT sum(x) OVER (ROWS BETWEEN CURRENT ROW AND 10000 FOLLOWING)
+  FROM (SELECT nextval('window_rows_read') AS x
+        FROM generate_series(1, 100000)) s
+  LIMIT 1;
+SELECT currval('window_rows_read');
+RESET work_mem;
+DROP SEQUENCE window_rows_read;

@@ -3081,6 +3081,15 @@
   check_hook => 'check_temp_buffers',
 },
 
+{ name => 'temp_file_extra_buffers', type => 'int', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
+  short_desc => 'Sets the number of block buffers each temporary file may keep beyond its own and those of held blocks.',
+  long_desc => 'A file keeps one buffer for the position being read or written, one for each block its user holds, such as the blocks of a tuplestore\'s other read positions and write position, and this many more.',
+  variable => 'temp_file_extra_buffers',
+  boot_val => '1',
+  min => '1',
+  max => '1024',
+},
+
 { name => 'temp_file_limit', type => 'int', context => 'PGC_SUSET', group => 'RESOURCES_DISK',
   short_desc => 'Limits the total size of all temporary files used by each process.',
   long_desc => '-1 means no limit.',

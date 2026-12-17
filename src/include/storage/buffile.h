@@ -32,18 +32,36 @@
 
 typedef struct BufFile BufFile;
 
+/* The block that a position, as BufFileTellPos() returns it, is in */
+#define BufFilePosBlock(pos)	((int64) (pos) / BLCKSZ)
+
+/* GUC */
+extern PGDLLIMPORT int temp_file_extra_buffers;
+
 /*
  * prototypes for functions in buffile.c
  */
 
 extern BufFile *BufFileCreateTemp(bool interXact);
 extern void BufFileClose(BufFile *file);
+extern void BufFileLimitBuffers(BufFile *file, int nbufs);
+extern void BufFileUseSteppingStones(BufFile *file);
+extern void BufFileStartWalk(BufFile *file, int64 blkno);
+extern int64 BufFileRestBlock(BufFile *file);
+extern int64 BufFileTellBlock(BufFile *file);
+extern bool BufFileHoldBlock(BufFile *file, int64 blkno);
+extern void BufFileUnholdBlock(BufFile *file, int64 blkno);
+#ifdef USE_ASSERT_CHECKING
+extern int	BufFileCountHolds(BufFile *file, int64 blkno);
+#endif
 pg_nodiscard extern size_t BufFileRead(BufFile *file, void *ptr, size_t size);
 extern void BufFileReadExact(BufFile *file, void *ptr, size_t size);
 extern size_t BufFileReadMaybeEOF(BufFile *file, void *ptr, size_t size, bool eofOK);
+extern size_t BufFilePeekBackward(BufFile *file, void *ptr, size_t size,
+								  size_t skip);
 extern void BufFileWrite(BufFile *file, const void *ptr, size_t size);
-extern int	BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence);
-extern void BufFileTell(BufFile *file, int *fileno, pgoff_t *offset);
+extern int	BufFileSeekPos(BufFile *file, int64 offset, int whence);
+extern int64 BufFileTellPos(BufFile *file);
 extern int	BufFileSeekBlock(BufFile *file, int64 blknum);
 extern int64 BufFileSize(BufFile *file);
 extern int64 BufFileAppend(BufFile *target, BufFile *source);
@@ -54,6 +72,11 @@ extern BufFile *BufFileOpenFileSet(FileSet *fileset, const char *name,
 								   int mode, bool missing_ok);
 extern void BufFileDeleteFileSet(FileSet *fileset, const char *name,
 								 bool missing_ok);
+extern void BufFileTruncatePos(BufFile *file, int64 size);
+
+/* Forms taking a segment number and an offset, kept for callers outside core */
+extern int	BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence);
+extern void BufFileTell(BufFile *file, int *fileno, pgoff_t *offset);
 extern void BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset);
 
 #endif							/* BUFFILE_H */
