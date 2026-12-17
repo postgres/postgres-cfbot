@@ -416,24 +416,45 @@ TidStoreSetBlockOffsets(TidStore *ts, BlockNumber blkno, OffsetNumber *offsets,
 		local_ts_set(ts->tree.local, blkno, page);
 }
 
-/* Return true if the given TID is present in the TidStore */
+/*
+ * Return true if the given TID is present in the TidStore.
+ *
+ * If "cache" is given, the block entry is saved in it and reused to skip the
+ * tree lookup for the next TID on the same block. Pass NULL when the store
+ * may be modified between lookups.
+ */
 bool
-TidStoreIsMember(TidStore *ts, const ItemPointerData *tid)
+TidStoreIsMember(TidStore *ts, const ItemPointerData *tid,
+				 TidStoreLookupCache *cache)
 {
 	int			wordnum;
 	int			bitnum;
 	BlocktableEntry *page;
 	BlockNumber blk = ItemPointerGetBlockNumber(tid);
-	OffsetNumber off = ItemPointerGetOffsetNumber(tid);
+	OffsetNumber off;
 
-	if (TidStoreIsShared(ts))
-		page = shared_ts_find(ts->tree.shared, blk);
+	if (cache != NULL && cache->valid && cache->blkno == blk)
+		page = cache->internal_page;
 	else
-		page = local_ts_find(ts->tree.local, blk);
+	{
+		if (TidStoreIsShared(ts))
+			page = shared_ts_find(ts->tree.shared, blk);
+		else
+			page = local_ts_find(ts->tree.local, blk);
+
+		if (cache != NULL)
+		{
+			cache->valid = true;
+			cache->blkno = blk;
+			cache->internal_page = page;
+		}
+	}
 
 	/* no entry for the blk */
 	if (page == NULL)
 		return false;
+
+	off = ItemPointerGetOffsetNumber(tid);
 
 	if (page->header.nwords == 0)
 	{

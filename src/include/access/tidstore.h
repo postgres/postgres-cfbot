@@ -30,6 +30,19 @@ typedef struct TidStoreIterResult
 	void	   *internal_page;
 } TidStoreIterResult;
 
+/*
+ * Cache of the last block entry looked up, passed to TidStoreIsMember(). The
+ * caller allocates it, zeroes it before the first lookup, and leaves its
+ * fields alone. The entry it points to lives in the store, so the cache is
+ * only valid until the store is modified.
+ */
+typedef struct TidStoreLookupCache
+{
+	bool		valid;
+	BlockNumber blkno;
+	void	   *internal_page;
+} TidStoreLookupCache;
+
 extern TidStore *TidStoreCreateLocal(size_t max_bytes, bool insert_only);
 extern TidStore *TidStoreCreateShared(size_t max_bytes, int tranche_id);
 extern TidStore *TidStoreAttach(dsa_handle area_handle, dsa_pointer handle);
@@ -40,7 +53,8 @@ extern void TidStoreUnlock(TidStore *ts);
 extern void TidStoreDestroy(TidStore *ts);
 extern void TidStoreSetBlockOffsets(TidStore *ts, BlockNumber blkno, OffsetNumber *offsets,
 									int num_offsets);
-extern bool TidStoreIsMember(TidStore *ts, const ItemPointerData *tid);
+extern bool TidStoreIsMember(TidStore *ts, const ItemPointerData *tid,
+							 TidStoreLookupCache *cache);
 extern TidStoreIter *TidStoreBeginIterate(TidStore *ts);
 extern TidStoreIterResult *TidStoreIterateNext(TidStoreIter *iter);
 extern int	TidStoreGetBlockOffsets(TidStoreIterResult *result,
