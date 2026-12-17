@@ -2170,6 +2170,14 @@ dblink_fdw_validator(PG_FUNCTION_ARGS)
 
 		if (strcmp(def->defname, "use_scram_passthrough") == 0)
 			(void) defGetBoolean(def);	/* accept only boolean values */
+
+		/* passfile on a user mapping is superuser-only */
+		if (strcmp(def->defname, "passfile") == 0 &&
+			context == UserMappingRelationId && !superuser())
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("passfile is superuser-only"),
+					 errhint("User mappings with the passfile option set may only be created or modified by the superuser.")));
 	}
 
 	PG_RETURN_VOID();
@@ -3105,6 +3113,14 @@ get_connect_string(const char *servername)
 		{
 			DefElem    *def = lfirst(cell);
 
+			/* Reject a leftover passfile on the foreign server. */
+			if (strcmp(def->defname, "passfile") == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("passfile cannot be specified in options for foreign server \"%s\"",
+								foreign_server->servername),
+						 errhint("Specify passfile in a user mapping instead.")));
+
 			if (is_valid_dblink_option(options, def->defname, ForeignServerRelationId))
 				appendStringInfo(&buf, "%s='%s' ", def->defname,
 								 escape_param_str(strVal(def->arg)));
@@ -3266,10 +3282,14 @@ is_valid_dblink_option(const PQconninfoOption *options, const char *option,
 		return false;
 
 	/*
-	 * If the option is "user" or marked secure, it should be specified only
-	 * in USER MAPPING.  Others should be specified only in SERVER.
+	 * If the option is "user", "passfile", or marked secure, it should be
+	 * specified only in USER MAPPING.  Others should be specified only in
+	 * SERVER.  passfile is not marked '*' by libpq, but a password-file
+	 * path must not live in srvoptions.
 	 */
-	if (strcmp(opt->keyword, "user") == 0 || strchr(opt->dispchar, '*'))
+	if (strcmp(opt->keyword, "user") == 0 ||
+		strcmp(opt->keyword, "passfile") == 0 ||
+		strchr(opt->dispchar, '*'))
 	{
 		if (context != UserMappingRelationId)
 			return false;

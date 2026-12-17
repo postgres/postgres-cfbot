@@ -82,7 +82,7 @@ $node->safe_psql('postgres',
 	"CREATE SERVER s1 FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '$host', hostaddr '$hostaddr', port '$port', dbname 'postgres');"
 );
 $node->safe_psql('postgres',
-	"CREATE SERVER s2 FOREIGN DATA WRAPPER postgres_fdw OPTIONS (port '$port', dbname 'postgres', passfile '$pgpass');"
+	"CREATE SERVER s2 FOREIGN DATA WRAPPER postgres_fdw OPTIONS (port '$port', dbname 'postgres');"
 );
 
 $node->safe_psql('postgres', 'GRANT USAGE ON FOREIGN SERVER s1 TO test1;');
@@ -90,7 +90,7 @@ $node->safe_psql('postgres', 'GRANT USAGE ON FOREIGN SERVER s1 TO test1;');
 $node->safe_psql('postgres',
 	"CREATE USER MAPPING FOR test1 SERVER s1 OPTIONS (user 'test1');");
 $node->safe_psql('postgres',
-	"CREATE USER MAPPING FOR test1 SERVER s2 OPTIONS (user 'test2');");
+	"CREATE USER MAPPING FOR test1 SERVER s2 OPTIONS (user 'test2', passfile '$pgpass');");
 
 $node->safe_psql('postgres', "CREATE TABLE t1 (c1 int);");
 $node->safe_psql('postgres', "INSERT INTO t1 VALUES (1);");
