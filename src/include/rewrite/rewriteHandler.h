@@ -23,6 +23,8 @@ extern void AcquireRewriteLocks(Query *parsetree,
 								bool forUpdatePushedDown);
 
 extern Node *build_column_default(Relation rel, int attrno);
+extern Node *build_column_default_or_domain_null(Relation rel, int attrno,
+												 bool *is_domain_null);
 
 extern Query *get_view_query(Relation view);
 extern bool view_has_instead_trigger(Relation view, CmdType event,

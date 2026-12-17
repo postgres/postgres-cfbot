@@ -805,6 +805,29 @@ NOTICE:  6 rows were skipped due to data type incompatibility
 CREATE DOMAIN d_int_not_null AS integer NOT NULL CHECK (value > 0);
 CREATE DOMAIN d_int_positive_maybe_null AS integer CHECK (value > 0);
 CREATE TABLE t_on_error_null (a d_int_not_null, b d_int_positive_maybe_null, c integer);
+-- Even with ON_ERROR IGNORE, a valid input row must satisfy the omitted domain.
+COPY t_on_error_null(c) FROM STDIN WITH (on_error ignore);
+ERROR:  domain d_int_not_null does not allow null values
+CONTEXT:  COPY t_on_error_null, line 1: "1"
+BEGIN;
+ALTER TABLE t_on_error_null ADD COLUMN id serial,
+    ADD COLUMN overridden d_int_not_null DEFAULT 11;
+-- Empty input and discarded rows need no implicit domain value.
+COPY t_on_error_null(c) FROM STDIN;
+COPY t_on_error_null(c) FROM STDIN WITH (on_error ignore);
+NOTICE:  1 row was skipped due to data type incompatibility
+-- The discarded row consumed a sequence value.  The next row gets the
+-- domain default for a, NULL for b, and the column default for overridden.
+ALTER DOMAIN d_int_not_null SET DEFAULT 7;
+COPY t_on_error_null(c) FROM STDIN;
+COPY t_on_error_null TO STDOUT;
+7	\N	42	2	11
+ROLLBACK;
+-- A DEFAULT marker requires a declared default, even for a nullable domain.
+COPY t_on_error_null(a, b) FROM STDIN WITH (DEFAULT '\D');
+ERROR:  unexpected default marker in COPY data
+DETAIL:  Column "b" has no default value.
+CONTEXT:  COPY t_on_error_null, line 1: "1	\D"
 \pset null NULL
 COPY t_on_error_null FROM STDIN WITH (on_error set_null); -- fail
 ERROR:  domain d_int_not_null does not allow null values
