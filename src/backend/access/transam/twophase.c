@@ -593,7 +593,7 @@ LockGXact(const char *gid, Oid user)
 			ereport(ERROR,
 					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 					 errmsg("permission denied to finish prepared transaction"),
-					 errhint("Must be superuser or the user that prepared the transaction.")));
+					 errdetail("Only the role that prepared the transaction may finish it.")));
 
 		/*
 		 * Note: it probably would be possible to allow committing from

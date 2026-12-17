@@ -1076,7 +1076,9 @@ ExecAlterDefaultPrivilegesStmt(ParseState *pstate, AlterDefaultPrivilegesStmt *s
 			if (!has_privs_of_role(GetUserId(), iacls.roleid))
 				ereport(ERROR,
 						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-						 errmsg("permission denied to change default privileges")));
+						 errmsg("permission denied to change default privileges"),
+						 errdetail("Only roles with privileges of role \"%s\" may change its default privileges.",
+								   GetUserNameFromId(iacls.roleid, false))));
 
 			SetDefaultACLsInSchemas(&iacls, nspnames);
 		}
