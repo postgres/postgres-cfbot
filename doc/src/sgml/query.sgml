@@ -48,7 +48,7 @@
 </screen>
 
     The <literal>\i</literal> command reads in commands from the
-    specified file. <command>psql</command>'s <literal>-s</literal> option puts you in
+    specified file. <application>psql</application>'s <literal>-s</literal> option puts you in
     single step mode which pauses before sending each statement to the
     server.  The commands used in this section are in the file
     <filename>basics.sql</filename>.
@@ -123,8 +123,8 @@ CREATE TABLE weather (
 );
 </programlisting>
 
-    You can enter this into <command>psql</command> with the line
-    breaks.  <command>psql</command> will recognize that the command
+    You can enter this into <application>psql</application> with the line
+    breaks.  <application>psql</application> will recognize that the command
     is not terminated until the semicolon.
    </para>
 

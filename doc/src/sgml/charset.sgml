@@ -313,7 +313,7 @@ initdb --locale=sv_SE
      <para>
       A locale can be selected separately for each database.  The SQL command
       <command>CREATE DATABASE</command> and its command-line equivalent
-      <command>createdb</command> have options for that.  Use this for example
+      <application>createdb</application> have options for that.  Use this for example
       if a database cluster houses databases for multiple tenants with
       different requirements.
      </para>
@@ -1112,7 +1112,7 @@ SELECT a COLLATE "C" &lt; b COLLATE "POSIX" FROM test1;
     The standard and predefined collations are in the
     schema <literal>pg_catalog</literal>, like all predefined objects.
     User-defined collations should be created in user schemas.  This also
-    ensures that they are saved by <command>pg_dump</command>.
+    ensures that they are saved by <application>pg_dump</application>.
    </para>
 
    <sect4 id="collation-managing-create-libc">
@@ -2262,7 +2262,7 @@ CREATE DATABASE korean WITH ENCODING 'EUC_KR' LC_COLLATE='ko_KR.euckr' LC_CTYPE=
     <para>
      The encoding for a database is stored in the system catalog
      <literal>pg_database</literal>.  You can see it by using the
-     <command>psql</command> <option>-l</option> option or the
+     <application>psql</application> <option>-l</option> option or the
      <command>\l</command> command.
 
 <screen>

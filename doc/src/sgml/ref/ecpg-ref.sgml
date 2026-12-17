@@ -32,7 +32,7 @@ PostgreSQL documentation
   <title>Description</title>
 
   <para>
-   <command>ecpg</command> is the embedded SQL preprocessor for C
+   <application>ecpg</application> is the embedded SQL preprocessor for C
    programs.  It converts C programs with embedded SQL statements to
    normal C code by replacing the SQL invocations with special
    function calls.  The output files can then be processed with any C
@@ -40,7 +40,7 @@ PostgreSQL documentation
   </para>
 
   <para>
-   <command>ecpg</command> will convert each input file given on the
+   <application>ecpg</application> will convert each input file given on the
    command line to the corresponding C output file.  If an input file
    name does not have any extension, <filename>.pgc</filename> is
    assumed.  The file's extension will be replaced
@@ -51,7 +51,7 @@ PostgreSQL documentation
 
   <para>
    If an input file name is just <literal>-</literal>,
-   <command>ecpg</command> reads the program from standard input
+   <application>ecpg</application> reads the program from standard input
    (and writes to standard output, unless that is overridden
    with <option>-o</option>).
   </para>
@@ -67,7 +67,7 @@ PostgreSQL documentation
   <title>Options</title>
 
   <para>
-   <command>ecpg</command> accepts the following command-line
+   <application>ecpg</application> accepts the following command-line
    arguments:
 
    <variablelist>
@@ -145,7 +145,7 @@ PostgreSQL documentation
      <term><option>-o <replaceable>filename</replaceable></option></term>
      <listitem>
       <para>
-       Specifies that <command>ecpg</command> should write all
+       Specifies that <application>ecpg</application> should write all
        its output to the given <replaceable>filename</replaceable>.
        Write <literal>-o -</literal> to send all output to standard output.
       </para>
