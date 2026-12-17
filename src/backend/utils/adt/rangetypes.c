@@ -269,7 +269,7 @@ Datum
 range_send(PG_FUNCTION_ARGS)
 {
 	RangeType  *range = PG_GETARG_RANGE_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	RangeIOData *cache;
 	char		flags;
 	RangeBound	lower;
@@ -278,8 +278,6 @@ range_send(PG_FUNCTION_ARGS)
 
 	check_stack_depth();		/* recurses when subtype is a range type */
 
-	initStringInfo(&buf);
-
 	cache = get_range_io_data(fcinfo, RangeTypeGetOid(range), IOFunc_send);
 
 	/* deserialize */
@@ -287,31 +285,17 @@ range_send(PG_FUNCTION_ARGS)
 	flags = range_get_flags(range);
 
 	/* construct output */
-	pq_begintypsend(&buf);
+	buf = pq_begintypsend_fcinfo(fcinfo);
 
-	pq_sendbyte(&buf, flags);
+	pq_sendbyte(buf, flags);
 
 	if (RANGE_HAS_LBOUND(flags))
-	{
-		bytea	   *bound = SendFunctionCall(&cache->typioproc, lower.val);
-		uint32		bound_len = VARSIZE(bound) - VARHDRSZ;
-		char	   *bound_data = VARDATA(bound);
-
-		pq_sendint32(&buf, bound_len);
-		pq_sendbytes(&buf, bound_data, bound_len);
-	}
+		SendFunctionCallInto(&cache->typioproc, lower.val, buf);
 
 	if (RANGE_HAS_UBOUND(flags))
-	{
-		bytea	   *bound = SendFunctionCall(&cache->typioproc, upper.val);
-		uint32		bound_len = VARSIZE(bound) - VARHDRSZ;
-		char	   *bound_data = VARDATA(bound);
+		SendFunctionCallInto(&cache->typioproc, upper.val, buf);
 
-		pq_sendint32(&buf, bound_len);
-		pq_sendbytes(&buf, bound_data, bound_len);
-	}
-
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*

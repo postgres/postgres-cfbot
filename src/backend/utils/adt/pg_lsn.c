@@ -77,11 +77,11 @@ Datum
 pg_lsn_send(PG_FUNCTION_ARGS)
 {
 	XLogRecPtr	lsn = PG_GETARG_LSN(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendint64(&buf, lsn);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint64(buf, lsn);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 

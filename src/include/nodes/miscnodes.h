@@ -54,4 +54,22 @@ typedef struct ErrorSaveContext
 	((escontext) != NULL && IsA(escontext, ErrorSaveContext) && \
 	 ((ErrorSaveContext *) (escontext))->error_occurred)
 
+/*
+ * SendBufferContext -
+ *		function call context node for sending a value into a caller's buffer
+ *
+ * SendFunctionCallInto() passes one of these to a datatype's send function
+ * via the FunctionCallInfo.context field.  A send function that starts its
+ * output with pq_begintypsend_fcinfo() then writes into buf directly instead
+ * of returning a separately allocated bytea.
+ */
+typedef struct SendBufferContext
+{
+	NodeTag		type;
+	struct StringInfoData *buf; /* buffer to append the value to */
+	int			lenpos;			/* offset of the value's length word in buf,
+								 * or -1 if the send function has not used buf */
+	bool		done;			/* has pq_endtypsend_fcinfo() been called? */
+} SendBufferContext;
+
 #endif							/* MISCNODES_H */

@@ -784,6 +784,7 @@ extern Datum ReceiveFunctionCall(FmgrInfo *flinfo, StringInfo buf,
 extern Datum OidReceiveFunctionCall(Oid functionId, StringInfo buf,
 									Oid typioparam, int32 typmod);
 extern bytea *SendFunctionCall(FmgrInfo *flinfo, Datum val);
+extern void SendFunctionCallInto(FmgrInfo *flinfo, Datum val, StringInfo buf);
 extern bytea *OidSendFunctionCall(Oid functionId, Datum val);
 
 

@@ -159,12 +159,12 @@ Datum
 tidsend(PG_FUNCTION_ARGS)
 {
 	ItemPointer itemPtr = PG_GETARG_ITEMPOINTER(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendint32(&buf, ItemPointerGetBlockNumberNoCheck(itemPtr));
-	pq_sendint16(&buf, ItemPointerGetOffsetNumberNoCheck(itemPtr));
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint32(buf, ItemPointerGetBlockNumberNoCheck(itemPtr));
+	pq_sendint16(buf, ItemPointerGetOffsetNumberNoCheck(itemPtr));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*****************************************************************************
