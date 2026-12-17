@@ -1535,7 +1535,7 @@ pg_get_indexdef_worker(Oid indexrelid, int colno,
 			Oid			tblspc;
 
 			tblspc = get_rel_tablespace(indexrelid);
-			if (OidIsValid(tblspc))
+			if (OidIsValid(tblspc) && tblspc != MyDatabaseTableSpace)
 			{
 				if (isConstraint)
 					appendStringInfoString(&buf, " USING INDEX");
@@ -2469,7 +2469,7 @@ pg_get_constraintdef_worker(Oid constraintId, bool fullCommand,
 					 * state.
 					 */
 					tblspc = get_rel_tablespace(indexId);
-					if (OidIsValid(tblspc))
+					if (OidIsValid(tblspc) && tblspc != MyDatabaseTableSpace)
 						appendStringInfo(&buf, " USING INDEX TABLESPACE %s",
 										 quote_identifier(get_tablespace_name(tblspc)));
 				}
