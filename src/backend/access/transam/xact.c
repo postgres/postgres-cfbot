@@ -3337,9 +3337,17 @@ CommitTransactionCommandInternal(void)
 			s->blockState = TBLOCK_DEFAULT;
 			if (s->chain)
 			{
+				s->chain = false;
+
+				/*
+				 * The chained transaction starts without going back to the
+				 * main loop, so do any pending truncation of ON COMMIT
+				 * DELETE ROWS tables here.
+				 */
+				TruncateOnCommitDeleteRowsAfterAbort();
+
 				StartTransaction();
 				s->blockState = TBLOCK_INPROGRESS;
-				s->chain = false;
 				RestoreTransactionCharacteristics(&savetc);
 			}
 			break;
@@ -3355,9 +3363,17 @@ CommitTransactionCommandInternal(void)
 			s->blockState = TBLOCK_DEFAULT;
 			if (s->chain)
 			{
+				s->chain = false;
+
+				/*
+				 * The chained transaction starts without going back to the
+				 * main loop, so do any pending truncation of ON COMMIT
+				 * DELETE ROWS tables here.
+				 */
+				TruncateOnCommitDeleteRowsAfterAbort();
+
 				StartTransaction();
 				s->blockState = TBLOCK_INPROGRESS;
-				s->chain = false;
 				RestoreTransactionCharacteristics(&savetc);
 			}
 			break;

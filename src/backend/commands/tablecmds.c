@@ -135,6 +135,25 @@ typedef struct OnCommitItem
 
 static List *on_commits = NIL;
 
+/*
+ * Set when a transaction that accessed temporary relations aborted while
+ * ON COMMIT DELETE ROWS tables exist.  The aborted transaction may have
+ * left dead rows in those tables, or may even have been interrupted in the
+ * middle of truncating them at commit.  Since truncation is not
+ * transactional, there is nothing the abort itself can do about that, so
+ * the tables are truncated again, in a transaction of their own, before
+ * the next command starts, or before the new transaction of ROLLBACK AND
+ * CHAIN starts; see TruncateOnCommitDeleteRowsAfterAbort().
+ */
+static bool on_commit_truncate_pending = false;
+
+/*
+ * Set while PreCommit_on_commit_actions() runs heap_truncate().  It stays set
+ * if the truncation raised an error, in which case a table may be left only
+ * partially truncated and unusable until the truncation is redone.
+ */
+static bool on_commit_truncate_unfinished = false;
+
 
 /*
  * State information for ALTER TABLE
@@ -20828,7 +20847,29 @@ PreCommit_on_commit_actions(void)
 	 * exists at truncation time.
 	 */
 	if (oids_to_truncate != NIL)
+	{
+		Relation	pg_class;
+
+		/*
+		 * Failing to lock pg_class leaves the tables intact, so get that lock
+		 * before marking the truncation as unfinished.
+		 */
+		pg_class = table_open(RelationRelationId, RowExclusiveLock);
+
+		on_commit_truncate_unfinished = true;
 		heap_truncate(oids_to_truncate);
+		on_commit_truncate_unfinished = false;
+
+		table_close(pg_class, RowExclusiveLock);
+	}
+
+	/*
+	 * If we truncated, any truncation left pending by an earlier aborted
+	 * transaction has now been taken care of, even if this commit fails
+	 * later: the truncation cannot be rolled back.
+	 */
+	if ((MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
+		on_commit_truncate_pending = false;
 
 	if (oids_to_drop != NIL)
 	{
@@ -20893,6 +20934,7 @@ void
 AtEOXact_on_commit_actions(bool isCommit)
 {
 	ListCell   *cur_item;
+	bool		have_delete_rows = false;
 
 	foreach(cur_item, on_commits)
 	{
@@ -20910,8 +20952,65 @@ AtEOXact_on_commit_actions(bool isCommit)
 			/* cur_item must be preserved */
 			oc->creating_subid = InvalidSubTransactionId;
 			oc->deleting_subid = InvalidSubTransactionId;
+			if (oc->oncommit == ONCOMMIT_DELETE_ROWS)
+				have_delete_rows = true;
 		}
 	}
+
+	/*
+	 * On abort, if this transaction may have touched the surviving ON COMMIT
+	 * DELETE ROWS tables, remember to truncate them before the next command.
+	 * Once there are no such tables left, there is nothing to do.
+	 */
+	if (!have_delete_rows)
+	{
+		on_commit_truncate_pending = false;
+		on_commit_truncate_unfinished = false;
+	}
+	else if (!isCommit && (MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
+		on_commit_truncate_pending = true;
+}
+
+/*
+ * Truncate ON COMMIT DELETE ROWS tables after an aborted transaction.
+ *
+ * This is called when no transaction or transaction block is in progress:
+ * before starting a new transaction for a client command, and before
+ * starting the chained transaction of ROLLBACK AND CHAIN.  The truncation
+ * is done in a separate transaction, so that what follows doesn't see it:
+ * in particular, the following transaction is not marked as having accessed
+ * temporary objects, which would prevent it from being prepared.
+ *
+ * The truncation updates pg_class.  If the lock for that is not available
+ * right away, and the tables only hold dead rows, don't make the client wait
+ * for a cleanup it did not ask for; leave the flag set and try again later.
+ * (A command that uses a temporary table still waits at its own commit, as
+ * before.)  But if a truncation at COMMIT raised an error, a table may be
+ * only partially truncated and must not be used before the truncation is
+ * redone, so wait for the lock in that case.
+ *
+ * If the truncation fails here, the flag stays set.  If it keeps failing,
+ * every later command in the session fails with that error, including DROP
+ * TABLE, until reconnect.
+ */
+void
+TruncateOnCommitDeleteRowsAfterAbort(void)
+{
+	if (!on_commit_truncate_pending)
+		return;
+
+	Assert(!IsTransactionOrTransactionBlock());
+
+	/*
+	 * Run an empty transaction, marked as having accessed temporary objects
+	 * so that PreCommit_on_commit_actions() truncates the tables, and clears
+	 * the flag, at commit.
+	 */
+	StartTransactionCommand();
+	if (on_commit_truncate_unfinished ||
+		ConditionalLockRelationOid(RelationRelationId, RowExclusiveLock))
+		MyXactFlags |= XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
+	CommitTransactionCommand();
 }
 
 /*

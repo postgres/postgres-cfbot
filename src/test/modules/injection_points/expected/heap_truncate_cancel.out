@@ -150,3 +150,111 @@ count
 500|-1
 (1 row)
 
+
+starting permutation: s1_attach_heap_error s1_begin s1_insert s1_commit s2_detach_heap s1_check
+step s1_attach_heap_error: 
+	SELECT injection_points_attach('heap-truncate-after-heap', 'error');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_begin: BEGIN;
+step s1_insert: 
+	INSERT INTO t SELECT g, g FROM generate_series(1, 1000) g;
+
+step s1_commit: COMMIT;
+ERROR:  error triggered for injection point heap-truncate-after-heap
+step s2_detach_heap: 
+	SELECT injection_points_detach('heap-truncate-after-heap');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+step s1_check: 
+	SELECT count(*) FROM t WHERE a = 500;
+	INSERT INTO t VALUES (500, -1);
+	SELECT a, b FROM t WHERE a = 500;
+
+count
+-----
+    0
+(1 row)
+
+  a| b
+---+--
+500|-1
+(1 row)
+
+
+starting permutation: s1_begin s1_insert s1_rollback s2_lock_pg_class s1_select s2_unlock s1_size
+step s1_begin: BEGIN;
+step s1_insert: 
+	INSERT INTO t SELECT g, g FROM generate_series(1, 1000) g;
+
+step s1_rollback: ROLLBACK;
+step s2_lock_pg_class: 
+	BEGIN;
+	LOCK TABLE pg_catalog.pg_class IN SHARE MODE;
+
+step s1_select: SELECT 1 AS one;
+one
+---
+  1
+(1 row)
+
+step s2_unlock: COMMIT;
+step s1_size: SELECT pg_relation_size('t') AS heap_size;
+heap_size
+---------
+        0
+(1 row)
+
+
+starting permutation: s1_attach_heap_error s1_begin s1_insert s1_commit s2_detach_heap s2_lock_pg_class s1_check s2_unlock
+step s1_attach_heap_error: 
+	SELECT injection_points_attach('heap-truncate-after-heap', 'error');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_begin: BEGIN;
+step s1_insert: 
+	INSERT INTO t SELECT g, g FROM generate_series(1, 1000) g;
+
+step s1_commit: COMMIT;
+ERROR:  error triggered for injection point heap-truncate-after-heap
+step s2_detach_heap: 
+	SELECT injection_points_detach('heap-truncate-after-heap');
+
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+step s2_lock_pg_class: 
+	BEGIN;
+	LOCK TABLE pg_catalog.pg_class IN SHARE MODE;
+
+step s1_check: 
+	SELECT count(*) FROM t WHERE a = 500;
+	INSERT INTO t VALUES (500, -1);
+	SELECT a, b FROM t WHERE a = 500;
+ <waiting ...>
+step s2_unlock: COMMIT;
+step s1_check: <... completed>
+count
+-----
+    0
+(1 row)
+
+  a| b
+---+--
+500|-1
+(1 row)
+
