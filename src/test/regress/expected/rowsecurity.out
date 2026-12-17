@@ -5308,6 +5308,29 @@ reset plan_cache_mode;
 reset rls_test.blah;
 drop function rls_f(text);
 drop table rls_t, test_t;
+-- Check the new row's policy during cross-partition UPDATE.
+CREATE TABLE rls_move (pkey int, payload int) PARTITION BY LIST (pkey);
+CREATE TABLE rls_move_src PARTITION OF rls_move FOR VALUES IN (1);
+CREATE TABLE rls_move_dst (payload int, pkey int);
+ALTER TABLE rls_move ATTACH PARTITION rls_move_dst FOR VALUES IN (2);
+INSERT INTO rls_move VALUES (1, 10);
+ALTER TABLE rls_move ENABLE ROW LEVEL SECURITY;
+CREATE POLICY rls_move_select ON rls_move FOR SELECT USING (true);
+CREATE POLICY rls_move_update ON rls_move FOR UPDATE
+  USING (true) WITH CHECK (payload > 0);
+GRANT SELECT, UPDATE ON rls_move TO regress_rls_alice;
+SET SESSION AUTHORIZATION regress_rls_alice;
+UPDATE rls_move SET pkey = 2, payload = -10 WHERE pkey = 1;
+ERROR:  new row violates row-level security policy for table "rls_move"
+UPDATE rls_move SET pkey = 2 WHERE pkey = 1;
+SELECT pkey, payload FROM rls_move;
+ pkey | payload 
+------+---------
+    2 |      10
+(1 row)
+
+RESET SESSION AUTHORIZATION;
+DROP TABLE rls_move;
 --
 -- Clean up objects
 --
