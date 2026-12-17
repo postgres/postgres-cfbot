@@ -3478,17 +3478,33 @@ match_previous_words(int pattern_id,
 					COMPLETE_WITH(Copy_to_options);
 			}
 
-			/* Complete COPY <sth> FROM|TO filename WITH (FORMAT */
+			/*
+			 * Complete COPY <sth> FROM|TO filename WITH (FORMAT.  The json
+			 * format is only supported by COPY TO.
+			 */
 			else if (TailMatches("FORMAT"))
-				COMPLETE_WITH("binary", "csv", "text", "json");
+			{
+				if (HeadMatches("COPY|\\copy", MatchAny, "FROM"))
+					COMPLETE_WITH("binary", "csv", "text");
+				else
+					COMPLETE_WITH("binary", "csv", "text", "json");
+			}
 
-			/* Complete COPY <sth> FROM|TO filename WITH (FREEZE */
-			else if (TailMatches("FREEZE"))
+			/* Complete COPY <sth> FROM|TO filename WITH (FREEZE|FORCE_ARRAY */
+			else if (TailMatches("FREEZE|FORCE_ARRAY"))
 				COMPLETE_WITH("true", "false");
 
-			/* Complete COPY <sth> FROM|TO filename WITH (HEADER */
+			/*
+			 * Complete COPY <sth> FROM|TO filename WITH (HEADER.  MATCH is
+			 * only valid for COPY FROM.
+			 */
 			else if (TailMatches("HEADER"))
-				COMPLETE_WITH("true", "false", "MATCH");
+			{
+				if (HeadMatches("COPY|\\copy", MatchAny, "FROM"))
+					COMPLETE_WITH("true", "false", "MATCH");
+				else
+					COMPLETE_WITH("true", "false");
+			}
 
 			/* Complete COPY <sth> FROM filename WITH (ON_ERROR */
 			else if (TailMatches("ON_ERROR"))
