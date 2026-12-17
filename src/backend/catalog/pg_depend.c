@@ -1157,15 +1157,21 @@ getIdentitySequence(Relation rel, AttrNumber attnum, bool missing_ok)
 	 */
 	if (RelationGetForm(rel)->relispartition)
 	{
-		List	   *ancestors = get_partition_ancestors(relid);
 		const char *attname = get_attname(relid, attnum, false);
 
-		relid = llast_oid(ancestors);
+		/*
+		 * Walk up to the topmost ancestor.  Pass even_if_detached, because a
+		 * partition being concurrently detached still has its identity
+		 * column, and uses the topmost table's sequence, until the detach is
+		 * finalized.
+		 */
+		while (get_rel_relispartition(relid))
+			relid = get_partition_parent(relid, true);
+
 		attnum = get_attnum(relid, attname);
 		if (attnum == InvalidAttrNumber)
 			elog(ERROR, "cache lookup failed for attribute \"%s\" of relation %u",
 				 attname, relid);
-		list_free(ancestors);
 	}
 
 	seqlist = getOwnedSequences_internal(relid, attnum, DEPENDENCY_INTERNAL);
