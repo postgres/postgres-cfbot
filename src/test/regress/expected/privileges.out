@@ -336,7 +336,8 @@ SELECT pg_get_acl('pg_attrdef'::regclass, 0, 0); -- null, no ACL support
 (1 row)
 
 GRANT TRUNCATE ON atest2 TO regress_priv_user4 GRANTED BY regress_priv_user5;  -- error
-ERROR:  must inherit privileges of role "regress_priv_user5"
+ERROR:  permission denied to grant or revoke privileges as role "regress_priv_user5"
+DETAIL:  Only roles with privileges of role "regress_priv_user5" may grant or revoke privileges as this role.
 SET SESSION AUTHORIZATION regress_priv_user2;
 SELECT session_user, current_user;
     session_user    |    current_user    
