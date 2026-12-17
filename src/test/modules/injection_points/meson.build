@@ -46,6 +46,7 @@ injection_points_isolation = [
   'syscache-update-pruned',
   'heap_lock_update',
   'on_conflict_probe_window',
+  'partition-desc-records',
   'multixact-aborted-updater',
 ]
 
