@@ -67,6 +67,7 @@ CREATE TABLE trunc_stats_test17(id serial);
 CREATE TABLE trunc_stats_test18(id serial);
 CREATE TABLE trunc_stats_test19(id serial);
 CREATE TABLE trunc_stats_test20(id serial);
+CREATE TABLE trunc_stats_test21(id serial);
 
 -- check that n_live_tup is reset to 0 after truncate
 INSERT INTO trunc_stats_test DEFAULT VALUES;
@@ -279,6 +280,16 @@ RELEASE SAVEPOINT p2;
 RELEASE SAVEPOINT p1;
 ROLLBACK;
 
+-- an aborted drop after a truncate restores the pre-truncate counters
+BEGIN;
+SAVEPOINT p1;
+INSERT INTO trunc_stats_test21 SELECT generate_series(1, 2);
+TRUNCATE trunc_stats_test21;
+INSERT INTO trunc_stats_test21 SELECT generate_series(1, 3);
+DROP TABLE trunc_stats_test21;
+ROLLBACK TO SAVEPOINT p1;
+COMMIT;
+
 -- a pending truncate reset survives a later transaction
 INSERT INTO trunc_stats_test8 DEFAULT VALUES;
 SELECT pg_stat_force_next_flush();
@@ -317,7 +328,8 @@ SELECT relname, n_ins_since_vacuum
                    'trunc_stats_test13', 'trunc_stats_test14',
                    'trunc_stats_test15', 'trunc_stats_test16',
                    'trunc_stats_test17', 'trunc_stats_test18',
-                   'trunc_stats_test19', 'trunc_stats_test20')
+                   'trunc_stats_test19', 'trunc_stats_test20',
+                   'trunc_stats_test21')
  ORDER BY relname;
 
 SELECT st.seq_scan >= pr.seq_scan + 1,
@@ -611,7 +623,8 @@ DROP TABLE trunc_stats_test, trunc_stats_test1, trunc_stats_test2,
            trunc_stats_test9, trunc_stats_test10, trunc_stats_test11,
            trunc_stats_test12, trunc_stats_test13, trunc_stats_test14,
            trunc_stats_test15, trunc_stats_test16, trunc_stats_test17,
-           trunc_stats_test18, trunc_stats_test19, trunc_stats_test20;
+           trunc_stats_test18, trunc_stats_test19, trunc_stats_test20,
+           trunc_stats_test21;
 DROP TABLE prevstats;
 
 

@@ -63,9 +63,8 @@ static void add_tabstat_xact_level(PgStat_RelationStatus *pgstat_info, int nest_
 static void ensure_tabstat_xact_level(PgStat_RelationStatus *pgstat_info);
 static bool has_truncdropped_ancestor(PgStat_TableXactStatus *trans);
 static void flush_truncdrop_pending_counters(PgStat_TableXactStatus *trans);
-static void reset_truncdrop_counters(PgStat_RelationStatus *pgstat_info,
-									 bool is_drop);
-static void save_truncdrop_counters(PgStat_TableXactStatus *trans, bool is_drop);
+static void reset_truncdrop_counters(PgStat_RelationStatus *pgstat_info);
+static void save_truncdrop_counters(PgStat_TableXactStatus *trans);
 static void restore_truncdrop_counters(PgStat_TableXactStatus *trans);
 static void apply_truncdrop_shared_counters(PgStat_EntryRef *entry_ref,
 											PgStat_Counter live_tuples,
@@ -272,7 +271,7 @@ pgstat_drop_relation(Relation rel)
 
 	if (pgstat_info->tab.trans &&
 		pgstat_info->tab.trans->nest_level == nest_level)
-		reset_truncdrop_counters(pgstat_info, true);
+		reset_truncdrop_counters(pgstat_info);
 }
 
 /*
@@ -520,7 +519,7 @@ pgstat_count_truncate(Relation rel)
 		Assert(pgstat_info->kind == PGSTAT_KIND_RELATION);
 
 		ensure_tabstat_xact_level(pgstat_info);
-		reset_truncdrop_counters(pgstat_info, false);
+		reset_truncdrop_counters(pgstat_info);
 
 		/*
 		 * Clear counters associated with the relfilenode discarded by
@@ -797,7 +796,7 @@ AtEOSubXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool isCommit, in
 						trans->upper->ins_since_vacuum_pre_truncdrop =
 							trans->ins_since_vacuum_pre_truncdrop +
 							trans->upper->tuples_inserted;
-						save_truncdrop_counters(trans->upper, false);
+						save_truncdrop_counters(trans->upper);
 
 						/*
 						 * Include the child's counts from before the
@@ -1299,7 +1298,7 @@ flush_truncdrop_pending_counters(PgStat_TableXactStatus *trans)
  * Transactionally reset counters after a relation is truncated or dropped.
  */
 static void
-reset_truncdrop_counters(PgStat_RelationStatus *pgstat_info, bool is_drop)
+reset_truncdrop_counters(PgStat_RelationStatus *pgstat_info)
 {
 	PgStat_TableXactStatus *trans = pgstat_info->tab.trans;
 
@@ -1313,7 +1312,7 @@ reset_truncdrop_counters(PgStat_RelationStatus *pgstat_info, bool is_drop)
 			pgstat_info->tab.counts_xact.ins_since_vacuum +
 			trans->tuples_inserted;
 	}
-	save_truncdrop_counters(trans, is_drop);
+	save_truncdrop_counters(trans);
 	trans->tuples_inserted = 0;
 	trans->tuples_updated = 0;
 	trans->tuples_deleted = 0;
@@ -1325,13 +1324,13 @@ reset_truncdrop_counters(PgStat_RelationStatus *pgstat_info, bool is_drop)
  * aborts, the counters can be restored to the saved (pre-truncate/drop)
  * values.
  *
- * Note that for truncate we do this on the first truncate in any particular
- * subxact level only.
+ * We do this on the first truncate or drop in any particular subxact level
+ * only.
  */
 static void
-save_truncdrop_counters(PgStat_TableXactStatus *trans, bool is_drop)
+save_truncdrop_counters(PgStat_TableXactStatus *trans)
 {
-	if (!trans->truncdropped || is_drop)
+	if (!trans->truncdropped)
 	{
 		trans->inserted_pre_truncdrop = trans->tuples_inserted;
 		trans->updated_pre_truncdrop = trans->tuples_updated;
