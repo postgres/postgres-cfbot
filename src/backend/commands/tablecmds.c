@@ -681,6 +681,7 @@ static void RememberAllDependentForRebuilding(AlteredTableInfo *tab, AlterTableT
 											  Relation rel, AttrNumber attnum, const char *colName);
 static void RememberWholeRowDependentForRebuilding(AlteredTableInfo *tab, AlterTableType subtype, Relation rel);
 static void RememberConstraintForRebuilding(Oid conoid, AlteredTableInfo *tab);
+static void RememberConstraintForSetExpression(Oid conoid, AlteredTableInfo *tab);
 static void RememberIndexForRebuilding(Oid indoid, AlteredTableInfo *tab);
 static void RememberStatisticsForRebuilding(Oid stxoid, AlteredTableInfo *tab);
 static void ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab,
@@ -16298,7 +16299,10 @@ RememberAllDependentForRebuilding(AlteredTableInfo *tab, AlterTableType subtype,
 
 			case ConstraintRelationId:
 				Assert(foundObject.objectSubId == 0);
-				RememberConstraintForRebuilding(foundObject.objectId, tab);
+				if (subtype == AT_SetExpression)
+					RememberConstraintForSetExpression(foundObject.objectId, tab);
+				else
+					RememberConstraintForRebuilding(foundObject.objectId, tab);
 				break;
 
 			case ProcedureRelationId:
@@ -16528,7 +16532,7 @@ RememberWholeRowDependentForRebuilding(AlteredTableInfo *tab, AlterTableType sub
 				 */
 				if (bms_is_member(InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber, expr_attrs))
 				{
-					RememberConstraintForRebuilding(conform->oid, tab);
+					RememberConstraintForSetExpression(conform->oid, tab);
 				}
 			}
 		}
@@ -16704,6 +16708,108 @@ RememberConstraintForRebuilding(Oid conoid, AlteredTableInfo *tab)
 			RememberClusterOnForRebuilding(indoid, tab);
 		}
 	}
+}
+
+/*
+ * Subroutine for ATExecSetExpression: handle a constraint that depends on a
+ * generated column whose expression is being changed.
+ *
+ * Unlike ALTER COLUMN TYPE, SET EXPRESSION does not change the column's data
+ * type, so CHECK and NOT NULL constraints do not need to be dropped and
+ * recreated.  Dropping and recreating them via ATPostAlterTypeCleanup() is
+ * also wrong for inherited constraints when only a partition or inheritance
+ * child (or ONLY a parent) is altered, because ATPostAlterTypeCleanup()
+ * assumes the entire inheritance hierarchy is being rebuilt together.
+ * Instead, schedule valid, enforced CHECK constraints for Phase 3 validation
+ * in place; NOT NULL constraints are already rechecked by ATRewriteTable().
+ */
+static void
+RememberConstraintForSetExpression(Oid conoid, AlteredTableInfo *tab)
+{
+	HeapTuple	tup;
+	Form_pg_constraint con;
+
+	tup = SearchSysCache1(CONSTROID, ObjectIdGetDatum(conoid));
+	if (!HeapTupleIsValid(tup)) /* should not happen */
+		elog(ERROR, "cache lookup failed for constraint %u", conoid);
+	con = (Form_pg_constraint) GETSTRUCT(tup);
+
+	if (con->contype == CONSTRAINT_CHECK)
+	{
+		/*
+		 * Only recheck valid, enforced CHECK constraints belonging to this
+		 * relation itself (not domain or other-table composite-type
+		 * constraints, whose stored values do not evaluate this table's
+		 * generation expression), and only if the relation has storage.
+		 */
+		if (con->conrelid == tab->relid &&
+			con->conenforced && con->convalidated &&
+			RELKIND_HAS_STORAGE(tab->relkind))
+		{
+			bool		already_queued = false;
+
+			/* Avoid queuing the same constraint more than once */
+			foreach_ptr(NewConstraint, existing, tab->constraints)
+			{
+				if (existing->contype == CONSTR_CHECK &&
+					existing->conid == conoid)
+				{
+					already_queued = true;
+					break;
+				}
+			}
+
+			if (!already_queued)
+			{
+				NewConstraint *newcon;
+				char	   *conname;
+				Datum		val;
+				char	   *conbin;
+
+				conname = pstrdup(NameStr(con->conname));
+				val = SysCacheGetAttrNotNull(CONSTROID, tup,
+											 Anum_pg_constraint_conbin);
+				conbin = TextDatumGetCString(val);
+				ReleaseSysCache(tup);
+
+				newcon = palloc0_object(NewConstraint);
+				newcon->name = conname;
+				newcon->contype = CONSTR_CHECK;
+				newcon->conid = conoid;
+
+				/*
+				 * Store the unexpanded expression here: ATExecSetExpression()
+				 * has not yet updated pg_attrdef, and ATRewriteTable() will
+				 * expand virtual generated columns against the updated
+				 * TupleDesc in Phase 3.
+				 */
+				newcon->qual = stringToNode(conbin);
+				pfree(conbin);
+
+				tab->constraints = lappend(tab->constraints, newcon);
+				return;
+			}
+		}
+
+		ReleaseSysCache(tup);
+		return;
+	}
+
+	if (con->contype == CONSTRAINT_NOTNULL)
+	{
+		/*
+		 * NOT NULL constraints do not need to be dropped and recreated;
+		 * ATRewriteTable() rechecks all valid not-null constraints when
+		 * rewriting the table (STORED) or when verify_new_notnull is set
+		 * (VIRTUAL).
+		 */
+		ReleaseSysCache(tup);
+		return;
+	}
+
+	ReleaseSysCache(tup);
+
+	RememberConstraintForRebuilding(conoid, tab);
 }
 
 /*
@@ -16983,6 +17089,21 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 	performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
 
 	free_object_addresses(objects);
+
+	/*
+	 * Reset the lists of objects to rebuild, in case ATPostAlterTypeCleanup()
+	 * is invoked again for this table in a later pass (for example,
+	 * AT_PASS_SET_EXPRESSION after AT_PASS_ALTER_TYPE).
+	 */
+	tab->changedConstraintOids = NIL;
+	tab->changedConstraintDefs = NIL;
+	tab->changedIndexOids = NIL;
+	tab->changedIndexDefs = NIL;
+	tab->replicaIdentityIndex = NULL;
+	tab->clusterOnIndex = NULL;
+	tab->changedStatisticsOids = NIL;
+	tab->changedStatisticsDefs = NIL;
+	tab->changedStatisticsOwners = NIL;
 
 	/*
 	 * The objects will get recreated during subsequent passes over the work
