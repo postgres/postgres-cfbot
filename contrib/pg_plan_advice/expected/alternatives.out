@@ -155,4 +155,168 @@ SELECT min(a), max(a) FROM alt_minmax;
 (9 rows)
 
 COMMIT;
-DROP TABLE alt_t1, alt_t2, alt_minmax;
+-- Now test OR-clause expansion, where winning expansion arms are wrapped in
+-- synthetic RTE_SUBQUERY entries in the outer query level.
+CREATE TABLE alt_ora (id int, x int) WITH (autovacuum_enabled = false);
+CREATE TABLE alt_orb (id int, y int) WITH (autovacuum_enabled = false);
+INSERT INTO alt_ora SELECT g, g FROM generate_series(1, 5000) g;
+INSERT INTO alt_orb SELECT g, g FROM generate_series(1, 5000) g;
+CREATE INDEX alt_ora_id_idx ON alt_ora (id);
+CREATE INDEX alt_ora_x_idx ON alt_ora (x);
+CREATE INDEX alt_orb_id_idx ON alt_orb (id);
+CREATE INDEX alt_orb_y_idx ON alt_orb (y);
+VACUUM ANALYZE alt_ora, alt_orb;
+-- OR expansion should win and emit DO_NOT_SCAN(a b) for the discarded
+-- top-level join.
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT a.id, b.id FROM alt_ora a, alt_orb b
+WHERE a.id = b.id AND (a.x = 1 OR b.y = 2);
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Append
+   ->  Nested Loop
+         ->  Index Scan using alt_ora_x_idx on alt_ora a
+               Index Cond: (x = 1)
+         ->  Index Only Scan using alt_orb_id_idx on alt_orb b
+               Index Cond: (id = a.id)
+   ->  Nested Loop
+         ->  Index Scan using alt_orb_y_idx on alt_orb b_1
+               Index Cond: (y = 2)
+         ->  Index Scan using alt_ora_id_idx on alt_ora a_1
+               Index Cond: (id = b_1.id)
+               Filter: ((x = 1) IS NOT TRUE)
+ Generated Plan Advice:
+   JOIN_ORDER(a@orexpand_1 b@orexpand_1)
+   JOIN_ORDER(b@orexpand_2 a@orexpand_2)
+   NESTED_LOOP_PLAIN(b@orexpand_1 a@orexpand_2)
+   INDEX_SCAN(a@orexpand_1 public.alt_ora_x_idx b@orexpand_2
+    public.alt_orb_y_idx a@orexpand_2 public.alt_ora_id_idx)
+   INDEX_ONLY_SCAN(b@orexpand_1 public.alt_orb_id_idx)
+   NO_GATHER(a@orexpand_1 b@orexpand_1 a@orexpand_2 b@orexpand_2)
+   DO_NOT_SCAN(a b)
+(21 rows)
+
+-- Pinning OR expansion with DO_NOT_SCAN(a b) must survive an adverse cost
+-- shift and match cleanly, while DO_NOT_SCAN on the arm rels must force the
+-- unexpanded plan.
+BEGIN;
+SET LOCAL pg_plan_advice.feedback_warnings = on;
+SET LOCAL random_page_cost = 1000;
+SET LOCAL cpu_index_tuple_cost = 10;
+SET LOCAL pg_plan_advice.advice = 'DO_NOT_SCAN(a b)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT a.id, b.id FROM alt_ora a, alt_orb b
+WHERE a.id = b.id AND (a.x = 1 OR b.y = 2);
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Append
+   ->  Hash Join
+         Hash Cond: (b.id = a.id)
+         ->  Seq Scan on alt_orb b
+         ->  Hash
+               ->  Seq Scan on alt_ora a
+                     Filter: (x = 1)
+   ->  Hash Join
+         Hash Cond: (a_1.id = b_1.id)
+         ->  Seq Scan on alt_ora a_1
+               Filter: ((x = 1) IS NOT TRUE)
+         ->  Hash
+               ->  Seq Scan on alt_orb b_1
+                     Filter: (y = 2)
+ Supplied Plan Advice:
+   DO_NOT_SCAN(a) /* matched */
+   DO_NOT_SCAN(b) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(b@orexpand_1 a@orexpand_1)
+   JOIN_ORDER(a@orexpand_2 b@orexpand_2)
+   HASH_JOIN(a@orexpand_1 b@orexpand_2)
+   SEQ_SCAN(b@orexpand_1 a@orexpand_1 a@orexpand_2 b@orexpand_2)
+   NO_GATHER(a@orexpand_1 b@orexpand_1 a@orexpand_2 b@orexpand_2)
+   DO_NOT_SCAN(a b)
+(24 rows)
+
+COMMIT;
+BEGIN;
+SET LOCAL pg_plan_advice.feedback_warnings = on;
+SET LOCAL pg_plan_advice.advice = 'DO_NOT_SCAN(a@orexpand_1 b@orexpand_1 a@orexpand_2 b@orexpand_2)';
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT a.id, b.id FROM alt_ora a, alt_orb b
+WHERE a.id = b.id AND (a.x = 1 OR b.y = 2);
+                             QUERY PLAN                             
+--------------------------------------------------------------------
+ Hash Join
+   Hash Cond: (a.id = b.id)
+   Join Filter: ((a.x = 1) OR (b.y = 2))
+   ->  Seq Scan on alt_ora a
+   ->  Hash
+         ->  Seq Scan on alt_orb b
+ Supplied Plan Advice:
+   DO_NOT_SCAN(a@orexpand_1) /* matched */
+   DO_NOT_SCAN(b@orexpand_1) /* matched */
+   DO_NOT_SCAN(a@orexpand_2) /* matched */
+   DO_NOT_SCAN(b@orexpand_2) /* matched */
+ Generated Plan Advice:
+   JOIN_ORDER(a b)
+   HASH_JOIN(b)
+   SEQ_SCAN(a b)
+   NO_GATHER(a b)
+   DO_NOT_SCAN(a@orexpand_1 b@orexpand_1 a@orexpand_2 b@orexpand_2)
+(17 rows)
+
+COMMIT;
+-- User table aliased to collide with an arm plan name ("orexpand_1") must
+-- still be classified as a real relation, not skipped as an arm wrapper.
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT orexpand_1.id, b.id FROM alt_ora AS orexpand_1, alt_orb b
+WHERE orexpand_1.id = b.id AND (orexpand_1.x = 1 OR b.y = 2);
+                                     QUERY PLAN                                     
+------------------------------------------------------------------------------------
+ Append
+   ->  Nested Loop
+         ->  Index Scan using alt_ora_x_idx on alt_ora orexpand_1_1
+               Index Cond: (x = 1)
+         ->  Index Only Scan using alt_orb_id_idx on alt_orb b
+               Index Cond: (id = orexpand_1_1.id)
+   ->  Nested Loop
+         ->  Index Scan using alt_orb_y_idx on alt_orb b_1
+               Index Cond: (y = 2)
+         ->  Index Scan using alt_ora_id_idx on alt_ora orexpand_1_2
+               Index Cond: (id = b_1.id)
+               Filter: ((x = 1) IS NOT TRUE)
+ Generated Plan Advice:
+   JOIN_ORDER(orexpand_1@orexpand_1 b@orexpand_1)
+   JOIN_ORDER(b@orexpand_2 orexpand_1@orexpand_2)
+   NESTED_LOOP_PLAIN(b@orexpand_1 orexpand_1@orexpand_2)
+   INDEX_SCAN(orexpand_1@orexpand_1 public.alt_ora_x_idx b@orexpand_2
+    public.alt_orb_y_idx orexpand_1@orexpand_2 public.alt_ora_id_idx)
+   INDEX_ONLY_SCAN(b@orexpand_1 public.alt_orb_id_idx)
+   NO_GATHER(orexpand_1@orexpand_1 b@orexpand_1 orexpand_1@orexpand_2 b@orexpand_2)
+   DO_NOT_SCAN(orexpand_1 b)
+(21 rows)
+
+-- Self-join elimination collapses to a single base rel before OR-expansion
+-- arm planning runs, so no @orexpand DO_NOT_SCAN advice should be emitted.
+CREATE TABLE alt_orsje (id int PRIMARY KEY, x int, y int) WITH (autovacuum_enabled = false);
+INSERT INTO alt_orsje SELECT g, g, g FROM generate_series(1, 5000) g;
+CREATE INDEX alt_orsje_x_idx ON alt_orsje (x);
+CREATE INDEX alt_orsje_y_idx ON alt_orsje (y);
+VACUUM ANALYZE alt_orsje;
+EXPLAIN (COSTS OFF, PLAN_ADVICE)
+SELECT count(*) FROM alt_orsje a, alt_orsje b
+WHERE a.id = b.id AND (a.x = 1 OR b.y = 2);
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Aggregate
+   ->  Bitmap Heap Scan on alt_orsje b
+         Recheck Cond: ((x = 1) OR (y = 2))
+         ->  BitmapOr
+               ->  Bitmap Index Scan on alt_orsje_x_idx
+                     Index Cond: (x = 1)
+               ->  Bitmap Index Scan on alt_orsje_y_idx
+                     Index Cond: (y = 2)
+ Generated Plan Advice:
+   BITMAP_HEAP_SCAN(b)
+   NO_GATHER(b)
+(11 rows)
+
+DROP TABLE alt_t1, alt_t2, alt_minmax, alt_ora, alt_orb, alt_orsje;

@@ -1384,6 +1384,7 @@ create_append_path(PlannerInfo *root,
 	Assert(!parallel_aware || parallel_workers > 0);
 
 	pathnode->child_append_relid_sets = input.child_append_relid_sets;
+	pathnode->is_or_expansion = input.is_or_expansion;
 	pathnode->path.pathtype = T_Append;
 	pathnode->path.parent = rel;
 	pathnode->path.pathtarget = rel->reltarget;
@@ -4040,6 +4041,7 @@ reparameterize_path(PlannerInfo *root, Path *path,
 				ListCell   *lc;
 
 				new_append.child_append_relid_sets = apath->child_append_relid_sets;
+				new_append.is_or_expansion = apath->is_or_expansion;
 
 				/* Reparameterize the children */
 				i = 0;
