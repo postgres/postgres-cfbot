@@ -432,6 +432,30 @@ pgpa_build_simple_rel(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
 	{
 		proot = pgpa_planner_get_proot(pps, root);
 		pgpa_compute_rt_identifier(proot, root, rel);
+
+		/*
+		 * If this RTE_SUBQUERY wraps an alternative PlannerInfo for the same
+		 * query level (e.g. an OR-expansion arm), record its RTI so the plan
+		 * walker does not mistake scanning the wrapper for scanning this
+		 * proot's own relations.
+		 */
+		if (rte->rtekind == RTE_SUBQUERY && rte->subquery != NULL &&
+			proot->is_alternative_plan)
+		{
+			foreach_ptr(pgpa_planner_info, other_proot, pps->proots)
+			{
+				if (other_proot != proot &&
+					other_proot->parse == rte->subquery &&
+					strings_equal_or_both_null(other_proot->alternative_plan_name,
+											   proot->alternative_plan_name))
+				{
+					proot->alternative_subquery_rtis =
+						bms_add_member(proot->alternative_subquery_rtis,
+									   rel->relid);
+					break;
+				}
+			}
+		}
 	}
 
 	/* If query advice was provided, search for relevant entries. */
@@ -2171,9 +2195,10 @@ pgpa_planner_get_proot(pgpa_planner_state *pps, PlannerInfo *root)
 	/* Create new object. */
 	new_proot = palloc0_object(pgpa_planner_info);
 
-	/* Set plan name and alternative plan name. */
+	/* Set plan name, alternative plan name, and parse pointer. */
 	new_proot->plan_name = root->plan_name;
 	new_proot->alternative_plan_name = root->alternative_plan_name;
+	new_proot->parse = root->parse;
 
 	/*
 	 * If the newly-created proot shares an alternative_plan_name with one or

@@ -36,6 +36,7 @@ typedef struct AppendPathInput
 	List	   *subpaths;
 	List	   *partial_subpaths;
 	List	   *child_append_relid_sets;
+	bool		is_or_expansion;
 } AppendPathInput;
 
 /* Hook for plugins to get control during joinrel setup */

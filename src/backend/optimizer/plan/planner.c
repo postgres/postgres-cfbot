@@ -1851,6 +1851,7 @@ grouping_planner(PlannerInfo *root, double tuple_fraction,
 		List	   *activeWindows = NIL;
 		grouping_sets_data *gset_data = NULL;
 		standard_qp_extra qp_extra;
+		OrExpansionState *or_state;
 
 		/* A recursive query should always have setOperations */
 		Assert(!root->hasRecursion);
@@ -1954,6 +1955,14 @@ grouping_planner(PlannerInfo *root, double tuple_fraction,
 		qp_extra.setop = setops;
 
 		/*
+		 * Snapshot unmutated query state if the query is eligible for join OR
+		 * expansion.  Arm planning is deferred until after query_planner() so
+		 * we can bail out cheaply if join removal, self-join elimination, or
+		 * contradiction collapses the query to a single or dummy relation.
+		 */
+		or_state = prepare_or_expansion(root);
+
+		/*
 		 * Generate the best unsorted and presorted paths for the scan/join
 		 * portion of this Query, ie the processing represented by the
 		 * FROM/WHERE clauses.  (Note there may not be any presorted paths.)
@@ -1961,6 +1970,13 @@ grouping_planner(PlannerInfo *root, double tuple_fraction,
 		 * of the query's sort clause, distinct clause, etc.
 		 */
 		current_rel = query_planner(root, standard_qp_callback, &qp_extra);
+
+		/*
+		 * Plan and attach competing OR-expansion Append paths to the
+		 * scan/join rel.
+		 */
+		if (or_state != NULL)
+			add_or_expansion_paths(root, current_rel, or_state);
 
 		/*
 		 * Convert the query's result tlist into PathTarget format.

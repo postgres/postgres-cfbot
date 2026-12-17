@@ -179,8 +179,10 @@ setup_simple_rel_arrays(PlannerInfo *root)
  *		and initialize the newly added entries to NULLs
  *
  * Note: this causes the append_rel_array to become allocated even if
- * it was not before.  This is okay for current uses, because we only call
- * this when adding child relations, which always have AppendRelInfos.
+ * it was not before.  This is okay for current uses: append_rel_array is
+ * only looked up for child relations, which always have AppendRelInfos, and
+ * the synthetic subquery RTEs added for OR-clause expansion are never looked
+ * up there.
  */
 void
 expand_planner_arrays(PlannerInfo *root, int add_size)

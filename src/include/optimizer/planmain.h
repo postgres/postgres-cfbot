@@ -124,4 +124,15 @@ extern void record_plan_function_dependency(PlannerInfo *root, Oid funcid);
 extern void record_plan_type_dependency(PlannerInfo *root, Oid typid);
 extern bool extract_query_dependencies_walker(Node *node, PlannerInfo *context);
 
+/*
+ * prototypes for plan/planorexpand.c
+ */
+typedef struct OrExpansionState OrExpansionState;
+
+extern PGDLLIMPORT int or_expansion_limit;
+
+extern OrExpansionState *prepare_or_expansion(PlannerInfo *root);
+extern void add_or_expansion_paths(PlannerInfo *root, RelOptInfo *joinrel,
+								   OrExpansionState *or_state);
+
 #endif							/* PLANMAIN_H */
