@@ -1510,6 +1510,92 @@ SELECT * FROM check_estimated_rows('SELECT * FROM mcv_lists_partial WHERE (a = 0
 
 DROP TABLE mcv_lists_partial;
 
+-- After building MCV statistics the cap limits the combined estimate,
+-- eliminating most of the over-estimation.
+CREATE TABLE mcv_cap (a INT, b INT, c BOOL, d INTEGER[], e INT) WITH (autovacuum_enabled = off);
+
+INSERT INTO mcv_cap
+    SELECT 0, b, TRUE, '{}', 1 FROM generate_series(1, 99) b, generate_series(1, 100) r;
+
+INSERT INTO mcv_cap
+    SELECT 0, 1, TRUE, '{}', 1 FROM generate_series(1, 100) r;
+
+INSERT INTO mcv_cap
+    SELECT a, 0, NULL, '{1, 2}', 2 FROM generate_series(1, 99) a, generate_series(1, 100) r;
+
+INSERT INTO mcv_cap
+    SELECT c, c, FALSE, '{1, 1}', 3 FROM generate_series(1, 100) c;
+
+ANALYZE mcv_cap;
+
+-- no MCV
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND c = TRUE AND d = '{1, 2}'$$);
+
+CREATE STATISTICS mcv_cap_stats (mcv) ON a, b, c, d FROM mcv_cap;
+ANALYZE mcv_cap;
+
+-- MCV
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND c = TRUE AND d = '{1, 2}'$$);
+
+-- When a value IS in the MCV list, no cap path runs
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 1 AND c = TRUE AND d = '{}'$$);
+
+-- Capping does not apply when the query includes an inequality clause
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a >= 0 AND b = 0 AND c = TRUE AND d = '{1, 2}'$$);
+
+-- Capping does not apply when the query does not cover all MCV columns
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND c = TRUE$$);
+
+-- IS NULL is also an equality-like condition
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND c IS NULL AND d = '{1, 2}'$$);
+
+-- Extra non-equality clauses do not prevent capping when all dimensions are pinned
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND c = TRUE AND d = '{1, 2}' AND b IS NOT NULL AND a >= 0$$);
+
+-- Capping with mixed column and expression MCV statistics
+CREATE STATISTICS mcv_cap_expr_stats (mcv)
+  ON a, (b + 1), (CASE WHEN e = 1 THEN TRUE WHEN e = 2 THEN FALSE ELSE NULL END)
+  FROM mcv_cap;
+ANALYZE mcv_cap;
+
+-- All dimensions covered with equality and bare boolean expression
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND (b + 1) = 1 AND (CASE WHEN e = 1 THEN TRUE WHEN e = 2 THEN FALSE ELSE NULL END)$$);
+
+-- Negated bare boolean expression
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND (b + 1) = 1 AND NOT (CASE WHEN e = 1 THEN TRUE WHEN e = 2 THEN FALSE ELSE NULL END)$$);
+
+-- Capping does not apply when an expression clause is an inequality
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND (b + 1) >= 1 AND NOT (CASE WHEN e = 1 THEN TRUE WHEN e = 2 THEN FALSE ELSE NULL END)$$);
+
+-- Capping does not apply when an expression dimension is not covered
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND (b + 1) = 1$$);
+
+-- Capping with domains over bool
+CREATE DOMAIN mcv_cap_bool AS bool;
+ALTER TABLE mcv_cap ALTER COLUMN c TYPE mcv_cap_bool;
+UPDATE mcv_cap SET c = FALSE WHERE e = 2;
+ANALYZE mcv_cap;
+
+-- Bare boolean domain column
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND c AND d = '{1, 2}'$$);
+
+-- Negated boolean domain column
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND NOT c AND d = '{1, 2}'$$);
+
+-- Unsorted imported MCV list still caps at the minimum frequency
+SELECT pg_restore_extended_stats(
+    'schemaname', 'public', 'relname', 'mcv_cap',
+    'statistics_schemaname', 'public', 'statistics_name', 'mcv_cap_stats',
+    'inherited', false,
+    'most_common_vals', '{{1,1,t,"{}"},{2,2,t,"{}"}}'::text[],
+    'most_common_freqs', '{0.005,0.5}'::float8[],
+    'most_common_base_freqs', '{0.001,0.001}'::float8[]
+);
+SELECT * FROM check_estimated_rows($$SELECT * FROM mcv_cap WHERE a = 0 AND b = 0 AND c AND d = '{1, 2}'$$);
+
+DROP TABLE mcv_cap;
+DROP DOMAIN mcv_cap_bool;
+
 -- check the ability to use multiple MCV lists
 CREATE TABLE mcv_lists_multi (
 	a INTEGER,
