@@ -5894,16 +5894,53 @@ get_with_clause(Query *query, deparse_context *context)
 			appendStringInfo(buf, " SET %s", quote_identifier(cte->cycle_clause->cycle_mark_column));
 
 			{
-				Const	   *cmv = castNode(Const, cte->cycle_clause->cycle_mark_value);
-				Const	   *cmd = castNode(Const, cte->cycle_clause->cycle_mark_default);
+				Node	   *cmv = cte->cycle_clause->cycle_mark_value;
+				Node	   *cmd = cte->cycle_clause->cycle_mark_default;
+				bool		default_mark = false;
+				bool		text_mark = false;
 
-				if (!(cmv->consttype == BOOLOID && !cmv->constisnull && DatumGetBool(cmv->constvalue) == true &&
-					  cmd->consttype == BOOLOID && !cmd->constisnull && DatumGetBool(cmd->constvalue) == false))
+				/*
+				 * The parser requires Consts of identical type, but rules
+				 * stored before it did so might have domain or other
+				 * coercions on top of the marks.
+				 */
+				if (IsA(cmv, Const) && IsA(cmd, Const))
+				{
+					Const	   *mark = (Const *) cmv;
+					Const	   *def = (Const *) cmd;
+
+					default_mark =
+						mark->consttype == BOOLOID && !mark->constisnull &&
+						DatumGetBool(mark->constvalue) == true &&
+						def->consttype == BOOLOID && !def->constisnull &&
+						DatumGetBool(def->constvalue) == false;
+
+					/*
+					 * Undecorated literals are resolved as text if both marks
+					 * are undecorated, so print text marks that way, as in
+					 * the standard's TO 'Y' DEFAULT 'N'.  This is not safe
+					 * for one mark alone, which would take the other's type.
+					 */
+					text_mark =
+						mark->consttype == TEXTOID &&
+						def->consttype == TEXTOID &&
+						mark->constcollid == DEFAULT_COLLATION_OID &&
+						def->constcollid == DEFAULT_COLLATION_OID;
+				}
+
+				if (text_mark)
 				{
 					appendStringInfoString(buf, " TO ");
-					get_rule_expr(cte->cycle_clause->cycle_mark_value, context, false);
+					get_const_expr((Const *) cmv, context, -1);
 					appendStringInfoString(buf, " DEFAULT ");
-					get_rule_expr(cte->cycle_clause->cycle_mark_default, context, false);
+					get_const_expr((Const *) cmd, context, -1);
+				}
+				else if (!default_mark)
+				{
+					appendStringInfoString(buf, " TO ");
+					get_rule_expr(cmv, context, false);
+					appendStringInfoString(buf, " DEFAULT ");
+					get_rule_expr(cmd, context, false);
 				}
 			}
 

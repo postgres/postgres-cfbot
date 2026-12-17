@@ -305,10 +305,20 @@ TABLE [ ONLY ] <replaceable class="parameter">table_name</replaceable> [ * ]
     detected, else to <replaceable>cycle_mark_default</replaceable>.
     Furthermore, processing of the recursive union will stop when a cycle has
     been detected.  <replaceable>cycle_mark_value</replaceable> and
-    <replaceable>cycle_mark_default</replaceable> must be constants and they
-    must be coercible to a common data type, and the data type must have an
-    inequality operator.  (The SQL standard requires that they be Boolean
-    constants or character strings, but PostgreSQL does not require that.)  By
+    <replaceable>cycle_mark_default</replaceable> must be constants of
+    exactly the same data type, including any type modifier, and the data
+    type must have an inequality operator.  A constant written without a
+    type, such as <literal>'Y'</literal>, takes the type of the other one,
+    but not its type modifier, or type <type>text</type> if neither has a
+    type.  A constant can be
+    written with a type cast, provided that the cast yields a constant rather
+    than requiring a function call; domain types are not allowed.  The two
+    constants must not be null and must not be equal, since cycle detection
+    tests whether the cycle mark column is unequal to
+    <replaceable>cycle_mark_value</replaceable>, which would then never
+    succeed.  (The SQL standard requires that they be Boolean literals or
+    character string literals of length one, but PostgreSQL does not require
+    that.)  By
     default, <literal>TRUE</literal> and <literal>FALSE</literal> (of type
     <type>boolean</type>) are used.  Furthermore, a column
     named <replaceable>cycle_path_col_name</replaceable> will be added to the

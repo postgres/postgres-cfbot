@@ -14,14 +14,18 @@
  */
 #include "postgres.h"
 
+#include "catalog/objectaccess.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/analyze.h"
 #include "parser/parse_coerce.h"
 #include "parser/parse_collate.h"
 #include "parser/parse_cte.h"
 #include "parser/parse_expr.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/typcache.h"
@@ -84,6 +88,10 @@ typedef struct CteState
 
 
 static void analyzeCTE(ParseState *pstate, CommonTableExpr *cte);
+static Node *transformCycleMark(ParseState *pstate, Node *mark,
+								const char *context);
+static Const *coerceCycleMark(ParseState *pstate, Const *mark,
+							  Oid marktype);
 
 /* Dependency processing functions */
 static void makeDependencyGraph(CteState *cstate);
@@ -258,35 +266,58 @@ analyzeCTE(ParseState *pstate, CommonTableExpr *cte)
 	{
 		TypeCacheEntry *typentry;
 		Oid			op;
+		Const	   *mark_value;
+		Const	   *mark_default;
+		Oid			nefunc;
+		AclResult	aclresult;
 
 		cycle_clause->cycle_mark_value =
-			transformExpr(pstate, cycle_clause->cycle_mark_value,
-						  EXPR_KIND_CYCLE_MARK);
+			transformCycleMark(pstate, cycle_clause->cycle_mark_value,
+							   "CYCLE/SET/TO");
 		cycle_clause->cycle_mark_default =
-			transformExpr(pstate, cycle_clause->cycle_mark_default,
-						  EXPR_KIND_CYCLE_MARK);
+			transformCycleMark(pstate, cycle_clause->cycle_mark_default,
+							   "CYCLE/SET/DEFAULT");
+		mark_value = (Const *) cycle_clause->cycle_mark_value;
+		mark_default = (Const *) cycle_clause->cycle_mark_default;
 
-		cycle_clause->cycle_mark_type =
-			select_common_type(pstate,
-							   list_make2(cycle_clause->cycle_mark_value,
-										  cycle_clause->cycle_mark_default),
-							   "CYCLE", NULL);
-		cycle_clause->cycle_mark_value =
-			coerce_to_common_type(pstate,
-								  cycle_clause->cycle_mark_value,
-								  cycle_clause->cycle_mark_type,
-								  "CYCLE/SET/TO");
-		cycle_clause->cycle_mark_default =
-			coerce_to_common_type(pstate,
-								  cycle_clause->cycle_mark_default,
-								  cycle_clause->cycle_mark_type,
-								  "CYCLE/SET/DEFAULT");
+		/*
+		 * Both marks are stored in one column, so they must be of exactly the
+		 * same type and typmod.  We don't look for a common type, since that
+		 * could insert coercions and so make the marks non-constant.  An
+		 * undecorated literal takes the type of the other mark, or text if
+		 * both are undecorated.  It does not take the other mark's typmod,
+		 * since applying that could silently change its value (for example,
+		 * interval '1.23' second(2) would round a default of '1.234' to equal
+		 * the mark value); a mark with a typmod therefore requires the other
+		 * one to be written with the same typmod.
+		 */
+		if (mark_value->consttype != UNKNOWNOID)
+			cycle_clause->cycle_mark_type = mark_value->consttype;
+		else if (mark_default->consttype != UNKNOWNOID)
+			cycle_clause->cycle_mark_type = mark_default->consttype;
+		else
+			cycle_clause->cycle_mark_type = TEXTOID;
 
-		cycle_clause->cycle_mark_typmod =
-			select_common_typmod(pstate,
-								 list_make2(cycle_clause->cycle_mark_value,
-											cycle_clause->cycle_mark_default),
-								 cycle_clause->cycle_mark_type);
+		mark_value = coerceCycleMark(pstate, mark_value,
+									 cycle_clause->cycle_mark_type);
+		mark_default = coerceCycleMark(pstate, mark_default,
+									   cycle_clause->cycle_mark_type);
+
+		if (mark_default->consttype != mark_value->consttype ||
+			mark_default->consttypmod != mark_value->consttypmod)
+			ereport(ERROR,
+					errcode(ERRCODE_DATATYPE_MISMATCH),
+					errmsg("CYCLE mark value and default must have the same type"),
+					errdetail("Mark value has type %s, but default has type %s.",
+							  format_type_with_typemod(mark_value->consttype,
+													   mark_value->consttypmod),
+							  format_type_with_typemod(mark_default->consttype,
+													   mark_default->consttypmod)),
+					parser_errposition(pstate, mark_default->location));
+
+		cycle_clause->cycle_mark_value = (Node *) mark_value;
+		cycle_clause->cycle_mark_default = (Node *) mark_default;
+		cycle_clause->cycle_mark_typmod = mark_value->consttypmod;
 
 		cycle_clause->cycle_mark_collation =
 			select_common_collation(pstate,
@@ -310,6 +341,39 @@ analyzeCTE(ParseState *pstate, CommonTableExpr *cte)
 						   format_type_be(cycle_clause->cycle_mark_type)));
 
 		cycle_clause->cycle_mark_neop = op;
+
+		/*
+		 * The marks must differ, as the SQL standard requires.  The rewritten
+		 * query continues the recursion only for rows satisfying
+		 * "cycle_mark_column <> cycle_mark_value", so with equal marks the
+		 * recursion would silently stop after the non-recursive term.  Test
+		 * with that same operator, so that we also catch marks that are equal
+		 * without being identical, such as 1.0 and 1.00.  (A user-defined
+		 * operator could still answer differently at execution time; this
+		 * check is not meant to guard against that.)  Pass the operands in
+		 * the order the filter does for a row not yet in a cycle, (default,
+		 * value), in case the operator is not symmetric.  Since we call the
+		 * operator's function here, check permission to do so, as the
+		 * executor would.
+		 */
+		nefunc = get_opcode(op);
+		aclresult = object_aclcheck(ProcedureRelationId, nefunc, GetUserId(),
+									ACL_EXECUTE);
+		if (aclresult != ACLCHECK_OK)
+			aclcheck_error(aclresult, OBJECT_FUNCTION, get_func_name(nefunc));
+		InvokeFunctionExecuteHook(nefunc);
+
+		mark_value = (Const *) cycle_clause->cycle_mark_value;
+		mark_default = (Const *) cycle_clause->cycle_mark_default;
+		if (!DatumGetBool(OidFunctionCall2Coll(nefunc,
+											   cycle_clause->cycle_mark_collation,
+											   mark_default->constvalue,
+											   mark_value->constvalue)))
+			ereport(ERROR,
+					errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					errmsg("CYCLE mark value and default must not be equal"),
+					errdetail("Cycle detection compares the cycle mark column with the cycle mark value, which cannot succeed if the marks are equal."),
+					parser_errposition(pstate, mark_default->location));
 	}
 
 	/* Now we can get on with analyzing the CTE's query */
@@ -553,6 +617,83 @@ analyzeCTE(ParseState *pstate, CommonTableExpr *cte)
 					errmsg("search sequence column name and cycle path column name are the same"),
 					parser_errposition(pstate, search_clause->location));
 	}
+}
+
+/*
+ * Transform a CYCLE mark value or default, and check that it is a non-null
+ * Const.
+ *
+ * The grammar allows only literals, possibly with casts, but a cast can
+ * still produce a non-constant expression, such as a cast function call or
+ * a domain coercion.  Repeated evaluation of such an expression could also
+ * give different results and defeat cycle detection.
+ *
+ * A null mark cannot work either.  The rewritten query continues the
+ * recursion only for rows satisfying "cycle_mark_column <> cycle_mark_value"
+ * (see rewriteSearchCycle).  If either mark is null, that condition is null
+ * for every row, so the recursion silently stops after the non-recursive
+ * term.
+ */
+static Node *
+transformCycleMark(ParseState *pstate, Node *mark, const char *context)
+{
+	Node	   *result;
+	Oid			marktype;
+
+	result = transformExpr(pstate, mark, EXPR_KIND_CYCLE_MARK);
+	marktype = exprType(result);
+
+	if (get_typtype(marktype) == TYPTYPE_DOMAIN)
+		ereport(ERROR,
+				errcode(ERRCODE_DATATYPE_MISMATCH),
+		/* translator: %s is name of a SQL construct, eg CYCLE/SET/TO */
+				errmsg("argument of %s must not be of a domain type",
+					   context),
+				parser_errposition(pstate, exprLocation(result)));
+
+	if (!IsA(result, Const))
+		ereport(ERROR,
+				errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+		/* translator: %s is name of a SQL construct, eg CYCLE/SET/TO */
+				errmsg("argument of %s must be a constant", context),
+				parser_errposition(pstate, exprLocation(result)));
+
+	if (((Const *) result)->constisnull)
+		ereport(ERROR,
+				errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+		/* translator: %s is name of a SQL construct, eg CYCLE/SET/TO */
+				errmsg("argument of %s must not be null", context),
+				errdetail("Cycle detection compares the cycle mark column with the cycle mark value, which cannot succeed if either mark is null."),
+				parser_errposition(pstate, exprLocation(result)));
+
+	return result;
+}
+
+/*
+ * Coerce an undecorated CYCLE mark literal to the mark type, with no typmod.
+ *
+ * Marks that already have a type are returned unchanged; the caller checks
+ * that both marks then have exactly the same type and typmod.  Coercing an
+ * unknown-type literal to a non-domain type just runs the type's input
+ * function, so the result is still a Const.
+ */
+static Const *
+coerceCycleMark(ParseState *pstate, Const *mark, Oid marktype)
+{
+	Node	   *result;
+
+	if (mark->consttype != UNKNOWNOID)
+		return mark;
+
+	result = coerce_to_target_type(pstate, (Node *) mark, UNKNOWNOID,
+								   marktype, -1,
+								   COERCION_IMPLICIT, COERCE_IMPLICIT_CAST,
+								   -1);
+	if (result == NULL || !IsA(result, Const))
+		elog(ERROR, "could not coerce CYCLE mark to type %s",
+			 format_type_be(marktype));
+
+	return (Const *) result;
 }
 
 /*

@@ -1574,9 +1574,10 @@ with recursive search_graph(f, t, label) as (
 	where g.f = sg.t
 ) cycle f, t set is_cycle to true default 55 using path
 select * from search_graph;
-ERROR:  CYCLE types boolean and integer cannot be matched
+ERROR:  CYCLE mark value and default must have the same type
 LINE 7: ) cycle f, t set is_cycle to true default 55 using path
                                                   ^
+DETAIL:  Mark value has type boolean, but default has type integer.
 with recursive search_graph(f, t, label) as (
 	select * from graph g
 	union all
@@ -1696,24 +1697,24 @@ select pg_get_viewdef('v_cycle1');
 (1 row)
 
 select pg_get_viewdef('v_cycle2');
-                               pg_get_viewdef                                
------------------------------------------------------------------------------
-  WITH RECURSIVE search_graph(f, t, label) AS (                             +
-          SELECT g.f,                                                       +
-             g.t,                                                           +
-             g.label                                                        +
-            FROM graph g                                                    +
-         UNION ALL                                                          +
-          SELECT g.f,                                                       +
-             g.t,                                                           +
-             g.label                                                        +
-            FROM graph g,                                                   +
-             search_graph sg                                                +
-           WHERE (g.f = sg.t)                                               +
-         ) CYCLE f, t SET is_cycle TO 'Y'::text DEFAULT 'N'::text USING path+
-  SELECT f,                                                                 +
-     t,                                                                     +
-     label                                                                  +
+                         pg_get_viewdef                          
+-----------------------------------------------------------------
+  WITH RECURSIVE search_graph(f, t, label) AS (                 +
+          SELECT g.f,                                           +
+             g.t,                                               +
+             g.label                                            +
+            FROM graph g                                        +
+         UNION ALL                                              +
+          SELECT g.f,                                           +
+             g.t,                                               +
+             g.label                                            +
+            FROM graph g,                                       +
+             search_graph sg                                    +
+           WHERE (g.f = sg.t)                                   +
+         ) CYCLE f, t SET is_cycle TO 'Y' DEFAULT 'N' USING path+
+  SELECT f,                                                     +
+     t,                                                         +
+     label                                                      +
     FROM search_graph;
 (1 row)
 
@@ -1777,6 +1778,247 @@ select * from v_cycle2;
  2 | 3 | arc 2 -> 3
 (25 rows)
 
+-- CYCLE marks must be Consts of exactly the same type and typmod.  An
+-- undecorated literal takes the type of the other mark, or text if both are
+-- undecorated.  Check that representative marks survive view recreation.
+do $test$
+declare
+  marks text;
+  pretty boolean;
+begin
+  foreach marks in array array[
+    $$'Y' default 'N'$$,
+    $$('Y')::text default ('N')$$,
+    $$'Y'::name default 'N'$$,
+    $$CAST('1' AS bigint) default '0'$$,
+    $$('-1'::integer) default 0$$,
+    $$1.5 default '-0.5'$$,
+    $$interval '1.234' second(2) default interval '0' second(2)$$,
+    $$'{YES}'::text[] default '{NO}'$$,
+    $$false default true$$,
+    $$true default false$$
+  ] loop
+    execute 'create temp view cycle_mark_original as '
+      'with recursive s(n) as (values (1) union all select 3 - n from s) '
+      'cycle n set c to ' || marks || ' using p select n, c from s';
+    foreach pretty in array array[false, true] loop
+      execute 'create temp view cycle_mark_copy as ' ||
+        pg_get_viewdef('cycle_mark_original'::regclass, pretty);
+      if exists (
+        select from pg_attribute a join pg_attribute b using (attnum)
+        where a.attrelid = 'cycle_mark_original'::regclass
+          and b.attrelid = 'cycle_mark_copy'::regclass and a.attnum > 0
+          and (a.atttypid, a.atttypmod, a.attcollation) is distinct from
+              (b.atttypid, b.atttypmod, b.attcollation)
+      ) or exists (
+        (table cycle_mark_original except all table cycle_mark_copy)
+        union all
+        (table cycle_mark_copy except all table cycle_mark_original)
+      ) then
+        raise exception 'CYCLE mark types or values changed: %', marks;
+      end if;
+      drop view cycle_mark_copy;
+    end loop;
+    drop view cycle_mark_original;
+  end loop;
+end
+$test$;
+-- Leave this view in place so that dump/restore and pg_upgrade tests see it.
+create view cycle_mark_view as
+with recursive
+  s1(n) as (values (1) union all select 3 - n from s1)
+    cycle n set c to 'Y' default 'N' using p,
+  s2(n) as (values (1) union all select 3 - n from s2)
+    cycle n set c to '-1'::integer default 0 using p,
+  s3(n) as (values (1) union all select 3 - n from s3)
+    cycle n set c to '1'::bigint default '0' using p,
+  s4(n) as (values (1) union all select 3 - n from s4)
+    cycle n set c to interval '1.234' second(2) default interval '0' second(2) using p
+select s1.c as c1, s2.c as c2, s3.c as c3, s4.c as c4
+from s1, s2, s3, s4 where s1.n = 1 and s2.n = 1 and s3.n = 1 and s4.n = 1;
+select pg_get_viewdef('cycle_mark_view');
+                                             pg_get_viewdef                                             
+--------------------------------------------------------------------------------------------------------
+  WITH RECURSIVE s1(n) AS (                                                                            +
+          VALUES (1)                                                                                   +
+         UNION ALL                                                                                     +
+          SELECT (3 - s1_1.n)                                                                          +
+            FROM s1 s1_1                                                                               +
+         ) CYCLE n SET c TO 'Y' DEFAULT 'N' USING p, s2(n) AS (                                        +
+          VALUES (1)                                                                                   +
+         UNION ALL                                                                                     +
+          SELECT (3 - s2_1.n)                                                                          +
+            FROM s2 s2_1                                                                               +
+         ) CYCLE n SET c TO '-1'::integer DEFAULT 0 USING p, s3(n) AS (                                +
+          VALUES (1)                                                                                   +
+         UNION ALL                                                                                     +
+          SELECT (3 - s3_1.n)                                                                          +
+            FROM s3 s3_1                                                                               +
+         ) CYCLE n SET c TO '1'::bigint DEFAULT '0'::bigint USING p, s4(n) AS (                        +
+          VALUES (1)                                                                                   +
+         UNION ALL                                                                                     +
+          SELECT (3 - s4_1.n)                                                                          +
+            FROM s4 s4_1                                                                               +
+         ) CYCLE n SET c TO '@ 1.23 secs'::interval second(2) DEFAULT '@ 0'::interval second(2) USING p+
+  SELECT s1.c AS c1,                                                                                   +
+     s2.c AS c2,                                                                                       +
+     s3.c AS c3,                                                                                       +
+     s4.c AS c4                                                                                        +
+    FROM s1,                                                                                           +
+     s2,                                                                                               +
+     s3,                                                                                               +
+     s4                                                                                                +
+   WHERE ((s1.n = 1) AND (s2.n = 1) AND (s3.n = 1) AND (s4.n = 1));
+(1 row)
+
+select * from cycle_mark_view order by 1, 2, 3, 4;
+ c1 | c2 | c3 |     c4      
+----+----+----+-------------
+ N  | -1 |  0 | @ 0
+ N  | -1 |  0 | @ 1.23 secs
+ N  | -1 |  1 | @ 0
+ N  | -1 |  1 | @ 1.23 secs
+ N  |  0 |  0 | @ 0
+ N  |  0 |  0 | @ 1.23 secs
+ N  |  0 |  1 | @ 0
+ N  |  0 |  1 | @ 1.23 secs
+ Y  | -1 |  0 | @ 0
+ Y  | -1 |  0 | @ 1.23 secs
+ Y  | -1 |  1 | @ 0
+ Y  | -1 |  1 | @ 1.23 secs
+ Y  |  0 |  0 | @ 0
+ Y  |  0 |  0 | @ 1.23 secs
+ Y  |  0 |  1 | @ 0
+ Y  |  0 |  1 | @ 1.23 secs
+(16 rows)
+
+\d cycle_mark_view
+                View "public.cycle_mark_view"
+ Column |        Type        | Collation | Nullable | Default 
+--------+--------------------+-----------+----------+---------
+ c1     | text               |           |          | 
+ c2     | integer            |           |          | 
+ c3     | bigint             |           |          | 
+ c4     | interval second(2) |           |          | 
+
+-- Marks of different types or typmods are rejected, even if coercible.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 1 default 0.5 using p select n from s limit 0;
+ERROR:  CYCLE mark value and default must have the same type
+LINE 2: cycle n set c to 1 default 0.5 using p select n from s limit...
+                                   ^
+DETAIL:  Mark value has type integer, but default has type numeric.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y'::varchar default 'N'::text using p select n from s limit 0;
+ERROR:  CYCLE mark value and default must have the same type
+LINE 2: cycle n set c to 'Y'::varchar default 'N'::text using p sele...
+                                              ^
+DETAIL:  Mark value has type character varying, but default has type text.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to interval '1' second(2) default interval '0' second(3) using p
+select n from s limit 0;
+ERROR:  CYCLE mark value and default must have the same type
+LINE 2: ... set c to interval '1' second(2) default interval '0' second...
+                                                             ^
+DETAIL:  Mark value has type interval second(2), but default has type interval second(3).
+-- An undecorated literal takes the other mark's type but not its typmod, which
+-- could round '1.234' to equal the mark value; the typmods then differ.
+with recursive s(n) as (values (1) union all select n + 1 from s where n < 3)
+cycle n set c to interval '1.23' second(2) default '1.234' using p
+select n, c from s;
+ERROR:  CYCLE mark value and default must have the same type
+LINE 2: ...ycle n set c to interval '1.23' second(2) default '1.234' us...
+                                                             ^
+DETAIL:  Mark value has type interval second(2), but default has type interval.
+with recursive s(n) as (values (1) union all select n + 1 from s where n < 3)
+cycle n set c to interval '1.23' second(2) default interval '5.678' second(2)
+using p select n, c from s;
+ n |      c      
+---+-------------
+ 1 | @ 5.68 secs
+ 2 | @ 5.68 secs
+ 3 | @ 5.68 secs
+(3 rows)
+
+-- Casts that do not reduce to a Const are rejected.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 1::bigint default '0' using p select n from s limit 0;
+ERROR:  argument of CYCLE/SET/TO must be a constant
+LINE 2: cycle n set c to 1::bigint default '0' using p select n from...
+                         ^
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default CAST('N' AS varchar(1)) using p
+select n from s limit 0;
+ERROR:  argument of CYCLE/SET/DEFAULT must be a constant
+LINE 2: cycle n set c to 'Y' default CAST('N' AS varchar(1)) using p
+                                     ^
+-- Null marks are rejected: the recursion continues only for rows whose
+-- cycle mark column is <> the mark value, which is never true with a null.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to NULL default 'N' using p select n from s limit 0;
+ERROR:  argument of CYCLE/SET/TO must not be null
+LINE 2: cycle n set c to NULL default 'N' using p select n from s li...
+                         ^
+DETAIL:  Cycle detection compares the cycle mark column with the cycle mark value, which cannot succeed if either mark is null.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default NULL::text using p select n from s limit 0;
+ERROR:  argument of CYCLE/SET/DEFAULT must not be null
+LINE 2: cycle n set c to 'Y' default NULL::text using p select n fro...
+                                     ^
+DETAIL:  Cycle detection compares the cycle mark column with the cycle mark value, which cannot succeed if either mark is null.
+-- Equal marks are rejected, as the SQL standard requires: no row would
+-- then satisfy <> the mark value.  Equality is per the type's operator.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default 'Y' using p select n from s limit 0;
+ERROR:  CYCLE mark value and default must not be equal
+LINE 2: cycle n set c to 'Y' default 'Y' using p select n from s lim...
+                                     ^
+DETAIL:  Cycle detection compares the cycle mark column with the cycle mark value, which cannot succeed if the marks are equal.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 1.0 default 1.00 using p select n from s limit 0;
+ERROR:  CYCLE mark value and default must not be equal
+LINE 2: cycle n set c to 1.0 default 1.00 using p select n from s li...
+                                     ^
+DETAIL:  Cycle detection compares the cycle mark column with the cycle mark value, which cannot succeed if the marks are equal.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to interval '1.23' second(2) default interval '1.234' second(2)
+using p select n from s limit 0;
+ERROR:  CYCLE mark value and default must not be equal
+LINE 2: ...t c to interval '1.23' second(2) default interval '1.234' se...
+                                                             ^
+DETAIL:  Cycle detection compares the cycle mark column with the cycle mark value, which cannot succeed if the marks are equal.
+-- Domains are rejected.
+create domain cycle_mark_domain as text;
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to cycle_mark_domain 'Y' default 'N' using p
+select n from s limit 0;
+ERROR:  argument of CYCLE/SET/TO must not be of a domain type
+LINE 2: cycle n set c to cycle_mark_domain 'Y' default 'N' using p
+                         ^
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default NULL::cycle_mark_domain using p
+select n from s limit 0;
+ERROR:  argument of CYCLE/SET/DEFAULT must not be of a domain type
+LINE 2: cycle n set c to 'Y' default NULL::cycle_mark_domain using p
+                                     ^
+drop domain cycle_mark_domain;
+-- Casts and parentheses must not admit general expressions in either mark.
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to (1 + 1) default 0 using p select n from s limit 0;
+ERROR:  syntax error at or near "+"
+LINE 2: cycle n set c to (1 + 1) default 0 using p select n from s l...
+                            ^
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to 'Y' default lower('N') using p select n from s limit 0;
+ERROR:  syntax error at or near "using"
+LINE 2: cycle n set c to 'Y' default lower('N') using p select n fro...
+                                                ^
+with recursive s(n) as (values (1) union all select 3 - n from s)
+cycle n set c to CAST((select 'Y') AS text) default 'N' using p
+select n from s limit 0;
+ERROR:  syntax error at or near "select"
+LINE 2: cycle n set c to CAST((select 'Y') AS text) default 'N' usin...
+                               ^
 --
 -- test multiple WITH queries
 --
