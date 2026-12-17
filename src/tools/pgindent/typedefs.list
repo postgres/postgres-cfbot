@@ -1825,8 +1825,11 @@ NextSampleBlock_function
 NextSampleTuple_function
 NextValueExpr
 Node
+NodeFieldInfo
+NodeFieldType
 NodeInstrumentation
 NodeTag
+NodeTypeInfo
 NonEmptyRange
 NoneCompressorState
 NotNullSource
