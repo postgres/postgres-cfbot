@@ -130,4 +130,30 @@ SELECT injection_points_detach('vacuum-truncate-enabled');
  
 (1 row)
 
+-- Check error context of leader in parallel VACUUM.
+CREATE TABLE vac_tab_parallel(i int) WITH (autovacuum_enabled=false);
+CREATE INDEX vac_tab_parallel_idx1 ON vac_tab_parallel(i);
+CREATE INDEX vac_tab_parallel_idx2 ON vac_tab_parallel(i);
+-- Leave dead rows for VACUUM to delete index pages.
+BEGIN;
+INSERT INTO vac_tab_parallel SELECT generate_series(1, 10000);
+ROLLBACK;
+SET min_parallel_index_scan_size = 0;
+SET max_parallel_workers = 0;
+SELECT injection_points_attach('nbtree-leave-page-half-dead', 'error');
+ injection_points_attach 
+-------------------------
+ 
+(1 row)
+
+VACUUM vac_tab_parallel;
+ERROR:  error triggered for injection point nbtree-leave-page-half-dead
+CONTEXT:  while vacuuming index "vac_tab_parallel_idx1" of relation "public.vac_tab_parallel"
+SELECT injection_points_detach('nbtree-leave-page-half-dead');
+ injection_points_detach 
+-------------------------
+ 
+(1 row)
+
+DROP TABLE vac_tab_parallel;
 DROP EXTENSION injection_points;
