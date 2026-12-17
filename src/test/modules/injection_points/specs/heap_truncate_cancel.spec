@@ -32,6 +32,10 @@ step s1_attach_heap
 {
 	SELECT injection_points_attach('heap-truncate-after-heap', 'wait');
 }
+step s1_attach_heap_error
+{
+	SELECT injection_points_attach('heap-truncate-after-heap', 'error');
+}
 step s1_attach_index
 {
 	SELECT injection_points_attach('heap-truncate-after-index-truncate', 'wait');
@@ -42,6 +46,9 @@ step s1_insert
 	INSERT INTO t SELECT g, g FROM generate_series(1, 1000) g;
 }
 step s1_commit	{ COMMIT; }
+step s1_rollback	{ ROLLBACK; }
+step s1_select	{ SELECT 1 AS one; }
+step s1_size	{ SELECT pg_relation_size('t') AS heap_size; }
 step s1_check
 {
 	SELECT count(*) FROM t WHERE a = 500;
@@ -82,6 +89,10 @@ step s2_wakeup_heap
 {
 	SELECT injection_points_wakeup('heap-truncate-after-heap');
 }
+step s2_detach_heap
+{
+	SELECT injection_points_detach('heap-truncate-after-heap');
+}
 step s2_cancel_index
 {
 	SELECT pg_cancel_backend(pid) FROM pg_stat_activity
@@ -104,3 +115,19 @@ permutation s1_attach_index s1_begin s1_insert s1_commit s2_cancel_index
 # before interrupts are held off, so the commit can still be canceled.
 permutation s1_begin s1_insert s2_lock_pg_class s1_commit
 	s2_cancel_commit(s1_commit) s2_unlock s1_check
+
+# An error after the heap was truncated, before the indexes were.  Holding
+# off interrupts does not help here; instead, the aborted transaction leaves
+# the table to be truncated again before the next command.
+permutation s1_attach_heap_error s1_begin s1_insert s1_commit s2_detach_heap
+	s1_check
+
+# The truncation left pending by an abort must not make the next command wait
+# for a lock on pg_class.  It is retried once the lock is gone.
+permutation s1_begin s1_insert s1_rollback s2_lock_pg_class s1_select
+	s2_unlock s1_size
+
+# A truncation that failed half way leaves the table unusable until it is
+# redone, so then the next command does wait for the lock.
+permutation s1_attach_heap_error s1_begin s1_insert s1_commit s2_detach_heap
+	s2_lock_pg_class s1_check s2_unlock
