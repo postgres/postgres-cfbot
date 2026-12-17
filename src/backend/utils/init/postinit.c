@@ -40,6 +40,7 @@
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
 #include "postmaster/autovacuum.h"
+#include "postmaster/bgworker.h"
 #include "postmaster/postmaster.h"
 #include "replication/slot.h"
 #include "replication/slotsync.h"
@@ -730,6 +731,14 @@ InitPostgres(const char *in_dbname, Oid dboid,
 	char	   *fullpath;
 	char		dbname[NAMEDATALEN];
 	int			nfree = 0;
+
+	/*
+	 * Background workers without BGWORKER_BACKEND_DATABASE_CONNECTION should
+	 * not call this function as they are not supposed to establish a database
+	 * connection.
+	 */
+	Assert(MyBgworkerEntry == NULL ||
+		   (MyBgworkerEntry->bgw_flags & BGWORKER_BACKEND_DATABASE_CONNECTION));
 
 	elog(DEBUG3, "InitPostgres");
 
