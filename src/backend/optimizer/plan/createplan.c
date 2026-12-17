@@ -1274,7 +1274,22 @@ create_append_plan(PlannerInfo *root, AppendPath *best_path, int flags)
 	plan->plan.qual = NIL;
 	plan->plan.lefttree = NULL;
 	plan->plan.righttree = NULL;
-	plan->apprelids = rel->relids;
+	if (best_path->is_or_expansion)
+	{
+		/*
+		 * For OR-clause expansion, the Append sits on the unexpanded joinrel
+		 * to compete on cost, while its subpaths are synthetic arm subquery
+		 * scans.  Collect the arm relids, as a plain UNION ALL Append does,
+		 * rather than the joinrel's relids, so that this Append is not taken
+		 * for a partitionwise join.
+		 */
+		plan->apprelids = NULL;
+		foreach_ptr(Path, subpath, best_path->subpaths)
+			plan->apprelids = bms_add_members(plan->apprelids,
+											  subpath->parent->relids);
+	}
+	else
+		plan->apprelids = rel->relids;
 	plan->child_append_relid_sets = best_path->child_append_relid_sets;
 
 	if (pathkeys != NIL)
@@ -1409,9 +1424,10 @@ create_append_plan(PlannerInfo *root, AppendPath *best_path, int flags)
 	/*
 	 * If any quals exist, they may be useful to perform further partition
 	 * pruning during execution.  Gather information needed by the executor to
-	 * do partition pruning.
+	 * do partition pruning.  OR-expansion Appends perform partition pruning
+	 * independently within each arm subquery, not at the Append itself.
 	 */
-	if (enable_partition_pruning)
+	if (enable_partition_pruning && !best_path->is_or_expansion)
 	{
 		List	   *prunequal;
 

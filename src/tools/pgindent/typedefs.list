@@ -1902,6 +1902,8 @@ OprInfo
 OprProofCacheEntry
 OprProofCacheKey
 OrArgIndexMatch
+OrExpansionArm
+OrExpansionState
 OuterJoinClauseInfo
 OutputPluginCallbacks
 OutputPluginOptions
