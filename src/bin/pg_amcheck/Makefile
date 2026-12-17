@@ -21,6 +21,10 @@ include $(top_builddir)/src/Makefile.global
 override CPPFLAGS := -I$(libpq_srcdir) $(CPPFLAGS)
 LDFLAGS_INTERNAL += -L$(top_builddir)/src/fe_utils -lpgfeutils $(libpq_pgport)
 
+# cancel.c in libpgfeutils uses a thread to send cancel requests
+override CFLAGS += $(PTHREAD_CFLAGS)
+LIBS += $(PTHREAD_LIBS)
+
 OBJS = \
 	$(WIN32RES) \
 	pg_amcheck.o
