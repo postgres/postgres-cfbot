@@ -5558,8 +5558,10 @@ select_best_grantor(const RoleSpec *grantedBy, AclMode privileges,
 		if (!has_privs_of_role(roleId, grantor))
 			ereport(ERROR,
 					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-					 errmsg("must inherit privileges of role \"%s\"",
-							GetUserNameFromId(grantor, false))));
+					 errmsg("permission denied to grant or revoke privileges as role \"%s\"",
+							GetUserNameFromId(grantor, false)),
+					 errdetail("Only roles with privileges of role \"%s\" may grant or revoke privileges as this role.",
+							   GetUserNameFromId(grantor, false))));
 		/* Use exactly that grantor, whether it has privileges or not */
 		*grantorId = grantor;
 		*grantOptions = aclmask_direct(acl, grantor, ownerId,

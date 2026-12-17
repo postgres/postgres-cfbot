@@ -208,6 +208,7 @@ createdb: error: connection to server on socket "/tmp/.s.PGSQL.5432" failed: FAT
     create a database, you will see the following:
 <screen>
 createdb: error: database creation failed: ERROR:  permission denied to create database
+DETAIL:  Only roles with the CREATEDB attribute may create databases.
 </screen>
     Not every user has authorization to create new databases.  If
     <productname>PostgreSQL</productname> refuses to create databases

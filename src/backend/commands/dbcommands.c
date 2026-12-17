@@ -1019,7 +1019,9 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
 	if (!have_createdb_privilege())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("permission denied to create database")));
+				 errmsg("permission denied to create database"),
+				 errdetail("Only roles with the %s attribute may create databases.",
+						   "CREATEDB")));
 
 	check_can_set_role(GetUserId(), datdba);
 
@@ -1998,7 +2000,9 @@ RenameDatabase(const char *oldname, const char *newname)
 	if (!have_createdb_privilege())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("permission denied to rename database")));
+				 errmsg("permission denied to rename database"),
+				 errdetail("Only roles with the %s attribute may rename databases.",
+						   "CREATEDB")));
 
 	/*
 	 * If built with appropriate switch, whine when regression-testing
@@ -2795,7 +2799,9 @@ AlterDatabaseOwner(const char *dbname, Oid newOwnerId)
 		if (!have_createdb_privilege())
 			ereport(ERROR,
 					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-					 errmsg("permission denied to change owner of database")));
+					 errmsg("permission denied to change owner of database"),
+					 errdetail("Only roles with the %s attribute may change the owner of a database.",
+							   "CREATEDB")));
 
 		LockTuple(rel, &tuple->t_self, InplaceUpdateTupleLock);
 
