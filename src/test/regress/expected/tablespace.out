@@ -801,6 +801,35 @@ Number of partitions: 1 (Use \d+ to list them.)
 Tablespace: "regress_tblspace"
 
 DROP TABLE testschema.test_default_tab_p;
+-- check index rebuilds in ALTER TABLE after the tablespace of partitioned
+-- indexes has become the database's default
+\set dbname :DBNAME
+CREATE DATABASE regression_tblspace TEMPLATE template0;
+\c regression_tblspace
+CREATE TABLE test_tab_p (a int, b int,
+    PRIMARY KEY (a, b) USING INDEX TABLESPACE regress_tblspace,
+    UNIQUE (b, a) USING INDEX TABLESPACE regress_tblspace)
+    PARTITION BY LIST (a);
+CREATE INDEX ON test_tab_p (b) TABLESPACE regress_tblspace;
+\c :dbname
+ALTER DATABASE regression_tblspace SET TABLESPACE regress_tblspace;
+\c regression_tblspace
+ALTER TABLE test_tab_p ALTER b TYPE bigint;
+\d test_tab_p
+       Partitioned table "public.test_tab_p"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+ b      | bigint  |           | not null | 
+Partition key: LIST (a)
+Indexes:
+    "test_tab_p_pkey" PRIMARY KEY, btree (a, b)
+    "test_tab_p_b_a_key" UNIQUE CONSTRAINT, btree (b, a)
+    "test_tab_p_b_idx" btree (b)
+Number of partitions: 0
+
+\c :dbname
+DROP DATABASE regression_tblspace;
 -- check that default_tablespace affects index additions in ALTER TABLE
 CREATE TABLE testschema.test_tab(id int) TABLESPACE regress_tblspace;
 INSERT INTO testschema.test_tab VALUES (1);
