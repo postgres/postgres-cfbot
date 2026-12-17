@@ -1,0 +1,22 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_alter s2_drop s2_wakeup
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_alter: ALTER TABLE alter_type_tab ALTER COLUMN v TYPE bigint; <waiting ...>
+step s2_drop: DROP VIEW alter_type_view;
+step s2_wakeup: SELECT injection_points_wakeup('alter-column-type-dependent-found');
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s1_alter: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
