@@ -101,13 +101,13 @@
    convention for where to place the data directory, and it may also
    provide a script for creating the data directory.  In that case you
    should use that script in preference to
-   running <command>initdb</command> directly.
+   running <application>initdb</application> directly.
    Consult the package-level documentation for details.
   </para>
 
   <para>
    To initialize a database cluster manually,
-   run <command>initdb</command> and specify the desired
+   run <application>initdb</application> and specify the desired
    file system location of the database cluster with the
    <option>-D</option> option, for example:
 <screen>
@@ -127,23 +127,23 @@
   </tip>
 
   <para>
-   Alternatively, you can run <command>initdb</command> via
+   Alternatively, you can run <application>initdb</application> via
    the <xref linkend="app-pg-ctl"/>
    program<indexterm><primary>pg_ctl</primary></indexterm> like so:
 <screen>
 <prompt>$</prompt> <userinput>pg_ctl -D /usr/local/pgsql/data initdb</userinput>
 </screen>
    This may be more intuitive if you are
-   using <command>pg_ctl</command> for starting and stopping the
+   using <application>pg_ctl</application> for starting and stopping the
    server (see <xref linkend="server-start"/>), so
-   that <command>pg_ctl</command> would be the sole command you use
+   that <application>pg_ctl</application> would be the sole command you use
    for managing the database server instance.
   </para>
 
   <para>
-   <command>initdb</command> will attempt to create the directory you
+   <application>initdb</application> will attempt to create the directory you
    specify if it does not already exist.  Of course, this will fail if
-   <command>initdb</command> does not have permissions to write in the
+   <application>initdb</application> does not have permissions to write in the
    parent directory.  It's generally recommendable that the
    <productname>PostgreSQL</productname> user own not just the data
    directory but its parent directory as well, so that this should not
@@ -160,7 +160,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
   </para>
 
   <para>
-   <command>initdb</command> will refuse to run if the data directory
+   <application>initdb</application> will refuse to run if the data directory
    exists and already contains files; this is to prevent accidentally
    overwriting an existing installation.
   </para>
@@ -168,7 +168,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
   <para>
    Because the data directory contains all the data stored in the
    database, it is essential that it be secured from unauthorized
-   access. <command>initdb</command> therefore revokes access
+   access. <application>initdb</application> therefore revokes access
    permissions from everyone but the
    <productname>PostgreSQL</productname> user, and optionally, group.
    Group access, when enabled, is read-only.  This allows an unprivileged
@@ -193,7 +193,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
    client authentication setup allows any local user to connect to the
    database and even become the database superuser. If you do not
    trust other local users, we recommend you use one of
-   <command>initdb</command>'s <option>-W</option>, <option>--pwprompt</option>
+   <application>initdb</application>'s <option>-W</option>, <option>--pwprompt</option>
    or <option>--pwfile</option> options to assign a password to the
    database superuser.<indexterm>
      <primary>password</primary>
@@ -202,7 +202,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
    Also, specify <option>-A scram-sha-256</option>
    so that the default <literal>trust</literal> authentication
    mode is not used; or modify the generated <filename>pg_hba.conf</filename>
-   file after running <command>initdb</command>, but
+   file after running <application>initdb</application>, but
    <emphasis>before</emphasis> you start the server for the first time. (Other
    reasonable approaches include using <literal>peer</literal> authentication
    or file system permissions to restrict connections. See <xref
@@ -210,14 +210,14 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
   </para>
 
   <para>
-   <command>initdb</command> also initializes the default
+   <application>initdb</application> also initializes the default
    locale<indexterm><primary>locale</primary></indexterm> for the database cluster.
    Normally, it will just take the locale settings in the environment
    and apply them to the initialized database.  It is possible to
    specify a different locale for the database; more information about
    that can be found in <xref linkend="locale"/>.  The default sort order used
    within the particular database cluster is set by
-   <command>initdb</command>, and while you can create new databases using
+   <application>initdb</application>, and while you can create new databases using
    different sort order, the order used in the template databases that initdb
    creates cannot be changed without dropping and recreating them.
    There is also a performance impact for using locales
@@ -226,7 +226,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
   </para>
 
   <para>
-   <command>initdb</command> also sets the default character set encoding
+   <application>initdb</application> also sets the default character set encoding
    for the database cluster.  Normally this should be chosen to match the
    locale setting.  For details see <xref linkend="multibyte"/>.
   </para>
@@ -341,7 +341,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
   <para>
    Before anyone can access the database, you must start the database
    server. The database server program is called
-   <command>postgres</command>.<indexterm><primary>postgres</primary></indexterm>
+   <application>postgres</application>.<indexterm><primary>postgres</primary></indexterm>
   </para>
 
   <para>
@@ -356,7 +356,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
 
   <para>
    The bare-bones way to start the server manually is just to invoke
-   <command>postgres</command> directly, specifying the location of the
+   <application>postgres</application> directly, specifying the location of the
    data directory with the <option>-D</option> option, for example:
 <screen>
 $ <userinput>postgres -D /usr/local/pgsql/data</userinput>
@@ -369,7 +369,7 @@ $ <userinput>postgres -D /usr/local/pgsql/data</userinput>
   </para>
 
   <para>
-   Normally it is better to start <command>postgres</command> in the
+   Normally it is better to start <application>postgres</application> in the
    background.  For this, use the usual Unix shell syntax:
 <screen>
 $ <userinput>postgres -D /usr/local/pgsql/data &gt;logfile 2&gt;&amp;1 &amp;</userinput>
@@ -382,7 +382,7 @@ $ <userinput>postgres -D /usr/local/pgsql/data &gt;logfile 2&gt;&amp;1 &amp;</us
   </para>
 
   <para>
-   The <command>postgres</command> program also takes a number of other
+   The <application>postgres</application> program also takes a number of other
    command-line options. For more information, see the
    <xref linkend="app-postgres"/> reference page
    and <xref linkend="runtime-config"/> below.
@@ -398,7 +398,7 @@ pg_ctl start -l logfile
 </programlisting>
    will start the server in the background and put the output into the
    named log file. The <option>-D</option> option has the same meaning
-   here as for <command>postgres</command>. <command>pg_ctl</command>
+   here as for <application>postgres</application>. <application>pg_ctl</application>
    is also capable of stopping the server.
   </para>
 
@@ -843,7 +843,7 @@ psql: error: connection to server on socket "/tmp/.s.PGSQL.5432" failed: No such
     process (<xref linkend="guc-max-worker-processes"/>), etc., in sets of 16.
     The runtime-computed parameter <xref linkend="guc-num-os-semaphores"/>
     reports the number of semaphores required.  This parameter can be viewed
-    before starting the server with a <command>postgres</command> command like:
+    before starting the server with a <application>postgres</application> command like:
 <programlisting>
 $ <userinput>postgres -D $PGDATA -C num_os_semaphores</userinput>
 </programlisting>
@@ -1454,7 +1454,7 @@ export PG_OOM_ADJUST_VALUE=0
     The runtime-computed parameter
     <xref linkend="guc-shared-memory-size-in-huge-pages"/> reports the number
     of huge pages required.  This parameter can be viewed before starting the
-    server with a <command>postgres</command> command like:
+    server with a <application>postgres</application> command like:
 <programlisting>
 $ <userinput>postgres -D $PGDATA -C shared_memory_size_in_huge_pages</userinput>
 3170
@@ -1535,7 +1535,7 @@ $ <userinput>cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages</userinp
   <para>
    There are several ways to shut down the database server.
    Under the hood, they all reduce to sending a signal to the supervisor
-   <command>postgres</command> process.
+   <application>postgres</application> process.
   </para>
 
   <para>
@@ -1548,7 +1548,7 @@ $ <userinput>cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages</userinp
 
   <para>
    When managing the server directly, you can control the type of shutdown
-   by sending different signals to the <command>postgres</command>
+   by sending different signals to the <application>postgres</application>
    process:
 
    <variablelist>
@@ -1604,7 +1604,7 @@ $ <userinput>cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages</userinp
    interface for sending these signals to shut down the server.
    Alternatively, you can send the signal directly using <command>kill</command>
    on non-Windows systems.
-   The <acronym>PID</acronym> of the <command>postgres</command> process can be
+   The <acronym>PID</acronym> of the <application>postgres</application> process can be
    found using the <command>ps</command> program, or from the file
    <filename>postmaster.pid</filename> in the data directory. For
    example, to do a fast shutdown:
@@ -1618,7 +1618,7 @@ $ <userinput>kill -INT `head -1 /usr/local/pgsql/data/postmaster.pid`</userinput
     It is best not to use <systemitem>SIGKILL</systemitem> to shut down the
     server.  Doing so will prevent the server from releasing shared memory and
     semaphores.  Furthermore, <systemitem>SIGKILL</systemitem> kills
-    the <command>postgres</command> process without letting it relay the
+    the <application>postgres</application> process without letting it relay the
     signal to its subprocesses, so it might be necessary to kill the
     individual subprocesses by hand as well.
    </para>

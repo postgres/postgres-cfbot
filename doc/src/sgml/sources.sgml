@@ -987,7 +987,7 @@ MemoryContextSwitchTo(MemoryContext context)
      Barring special arrangements code in signal handlers may only
      call async-signal safe functions (as defined in POSIX) and access
      variables of type <literal>volatile sig_atomic_t</literal>. A few
-     functions in <command>postgres</command> are also deemed signal safe, importantly
+     functions in <application>postgres</application> are also deemed signal safe, importantly
      <function>SetLatch()</function>.
     </para>
     <para>
