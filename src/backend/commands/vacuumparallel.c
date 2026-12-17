@@ -264,7 +264,7 @@ struct ParallelVacuumState
 	BufferAccessStrategy bstrategy;
 
 	/*
-	 * Error reporting state.  The error callback is set only for workers
+	 * Error reporting state. The error callback is set for leader and worker
 	 * processes during parallel index vacuum.
 	 */
 	char	   *relnamespace;
@@ -511,6 +511,10 @@ parallel_vacuum_init(Relation rel, Relation *indrels, int nindexes,
 					   PARALLEL_VACUUM_KEY_QUERY_TEXT, sharedquery);
 	}
 
+	/* Copy the names of heap rel for error reporting purposes */
+	pvs->relnamespace = get_namespace_name(RelationGetNamespace(rel));
+	pvs->relname = pstrdup(RelationGetRelationName(rel));
+
 	/* Success -- return parallel vacuum state */
 	return pvs;
 }
@@ -551,6 +555,8 @@ parallel_vacuum_end(ParallelVacuumState *pvs, IndexBulkDeleteResult **istats)
 	if (AmAutoVacuumWorkerProcess())
 		pv_shared_cost_params = NULL;
 
+	pfree(pvs->relnamespace);
+	pfree(pvs->relname);
 	pfree(pvs->will_parallel_vacuum);
 	pfree(pvs);
 }
@@ -864,6 +870,7 @@ parallel_vacuum_process_all_indexes(ParallelVacuumState *pvs, int num_index_scan
 {
 	int			nworkers;
 	PVIndVacStatus new_status;
+	ErrorContextCallback errcallback;
 
 	Assert(!IsParallelWorker());
 
@@ -977,6 +984,12 @@ parallel_vacuum_process_all_indexes(ParallelVacuumState *pvs, int num_index_scan
 							pvs->pcxt->nworkers_launched, nworkers)));
 	}
 
+	/* Setup error traceback support for ereport() */
+	errcallback.callback = parallel_vacuum_error_callback;
+	errcallback.arg = pvs;
+	errcallback.previous = error_context_stack;
+	error_context_stack = &errcallback;
+
 	/* Vacuum the indexes that can be processed by only leader process */
 	parallel_vacuum_process_unsafe_indexes(pvs);
 
@@ -985,6 +998,9 @@ parallel_vacuum_process_all_indexes(ParallelVacuumState *pvs, int num_index_scan
 	 * parallel-safe indexes in the case where no workers are launched.
 	 */
 	parallel_vacuum_process_safe_indexes(pvs);
+
+	/* Pop the error context stack */
+	error_context_stack = errcallback.previous;
 
 	/*
 	 * Next, accumulate buffer and WAL usage.  (This must wait for the workers
