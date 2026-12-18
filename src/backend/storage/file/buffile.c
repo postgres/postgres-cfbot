@@ -1820,7 +1820,7 @@ BufFileSeekPos(BufFile *file, int64 offset, int whence)
  *
  * Like BufFileSeekPos(), with an absolute position given as a segment number
  * and an offset in it.  A relative seek uses only the offset, and a seek to
- * the end ignores both.
+ * the end ignores both.  Kept for callers outside core.
  */
 int
 BufFileSeek(BufFile *file, int fileno, pgoff_t offset, int whence)
@@ -1860,7 +1860,8 @@ BufFileTellPos(BufFile *file)
  *
  * Like BufFileTellPos(), as a segment number and an offset in it.  The offset
  * is always less than MAX_PHYSICAL_FILESIZE: the end of a full segment is
- * reported as the start of the next one, which may not exist yet.
+ * reported as the start of the next one, which may not exist yet.  Kept
+ * for callers outside core.
  */
 void
 BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
@@ -2055,7 +2056,7 @@ BufFileTruncatePos(BufFile *file, int64 size)
 
 /*
  * Like BufFileTruncatePos(), with the size given as a segment number and an
- * offset in it.
+ * offset in it.  Kept for callers outside core.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
