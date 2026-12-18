@@ -41,13 +41,35 @@ typedef struct TwoPhasePgStatRecord
 	bool		truncdropped;	/* was the relation truncated/dropped? */
 } TwoPhasePgStatRecord;
 
+/*
+ * Extended 2PC state for counters affected by truncate/drop. Keep the
+ * existing record as the prefix so that prepared transactions created by an
+ * older binary remain readable after a minor-version update.
+ */
+typedef struct TwoPhasePgStatRecordV2
+{
+	TwoPhasePgStatRecord base;
+	PgStat_Counter delta_live_tuples;
+	PgStat_Counter delta_dead_tuples;
+	PgStat_Counter ins_since_vacuum;
+	PgStat_Counter ins_since_vacuum_pre_truncdrop;
+	PgStat_Counter delta_dead_tuples_pre_truncdrop;
+} TwoPhasePgStatRecordV2;
+
 
 static PgStat_RelationStatus *pgstat_prep_relation_pending(PgStat_Kind kind,
-														   Oid rel_id, bool isshared);
+														   Oid rel_id, bool isshared,
+														   PgStat_EntryRef **entry_ref_p);
 static void add_tabstat_xact_level(PgStat_RelationStatus *pgstat_info, int nest_level);
 static void ensure_tabstat_xact_level(PgStat_RelationStatus *pgstat_info);
-static void save_truncdrop_counters(PgStat_TableXactStatus *trans, bool is_drop);
+static bool has_truncdropped_ancestor(PgStat_TableXactStatus *trans);
+static void flush_truncdrop_pending_counters(PgStat_TableXactStatus *trans);
+static void save_truncdrop_counters(PgStat_TableXactStatus *trans);
 static void restore_truncdrop_counters(PgStat_TableXactStatus *trans);
+static void apply_truncdrop_shared_counters(PgStat_EntryRef *entry_ref,
+											PgStat_Counter live_tuples,
+											PgStat_Counter dead_tuples,
+											PgStat_Counter ins_since_vacuum);
 
 /*
  * Determine the stats kind for a relation based on its relkind.
@@ -180,7 +202,8 @@ pgstat_assoc_relation(Relation rel)
 	/* find or make the PgStat_RelationStatus entry, and update link */
 	rel->pgstat_info = pgstat_prep_relation_pending(kind,
 													RelationGetRelid(rel),
-													rel->rd_rel->relisshared);
+													rel->rd_rel->relisshared,
+													NULL);
 
 	/* don't allow link a stats to multiple relcache entries */
 	Assert(rel->pgstat_info->relation == NULL);
@@ -249,7 +272,18 @@ pgstat_drop_relation(Relation rel)
 	if (pgstat_info->tab.trans &&
 		pgstat_info->tab.trans->nest_level == nest_level)
 	{
-		save_truncdrop_counters(pgstat_info->tab.trans, true);
+		flush_truncdrop_pending_counters(pgstat_info->tab.trans);
+		if (!pgstat_info->tab.trans->truncdropped)
+		{
+			pgstat_info->tab.trans->delta_dead_tuples_pre_truncdrop =
+				pgstat_info->tab.counts_xact.delta_dead_tuples +
+				pgstat_info->tab.trans->tuples_inserted +
+				pgstat_info->tab.trans->tuples_updated;
+			pgstat_info->tab.trans->ins_since_vacuum_pre_truncdrop =
+				pgstat_info->tab.counts_xact.ins_since_vacuum +
+				pgstat_info->tab.trans->tuples_inserted;
+		}
+		save_truncdrop_counters(pgstat_info->tab.trans);
 		pgstat_info->tab.trans->tuples_inserted = 0;
 		pgstat_info->tab.trans->tuples_updated = 0;
 		pgstat_info->tab.trans->tuples_deleted = 0;
@@ -501,10 +535,29 @@ pgstat_count_truncate(Relation rel)
 		Assert(pgstat_info->kind == PGSTAT_KIND_RELATION);
 
 		ensure_tabstat_xact_level(pgstat_info);
-		save_truncdrop_counters(pgstat_info->tab.trans, false);
+		flush_truncdrop_pending_counters(pgstat_info->tab.trans);
+		if (!pgstat_info->tab.trans->truncdropped)
+		{
+			pgstat_info->tab.trans->delta_dead_tuples_pre_truncdrop =
+				pgstat_info->tab.counts_xact.delta_dead_tuples +
+				pgstat_info->tab.trans->tuples_inserted +
+				pgstat_info->tab.trans->tuples_updated;
+			pgstat_info->tab.trans->ins_since_vacuum_pre_truncdrop =
+				pgstat_info->tab.counts_xact.ins_since_vacuum +
+				pgstat_info->tab.trans->tuples_inserted;
+		}
+		save_truncdrop_counters(pgstat_info->tab.trans);
 		pgstat_info->tab.trans->tuples_inserted = 0;
 		pgstat_info->tab.trans->tuples_updated = 0;
 		pgstat_info->tab.trans->tuples_deleted = 0;
+
+		/*
+		 * ins_since_vacuum lives in the pending entry, which may already hold
+		 * counts from aborted subtransactions or earlier transactions not yet
+		 * flushed. It was saved above, so an abort can restore it.
+		 */
+		pgstat_info->tab.counts_xact.ins_since_vacuum = 0;
+		pgstat_info->tab.counts_xact.delta_dead_tuples = 0;
 	}
 }
 
@@ -622,6 +675,51 @@ find_relstat_entry_kind(PgStat_Kind kind, Oid rel_id)
 }
 
 /*
+ * Apply committed truncate/drop statistics while the transaction still holds
+ * its relation locks. The regular end of xact processing retains the action
+ * counters but does not report the physical tuple counts again.
+ */
+void
+AtEOXact_PgStat_Relations_PreLocks(PgStat_SubXactStatus *xact_state)
+{
+	PgStat_TableXactStatus *trans;
+
+	for (trans = xact_state->first; trans != NULL; trans = trans->next)
+	{
+		PgStat_EntryRef *entry_ref;
+		PgStat_RelationStatus *relstat;
+		Oid			dboid;
+
+		Assert(trans->nest_level == 1);
+		Assert(trans->upper == NULL);
+
+		if (!trans->truncdropped)
+			continue;
+
+		relstat = trans->parent;
+		Assert(relstat->tab.trans == trans);
+
+		dboid = relstat->tab.shared ? InvalidOid : MyDatabaseId;
+		entry_ref = pgstat_fetch_pending_entry(PGSTAT_KIND_RELATION, dboid,
+											   relstat->tab.id);
+
+		Assert(entry_ref != NULL);
+
+		if (entry_ref != NULL)
+			apply_truncdrop_shared_counters(entry_ref,
+											trans->tuples_inserted - trans->tuples_deleted,
+											relstat->tab.counts_xact.delta_dead_tuples +
+											trans->tuples_updated + trans->tuples_deleted,
+											relstat->tab.counts_xact.ins_since_vacuum +
+											trans->tuples_inserted);
+
+		relstat->tab.counts_xact.delta_live_tuples = 0;
+		relstat->tab.counts_xact.delta_dead_tuples = 0;
+		relstat->tab.counts_xact.ins_since_vacuum = 0;
+	}
+}
+
+/*
  * Perform relation stats specific end-of-transaction work. Helper for
  * AtEOXact_PgStat.
  *
@@ -655,19 +753,15 @@ AtEOXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool isCommit)
 			trans->tuples_newpage_updated;
 		if (isCommit)
 		{
-			relstat->tab.truncdropped = trans->truncdropped;
-			if (trans->truncdropped)
+			if (!trans->truncdropped)
 			{
-				/* forget live/dead stats seen by backend thus far */
-				relstat->tab.counts_xact.delta_live_tuples = 0;
-				relstat->tab.counts_xact.delta_dead_tuples = 0;
+				/* insert adds a live tuple, delete removes one */
+				relstat->tab.counts_xact.delta_live_tuples +=
+					trans->tuples_inserted - trans->tuples_deleted;
+				/* update and delete each create a dead tuple */
+				relstat->tab.counts_xact.delta_dead_tuples +=
+					trans->tuples_updated + trans->tuples_deleted;
 			}
-			/* insert adds a live tuple, delete removes one */
-			relstat->tab.counts_xact.delta_live_tuples +=
-				trans->tuples_inserted - trans->tuples_deleted;
-			/* update and delete each create a dead tuple */
-			relstat->tab.counts_xact.delta_dead_tuples +=
-				trans->tuples_updated + trans->tuples_deleted;
 			/* insert, update, delete each count as one change event */
 			relstat->tab.counts_xact.changed_tuples +=
 				trans->tuples_inserted + trans->tuples_updated +
@@ -675,11 +769,21 @@ AtEOXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool isCommit)
 		}
 		else
 		{
-			/* inserted tuples are dead, deleted tuples are unaffected */
-			relstat->tab.counts_xact.delta_dead_tuples +=
-				trans->tuples_inserted + trans->tuples_updated;
+			/*
+			 * Inserted and updated tuples are dead, while deleted tuples are
+			 * unaffected. After a truncate/drop, restore_truncdrop_counters()
+			 * already restored the dead tuple delta for changes made before
+			 * it. Changes made after it were in the discarded relfilenode.
+			 */
+			if (!trans->truncdropped)
+				relstat->tab.counts_xact.delta_dead_tuples +=
+					trans->tuples_inserted + trans->tuples_updated;
 			/* an aborted xact generates no changed_tuple events */
 		}
+
+		if (!trans->truncdropped)
+			relstat->tab.counts_xact.ins_since_vacuum += trans->tuples_inserted;
+
 		relstat->tab.trans = NULL;
 	}
 }
@@ -713,7 +817,29 @@ AtEOSubXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool isCommit, in
 				if (trans->truncdropped)
 				{
 					/* propagate the truncate/drop status one level up */
-					save_truncdrop_counters(trans->upper, false);
+					if (!trans->upper->truncdropped)
+					{
+						trans->upper->delta_dead_tuples_pre_truncdrop =
+							trans->delta_dead_tuples_pre_truncdrop +
+							trans->upper->tuples_inserted +
+							trans->upper->tuples_updated;
+						trans->upper->ins_since_vacuum_pre_truncdrop =
+							trans->ins_since_vacuum_pre_truncdrop +
+							trans->upper->tuples_inserted;
+						save_truncdrop_counters(trans->upper);
+
+						/*
+						 * Include the child's counts from before the
+						 * propagated truncate/drop in the parent's abort
+						 * snapshot.
+						 */
+						trans->upper->inserted_pre_truncdrop +=
+							trans->inserted_pre_truncdrop;
+						trans->upper->updated_pre_truncdrop +=
+							trans->updated_pre_truncdrop;
+						trans->upper->deleted_pre_truncdrop +=
+							trans->deleted_pre_truncdrop;
+					}
 					/* replace upper xact stats with ours */
 					trans->upper->tuples_inserted = trans->tuples_inserted;
 					trans->upper->tuples_updated = trans->tuples_updated;
@@ -767,9 +893,14 @@ AtEOSubXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool isCommit, in
 				trans->tuples_hot_updated;
 			relstat->tab.counts_xact.tuples_newpage_updated +=
 				trans->tuples_newpage_updated;
-			/* inserted tuples are dead, deleted tuples are unaffected */
-			relstat->tab.counts_xact.delta_dead_tuples +=
-				trans->tuples_inserted + trans->tuples_updated;
+			if (!trans->truncdropped)
+			{
+				/* inserted tuples are dead, deleted tuples are unaffected */
+				relstat->tab.counts_xact.delta_dead_tuples +=
+					trans->tuples_inserted + trans->tuples_updated;
+				relstat->tab.counts_xact.ins_since_vacuum +=
+					trans->tuples_inserted;
+			}
 			relstat->tab.trans = trans->upper;
 			pfree(trans);
 		}
@@ -787,34 +918,45 @@ AtPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 
 	for (trans = xact_state->first; trans != NULL; trans = trans->next)
 	{
-		PgStat_RelationStatus *relstat PG_USED_FOR_ASSERTS_ONLY;
-		TwoPhasePgStatRecord record;
+		PgStat_RelationStatus *relstat;
+		TwoPhasePgStatRecordV2 record;
 
 		Assert(trans->nest_level == 1);
 		Assert(trans->upper == NULL);
 		relstat = trans->parent;
 		Assert(relstat->tab.trans == trans);
 
-		record.tuples_inserted = trans->tuples_inserted;
-		record.tuples_updated = trans->tuples_updated;
-		record.tuples_deleted = trans->tuples_deleted;
-		record.inserted_pre_truncdrop = trans->inserted_pre_truncdrop;
-		record.updated_pre_truncdrop = trans->updated_pre_truncdrop;
-		record.deleted_pre_truncdrop = trans->deleted_pre_truncdrop;
-		record.id = relstat->tab.id;
-		record.shared = relstat->tab.shared;
-		record.truncdropped = trans->truncdropped;
+		record.base.tuples_inserted = trans->tuples_inserted;
+		record.base.tuples_updated = trans->tuples_updated;
+		record.base.tuples_deleted = trans->tuples_deleted;
+		record.base.inserted_pre_truncdrop = trans->inserted_pre_truncdrop;
+		record.base.updated_pre_truncdrop = trans->updated_pre_truncdrop;
+		record.base.deleted_pre_truncdrop = trans->deleted_pre_truncdrop;
+		record.base.id = relstat->tab.id;
+		record.base.shared = relstat->tab.shared;
+		record.base.truncdropped = trans->truncdropped;
+		if (trans->truncdropped)
+		{
+			record.delta_live_tuples = relstat->tab.counts_xact.delta_live_tuples;
+			record.delta_dead_tuples = relstat->tab.counts_xact.delta_dead_tuples;
+			record.ins_since_vacuum = relstat->tab.counts_xact.ins_since_vacuum;
+			record.ins_since_vacuum_pre_truncdrop =
+				trans->ins_since_vacuum_pre_truncdrop;
+			record.delta_dead_tuples_pre_truncdrop =
+				trans->delta_dead_tuples_pre_truncdrop;
 
-		RegisterTwoPhaseRecord(TWOPHASE_RM_PGSTAT_ID, 0,
-							   &record, sizeof(TwoPhasePgStatRecord));
+			RegisterTwoPhaseRecord(TWOPHASE_RM_PGSTAT_ID, 0,
+								   &record, sizeof(TwoPhasePgStatRecordV2));
+		}
+		else
+			RegisterTwoPhaseRecord(TWOPHASE_RM_PGSTAT_ID, 0,
+								   &record.base, sizeof(TwoPhasePgStatRecord));
 	}
 }
 
 /*
- * All we need do here is unlink the transaction stats state from the
- * nontransactional state.  The nontransactional action counts will be
- * reported to the stats system immediately, while the effects on live and
- * dead tuple counts are preserved in the 2PC state file.
+ * Unlink the transaction stats state after AtPrepare_PgStat_Relations()
+ * saved the transaction-dependent counts in the 2PC state file.
  *
  * HOT and new-page update counts are not saved in the 2PC state file, so
  * add them to this backend's pending entry, to be reported from there.
@@ -835,6 +977,16 @@ PostPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 			trans->tuples_hot_updated;
 		relstat->tab.counts_xact.tuples_newpage_updated +=
 			trans->tuples_newpage_updated;
+		if (trans->truncdropped)
+		{
+			/*
+			 * These counts describe a relfilenode involved in the prepared
+			 * transaction, so do not report them before it is resolved.
+			 */
+			relstat->tab.counts_xact.delta_live_tuples = 0;
+			relstat->tab.counts_xact.delta_dead_tuples = 0;
+			relstat->tab.counts_xact.ins_since_vacuum = 0;
+		}
 		relstat->tab.trans = NULL;
 	}
 }
@@ -842,33 +994,53 @@ PostPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state)
 /*
  * 2PC processing routine for COMMIT PREPARED case.
  *
- * Load the saved counts into our local pgstats state.
+ * Load the saved counts into our local pgstats state. Apply any truncate/drop
+ * counters before the prepared transaction releases its relation locks.
  */
 void
 pgstat_twophase_postcommit(FullTransactionId fxid, uint16 info,
 						   void *recdata, uint32 len)
 {
 	TwoPhasePgStatRecord *rec = (TwoPhasePgStatRecord *) recdata;
+	TwoPhasePgStatRecordV2 *rec_v2 = (TwoPhasePgStatRecordV2 *) recdata;
+	PgStat_EntryRef *entry_ref;
 	PgStat_RelationStatus *pgstat_info;
+	bool		has_v2_fields = len >= sizeof(TwoPhasePgStatRecordV2);
 
-	/* Find or create a relstat entry for the rel */
-	pgstat_info = pgstat_prep_relation_pending(PGSTAT_KIND_RELATION, rec->id, rec->shared);
+	Assert(len == sizeof(TwoPhasePgStatRecord) || has_v2_fields);
+
+	pgstat_info = pgstat_prep_relation_pending(PGSTAT_KIND_RELATION, rec->id,
+											   rec->shared, &entry_ref);
+
+	if (rec->truncdropped)
+		apply_truncdrop_shared_counters(entry_ref,
+										rec->tuples_inserted - rec->tuples_deleted,
+										(has_v2_fields ?
+										 rec_v2->delta_dead_tuples : 0) +
+										rec->tuples_updated + rec->tuples_deleted,
+										(has_v2_fields ?
+										 rec_v2->ins_since_vacuum : 0) +
+										rec->tuples_inserted);
 
 	/* Same math as in AtEOXact_PgStat, commit case */
 	pgstat_info->tab.counts_xact.tuples_inserted += rec->tuples_inserted;
 	pgstat_info->tab.counts_xact.tuples_updated += rec->tuples_updated;
 	pgstat_info->tab.counts_xact.tuples_deleted += rec->tuples_deleted;
-	pgstat_info->tab.truncdropped = rec->truncdropped;
 	if (rec->truncdropped)
 	{
-		/* forget live/dead stats seen by backend thus far */
+		/* Do not report the physical tuple counts again */
 		pgstat_info->tab.counts_xact.delta_live_tuples = 0;
 		pgstat_info->tab.counts_xact.delta_dead_tuples = 0;
+		pgstat_info->tab.counts_xact.ins_since_vacuum = 0;
 	}
-	pgstat_info->tab.counts_xact.delta_live_tuples +=
-		rec->tuples_inserted - rec->tuples_deleted;
-	pgstat_info->tab.counts_xact.delta_dead_tuples +=
-		rec->tuples_updated + rec->tuples_deleted;
+	else
+	{
+		pgstat_info->tab.counts_xact.delta_live_tuples +=
+			rec->tuples_inserted - rec->tuples_deleted;
+		pgstat_info->tab.counts_xact.delta_dead_tuples +=
+			rec->tuples_updated + rec->tuples_deleted;
+		pgstat_info->tab.counts_xact.ins_since_vacuum += rec->tuples_inserted;
+	}
 	pgstat_info->tab.counts_xact.changed_tuples +=
 		rec->tuples_inserted + rec->tuples_updated +
 		rec->tuples_deleted;
@@ -885,10 +1057,19 @@ pgstat_twophase_postabort(FullTransactionId fxid, uint16 info,
 						  void *recdata, uint32 len)
 {
 	TwoPhasePgStatRecord *rec = (TwoPhasePgStatRecord *) recdata;
+	TwoPhasePgStatRecordV2 *rec_v2 = (TwoPhasePgStatRecordV2 *) recdata;
 	PgStat_RelationStatus *pgstat_info;
+	PgStat_Counter dead_tuples;
+	PgStat_Counter ins_since_vacuum;
+	bool		has_v2_fields = len >= sizeof(TwoPhasePgStatRecordV2);
+
+	Assert(len == sizeof(TwoPhasePgStatRecord) || has_v2_fields);
+
+	ins_since_vacuum = rec->tuples_inserted;
 
 	/* Find or create a relstat entry for the rel */
-	pgstat_info = pgstat_prep_relation_pending(PGSTAT_KIND_RELATION, rec->id, rec->shared);
+	pgstat_info = pgstat_prep_relation_pending(PGSTAT_KIND_RELATION, rec->id,
+											   rec->shared, NULL);
 
 	/* Same math as in AtEOXact_PgStat, abort case */
 	if (rec->truncdropped)
@@ -896,12 +1077,24 @@ pgstat_twophase_postabort(FullTransactionId fxid, uint16 info,
 		rec->tuples_inserted = rec->inserted_pre_truncdrop;
 		rec->tuples_updated = rec->updated_pre_truncdrop;
 		rec->tuples_deleted = rec->deleted_pre_truncdrop;
+		if (has_v2_fields)
+		{
+			ins_since_vacuum = rec_v2->ins_since_vacuum_pre_truncdrop;
+			pgstat_info->tab.counts_xact.delta_live_tuples +=
+				rec_v2->delta_live_tuples;
+		}
+		else
+			ins_since_vacuum = rec->tuples_inserted;
 	}
+	if (rec->truncdropped && has_v2_fields)
+		dead_tuples = rec_v2->delta_dead_tuples_pre_truncdrop;
+	else
+		dead_tuples = rec->tuples_inserted + rec->tuples_updated;
 	pgstat_info->tab.counts_xact.tuples_inserted += rec->tuples_inserted;
 	pgstat_info->tab.counts_xact.tuples_updated += rec->tuples_updated;
 	pgstat_info->tab.counts_xact.tuples_deleted += rec->tuples_deleted;
-	pgstat_info->tab.counts_xact.delta_dead_tuples +=
-		rec->tuples_inserted + rec->tuples_updated;
+	pgstat_info->tab.counts_xact.delta_dead_tuples += dead_tuples;
+	pgstat_info->tab.counts_xact.ins_since_vacuum += ins_since_vacuum;
 }
 
 /*
@@ -926,14 +1119,8 @@ pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref, bool nowait)
 	lstats = (PgStat_RelationStatus *) entry_ref->pending;
 	shtabstats = (PgStatShared_Relation *) entry_ref->shared_stats;
 
-	/*
-	 * Ignore entries that didn't accumulate any actual counts.  If the table
-	 * was truncated, we still need to flush the entry to reset the live/dead
-	 * counters and ins_since_vacuum even when no other counts were
-	 * accumulated.
-	 */
-	if (!lstats->tab.truncdropped &&
-		pg_memory_is_all_zeros(&lstats->tab.counts,
+	/* ignore entries that didn't accumulate any actual counts. */
+	if (pg_memory_is_all_zeros(&lstats->tab.counts,
 							   sizeof(struct PgStat_TableCounts)) &&
 		pg_memory_is_all_zeros(&lstats->tab.counts_xact,
 							   sizeof(struct PgStat_TableCountsXact)))
@@ -961,28 +1148,15 @@ pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref, bool nowait)
 	tabentry->tuples_hot_updated += lstats->tab.counts_xact.tuples_hot_updated;
 	tabentry->tuples_newpage_updated += lstats->tab.counts_xact.tuples_newpage_updated;
 
-	/*
-	 * If table was truncated/dropped, first reset the live/dead counters.
-	 */
-	if (lstats->tab.truncdropped)
-	{
-		tabentry->live_tuples = 0;
-		tabentry->dead_tuples = 0;
-		tabentry->ins_since_vacuum = 0;
-	}
-
 	tabentry->live_tuples += lstats->tab.counts_xact.delta_live_tuples;
 	tabentry->dead_tuples += lstats->tab.counts_xact.delta_dead_tuples;
 	tabentry->mod_since_analyze += lstats->tab.counts_xact.changed_tuples;
 
 	/*
-	 * Using tuples_inserted to update ins_since_vacuum does mean that we'll
-	 * track aborted inserts too.  This isn't ideal, but otherwise probably
-	 * not worth adding an extra field for.  It may just amount to autovacuums
-	 * triggering for inserts more often than they maybe should, which is
-	 * probably not going to be common enough to be too concerned about here.
+	 * Count aborted inserts when their tuples remain in the relation, since
+	 * vacuum must process them.
 	 */
-	tabentry->ins_since_vacuum += lstats->tab.counts_xact.tuples_inserted;
+	tabentry->ins_since_vacuum += lstats->tab.counts_xact.ins_since_vacuum;
 
 	tabentry->blocks_fetched += lstats->tab.counts.blocks_fetched;
 	tabentry->blocks_hit += lstats->tab.counts.blocks_hit;
@@ -1025,9 +1199,13 @@ pgstat_relation_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts)
 /*
  * Find or create a PgStat_RelationStatus entry for rel. New entry is created and
  * initialized if not exists.
+ *
+ * If entry_ref_p is not NULL, set *entry_ref_p to the associated entry
+ * reference.
  */
 static PgStat_RelationStatus *
-pgstat_prep_relation_pending(PgStat_Kind kind, Oid rel_id, bool isshared)
+pgstat_prep_relation_pending(PgStat_Kind kind, Oid rel_id, bool isshared,
+							 PgStat_EntryRef **entry_ref_p)
 {
 	PgStat_EntryRef *entry_ref;
 	PgStat_RelationStatus *pending;
@@ -1035,6 +1213,8 @@ pgstat_prep_relation_pending(PgStat_Kind kind, Oid rel_id, bool isshared)
 	entry_ref = pgstat_prep_pending_entry(kind,
 										  isshared ? InvalidOid : MyDatabaseId,
 										  rel_id, NULL);
+	if (entry_ref_p != NULL)
+		*entry_ref_p = entry_ref;
 	pending = entry_ref->pending;
 	pending->kind = kind;
 	if (kind != PGSTAT_KIND_INDEX)
@@ -1087,23 +1267,85 @@ ensure_tabstat_xact_level(PgStat_RelationStatus *pgstat_info)
 }
 
 /*
- * Whenever a table is truncated/dropped, we save its i/u/d counters so that
- * they can be cleared, and if the (sub)xact that executed the truncate/drop
- * later aborts, the counters can be restored to the saved (pre-truncate/drop)
- * values.
- *
- * Note that for truncate we do this on the first truncate in any particular
- * subxact level only.
+ * Return whether an outer subtransaction truncated or dropped the relation.
+ */
+static bool
+has_truncdropped_ancestor(PgStat_TableXactStatus *trans)
+{
+	for (trans = trans->upper; trans != NULL; trans = trans->upper)
+	{
+		if (trans->truncdropped)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Publish physical tuple counters pending before a transaction's first
+ * truncate or drop, then remove them from the backend's pending entry.
+ * The caller must still hold the relation lock.
  */
 static void
-save_truncdrop_counters(PgStat_TableXactStatus *trans, bool is_drop)
+flush_truncdrop_pending_counters(PgStat_TableXactStatus *trans)
 {
-	if (!trans->truncdropped || is_drop)
+	PgStat_RelationStatus *relstat = trans->parent;
+	PgStat_TableCountsXact *counts = &relstat->tab.counts_xact;
+	PgStat_EntryRef *entry_ref;
+	PgStatShared_Relation *shared_entry;
+	PgStat_StatTabEntry *tabentry;
+	Oid			dboid;
+
+	if (trans->truncdropped || has_truncdropped_ancestor(trans) ||
+		(counts->delta_live_tuples == 0 &&
+		 counts->delta_dead_tuples == 0 &&
+		 counts->ins_since_vacuum == 0))
+		return;
+
+	dboid = relstat->tab.shared ? InvalidOid : MyDatabaseId;
+	entry_ref = pgstat_fetch_pending_entry(PGSTAT_KIND_RELATION, dboid,
+										   relstat->tab.id);
+
+	Assert(entry_ref != NULL);
+	if (entry_ref == NULL)
+		return;
+
+	(void) pgstat_lock_entry(entry_ref, false);
+
+	shared_entry = (PgStatShared_Relation *) entry_ref->shared_stats;
+	tabentry = &shared_entry->stats;
+	tabentry->live_tuples += counts->delta_live_tuples;
+	tabentry->dead_tuples += counts->delta_dead_tuples;
+	tabentry->ins_since_vacuum += counts->ins_since_vacuum;
+	tabentry->live_tuples = Max(tabentry->live_tuples, 0);
+	tabentry->dead_tuples = Max(tabentry->dead_tuples, 0);
+
+	pgstat_unlock_entry(entry_ref);
+
+	counts->delta_live_tuples = 0;
+	counts->delta_dead_tuples = 0;
+	counts->ins_since_vacuum = 0;
+}
+
+/*
+ * Whenever a table is truncated/dropped, we save its counters so that they
+ * can be cleared, and if the (sub)xact that executed the truncate/drop later
+ * aborts, the counters can be restored to the saved (pre-truncate/drop)
+ * values.
+ *
+ * We do this on the first truncate or drop in any particular subxact level
+ * only.
+ */
+static void
+save_truncdrop_counters(PgStat_TableXactStatus *trans)
+{
+	if (!trans->truncdropped)
 	{
 		trans->inserted_pre_truncdrop = trans->tuples_inserted;
 		trans->updated_pre_truncdrop = trans->tuples_updated;
 		trans->deleted_pre_truncdrop = trans->tuples_deleted;
 		trans->truncdropped = true;
+		pgstat_xact_mark_relation_truncdropped();
 	}
 }
 
@@ -1118,5 +1360,38 @@ restore_truncdrop_counters(PgStat_TableXactStatus *trans)
 		trans->tuples_inserted = trans->inserted_pre_truncdrop;
 		trans->tuples_updated = trans->updated_pre_truncdrop;
 		trans->tuples_deleted = trans->deleted_pre_truncdrop;
+		trans->parent->tab.counts_xact.delta_dead_tuples =
+			trans->delta_dead_tuples_pre_truncdrop;
+		trans->parent->tab.counts_xact.ins_since_vacuum =
+			trans->ins_since_vacuum_pre_truncdrop;
 	}
+}
+
+/*
+ * Publish counters that describe the current physical contents of a relation.
+ * The caller must still hold the relation lock that serialized the truncate or
+ * drop with later transactions and must supply a pinned stats reference.
+ * A drop removes the stats entry later, but processing it here too avoids
+ * carrying a separate truncate/drop marker through transactional and 2PC
+ * state.
+ */
+static void
+apply_truncdrop_shared_counters(PgStat_EntryRef *entry_ref,
+								PgStat_Counter live_tuples,
+								PgStat_Counter dead_tuples,
+								PgStat_Counter ins_since_vacuum)
+{
+	PgStatShared_Relation *shared_entry;
+	PgStat_StatTabEntry *tabentry;
+
+	(void) pgstat_lock_entry(entry_ref, false);
+
+	shared_entry = (PgStatShared_Relation *) entry_ref->shared_stats;
+	tabentry = &shared_entry->stats;
+
+	tabentry->live_tuples = Max(live_tuples, 0);
+	tabentry->dead_tuples = Max(dead_tuples, 0);
+	tabentry->ins_since_vacuum = ins_since_vacuum;
+
+	pgstat_unlock_entry(entry_ref);
 }

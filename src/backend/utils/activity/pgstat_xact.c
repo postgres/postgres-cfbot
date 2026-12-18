@@ -31,6 +31,43 @@ static void AtEOSubXact_PgStat_DroppedStats(PgStat_SubXactStatus *xact_state,
 											bool isCommit, int nestDepth);
 
 static PgStat_SubXactStatus *pgStatXactStack = NULL;
+static bool pgStatXactHadRelationTruncdrop = false;
+
+
+/*
+ * Mark the current transaction as having relation truncate/drop stats.
+ *
+ * An aborted subtransaction can leave this set, causing only an unnecessary
+ * scan at top-level commit.
+ */
+void
+pgstat_xact_mark_relation_truncdropped(void)
+{
+	pgStatXactHadRelationTruncdrop = true;
+}
+
+
+/*
+ * Apply committed relation statistics resets before transaction locks are
+ * released. This prevents a later transaction from reporting changes before
+ * the reset becomes visible.
+ */
+void
+AtEOXact_PgStat_PreLocks(void)
+{
+	PgStat_SubXactStatus *xact_state = pgStatXactStack;
+
+	if (!pgStatXactHadRelationTruncdrop)
+		return;
+
+	if (xact_state != NULL)
+	{
+		Assert(xact_state->nest_level == 1);
+		Assert(xact_state->prev == NULL);
+
+		AtEOXact_PgStat_Relations_PreLocks(xact_state);
+	}
+}
 
 
 /*
@@ -54,6 +91,7 @@ AtEOXact_PgStat(bool isCommit, bool parallel)
 		AtEOXact_PgStat_DroppedStats(xact_state, isCommit);
 	}
 	pgStatXactStack = NULL;
+	pgStatXactHadRelationTruncdrop = false;
 
 	/* Make sure any stats snapshot is thrown away */
 	pgstat_clear_snapshot();
@@ -225,6 +263,7 @@ PostPrepare_PgStat(void)
 		PostPrepare_PgStat_Relations(xact_state);
 	}
 	pgStatXactStack = NULL;
+	pgStatXactHadRelationTruncdrop = false;
 
 	/* Make sure any stats snapshot is thrown away */
 	pgstat_clear_snapshot();

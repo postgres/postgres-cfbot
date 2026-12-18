@@ -801,6 +801,7 @@ extern void pgstat_lock_snapshot_cb(void);
  */
 
 extern void AtEOXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool isCommit);
+extern void AtEOXact_PgStat_Relations_PreLocks(PgStat_SubXactStatus *xact_state);
 extern void AtEOSubXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool isCommit, int nestDepth);
 extern void AtPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state);
 extern void PostPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state);
@@ -895,6 +896,7 @@ extern void pgstat_subscription_reset_timestamp_cb(PgStatShared_Common *header, 
  */
 
 extern PgStat_SubXactStatus *pgstat_get_xact_stack_level(int nest_level);
+extern void pgstat_xact_mark_relation_truncdropped(void);
 extern void pgstat_drop_transactional(PgStat_Kind kind, Oid dboid, uint64 objid);
 extern void pgstat_create_transactional(PgStat_Kind kind, Oid dboid, uint64 objid);
 
