@@ -46,6 +46,7 @@
 #include "postgres.h"
 
 #include "commands/tablespace.h"
+#include "common/int.h"
 #include "executor/instrument.h"
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -850,6 +851,58 @@ BufFileTell(BufFile *file, int *fileno, pgoff_t *offset)
 }
 
 /*
+ * BufFileSeekPos
+ *
+ * Like BufFileSeek(), with the position given as one byte offset into the
+ * logical file.
+ *
+ * Result is 0 if OK, EOF if the position would be negative, would overflow,
+ * or lies past the last segment of the file, in which case the logical
+ * position is not moved.
+ */
+int
+BufFileSeekPos(BufFile *file, int64 offset, int whence)
+{
+	int64		newPos;
+
+	switch (whence)
+	{
+		case SEEK_SET:
+			newPos = offset;
+			break;
+		case SEEK_CUR:
+			if (pg_add_s64_overflow(BufFileTellPos(file), offset, &newPos))
+				return EOF;
+			break;
+		case SEEK_END:
+			/* BufFileSize() sees only what has been written out */
+			BufFileFlush(file);
+			if (pg_add_s64_overflow(BufFileSize(file), offset, &newPos))
+				return EOF;
+			break;
+		default:
+			elog(ERROR, "invalid whence: %d", whence);
+			return EOF;
+	}
+	if (newPos < 0 || newPos / MAX_PHYSICAL_FILESIZE > INT_MAX)
+		return EOF;
+	return BufFileSeek(file, (int) (newPos / MAX_PHYSICAL_FILESIZE),
+					   (pgoff_t) (newPos % MAX_PHYSICAL_FILESIZE), SEEK_SET);
+}
+
+/*
+ * BufFileTellPos
+ *
+ * Like ftell(): the position in bytes from the start of the logical file.
+ */
+int64
+BufFileTellPos(BufFile *file)
+{
+	return (int64) file->curFile * MAX_PHYSICAL_FILESIZE +
+		file->curOffset + file->pos;
+}
+
+/*
  * BufFileSeekBlock --- block-oriented seek
  *
  * Performs absolute seek to the start of the n'th BLCKSZ-sized block of
@@ -933,18 +986,19 @@ BufFileAppend(BufFile *target, BufFile *source)
 }
 
 /*
- * BufFileTruncate
+ * BufFileTruncatePos
  *
- * Truncate a BufFile to the given fileno and offset.
+ * Truncate a BufFile to the given size.
  */
 void
-BufFileTruncate(BufFile *file, int fileno, pgoff_t offset)
+BufFileTruncatePos(BufFile *file, int64 size)
 {
-	int64		size = (int64) fileno * MAX_PHYSICAL_FILESIZE + offset;
+	int			fileno;
+	pgoff_t		offset;
 	int64		bufstart;
 
 	Assert(!file->readOnly);
-	Assert(fileno >= 0 && offset >= 0);
+	Assert(size >= 0);
 
 	/*
 	 * Flush any unwritten data, but only for a fileset's file, which others
@@ -954,10 +1008,7 @@ BufFileTruncate(BufFile *file, int fileno, pgoff_t offset)
 	if (file->fileset != NULL)
 		BufFileFlush(file);
 
-	/*
-	 * Name the point by the segment holding the byte before it, as
-	 * BufFileSeek() does; BufFileTell() can give an offset past a segment.
-	 */
+	/* The last component file that stays, and where it ends */
 	fileno = size > 0 ? (int) ((size - 1) / MAX_PHYSICAL_FILESIZE) : 0;
 	offset = (pgoff_t) (size - (int64) fileno * MAX_PHYSICAL_FILESIZE);
 
@@ -1009,12 +1060,12 @@ BufFileTruncate(BufFile *file, int fileno, pgoff_t offset)
 }
 
 /*
- * Truncate a BufFile created by BufFileCreateFileSet up to the given fileno
- * and the offset.
+ * Like BufFileTruncatePos(), with the size given as a segment number and an
+ * offset in it.
  */
 void
 BufFileTruncateFileSet(BufFile *file, int fileno, pgoff_t offset)
 {
-	Assert(file->fileset != NULL);
-	BufFileTruncate(file, fileno, offset);
+	Assert(file->fileset != NULL && fileno >= 0);
+	BufFileTruncatePos(file, (int64) fileno * MAX_PHYSICAL_FILESIZE + offset);
 }

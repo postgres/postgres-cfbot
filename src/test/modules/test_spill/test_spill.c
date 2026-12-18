@@ -349,33 +349,15 @@ op_fileset(BufFileSpillStress *s)
 	}
 }
 
-/* Cut a temporary file back to a segment number and an offset in it */
-static void
-truncate_temp(BufFile *f, int fileno, pgoff_t offset)
-{
-	BufFileTruncate(f, fileno, offset);
-}
-
-/*
- * Cut a temporary file back, as undoing a failed write does.  A cut at the
- * end of a segment is named either way, as the start of the next or as an
- * offset of a full segment.
- */
+/* Cut a temporary file back, as undoing a failed write does */
 static void
 op_truncate_temp(BufFileSpillStress *s)
 {
 	int64		target = rnd_pos(s);
-	int			fileno = (int) (target / SEGSIZE);
-	pgoff_t		offset = (pgoff_t) (target % SEGSIZE);
 
-	if (offset == 0 && fileno > 0 && rnd(s, 0, 1) == 0)
-	{
-		fileno--;
-		offset = (pgoff_t) SEGSIZE;
-	}
-	snprintf(s->lastop, sizeof(s->lastop), "truncate temporary to (%d, " INT64_FORMAT ")",
-			 fileno, (int64) offset);
-	truncate_temp(s->f, fileno, offset);
+	snprintf(s->lastop, sizeof(s->lastop), "truncate temporary to " INT64_FORMAT,
+			 target);
+	BufFileTruncatePos(s->f, target);
 	memset(s->data + (target - s->base), 0, s->size - target);
 	s->size = target;
 	s->pos = Min(s->pos, target);
@@ -601,7 +583,7 @@ check_truncate_temp_across_segments(void)
 
 	write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
 	BufFileSeek(f, 1, 5, SEEK_SET);
-	truncate_temp(f, 0, (pgoff_t) (SEGSIZE - 2));
+	BufFileTruncatePos(f, SEGSIZE - 2);
 	BufFileTell(f, &fileno, &offset);
 	ok = fileno == 0 && offset == SEGSIZE - 2 && BufFileRead(f, buf, 1) == 0;
 	write_out(f, 0, (pgoff_t) (SEGSIZE - 2), "ab", 2);
@@ -688,13 +670,13 @@ check_truncate_temp_in_hole(void)
 	BufFile    *f = file_with_hole();
 	bool		ok;
 
-	truncate_temp(f, 0, 100);
+	BufFileTruncatePos(f, 100);
 	ok = tell_pos(f) == 100 && reads_as(f, 0, 100, "0123456789", 10, NULL, 0);
 	BufFileWrite(f, "y", 1);
 	ok = ok && reads_as(f, 0, 101, "0123456789", 10, "y", 1);
-	truncate_temp(f, 0, 50);
+	BufFileTruncatePos(f, 50);
 	ok = ok && reads_as(f, 0, 50, "0123456789", 10, NULL, 0);
-	truncate_temp(f, 0, 5);
+	BufFileTruncatePos(f, 5);
 	ok = ok && reads_as(f, 0, 5, "01234", 5, NULL, 0);
 	BufFileClose(f);
 	return ok;
@@ -707,14 +689,14 @@ check_truncate_temp_at_buffer(void)
 	BufFile    *f = file_with_hole();
 	bool		ok;
 
-	truncate_temp(f, 0, 3 * BLCKSZ);
+	BufFileTruncatePos(f, 3 * BLCKSZ);
 	ok = tell_pos(f) == 3 * BLCKSZ &&
 		reads_as(f, 0, 3 * BLCKSZ, "0123456789", 10, NULL, 0);
 	BufFileClose(f);
 
 	f = file_with_hole();
 	BufFileWrite(f, "yz", 2);
-	truncate_temp(f, 0, 3 * BLCKSZ + 1);
+	BufFileTruncatePos(f, 3 * BLCKSZ + 1);
 	ok = ok && tell_pos(f) == 3 * BLCKSZ + 1 &&
 		reads_as(f, 0, 3 * BLCKSZ + 1, "0123456789", 10, "x", 1);
 	BufFileClose(f);
@@ -738,9 +720,9 @@ check_truncate_temp_on_disk(void)
 	write_out(f, 0, 0, data, 100);
 	seek_to(f, 50);
 	BufFileReadExact(f, &c, 1);
-	truncate_temp(f, 0, 70);
+	BufFileTruncatePos(f, 70);
 	ok = reads_as(f, 0, 70, data, 70, NULL, 0);
-	truncate_temp(f, 0, 20);
+	BufFileTruncatePos(f, 20);
 	ok = ok && reads_as(f, 0, 20, data, 20, NULL, 0);
 	BufFileClose(f);
 
@@ -748,42 +730,33 @@ check_truncate_temp_on_disk(void)
 	write_out(f, 0, 0, data, 100);
 	seek_to(f, 100);
 	BufFileWrite(f, data, 50);
-	truncate_temp(f, 0, 80);
+	BufFileTruncatePos(f, 80);
 	ok = ok && reads_as(f, 0, 80, data, 80, NULL, 0);
 	BufFileClose(f);
 	return ok;
 }
 
-/*
- * Cuts at and past the end of a full segment, named as an offset in it or in
- * the next, and a cut into a buffer that spans the two
- */
+/* Truncations around the end of a full segment */
 static bool
 check_truncate_temp_segment_end(void)
 {
 	BufFile    *f;
 	bool		ok = true;
 
-	/* At the end, given as the end of the first segment and as the next */
-	for (int form = 0; form < 2; form++)
-	{
-		f = BufFileCreateTemp(false);
-		write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
-		BufFileSeek(f, 1, 0, SEEK_SET);
-		if (form == 0)
-			truncate_temp(f, 0, (pgoff_t) SEGSIZE);
-		else
-			truncate_temp(f, 1, 0);
-		ok = ok && tell_pos(f) == SEGSIZE;
-		BufFileWrite(f, "ab", 2);
-		ok = ok && reads_as(f, SEGSIZE - 5, 7, "01234ab", 7, NULL, 0);
-		BufFileClose(f);
-	}
-
-	/* Past it, given as an offset in the first segment */
+	/* At the end */
 	f = BufFileCreateTemp(false);
 	write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
-	truncate_temp(f, 0, (pgoff_t) (SEGSIZE + 3));
+	BufFileSeekPos(f, SEGSIZE, SEEK_SET);
+	BufFileTruncatePos(f, SEGSIZE);
+	ok = ok && tell_pos(f) == SEGSIZE;
+	BufFileWrite(f, "ab", 2);
+	ok = ok && reads_as(f, SEGSIZE - 5, 7, "01234ab", 7, NULL, 0);
+	BufFileClose(f);
+
+	/* Past it */
+	f = BufFileCreateTemp(false);
+	write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
+	BufFileTruncatePos(f, SEGSIZE + 3);
 	ok = ok && reads_as(f, SEGSIZE - 5, 8, "01234567", 8, NULL, 0);
 	BufFileClose(f);
 
@@ -791,9 +764,9 @@ check_truncate_temp_segment_end(void)
 	f = BufFileCreateTemp(false);
 	seek_to(f, SEGSIZE - 10);
 	BufFileWrite(f, "0123456789abcdefghij", 20);
-	truncate_temp(f, 1, 5);
+	BufFileTruncatePos(f, SEGSIZE + 5);
 	ok = ok && reads_as(f, SEGSIZE - 10, 15, "0123456789abcde", 15, NULL, 0);
-	truncate_temp(f, 0, (pgoff_t) (SEGSIZE - 20));
+	BufFileTruncatePos(f, SEGSIZE - 20);
 	ok = ok && tell_pos(f) == SEGSIZE - 20 &&
 		reads_as(f, SEGSIZE - 25, 5, NULL, 0, NULL, 0);
 	BufFileClose(f);
@@ -820,6 +793,50 @@ check_truncate_fileset_unwritten(void)
 		reads_as(f, SEGSIZE - 10, 15, "0123456789abcde", 15, NULL, 0);
 	BufFileClose(f);
 	FileSetDeleteAll(&fs);
+	return ok;
+}
+
+/*
+ * The functions that take a position as one offset.  A seek that fails moves
+ * nothing.  The seek across segments needs a second one, so it runs only if
+ * 'segments'.
+ */
+static bool
+check_pos_functions(bool segments)
+{
+	BufFile    *f = BufFileCreateTemp(false);
+	char		buf[10];
+	bool		ok;
+
+	BufFileWrite(f, "0123456789", 10);
+	/* SEEK_END counts what is still in the buffer */
+	ok = BufFileSeekPos(f, -3, SEEK_END) == 0 && BufFileTellPos(f) == 7 &&
+		BufFileSeekPos(f, 0, SEEK_END) == 0 &&
+		BufFileTellPos(f) == 10 &&
+		BufFileSeekPos(f, 2, SEEK_SET) == 0 && BufFileTellPos(f) == 2 &&
+		BufFileSeekPos(f, 3, SEEK_CUR) == 0 &&
+		BufFileRead(f, buf, 10) == 5 && memcmp(buf, "56789", 5) == 0;
+	ok = ok && BufFileSeekPos(f, -11, SEEK_CUR) == EOF &&
+		BufFileSeekPos(f, PG_INT64_MAX, SEEK_CUR) == EOF &&
+		BufFileSeekPos(f, -1, SEEK_SET) == EOF &&
+		BufFileSeekPos(f, SEGSIZE + 1, SEEK_SET) == EOF &&
+		BufFileTellPos(f) == 10;
+
+	/* A temporary file cut back by position */
+	BufFileTruncatePos(f, 4);
+	ok = ok && BufFileTellPos(f) == 4 &&
+		BufFileSeekPos(f, 0, SEEK_SET) == 0 &&
+		BufFileRead(f, buf, 10) == 4 && memcmp(buf, "0123", 4) == 0;
+
+	if (segments)
+	{
+		write_out(f, 0, (pgoff_t) (SEGSIZE - 5), "0123456789", 10);
+		ok = ok && BufFileSeekPos(f, SEGSIZE - 3, SEEK_SET) == 0 &&
+			BufFileSeekPos(f, 5, SEEK_CUR) == 0 &&
+			BufFileTellPos(f) == SEGSIZE + 2 &&
+			BufFileRead(f, buf, 10) == 3 && memcmp(buf, "789", 3) == 0;
+	}
+	BufFileClose(f);
 	return ok;
 }
 
@@ -864,6 +881,7 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 		put_check(rsinfo, "truncate_fileset_unwritten_across_segments",
 				  check_truncate_fileset_unwritten());
 	}
+	put_check(rsinfo, "position_functions", check_pos_functions(segments));
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
