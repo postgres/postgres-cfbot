@@ -3751,3 +3751,74 @@ test_stat_func|                         1|t               |t
 (1 row)
 
 step s1_commit: COMMIT;
+
+starting permutation: s2_save_s1 s1_begin s1_table_select s1_table_insert_k1 s1_terminate_ff s2_wait_s1_exit s2_sessions_killed s2_table_stats
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_save_s1: 
+    SELECT set_config('stats_test.s1_pid', a.pid::text, false) IS NOT NULL AND
+           set_config('stats_test.sessions_killed', d.sessions_killed::text, false) IS NOT NULL AS saved
+    FROM pg_stat_activity a, pg_stat_database d
+    WHERE a.application_name = 'isolation/stats/s1' AND
+          d.datname = current_database();
+
+saved
+-----
+t    
+(1 row)
+
+step s1_begin: BEGIN;
+step s1_table_select: SELECT * FROM test_stat_tab ORDER BY key, value;
+key|value
+---+-----
+k0 |    1
+(1 row)
+
+step s1_table_insert_k1: INSERT INTO test_stat_tab(key, value) VALUES('k1', 1);
+step s1_terminate_ff: 
+    SELECT pg_terminate_backend(pg_backend_pid()), pg_stat_force_next_flush();
+
+FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+
+step s2_wait_s1_exit: 
+    SET client_min_messages = error;
+    SELECT pg_terminate_backend(current_setting('stats_test.s1_pid')::int, 30000) IS NOT NULL AS waited;
+
+waited
+------
+t     
+(1 row)
+
+step s2_sessions_killed: 
+    SELECT sessions_killed - current_setting('stats_test.sessions_killed')::bigint AS sessions_killed
+    FROM pg_stat_database WHERE datname = current_database();
+
+sessions_killed
+---------------
+              1
+(1 row)
+
+step s2_table_stats: 
+    SELECT
+        pg_stat_get_numscans(tso.oid) AS seq_scan,
+        pg_stat_get_tuples_returned(tso.oid) AS seq_tup_read,
+        pg_stat_get_tuples_inserted(tso.oid) AS n_tup_ins,
+        pg_stat_get_tuples_updated(tso.oid) AS n_tup_upd,
+        pg_stat_get_tuples_deleted(tso.oid) AS n_tup_del,
+        pg_stat_get_live_tuples(tso.oid) AS n_live_tup,
+        pg_stat_get_dead_tuples(tso.oid) AS n_dead_tup,
+        pg_stat_get_vacuum_count(tso.oid) AS vacuum_count
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
+
+seq_scan|seq_tup_read|n_tup_ins|n_tup_upd|n_tup_del|n_live_tup|n_dead_tup|vacuum_count
+--------+------------+---------+---------+---------+----------+----------+------------
+       1|           1|        2|        0|        0|         1|         1|           0
+(1 row)
+
