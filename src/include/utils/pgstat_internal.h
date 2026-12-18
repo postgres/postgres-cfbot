@@ -354,7 +354,8 @@ typedef struct PgStat_KindInfo
 	 * again, so the callback must merge only what is new since the last
 	 * flush.  It may add to other entries, e.g. relation to database stats,
 	 * but not to the entry being flushed or in a cycle, and must not call
-	 * pgstat_force_next_flush().
+	 * pgstat_force_next_flush(), nor raise an ERROR, as an automatic flush
+	 * can run between the statements of a transaction.
 	 */
 	PgStat_FlushResult (*flush_pending_cb) (PgStat_EntryRef *sr, bool nowait,
 											bool xact_boundary);

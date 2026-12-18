@@ -199,6 +199,7 @@ static void report_recovery_conflict(RecoveryConflictReason reason);
 static void log_disconnections(int code, Datum arg);
 static void enable_statement_timeout(void);
 static void disable_statement_timeout(void);
+static void report_stats_in_transaction(bool force);
 
 
 /* ----------------------------------------------------------------
@@ -503,6 +504,36 @@ ReadCommand(StringInfo inBuf)
 }
 
 /*
+ * Flush the stats that needn't wait for the end of the transaction we're idle
+ * in, and arm or disarm the idle stats update timeout accordingly.
+ */
+static void
+report_stats_in_transaction(bool force)
+{
+	long		stats_timeout;
+
+	IdleStatsUpdateTimeoutPending = false;
+	stats_timeout = pgstat_report_stat_in_xact(force);
+
+	if (stats_timeout > 0)
+	{
+#ifdef USE_INJECTION_POINTS
+		/* allow tests to shorten the wait */
+		if (IS_INJECTION_POINT_ATTACHED("in-transaction-stats-short-interval"))
+			stats_timeout = 1000;
+#endif
+		if (!get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+			enable_timeout_after(IDLE_STATS_UPDATE_TIMEOUT, stats_timeout);
+	}
+	else
+	{
+		/* nothing left to flush before the transaction ends */
+		if (get_timeout_active(IDLE_STATS_UPDATE_TIMEOUT))
+			disable_timeout(IDLE_STATS_UPDATE_TIMEOUT, false);
+	}
+}
+
+/*
  * ProcessClientReadInterrupt() - Process interrupts specific to client reads
  *
  * This is called just before and after low-level reads.
@@ -528,6 +559,13 @@ ProcessClientReadInterrupt(bool blocked)
 		/* Process notify interrupts, if any */
 		if (notifyInterruptPending)
 			ProcessNotifyInterrupt(true);
+
+		/*
+		 * Within a transaction, ProcessInterrupts() ignores the idle stats
+		 * update timeout, so handle it here.
+		 */
+		if (IdleStatsUpdateTimeoutPending && IsTransactionOrTransactionBlock())
+			report_stats_in_transaction(true);
 
 		/*
 		 * Processing a catchup or notify interrupt can run a transaction.  If
@@ -4764,6 +4802,9 @@ PostgresMain(const char *dbname, const char *username)
 				set_ps_display("idle in transaction (aborted)");
 				pgstat_report_activity(STATE_IDLEINTRANSACTION_ABORTED, NULL);
 
+				/* stats wait for the end of the aborted transaction */
+				report_stats_in_transaction(false);
+
 				/* Start the idle-in-transaction timer */
 				if (IdleInTransactionSessionTimeout > 0
 					&& (IdleInTransactionSessionTimeout < TransactionTimeout || TransactionTimeout == 0))
@@ -4775,8 +4816,12 @@ PostgresMain(const char *dbname, const char *username)
 			}
 			else if (IsTransactionOrTransactionBlock())
 			{
+				/* Report idle first, so the flush counts this active time */
 				set_ps_display("idle in transaction");
 				pgstat_report_activity(STATE_IDLEINTRANSACTION, NULL);
+
+				/* Flush stats that needn't wait for the transaction to end */
+				report_stats_in_transaction(IdleStatsUpdateTimeoutPending);
 
 				/* Start the idle-in-transaction timer */
 				if (IdleInTransactionSessionTimeout > 0
