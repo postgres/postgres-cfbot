@@ -33,7 +33,7 @@
  * target: target string, of length tlen bytes.
  * ins_c, del_c, sub_c: costs to charge for character insertion, deletion,
  *		and substitution respectively; (1, 1, 1) costs suffice for common
- *		cases, but your mileage may vary.
+ *		cases, but your mileage may vary.  Costs must not be negative.
  * max_d: if provided and >= 0, maximum distance we care about; see below.
  * trusted: caller is trusted and need not obey MAX_LEVENSHTEIN_STRLEN.
  *
@@ -108,6 +108,16 @@ varstr_levenshtein(const char *source, int slen,
 #define START_COLUMN 0
 #define STOP_COLUMN m
 #endif
+
+	/*
+	 * Negative costs don't yield a meaningful distance, and the max_d
+	 * bounding logic in varstr_levenshtein_less_equal() relies on costs being
+	 * non-negative.  Check this before any of the early exits below.
+	 */
+	if (ins_c < 0 || del_c < 0 || sub_c < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("levenshtein costs must not be negative")));
 
 	/* Convert string lengths (in bytes) to lengths in characters */
 	m = pg_mbstrlen_with_len(source, slen);
