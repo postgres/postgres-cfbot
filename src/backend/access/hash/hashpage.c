@@ -1519,7 +1519,7 @@ _hash_getcachedmetap(Relation rel, Buffer *metabuf, bool force_refresh)
 	Assert(metabuf);
 	if (force_refresh || rel->rd_amcache == NULL)
 	{
-		char	   *cache = NULL;
+		HashMetaCacheData *cache = NULL;
 
 		/*
 		 * It's important that we don't set rd_amcache to an invalid value.
@@ -1528,8 +1528,8 @@ _hash_getcachedmetap(Relation rel, Buffer *metabuf, bool force_refresh)
 		 * relcache entry until both have succeeded.
 		 */
 		if (rel->rd_amcache == NULL)
-			cache = MemoryContextAlloc(rel->rd_indexcxt,
-									   sizeof(HashMetaPageData));
+			cache = MemoryContextAllocZero(rel->rd_indexcxt,
+										   sizeof(HashMetaCacheData));
 
 		/* Read the metapage. */
 		if (BufferIsValid(*metabuf))
@@ -1542,14 +1542,15 @@ _hash_getcachedmetap(Relation rel, Buffer *metabuf, bool force_refresh)
 		/* Populate the cache. */
 		if (rel->rd_amcache == NULL)
 			rel->rd_amcache = cache;
-		memcpy(rel->rd_amcache, HashPageGetMeta(page),
+		cache = rel->rd_amcache;
+		memcpy(&cache->meta, HashPageGetMeta(page),
 			   sizeof(HashMetaPageData));
 
 		/* Release metapage lock, but keep the pin. */
 		LockBuffer(*metabuf, BUFFER_LOCK_UNLOCK);
 	}
 
-	return (HashMetaPage) rel->rd_amcache;
+	return &((HashMetaCacheData *) rel->rd_amcache)->meta;
 }
 
 /*

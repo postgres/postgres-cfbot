@@ -1228,6 +1228,7 @@ HashJoinTable
 HashJoinTableData
 HashJoinTuple
 HashMemoryChunk
+HashMetaCacheData
 HashMetaPage
 HashMetaPageData
 HashOptions

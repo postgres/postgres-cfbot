@@ -597,11 +597,10 @@ hashbulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 
 	/*
 	 * We need a copy of the metapage so that we can use its hashm_spares[]
-	 * values to compute bucket page addresses, but a cached copy should be
-	 * good enough.  (If not, we'll detect that further down and refresh the
-	 * cache as necessary.)
+	 * values to compute bucket page addresses.  Refresh it to get the current
+	 * tuple count for comparison at the end of the scan.
 	 */
-	cachedmetap = _hash_getcachedmetap(rel, &metabuf, false);
+	cachedmetap = _hash_getcachedmetap(rel, &metabuf, true);
 	Assert(cachedmetap != NULL);
 
 	orig_maxbucket = cachedmetap->hashm_maxbucket;
@@ -733,24 +732,23 @@ bucket_loop:
 		orig_ntuples == metap->hashm_ntuples)
 	{
 		/*
-		 * No one has split or inserted anything since start of scan, so
-		 * believe our count as gospel.
+		 * No split or net change in the stored count.  Prefer the scan count,
+		 * even though some of these tuples may still have increments pending.
 		 */
 		metap->hashm_ntuples = num_index_tuples;
 	}
 	else
 	{
 		/*
-		 * Otherwise, our count is untrustworthy since we may have
-		 * double-scanned tuples in split buckets.  Proceed by dead-reckoning.
-		 * (Note: we still return estimated_count = false, because using this
-		 * count is better than not updating reltuples at all.)
+		 * Preserve concurrent increments.  A split may also have moved tuples
+		 * from an already-scanned bucket into one we visited later.
 		 */
 		if (metap->hashm_ntuples > tuples_removed)
 			metap->hashm_ntuples -= tuples_removed;
 		else
 			metap->hashm_ntuples = 0;
-		num_index_tuples = metap->hashm_ntuples;
+		if (orig_maxbucket != cur_maxbucket)
+			num_index_tuples = metap->hashm_ntuples;
 	}
 
 	MarkBufferDirty(metabuf);
@@ -781,7 +779,8 @@ bucket_loop:
 	/* return statistics */
 	if (stats == NULL)
 		stats = palloc0_object(IndexBulkDeleteResult);
-	stats->estimated_count = false;
+	/* Publish the scan count unless a split made it unreliable. */
+	stats->estimated_count = (orig_maxbucket != cur_maxbucket);
 	stats->num_index_tuples = num_index_tuples;
 	stats->tuples_removed += tuples_removed;
 	/* hashvacuumcleanup will fill in num_pages */
