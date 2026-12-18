@@ -78,7 +78,13 @@
 #define PqReplMsg_Keepalive			'k'
 #define PqReplMsg_PrimaryStatusUpdate 's'
 #define PqReplMsg_WALData			'w'
+#define PqReplMsg_WALDataZeros		'z'
 
+/*
+ * Bound the work to reconstruct a WALDataZeros message between interrupt
+ * checks.  Allow 16 WAL pages at the largest supported WAL block size.
+ */
+#define MAX_WAL_ZERO_BYTES			(1024 * 1024)
 
 /* Replication codes sent by the standby (wrapped in CopyData messages). */
 

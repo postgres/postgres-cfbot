@@ -677,8 +677,13 @@ libpqrcv_startstreaming(WalReceiverConn *conn,
 		appendStringInfoChar(&cmd, ')');
 	}
 	else
+	{
 		appendStringInfo(&cmd, " TIMELINE %u",
 						 options->proto.physical.startpointTLI);
+
+		if (PQserverVersion(conn->streamConn) >= 200000)
+			appendStringInfoString(&cmd, " (WAL_ZEROS)");
+	}
 
 	/* Start streaming. */
 	res = libpqsrv_exec(conn->streamConn,

@@ -35,6 +35,24 @@
 /* Size of LZ4 input chunk for .lz4 */
 #define LZ4_IN_SIZE  4096
 
+/* Write zeros through the normal output method, including compression. */
+static ssize_t
+write_zeros(Walfile *f, size_t count)
+{
+	static const PGAlignedXLogBlock zerobuf = {0};
+	size_t		remaining = count;
+
+	while (remaining > 0)
+	{
+		size_t		chunk = Min(remaining, sizeof(zerobuf.data));
+
+		if (f->wwmethod->ops->write(f, zerobuf.data, chunk) != chunk)
+			return -1;
+		remaining -= chunk;
+	}
+	return count;
+}
+
 /*-------------------------------------------------------------------------
  * WalDirectoryMethod - write wal to a directory looking like pg_wal
  *-------------------------------------------------------------------------
@@ -51,6 +69,7 @@ static ssize_t dir_get_file_size(WalWriteMethod *wwmethod,
 static char *dir_get_file_name(WalWriteMethod *wwmethod,
 							   const char *pathname, const char *temp_suffix);
 static ssize_t dir_write(Walfile *f, const void *buf, size_t count);
+static ssize_t dir_write_zeros(Walfile *f, size_t count);
 static int	dir_sync(Walfile *f);
 static bool dir_finish(WalWriteMethod *wwmethod);
 static void dir_free(WalWriteMethod *wwmethod);
@@ -62,6 +81,7 @@ static const WalWriteMethodOps WalDirectoryMethodOps = {
 	.get_file_size = dir_get_file_size,
 	.get_file_name = dir_get_file_name,
 	.write = dir_write,
+	.write_zeros = dir_write_zeros,
 	.sync = dir_sync,
 	.finish = dir_finish,
 	.free = dir_free
@@ -84,6 +104,7 @@ typedef struct DirectoryMethodFile
 	Walfile		base;
 	int			fd;
 	char	   *fullpath;
+	size_t		padded_to;
 	char	   *temp_suffix;
 #ifdef HAVE_LIBZ
 	gzFile		gzfp;
@@ -303,6 +324,8 @@ dir_open_for_write(WalWriteMethod *wwmethod, const char *pathname,
 	f->base.pathname = pg_strdup(pathname);
 	f->fd = fd;
 	f->fullpath = pg_strdup(tmppath);
+	if (wwmethod->compression_algorithm == PG_COMPRESSION_NONE)
+		f->padded_to = pad_to_size;
 	if (temp_suffix)
 		f->temp_suffix = pg_strdup(temp_suffix);
 
@@ -388,6 +411,27 @@ dir_write(Walfile *f, const void *buf, size_t count)
 	if (r > 0)
 		df->base.currpos += r;
 	return r;
+}
+
+static ssize_t
+dir_write_zeros(Walfile *f, size_t count)
+{
+	DirectoryMethodFile *df = (DirectoryMethodFile *) f;
+	pgoff_t		newpos = f->currpos + count;
+
+	/* Compressed and resumed files were not zero-filled on open. */
+	if (df->padded_to == 0 || newpos > df->padded_to)
+		return write_zeros(f, count);
+
+	/* We already wrote these zeros in dir_open_for_write(). */
+	clear_error(f->wwmethod);
+	if (lseek(df->fd, newpos, SEEK_SET) != newpos)
+	{
+		f->wwmethod->lasterrno = errno;
+		return -1;
+	}
+	f->currpos = newpos;
+	return count;
 }
 
 static int
@@ -696,6 +740,7 @@ static const WalWriteMethodOps WalTarMethodOps = {
 	.get_file_size = tar_get_file_size,
 	.get_file_name = tar_get_file_name,
 	.write = tar_write,
+	.write_zeros = write_zeros,
 	.sync = tar_sync,
 	.finish = tar_finish,
 	.free = tar_free
@@ -812,26 +857,6 @@ tar_write(Walfile *f, const void *buf, size_t count)
 		f->wwmethod->lasterrno = ENOSYS;
 		return -1;
 	}
-}
-
-static bool
-tar_write_padding_data(TarMethodFile *f, size_t bytes)
-{
-	PGAlignedXLogBlock zerobuf;
-	size_t		bytesleft = bytes;
-
-	memset(zerobuf.data, 0, XLOG_BLCKSZ);
-	while (bytesleft)
-	{
-		size_t		bytestowrite = Min(bytesleft, XLOG_BLCKSZ);
-		ssize_t		r = tar_write(&f->base, zerobuf.data, bytestowrite);
-
-		if (r < 0)
-			return false;
-		bytesleft -= r;
-	}
-
-	return true;
 }
 
 static char *
@@ -998,7 +1023,7 @@ tar_open_for_write(WalWriteMethod *wwmethod, const char *pathname,
 		if (wwmethod->compression_algorithm == PG_COMPRESSION_NONE)
 		{
 			/* Uncompressed, so pad now */
-			if (!tar_write_padding_data(tar_data->currentfile, pad_to_size))
+			if (write_zeros(&tar_data->currentfile->base, pad_to_size) < 0)
 				return NULL;
 			/* Seek back to start */
 			if (lseek(tar_data->fd,
@@ -1105,7 +1130,7 @@ tar_close(Walfile *f, WalCloseMethod method)
 
 			if (sizeleft)
 			{
-				if (!tar_write_padding_data(tf, sizeleft))
+				if (write_zeros(f, sizeleft) < 0)
 					return -1;
 			}
 		}

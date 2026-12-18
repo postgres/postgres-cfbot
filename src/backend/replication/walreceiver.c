@@ -60,6 +60,7 @@
 #include "access/xlogrecovery.h"
 #include "access/xlogwait.h"
 #include "catalog/pg_authid.h"
+#include "common/file_utils.h"
 #include "funcapi.h"
 #include "libpq/pqformat.h"
 #include "libpq/pqsignal.h"
@@ -104,6 +105,7 @@ WalReceiverFunctionsType *WalReceiverFunctions = NULL;
 static int	recvFile = -1;
 static TimeLineID recvFileTLI = 0;
 static XLogSegNo recvSegNo = 0;
+static bool recvFileIsNew = false;
 
 /*
  * LogstreamResult indicates the byte positions that we have already
@@ -731,6 +733,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 				XLogArchiveNotify(xlogfname);
 		}
 		recvFile = -1;
+		recvFileIsNew = false;
 
 		elog(DEBUG1, "walreceiver ended streaming and awaits new instructions");
 		WalRcvWaitForStartPosition(&startpoint, &startpointTLI);
@@ -928,26 +931,36 @@ XLogWalRcvProcessMsg(unsigned char type, char *buf, Size len, TimeLineID tli)
 	switch (type)
 	{
 		case PqReplMsg_WALData:
+		case PqReplMsg_WALDataZeros:
 			{
 				StringInfoData incoming_message;
 
-				hdrlen = sizeof(int64) + sizeof(int64) + sizeof(int64);
-				if (len < hdrlen)
-					ereport(ERROR,
-							(errcode(ERRCODE_PROTOCOL_VIOLATION),
-							 errmsg_internal("invalid WAL message received from primary")));
-
-				/* initialize a StringInfo with the given buffer */
-				initReadOnlyStringInfo(&incoming_message, buf, hdrlen);
+				initReadOnlyStringInfo(&incoming_message, buf, len);
 
 				/* read the fields */
 				dataStart = pq_getmsgint64(&incoming_message);
 				walEnd = pq_getmsgint64(&incoming_message);
 				sendTime = pq_getmsgint64(&incoming_message);
-				ProcessWalSndrMessage(walEnd, sendTime);
 
-				buf += hdrlen;
-				len -= hdrlen;
+				if (type == PqReplMsg_WALDataZeros)
+				{
+					uint64		nbytes = pq_getmsgint64(&incoming_message);
+
+					pq_getmsgend(&incoming_message);
+					if (nbytes == 0 || nbytes > MAX_WAL_ZERO_BYTES)
+						ereport(ERROR,
+								(errcode(ERRCODE_PROTOCOL_VIOLATION),
+								 errmsg_internal("invalid zero WAL range received from primary")));
+					buf = NULL;
+					len = nbytes;
+				}
+				else
+				{
+					buf += incoming_message.cursor;
+					len -= incoming_message.cursor;
+				}
+
+				ProcessWalSndrMessage(walEnd, sendTime);
 				XLogWalRcvWrite(buf, len, dataStart, tli);
 				break;
 			}
@@ -985,7 +998,7 @@ XLogWalRcvProcessMsg(unsigned char type, char *buf, Size len, TimeLineID tli)
 }
 
 /*
- * Write XLOG data to disk.
+ * Write XLOG data to disk.  A NULL buffer represents nbytes zero bytes.
  */
 static void
 XLogWalRcvWrite(char *buf, Size nbytes, XLogRecPtr recptr, TimeLineID tli)
@@ -1008,7 +1021,7 @@ XLogWalRcvWrite(char *buf, Size nbytes, XLogRecPtr recptr, TimeLineID tli)
 		{
 			/* Create/use new log file */
 			XLByteToSeg(recptr, recvSegNo, wal_segment_size);
-			recvFile = XLogFileInit(recvSegNo, tli);
+			recvFile = XLogFileInitExtended(recvSegNo, tli, &recvFileIsNew);
 			recvFileTLI = tli;
 		}
 
@@ -1020,45 +1033,55 @@ XLogWalRcvWrite(char *buf, Size nbytes, XLogRecPtr recptr, TimeLineID tli)
 		else
 			segbytes = nbytes;
 
-		/* OK to write the logs */
-		errno = 0;
-
 		/*
-		 * Measure I/O timing to write WAL data, for pg_stat_io.
+		 * Only a file we initialized ourselves is known to have a zero tail.
+		 * Overwrite old data in existing or recycled segments.
 		 */
-		start = pgstat_prepare_io_time(track_wal_io_timing);
-
-		pgstat_report_wait_start(WAIT_EVENT_WAL_WRITE);
-		byteswritten = pg_pwrite(recvFile, buf, segbytes, (pgoff_t) startoff);
-		pgstat_report_wait_end();
-
-		if (byteswritten <= 0)
+		if (buf == NULL && recvFileIsNew)
+			byteswritten = segbytes;
+		else
 		{
-			char		xlogfname[MAXFNAMELEN];
-			int			save_errno;
+			/* Measure I/O timing only when we actually write WAL. */
+			start = pgstat_prepare_io_time(track_wal_io_timing);
+			pgstat_report_wait_start(WAIT_EVENT_WAL_WRITE);
+			errno = 0;
+			if (buf)
+				byteswritten = pg_pwrite(recvFile, buf, segbytes,
+										 (pgoff_t) startoff);
+			else
+				byteswritten = pg_pwrite_zeros(recvFile, segbytes,
+											   (pgoff_t) startoff);
+			pgstat_report_wait_end();
 
-			/* if write didn't set errno, assume no disk space */
-			if (errno == 0)
-				errno = ENOSPC;
+			if (byteswritten <= 0)
+			{
+				char		xlogfname[MAXFNAMELEN];
+				int			save_errno;
 
-			save_errno = errno;
-			XLogFileName(xlogfname, recvFileTLI, recvSegNo, wal_segment_size);
-			errno = save_errno;
-			ereport(PANIC,
-					(errcode_for_file_access(),
-					 errmsg("could not write to WAL segment %s "
-							"at offset %d, length %d: %m",
-							xlogfname, startoff, segbytes)));
+				/* if write didn't set errno, assume no disk space */
+				if (errno == 0)
+					errno = ENOSPC;
+
+				save_errno = errno;
+				XLogFileName(xlogfname, recvFileTLI, recvSegNo, wal_segment_size);
+				errno = save_errno;
+				ereport(PANIC,
+						(errcode_for_file_access(),
+						 errmsg("could not write to WAL segment %s "
+								"at offset %d, length %d: %m",
+								xlogfname, startoff, segbytes)));
+			}
+
+			pgstat_count_io_op_time(IOOBJECT_WAL, IOCONTEXT_NORMAL,
+									IOOP_WRITE, start, 1, byteswritten);
 		}
-
-		pgstat_count_io_op_time(IOOBJECT_WAL, IOCONTEXT_NORMAL,
-								IOOP_WRITE, start, 1, byteswritten);
 
 		/* Update state for write */
 		recptr += byteswritten;
 
 		nbytes -= byteswritten;
-		buf += byteswritten;
+		if (buf)
+			buf += byteswritten;
 
 		LogstreamResult.Write = recptr;
 	}
@@ -1186,6 +1209,7 @@ XLogWalRcvClose(XLogRecPtr recptr, TimeLineID tli)
 		XLogArchiveNotify(xlogfname);
 
 	recvFile = -1;
+	recvFileIsNew = false;
 }
 
 /*

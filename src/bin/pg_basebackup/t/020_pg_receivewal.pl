@@ -3,6 +3,7 @@
 
 use strict;
 use warnings FATAL => 'all';
+use File::Compare;
 use PostgreSQL::Test::Utils;
 use PostgreSQL::Test::Cluster;
 use Test::More;
@@ -306,6 +307,23 @@ $primary->command_ok(
 	"WAL streamed from the slot's restart_lsn");
 ok(-e "$slot_dir/$walfile_streamed",
 	"WAL from the slot's restart_lsn has been archived");
+
+# When resuming an existing uncompressed file, pg_receivewal must overwrite
+# old data even where the server sent only a count of zero bytes.
+my $resume_dir = PostgreSQL::Test::Utils::tempdir;
+my $original = $primary->data_dir . "/pg_wal/$walfile_streamed";
+append_to_file("$resume_dir/$walfile_streamed.partial", "\xAA" x (-s $original));
+$primary->command_ok(
+	[
+		'pg_receivewal',
+		'--directory' => $resume_dir,
+		'--endpos' => $nextlsn,
+		'--no-loop',
+		'--no-sync'
+	],
+	'resume streaming into an existing partial file');
+is(compare("$resume_dir/$walfile_streamed", $original),
+	0, 'resumed WAL segment matches the original byte for byte');
 
 # Test timeline switch using a replication slot, requiring a promoted
 # standby.
