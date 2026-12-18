@@ -1033,6 +1033,7 @@ static const SchemaQuery Query_for_trigger_of_table = {
 "SELECT conf FROM ("\
 "       SELECT setdatabase, pg_catalog.split_part(pg_catalog.unnest(setconfig),'=',1) conf"\
 "         FROM pg_catalog.pg_db_role_setting "\
+"        WHERE setrole = 0"\
 "       ) s, pg_catalog.pg_database d "\
 " WHERE s.setdatabase = d.oid "\
 "   AND conf LIKE '%s'"\
