@@ -27,6 +27,7 @@ typedef struct RetrievedObject
 {
 	char	   *target;
 	bool		use_only;
+	bool		is_join_stat;	/* target is a join statistics object */
 } RetrievedObject;
 
 typedef struct RetrievedObjects
@@ -47,13 +48,16 @@ static int	vacuum_all_databases(ConnParams *cparams,
 								 SimpleStringList *objects,
 								 int concurrentCons,
 								 const char *progname);
+static PGresult *retrieve_join_statistics(PGconn *conn,
+										  vacuumingOptions *vacopts,
+										  const char *listed_objects_cte);
 static RetrievedObjects *retrieve_objects(PGconn *conn,
 										  vacuumingOptions *vacopts,
 										  SimpleStringList *objects);
 static void free_retrieved_objects(RetrievedObjects *objs);
 static void prepare_vacuum_command(PGconn *conn, PQExpBuffer sql,
 								   vacuumingOptions *vacopts, const char *table,
-								   bool use_only);
+								   bool use_only, bool is_join_stat);
 static void run_vacuum_command(ParallelSlot *free_slot,
 							   vacuumingOptions *vacopts, const char *sql,
 							   const char *table);
@@ -387,7 +391,8 @@ vacuum_one_database(ConnParams *cparams,
 		}
 
 		prepare_vacuum_command(free_slot->connection, &sql,
-							   vacopts, tabname, object->use_only);
+							   vacopts, tabname, object->use_only,
+							   object->is_join_stat);
 
 		/*
 		 * Execute the vacuum.  All errors are handled in processQueryResult
@@ -536,14 +541,17 @@ retrieve_objects(PGconn *conn, vacuumingOptions *vacopts,
 				 SimpleStringList *objects)
 {
 	PQExpBufferData buf;
+	PQExpBufferData listed_objects_cte;
 	PQExpBufferData catalog_query;
 	PGresult   *res;
+	PGresult   *stxres = NULL;
 	SimpleStringListCell *cell;
 	RetrievedObjects *found_objs;
 	bool		objects_listed = false;
 	int			ntups;
+	int			nstx = 0;
 
-	initPQExpBuffer(&catalog_query);
+	initPQExpBuffer(&listed_objects_cte);
 	for (cell = objects ? objects->head : NULL; cell; cell = cell->next)
 	{
 		char	   *just_table = NULL;
@@ -551,18 +559,18 @@ retrieve_objects(PGconn *conn, vacuumingOptions *vacopts,
 
 		if (!objects_listed)
 		{
-			appendPQExpBufferStr(&catalog_query,
+			appendPQExpBufferStr(&listed_objects_cte,
 								 "WITH listed_objects (object_oid, column_list) AS (\n"
 								 "  VALUES (");
 			objects_listed = true;
 		}
 		else
-			appendPQExpBufferStr(&catalog_query, ",\n  (");
+			appendPQExpBufferStr(&listed_objects_cte, ",\n  (");
 
 		if (vacopts->objfilter & (OBJFILTER_SCHEMA | OBJFILTER_SCHEMA_EXCLUDE))
 		{
-			appendStringLiteralConn(&catalog_query, cell->val, conn);
-			appendPQExpBufferStr(&catalog_query, "::pg_catalog.regnamespace, ");
+			appendStringLiteralConn(&listed_objects_cte, cell->val, conn);
+			appendPQExpBufferStr(&listed_objects_cte, "::pg_catalog.regnamespace, ");
 		}
 
 		if (vacopts->objfilter & OBJFILTER_TABLE)
@@ -576,23 +584,26 @@ retrieve_objects(PGconn *conn, vacuumingOptions *vacopts,
 			splitTableColumnsSpec(cell->val, PQclientEncoding(conn),
 								  &just_table, &just_columns);
 
-			appendStringLiteralConn(&catalog_query, just_table, conn);
-			appendPQExpBufferStr(&catalog_query, "::pg_catalog.regclass, ");
+			appendStringLiteralConn(&listed_objects_cte, just_table, conn);
+			appendPQExpBufferStr(&listed_objects_cte, "::pg_catalog.regclass, ");
 		}
 
 		if (just_columns && just_columns[0] != '\0')
-			appendStringLiteralConn(&catalog_query, just_columns, conn);
+			appendStringLiteralConn(&listed_objects_cte, just_columns, conn);
 		else
-			appendPQExpBufferStr(&catalog_query, "NULL");
+			appendPQExpBufferStr(&listed_objects_cte, "NULL");
 
-		appendPQExpBufferStr(&catalog_query, "::pg_catalog.text)");
+		appendPQExpBufferStr(&listed_objects_cte, "::pg_catalog.text)");
 
 		pg_free(just_table);
 	}
 
 	/* Finish formatting the CTE */
 	if (objects_listed)
-		appendPQExpBufferStr(&catalog_query, "\n)\n");
+		appendPQExpBufferStr(&listed_objects_cte, "\n)\n");
+
+	initPQExpBuffer(&catalog_query);
+	appendPQExpBufferStr(&catalog_query, listed_objects_cte.data);
 
 	appendPQExpBufferStr(&catalog_query, "SELECT c.relname, ns.nspname, c.relkind");
 
@@ -797,6 +808,26 @@ retrieve_objects(PGconn *conn, vacuumingOptions *vacopts,
 	executeCommand(conn, "RESET search_path;", vacopts->echo);
 	res = executeQuery(conn, catalog_query.data, vacopts->echo);
 	termPQExpBuffer(&catalog_query);
+
+	/*
+	 * ANALYZE of the whole database builds the join statistics too, after the
+	 * tables, so do the same unless specific tables were requested.  The
+	 * --min-xid-age and --min-mxid-age options select tables by age, which
+	 * statistics objects don't have.
+	 */
+	if ((vacopts->mode == MODE_ANALYZE ||
+		 vacopts->mode == MODE_ANALYZE_IN_STAGES ||
+		 vacopts->and_analyze) &&
+		(vacopts->objfilter & OBJFILTER_TABLE) == 0 &&
+		vacopts->min_xid_age == 0 &&
+		vacopts->min_mxid_age == 0 &&
+		PQserverVersion(conn) >= 200000)
+	{
+		stxres = retrieve_join_statistics(conn, vacopts,
+										  listed_objects_cte.data);
+		nstx = PQntuples(stxres);
+	}
+	termPQExpBuffer(&listed_objects_cte);
 	PQclear(executeQuery(conn, ALWAYS_SECURE_SEARCH_PATH_SQL, vacopts->echo));
 
 	/*
@@ -805,11 +836,12 @@ retrieve_objects(PGconn *conn, vacuumingOptions *vacopts,
 	 */
 	ntups = PQntuples(res);
 	found_objs = palloc0(add_size(offsetof(RetrievedObjects, objects),
-								  mul_size(sizeof(RetrievedObject), ntups)));
-	found_objs->num_objects = ntups;
+								  mul_size(sizeof(RetrievedObject),
+										   ntups + nstx)));
+	found_objs->num_objects = ntups + nstx;
 
 	initPQExpBuffer(&buf);
-	for (int i = 0; i < found_objs->num_objects; i++)
+	for (int i = 0; i < ntups; i++)
 	{
 		RetrievedObject *object;
 		bool		use_only;
@@ -841,7 +873,75 @@ retrieve_objects(PGconn *conn, vacuumingOptions *vacopts,
 	termPQExpBuffer(&buf);
 	PQclear(res);
 
+	for (int i = 0; i < nstx; i++)
+	{
+		RetrievedObject *object = &found_objs->objects[ntups + i];
+
+		object->target = pg_strdup(fmtQualifiedIdEnc(PQgetvalue(stxres, i, 1),
+													 PQgetvalue(stxres, i, 0),
+													 PQclientEncoding(conn)));
+		object->is_join_stat = true;
+	}
+	PQclear(stxres);
+
 	return found_objs;
+}
+
+/*
+ * Run the catalog query for the join statistics objects to analyze.
+ *
+ * listed_objects_cte is retrieve_objects()'s CTE of the schemas given by the
+ * user, or empty if none were given.
+ */
+static PGresult *
+retrieve_join_statistics(PGconn *conn, vacuumingOptions *vacopts,
+						 const char *listed_objects_cte)
+{
+	PQExpBufferData catalog_query;
+	PGresult   *res;
+
+	initPQExpBuffer(&catalog_query);
+	appendPQExpBufferStr(&catalog_query, listed_objects_cte);
+	appendPQExpBufferStr(&catalog_query,
+						 "SELECT e.stxname, ns.nspname"
+						 " FROM pg_catalog.pg_statistic_ext e\n"
+						 " JOIN pg_catalog.pg_namespace ns"
+						 " ON e.stxnamespace OPERATOR(pg_catalog.=) ns.oid\n");
+
+	/* match the schemas listed by the user, as retrieve_objects() does */
+	if (listed_objects_cte[0] != '\0')
+		appendPQExpBufferStr(&catalog_query, " LEFT JOIN listed_objects"
+							 " ON listed_objects.object_oid"
+							 " OPERATOR(pg_catalog.=) ns.oid\n");
+
+	/* join statistics have no stxrelid */
+	appendPQExpBufferStr(&catalog_query,
+						 " WHERE e.stxrelid OPERATOR(pg_catalog.=)"
+						 " 0::pg_catalog.oid\n");
+
+	if (listed_objects_cte[0] != '\0')
+	{
+		if (vacopts->objfilter & OBJFILTER_SCHEMA_EXCLUDE)
+			appendPQExpBufferStr(&catalog_query,
+								 " AND listed_objects.object_oid IS NULL\n");
+		else
+			appendPQExpBufferStr(&catalog_query,
+								 " AND listed_objects.object_oid IS NOT NULL\n");
+	}
+
+	/* join statistics are stored with stxdinherit false */
+	if (vacopts->missing_stats_only)
+		appendPQExpBufferStr(&catalog_query,
+							 " AND (e.stxstattarget IS NULL OR e.stxstattarget"
+							 " OPERATOR(pg_catalog.<>) 0::pg_catalog.int2)\n"
+							 " AND NOT EXISTS (SELECT NULL FROM pg_catalog.pg_statistic_ext_data d\n"
+							 " WHERE d.stxoid OPERATOR(pg_catalog.=) e.oid)\n");
+
+	appendPQExpBufferStr(&catalog_query, " ORDER BY 2, 1;");
+	res = executeQuery(conn, catalog_query.data, vacopts->echo);
+	termPQExpBuffer(&catalog_query);
+
+	return res;
 }
 
 /*
@@ -869,12 +969,14 @@ free_retrieved_objects(RetrievedObjects *objs)
  * The table reference used must be already properly quoted.  It is usually a
  * table name, but may also include a column list.  The command generated
  * depends on the server version involved and it is semicolon-terminated.  If
- * use_only is set, the command targets the table with ANALYZE ONLY.
+ * use_only is set, the command targets the table with ANALYZE ONLY.  If
+ * is_join_stat is set, the reference is a join statistics object instead,
+ * which is analyzed with ANALYZE STATISTICS, as VACUUM cannot process it.
  */
 static void
 prepare_vacuum_command(PGconn *conn, PQExpBuffer sql,
 					   vacuumingOptions *vacopts, const char *table,
-					   bool use_only)
+					   bool use_only, bool is_join_stat)
 {
 	int			serverVersion = PQserverVersion(conn);
 	const char *paren = " (";
@@ -888,7 +990,8 @@ prepare_vacuum_command(PGconn *conn, PQExpBuffer sql,
 	resetPQExpBuffer(sql);
 
 	if (vacopts->mode == MODE_ANALYZE ||
-		vacopts->mode == MODE_ANALYZE_IN_STAGES)
+		vacopts->mode == MODE_ANALYZE_IN_STAGES ||
+		is_join_stat)
 	{
 		appendPQExpBufferStr(sql, "ANALYZE");
 
@@ -926,6 +1029,9 @@ prepare_vacuum_command(PGconn *conn, PQExpBuffer sql,
 		/* ANALYZE ONLY is supported since v18 */
 		if (use_only && serverVersion >= 180000)
 			appendPQExpBufferStr(sql, " ONLY");
+
+		if (is_join_stat)
+			appendPQExpBufferStr(sql, " STATISTICS");
 	}
 	else
 	{

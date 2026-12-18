@@ -21,6 +21,7 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
 #include "commands/defrem.h"
@@ -67,15 +68,23 @@ typedef struct StatExtEntry
 	Oid			statOid;		/* OID of pg_statistic_ext entry */
 	char	   *schema;			/* statistics object's schema */
 	char	   *name;			/* statistics object's name */
-	Bitmapset  *columns;		/* attribute numbers covered by the object */
 	List	   *types;			/* 'char' list of enabled statistics kinds */
 	int			stattarget;		/* statistics target (-1 for default) */
-	List	   *exprs;			/* expressions */
+	List	   *exprs;			/* all columns and expressions in
+								 * user-declared order, mirroring stxexprs */
+	Bitmapset  *columns;		/* positions in exprs of the plain columns */
+	List	   *joinrels;		/* OIDs of the tables of join statistics, in
+								 * position order, or NIL */
+	List	   *joinconds;		/* join conditions of join statistics */
 } StatExtEntry;
 
 
 static List *fetch_statentries_for_relation(Relation pg_statext, Relation rel);
-static VacAttrStats **lookup_var_attr_stats(Bitmapset *attrs, List *exprs,
+static StatExtEntry *fetch_join_statentry(Oid statOid);
+static bool join_stats_target(StatExtEntry *stat, int *stattarget,
+							  Var **skipped);
+static Oid	join_stats_index(StatExtEntry *stat, Var **probed);
+static VacAttrStats **lookup_var_attr_stats(StatExtEntry *stat,
 											int nvacatts, VacAttrStats **vacatts);
 static void statext_store(Oid statOid, bool inh,
 						  MVNDistinct *ndistinct, MVDependencies *dependencies,
@@ -178,8 +187,7 @@ BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 		 * Check if we can build these stats based on the column analyzed. If
 		 * not, report this fact (except in autovacuum) and move on.
 		 */
-		stats = lookup_var_attr_stats(stat->columns, stat->exprs,
-									  natts, vacattrstats);
+		stats = lookup_var_attr_stats(stat, natts, vacattrstats);
 		if (!stats)
 		{
 			report_ext_stats_not_computed(onerel, stat);
@@ -188,7 +196,7 @@ BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 
 		/* compute statistics target for this statistics object */
 		stattarget = statext_compute_stattarget(stat->stattarget,
-												bms_num_members(stat->columns),
+												list_length(stat->exprs),
 												stats);
 
 		/*
@@ -222,23 +230,45 @@ BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 			{
 				AnlExprData *exprdata;
 				int			nexprs;
+				List	   *cmplxexprs = NIL;
+				ListCell   *lc3;
 
-				/* should not happen, thanks to checks when defining stats */
-				if (!stat->exprs)
-					elog(ERROR, "requested expression stats, but there are no expressions");
-
-				exprdata = build_expr_data(stat->exprs, stattarget);
-				if (!exprdata)
+				/*
+				 * stat->exprs holds all columns and expressions in declared
+				 * order; expression stats cover only the expressions, so
+				 * filter out the plain columns.
+				 */
+				foreach(lc3, stat->exprs)
 				{
-					report_ext_stats_not_computed(onerel, stat);
-					data = NULL;
-					break;
+					Node	   *node = (Node *) lfirst(lc3);
+
+					if (bms_is_member(foreach_current_index(lc3), stat->columns))
+						continue;
+
+					cmplxexprs = lappend(cmplxexprs, node);
 				}
-				nexprs = list_length(stat->exprs);
 
-				compute_expr_stats(onerel, exprdata, nexprs, rows, numrows);
+				/*
+				 * Build per-expression stats only if there are expressions;
+				 * otherwise there is nothing to compute, and stxdexpr is left
+				 * NULL (like any other kind whose build finds nothing; see
+				 * statext_store).
+				 */
+				if (cmplxexprs != NIL)
+				{
+					exprdata = build_expr_data(cmplxexprs, stattarget);
+					if (!exprdata)
+					{
+						report_ext_stats_not_computed(onerel, stat);
+						data = NULL;
+						break;
+					}
+					nexprs = list_length(cmplxexprs);
 
-				exprstats = serialize_expr_stats(exprdata, nexprs);
+					compute_expr_stats(onerel, exprdata, nexprs, rows, numrows);
+
+					exprstats = serialize_expr_stats(exprdata, nexprs);
+				}
 			}
 		}
 
@@ -263,6 +293,162 @@ BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 	list_free(statslist);
 
 	table_close(pg_stext, RowExclusiveLock);
+}
+
+/*
+ * ComputeJoinExtStatisticsRows
+ *		Compute the number of rows of the first table of join statistics to
+ *		sample to build them.
+ *
+ * Returns 0 if the statistics are not built this time, keeping any existing
+ * data, after warning about the reason, if any.  The caller has locked the
+ * tables.
+ */
+int
+ComputeJoinExtStatisticsRows(Oid statOid)
+{
+	StatExtEntry *stat = fetch_join_statentry(statOid);
+	int			stattarget;
+	Var		   *var;
+	ListCell   *lc;
+
+	/*
+	 * Only a join of two tables on a single condition can be built so far,
+	 * although CREATE STATISTICS accepts other shapes.
+	 */
+	if (list_length(stat->joinrels) != 2 || list_length(stat->joinconds) != 1)
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("statistics object \"%s.%s\" could not be computed",
+						stat->schema, stat->name),
+				 errdetail("Statistics can currently be built only for joins of two tables on a single equality condition.")));
+		return 0;
+	}
+
+	/*
+	 * CREATE STATISTICS rejects tables with inheritance children, as the
+	 * sampling does not cover them, but a table may have gained some since.
+	 */
+	foreach(lc, stat->joinrels)
+	{
+		Oid			relid = lfirst_oid(lc);
+
+		if (find_inheritance_children(relid, NoLock) != NIL)
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("statistics object \"%s.%s\" could not be computed",
+							stat->schema, stat->name),
+					 errdetail("Table \"%s.%s\" has inheritance children.",
+							   get_namespace_name(get_rel_namespace(relid)),
+							   get_rel_name(relid))));
+			return 0;
+		}
+	}
+
+	if (!join_stats_target(stat, &stattarget, &var))
+	{
+		Oid			relid = list_nth_oid(stat->joinrels, var->varno - 1);
+
+		ereport(WARNING,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("statistics object \"%s.%s\" could not be computed",
+						stat->schema, stat->name),
+				 errdetail("ANALYZE does not collect statistics on column \"%s\" of table \"%s.%s\".",
+						   get_attname(relid, var->varattno, false),
+						   get_namespace_name(get_rel_namespace(relid)),
+						   get_rel_name(relid))));
+		return 0;
+	}
+
+	/*
+	 * Don't rebuild statistics with a statistics target of 0, as for
+	 * statistics on one table.
+	 */
+	if (stattarget == 0)
+		return 0;
+
+	/*
+	 * The join values are looked up in an index on the probed table's join
+	 * column, so skip the statistics without one and keep any existing data.
+	 *
+	 * XXX Sampling by a sequential scan of the probed table, instead of index
+	 * lookups, would remove this skip.
+	 */
+	if (!OidIsValid(join_stats_index(stat, &var)))
+	{
+		Oid			relid = list_nth_oid(stat->joinrels, var->varno - 1);
+
+		ereport(WARNING,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("statistics object \"%s.%s\" could not be computed",
+						stat->schema, stat->name),
+				 errdetail("Table \"%s.%s\" has no suitable index on column \"%s\".",
+						   get_namespace_name(get_rel_namespace(relid)),
+						   get_rel_name(relid),
+						   get_attname(relid, var->varattno, false))));
+		return 0;
+	}
+
+	/* as ComputeExtStatisticsRows() does */
+	return 300 * stattarget;
+}
+
+/*
+ * BuildJoinExtStatistics
+ *		Build join statistics from the rows sampled from their first table,
+ *		and store them.
+ *
+ * The caller has checked with ComputeJoinExtStatisticsRows() that they can
+ * be built, and still holds the locks it held then.  totalrows is the
+ * estimated number of rows of the first table.
+ */
+void
+BuildJoinExtStatistics(Oid statOid, Relation rel, double totalrows,
+					   int numrows, HeapTuple *rows)
+{
+	StatExtEntry *stat = fetch_join_statentry(statOid);
+	int			stattarget;
+	Var		   *var;
+	Oid			join_index;
+	int			njoinrels = list_length(stat->joinrels);
+	int			ncols = list_length(stat->exprs);
+	Oid		   *joinrels;
+	int16	   *attnums;
+	int16	   *varnos;
+	MCVList    *mcv;
+	VacAttrStats **mcv_stats = NULL;
+	ListCell   *lc;
+
+	if (!join_stats_target(stat, &stattarget, &var))
+		elog(ERROR, "column of statistics object %u cannot be analyzed", statOid);
+	join_index = join_stats_index(stat, &var);
+	if (!OidIsValid(join_index))
+		elog(ERROR, "no index to build statistics object %u", statOid);
+	Assert(RelationGetRelid(rel) == linitial_oid(stat->joinrels));
+
+	joinrels = palloc_array(Oid, njoinrels);
+	foreach(lc, stat->joinrels)
+		joinrels[foreach_current_index(lc)] = lfirst_oid(lc);
+
+	attnums = palloc_array(int16, ncols);
+	varnos = palloc_array(int16, ncols);
+	foreach(lc, stat->exprs)
+	{
+		Var		   *col = lfirst_node(Var, lc);
+
+		attnums[foreach_current_index(lc)] = col->varattno;
+		varnos[foreach_current_index(lc)] = col->varno;
+	}
+
+	mcv = statext_join_mcv_build(rel, joinrels, njoinrels, stat->joinconds,
+								 join_index, attnums, varnos, ncols,
+								 stattarget, numrows, rows, totalrows,
+								 &mcv_stats);
+
+	/* join statistics cover no inheritance tree, so inh is false */
+	statext_store(statOid, false, NULL, NULL, mcv, (Datum) 0, mcv_stats);
 }
 
 /*
@@ -340,15 +526,14 @@ ComputeExtStatisticsRows(Relation onerel,
 		StatExtEntry *stat = (StatExtEntry *) lfirst(lc);
 		int			stattarget;
 		VacAttrStats **stats;
-		int			nattrs = bms_num_members(stat->columns);
+		int			nattrs = list_length(stat->exprs);
 
 		/*
 		 * Check if we can build this statistics object based on the columns
 		 * analyzed. If not, ignore it (don't report anything, we'll do that
 		 * during the actual build BuildRelationExtStatistics).
 		 */
-		stats = lookup_var_attr_stats(stat->columns, stat->exprs,
-									  natts, vacattrstats);
+		stats = lookup_var_attr_stats(stat, natts, vacattrstats);
 
 		if (!stats)
 			continue;
@@ -467,6 +652,212 @@ statext_is_kind_built(HeapTuple htup, char type)
 }
 
 /*
+ * statext_get_stxexprs
+ *		Decode the stxexprs field of a pg_statistic_ext tuple into the full
+ *		list of columns and expressions, in user-declared order.
+ *
+ * Deserializes the expression list, expands virtual generated columns, and
+ * const-folds the whole list (as RelationGetIndexExpressions does).  The
+ * returned list contains all of them, both simple Var references (plain
+ * columns) and complex expressions, in the order they were declared in
+ * CREATE STATISTICS, mirroring the catalog stxexprs.
+ *
+ * Const-folding the whole list (rather than only the complex expressions) is
+ * harmless, because plain Var nodes are unaffected by eval_const_expressions.
+ *
+ * If columns is not NULL, *columns is set to the positions of the entries
+ * that are plain columns.  This is decided on the entries as written, before
+ * expansion and const-folding, which can turn an expression into a bare Var
+ * (e.g. "CASE WHEN true THEN a END", or a virtual generated column defined as
+ * "a"); such an entry remains an expression.
+ */
+List *
+statext_get_stxexprs(HeapTuple htup, Relation rel, Bitmapset **columns)
+{
+	Datum		datum;
+	char	   *exprsString;
+	List	   *allexprs;
+
+	datum = SysCacheGetAttrNotNull(STATEXTOID, htup,
+								   Anum_pg_statistic_ext_stxexprs);
+	exprsString = TextDatumGetCString(datum);
+	allexprs = (List *) stringToNode(exprsString);
+	pfree(exprsString);
+
+	if (columns != NULL)
+		*columns = statext_column_entries(allexprs, rel);
+
+	/* Expand virtual generated columns in the expressions */
+	allexprs = (List *) expand_generated_columns_in_expr((Node *) allexprs, rel, 1);
+
+	/*
+	 * Run the expressions through eval_const_expressions. This is not just an
+	 * optimization, but is necessary, because the planner will be comparing
+	 * them to similarly-processed qual clauses, and may fail to detect valid
+	 * matches without this.  We must not use canonicalize_qual, however,
+	 * since these aren't qual expressions.
+	 */
+	allexprs = (List *) eval_const_expressions(NULL, (Node *) allexprs);
+
+	/* May as well fix opfuncids too */
+	fix_opfuncids((Node *) allexprs);
+
+	return allexprs;
+}
+
+/*
+ * statext_get_join_stxexprs
+ *		Decode the columns and join conditions of join statistics.
+ *
+ * The counterpart of statext_get_stxexprs() for join statistics.  Their
+ * entries are plain columns of several tables, numbered by the varnos of
+ * their positions, so they are not expanded and const-folded as columns of
+ * one table.  *columns is set to the positions of all the entries, and
+ * *joinconds, unless NULL, to the join conditions.
+ */
+List *
+statext_get_join_stxexprs(HeapTuple htup, Bitmapset **columns,
+						  List **joinconds)
+{
+	Datum		datum;
+	char	   *str;
+	List	   *exprs;
+
+	Assert(!OidIsValid(((Form_pg_statistic_ext) GETSTRUCT(htup))->stxrelid));
+
+	datum = SysCacheGetAttrNotNull(STATEXTOID, htup,
+								   Anum_pg_statistic_ext_stxexprs);
+	str = TextDatumGetCString(datum);
+	exprs = (List *) stringToNode(str);
+	pfree(str);
+	*columns = statext_column_entries(exprs, NULL);
+	Assert(bms_num_members(*columns) == list_length(exprs));
+
+	if (joinconds != NULL)
+	{
+		datum = SysCacheGetAttrNotNull(STATEXTOID, htup,
+									   Anum_pg_statistic_ext_stxjoinconds);
+		str = TextDatumGetCString(datum);
+		*joinconds = (List *) stringToNode(str);
+		pfree(str);
+	}
+
+	return exprs;
+}
+
+/*
+ * statext_column_entries
+ *		Positions of the entries of a statistics object that are plain columns.
+ *
+ * exprs must be the entries as stored in stxexprs, not yet expanded or
+ * const-folded.  An entry is a plain column if it is a Var on a user column
+ * that is not a virtual generated column; everything else is an expression.
+ * rel is the table of statistics on a single table, NULL for join
+ * statistics, which belong to no table and do not allow virtual generated
+ * columns.
+ */
+Bitmapset *
+statext_column_entries(List *exprs, Relation rel)
+{
+	Bitmapset  *columns = NULL;
+	ListCell   *lc;
+
+	foreach(lc, exprs)
+	{
+		Node	   *node = (Node *) lfirst(lc);
+		Var		   *var;
+
+		if (!IsA(node, Var))
+			continue;
+
+		var = (Var *) node;
+		if (!AttrNumberIsForUserDefinedAttr(var->varattno))
+			continue;
+
+		if (rel != NULL &&
+			TupleDescAttr(RelationGetDescr(rel), var->varattno - 1)->attgenerated ==
+			ATTRIBUTE_GENERATED_VIRTUAL)
+			continue;
+
+		columns = bms_add_member(columns, foreach_current_index(lc));
+	}
+
+	return columns;
+}
+
+/*
+ * stat_covers_attnum
+ *		Is attnum one of the statistics object's columns?
+ */
+bool
+stat_covers_attnum(StatisticExtInfo *stat, AttrNumber attnum)
+{
+	ListCell   *lc;
+
+	foreach(lc, stat->exprs)
+	{
+		Node	   *node = (Node *) lfirst(lc);
+
+		if (bms_is_member(foreach_current_index(lc), stat->columns) &&
+			((Var *) node)->varattno == attnum)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * stat_covers_attnums
+ *		Does the statistics object cover every attnum in the set?
+ *		An empty set is trivially covered.
+ */
+static bool
+stat_covers_attnums(StatisticExtInfo *stat, Bitmapset *attnums)
+{
+	int			k = -1;
+
+	while ((k = bms_next_member(attnums, k)) >= 0)
+	{
+		if (!stat_covers_attnum(stat, (AttrNumber) k))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * stat_num_expressions
+ *		Number of expressions (non-column entries) of the statistics object.
+ */
+int
+stat_num_expressions(StatisticExtInfo *stat)
+{
+	return list_length(stat->exprs) - bms_num_members(stat->columns);
+}
+
+/*
+ * stat_nth_expression
+ *		Return the n-th expression (non-column entry), in the per-expression
+ *		ordering used by the stored stxdexpr statistics.
+ */
+Node *
+stat_nth_expression(StatisticExtInfo *stat, int n)
+{
+	ListCell   *lc;
+	int			idx = 0;
+
+	foreach(lc, stat->exprs)
+	{
+		Node	   *node = (Node *) lfirst(lc);
+
+		if (bms_is_member(foreach_current_index(lc), stat->columns))
+			continue;
+		if (idx == n)
+			return node;
+		idx++;
+	}
+	return NULL;
+}
+
+/*
  * Return a list (of StatExtEntry) of statistics objects for the given relation.
  */
 static List *
@@ -499,18 +890,12 @@ fetch_statentries_for_relation(Relation pg_statext, Relation rel)
 		ArrayType  *arr;
 		char	   *enabled;
 		Form_pg_statistic_ext staForm;
-		List	   *exprs = NIL;
 
 		entry = palloc0_object(StatExtEntry);
 		staForm = (Form_pg_statistic_ext) GETSTRUCT(htup);
 		entry->statOid = staForm->oid;
 		entry->schema = get_namespace_name(staForm->stxnamespace);
 		entry->name = pstrdup(NameStr(staForm->stxname));
-		for (i = 0; i < staForm->stxkeys.dim1; i++)
-		{
-			entry->columns = bms_add_member(entry->columns,
-											staForm->stxkeys.values[i]);
-		}
 
 		datum = SysCacheGetAttr(STATEXTOID, htup, Anum_pg_statistic_ext_stxstattarget, &isnull);
 		entry->stattarget = isnull ? -1 : DatumGetInt16(datum);
@@ -533,42 +918,134 @@ fetch_statentries_for_relation(Relation pg_statext, Relation rel)
 			entry->types = lappend_int(entry->types, (int) enabled[i]);
 		}
 
-		/* decode expression (if any) */
-		datum = SysCacheGetAttr(STATEXTOID, htup,
-								Anum_pg_statistic_ext_stxexprs, &isnull);
-
-		if (!isnull)
-		{
-			char	   *exprsString;
-
-			exprsString = TextDatumGetCString(datum);
-			exprs = (List *) stringToNode(exprsString);
-
-			pfree(exprsString);
-
-			/* Expand virtual generated columns in the expressions */
-			exprs = (List *) expand_generated_columns_in_expr((Node *) exprs, rel, 1);
-
-			/*
-			 * Run the expressions through eval_const_expressions. This is not
-			 * just an optimization, but is necessary, because the planner
-			 * will be comparing them to similarly-processed qual clauses, and
-			 * may fail to detect valid matches without this.  We must not use
-			 * canonicalize_qual, however, since these aren't qual
-			 * expressions.
-			 */
-			exprs = (List *) eval_const_expressions(NULL, (Node *) exprs);
-
-			/* May as well fix opfuncids too */
-			fix_opfuncids((Node *) exprs);
-		}
-
-		entry->exprs = exprs;
+		/*
+		 * Decode stxexprs into all columns and expressions, in declared
+		 * order.
+		 */
+		entry->exprs = statext_get_stxexprs(htup, rel, &entry->columns);
 
 		result = lappend(result, entry);
 	}
 
 	systable_endscan(scan);
+
+	return result;
+}
+
+/*
+ * fetch_join_statentry
+ *		Return the StatExtEntry of a join statistics object.
+ *
+ * Only the fields that building join statistics needs are set.  Join
+ * statistics have only plain columns, so their entries need no expansion or
+ * const-folding.
+ */
+static StatExtEntry *
+fetch_join_statentry(Oid statOid)
+{
+	HeapTuple	htup;
+	Form_pg_statistic_ext staForm;
+	StatExtEntry *entry;
+	Datum		datum;
+	bool		isnull;
+
+	htup = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(statOid));
+	if (!HeapTupleIsValid(htup))
+		elog(ERROR, "cache lookup failed for statistics object %u", statOid);
+	staForm = (Form_pg_statistic_ext) GETSTRUCT(htup);
+	Assert(!OidIsValid(staForm->stxrelid));
+
+	entry = palloc0_object(StatExtEntry);
+	entry->statOid = statOid;
+	entry->schema = get_namespace_name(staForm->stxnamespace);
+	entry->name = pstrdup(NameStr(staForm->stxname));
+
+	datum = SysCacheGetAttr(STATEXTOID, htup,
+							Anum_pg_statistic_ext_stxstattarget, &isnull);
+	entry->stattarget = isnull ? -1 : DatumGetInt16(datum);
+
+	entry->exprs = statext_get_join_stxexprs(htup, &entry->columns,
+											 &entry->joinconds);
+
+	ReleaseSysCache(htup);
+
+	entry->joinrels = StatisticsGetJoinRelations(statOid);
+
+	return entry;
+}
+
+/*
+ * join_stats_target
+ *		Compute the statistics target of join statistics, as
+ *		statext_compute_stattarget() does for statistics on one table.
+ *
+ * Returns false, setting *skipped to the column, if one of the columns is not
+ * analyzed, as for statistics on one table.
+ */
+static bool
+join_stats_target(StatExtEntry *stat, int *stattarget, Var **skipped)
+{
+	int			ncols = list_length(stat->exprs);
+	VacAttrStats **stats = palloc_array(VacAttrStats *, ncols);
+	ListCell   *lc;
+
+	foreach(lc, stat->exprs)
+	{
+		Var		   *var = lfirst_node(Var, lc);
+		Relation	rel;
+		VacAttrStats *colstats;
+		int			attstattarget;
+		bool		analyzable;
+
+		rel = table_open(list_nth_oid(stat->joinrels, var->varno - 1), NoLock);
+		analyzable = attribute_is_analyzable(rel, var->varattno,
+											 TupleDescAttr(RelationGetDescr(rel),
+														   var->varattno - 1),
+											 &attstattarget);
+		table_close(rel, NoLock);
+
+		if (!analyzable)
+		{
+			*skipped = var;
+			return false;
+		}
+
+		/* as std_typanalyze() does, -1 means the default target */
+		colstats = palloc0_object(VacAttrStats);
+		colstats->attstattarget = attstattarget < 0 ?
+			default_statistics_target : attstattarget;
+		stats[foreach_current_index(lc)] = colstats;
+	}
+
+	*stattarget = statext_compute_stattarget(stat->stattarget, ncols, stats);
+	return true;
+}
+
+/*
+ * join_stats_index
+ *		Find the index that sampling join statistics looks rows up in.
+ *
+ * *probed is set to the column of the probed table in the join condition.
+ * Returns InvalidOid if that column has no suitable index.  The index is left
+ * locked.
+ */
+static Oid
+join_stats_index(StatExtEntry *stat, Var **probed)
+{
+	OpExpr	   *joincond = linitial_node(OpExpr, stat->joinconds);
+	Var		   *sampled;
+	bool		commuted;
+	Relation	probed_rel;
+	Oid			result;
+
+	join_stats_cond_sides(joincond, &sampled, probed, &commuted);
+	probed_rel = table_open(list_nth_oid(stat->joinrels, (*probed)->varno - 1),
+							NoLock);
+	result = find_index_for_operator(probed_rel, (*probed)->varattno,
+									 join_stats_probe_operator(joincond,
+															   commuted),
+									 joincond->inputcollid);
+	table_close(probed_rel, NoLock);
 
 	return result;
 }
@@ -739,78 +1216,77 @@ examine_expression(Node *expr, int stattarget)
 
 /*
  * Using 'vacatts' of size 'nvacatts' as input data, return a newly-built
- * VacAttrStats array which includes only the items corresponding to
- * attributes indicated by 'attrs'.  If we don't have all of the per-column
- * stats available to compute the extended stats, then we return NULL to
- * indicate to the caller that the stats should not be built.
+ * VacAttrStats array which includes only the items corresponding to the
+ * columns and expressions in 'exprs', in the same order.  If we don't have all
+ * of the per-column stats available to compute the extended stats, then we
+ * return NULL to indicate to the caller that the stats should not be built.
  */
 static VacAttrStats **
-lookup_var_attr_stats(Bitmapset *attrs, List *exprs,
-					  int nvacatts, VacAttrStats **vacatts)
+lookup_var_attr_stats(StatExtEntry *stat, int nvacatts, VacAttrStats **vacatts)
 {
 	int			i = 0;
-	int			x = -1;
 	int			natts;
 	VacAttrStats **stats;
 	ListCell   *lc;
 
-	natts = bms_num_members(attrs) + list_length(exprs);
+	natts = list_length(stat->exprs);
 
 	stats = palloc_array(VacAttrStats *, natts);
 
-	/* lookup VacAttrStats info for the requested columns (same attnum) */
-	while ((x = bms_next_member(attrs, x)) >= 0)
+	foreach(lc, stat->exprs)
 	{
-		int			j;
+		Node	   *node = (Node *) lfirst(lc);
 
-		stats[i] = NULL;
-		for (j = 0; j < nvacatts; j++)
+		if (bms_is_member(foreach_current_index(lc), stat->columns))
 		{
-			if (x == vacatts[j]->tupattnum)
+			AttrNumber	attno = ((Var *) node)->varattno;
+			int			j;
+
+			/* lookup VacAttrStats info for a plain column (same attnum) */
+			stats[i] = NULL;
+			for (j = 0; j < nvacatts; j++)
 			{
-				stats[i] = vacatts[j];
-				break;
+				if (attno == vacatts[j]->tupattnum)
+				{
+					stats[i] = vacatts[j];
+					break;
+				}
+			}
+
+			if (!stats[i])
+			{
+				/*
+				 * Looks like stats were not gathered for one of the columns
+				 * required. We'll be unable to build the extended stats
+				 * without this column.
+				 */
+				pfree(stats);
+				return NULL;
 			}
 		}
-
-		if (!stats[i])
+		else
 		{
+			/* an expression */
+			stats[i] = examine_attribute(node);
+
 			/*
-			 * Looks like stats were not gathered for one of the columns
-			 * required. We'll be unable to build the extended stats without
-			 * this column.
+			 * If the expression has been found as non-analyzable, give up. We
+			 * will not be able to build extended stats with it.
 			 */
-			pfree(stats);
-			return NULL;
+			if (stats[i] == NULL)
+			{
+				pfree(stats);
+				return NULL;
+			}
+
+			/*
+			 * XXX We need tuple descriptor later, and we just grab it from
+			 * stats[0]->tupDesc (see e.g. statext_mcv_build). But as coded
+			 * examine_attribute does not set that, so just grab it from the
+			 * first vacatts element.
+			 */
+			stats[i]->tupDesc = vacatts[0]->tupDesc;
 		}
-
-		i++;
-	}
-
-	/* also add info for expressions */
-	foreach(lc, exprs)
-	{
-		Node	   *expr = (Node *) lfirst(lc);
-
-		stats[i] = examine_attribute(expr);
-
-		/*
-		 * If the expression has been found as non-analyzable, give up.  We
-		 * will not be able to build extended stats with it.
-		 */
-		if (stats[i] == NULL)
-		{
-			pfree(stats);
-			return NULL;
-		}
-
-		/*
-		 * XXX We need tuple descriptor later, and we just grab it from
-		 * stats[0]->tupDesc (see e.g. statext_mcv_build). But as coded
-		 * examine_attribute does not set that, so just grab it from the first
-		 * vacatts element.
-		 */
-		stats[i]->tupDesc = vacatts[0]->tupDesc;
 
 		i++;
 	}
@@ -898,7 +1374,8 @@ multi_sort_init(int ndims)
 {
 	MultiSortSupport mss;
 
-	Assert(ndims >= 2);
+	/* join MCV statistics may have a single column */
+	Assert(ndims >= 1);
 
 	mss = (MultiSortSupport) palloc0(offsetof(MultiSortSupportData, ssup)
 									 + sizeof(SortSupportData) * ndims);
@@ -995,49 +1472,33 @@ compare_datums_simple(Datum a, Datum b, SortSupport ssup)
 }
 
 /*
- * build_attnums_array
- *		Transforms a bitmap into an array of AttrNumber values.
+ * compare_attnums
+ *		qsort comparator that orders attribute numbers with columns (positive
+ *		attnums) before expressions (negative attnums), columns in ascending
+ *		and expressions in descending order.
  *
- * This is used for extended statistics only, so all the attributes must be
- * user-defined. That means offsetting by FirstLowInvalidHeapAttributeNumber
- * is not necessary here (and when querying the bitmap).
+ * The order of the attribute numbers within an ndistinct item or a dependency
+ * does not matter for estimation, which looks them up by value.  It matters
+ * only for pg_dump and pg_upgrade: they store the statistics as text and load
+ * it back through the pg_ndistinct and pg_dependencies input functions, which
+ * accept the attribute numbers only in this order.
  */
-AttrNumber *
-build_attnums_array(Bitmapset *attrs, int nexprs, int *numattrs)
+int
+compare_attnums(const void *a, const void *b)
 {
-	int			i,
-				j;
-	AttrNumber *attnums;
-	int			num = bms_num_members(attrs);
+	AttrNumber	x = *(const AttrNumber *) a;
+	AttrNumber	y = *(const AttrNumber *) b;
 
-	if (numattrs)
-		*numattrs = num;
+	/* columns sort ahead of expressions */
+	if ((x > 0) && (y < 0))
+		return -1;
+	if ((x < 0) && (y > 0))
+		return 1;
 
-	/* build attnums from the bitmapset */
-	attnums = palloc_array(AttrNumber, num);
-	i = 0;
-	j = -1;
-	while ((j = bms_next_member(attrs, j)) >= 0)
-	{
-		int			attnum = (j - nexprs);
-
-		/*
-		 * Make sure the bitmap contains only user-defined attributes. As
-		 * bitmaps can't contain negative values, this can be violated in two
-		 * ways. Firstly, the bitmap might contain 0 as a member, and secondly
-		 * the integer value might be larger than MaxAttrNumber.
-		 */
-		Assert(AttributeNumberIsValid(attnum));
-		Assert(attnum <= MaxAttrNumber);
-		Assert(attnum >= (-nexprs));
-
-		attnums[i++] = (AttrNumber) attnum;
-
-		/* protect against overflows */
-		Assert(i <= num);
-	}
-
-	return attnums;
+	/* columns ascending, expressions descending */
+	if (x > 0)
+		return x - y;
+	return y - x;
 }
 
 /*
@@ -1214,6 +1675,10 @@ stat_find_expression(StatisticExtInfo *stat, Node *expr)
 	{
 		Node	   *stat_expr = (Node *) lfirst(lc);
 
+		/* columns have no per-expression stats, so count expressions only */
+		if (bms_is_member(foreach_current_index(lc), stat->columns))
+			continue;
+
 		if (equal(stat_expr, expr))
 			return idx;
 		idx++;
@@ -1299,6 +1764,14 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 			continue;
 
 		/*
+		 * Skip join statistics.  These describe the distribution over the
+		 * join result, not the base table, so they must not be used to
+		 * estimate single-table clauses.
+		 */
+		if (info->joinrels != NIL)
+			continue;
+
+		/*
 		 * Collect attributes and expressions in remaining (unestimated)
 		 * clauses fully covered by this statistic object.
 		 *
@@ -1315,7 +1788,7 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 				continue;
 
 			/* ignore clauses that are not covered by this object */
-			if (!bms_is_subset(clause_attnums[i], info->keys) ||
+			if (!stat_covers_attnums(info, clause_attnums[i]) ||
 				!stat_covers_expressions(info, clause_exprs[i], &expr_idxs))
 				continue;
 
@@ -1333,7 +1806,7 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 		 * save the actual number of keys in the stats so that we can choose
 		 * the narrowest stats with the most matching keys.
 		 */
-		numkeys = bms_num_members(info->keys) + list_length(info->exprs);
+		numkeys = list_length(info->exprs);
 
 		/*
 		 * Use this object when it increases the number of matched attributes
@@ -1393,7 +1866,7 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
  * Returns false if there is something we definitively can't handle.
  * On true return, we can proceed to match the *exprs against statistics.
  */
-static bool
+bool
 statext_is_compatible_clause_internal(PlannerInfo *root, Node *clause,
 									  Index relid, Bitmapset **attnums,
 									  List **exprs, bool *leakproof)
@@ -1849,7 +2322,7 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			 * This also eliminates already estimated clauses - both those
 			 * estimated before and during applying extended statistics.
 			 *
-			 * XXX This check is needed because both bms_is_subset and
+			 * XXX This check is needed because both stat_covers_attnums and
 			 * stat_covers_expressions return true for empty attnums and
 			 * expressions.
 			 */
@@ -1864,7 +2337,7 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			 * We need to check both attributes and expressions, and reject if
 			 * either is not covered.
 			 */
-			if (!bms_is_subset(list_attnums[listidx], stat->keys) ||
+			if (!stat_covers_attnums(stat, list_attnums[listidx]) ||
 				!stat_covers_expressions(stat, list_exprs[listidx], NULL))
 				continue;
 
@@ -2462,7 +2935,8 @@ make_build_data(Relation rel, StatExtEntry *stat, int numrows, HeapTuple *rows,
 	EState	   *estate;
 	ExprContext *econtext;
 	List	   *exprstates = NIL;
-	int			nkeys = bms_num_members(stat->columns) + list_length(stat->exprs);
+	List	   *cmplxexprs = NIL;
+	int			nkeys = list_length(stat->exprs);
 	ListCell   *lc;
 
 	/* allocate everything as a single chunk, so we can free it easily */
@@ -2515,24 +2989,27 @@ make_build_data(Relation rel, StatExtEntry *stat, int numrows, HeapTuple *rows,
 	result->nattnums = nkeys;
 	result->numrows = numrows;
 
-	/* fill the attribute info - first attributes, then expressions */
+	/* fill the attribute info for each column and expression */
 	idx = 0;
-	k = -1;
-	while ((k = bms_next_member(stat->columns, k)) >= 0)
-	{
-		result->attnums[idx] = k;
-		result->stats[idx] = stats[idx];
-
-		idx++;
-	}
-
 	k = -1;
 	foreach(lc, stat->exprs)
 	{
-		Node	   *expr = (Node *) lfirst(lc);
+		Node	   *node = (Node *) lfirst(lc);
 
-		result->attnums[idx] = k;
-		result->stats[idx] = examine_expression(expr, stattarget);
+		if (bms_is_member(foreach_current_index(lc), stat->columns))
+		{
+			result->attnums[idx] = ((Var *) node)->varattno;
+			result->stats[idx] = stats[idx];
+		}
+		else
+		{
+			result->attnums[idx] = k;
+			result->stats[idx] = examine_expression(node, stattarget);
+
+			cmplxexprs = lappend(cmplxexprs, node);
+
+			k--;
+		}
 
 		if (result->stats[idx] == NULL)
 		{
@@ -2541,22 +3018,6 @@ make_build_data(Relation rel, StatExtEntry *stat, int numrows, HeapTuple *rows,
 		}
 
 		idx++;
-		k--;
-	}
-
-	/* first extract values for all the regular attributes */
-	for (i = 0; i < numrows; i++)
-	{
-		idx = 0;
-		k = -1;
-		while ((k = bms_next_member(stat->columns, k)) >= 0)
-		{
-			result->values[idx][i] = heap_getattr(rows[i], k,
-												  result->stats[idx]->tupDesc,
-												  &result->nulls[idx][i]);
-
-			idx++;
-		}
 	}
 
 	/* Need an EState for evaluation expressions. */
@@ -2570,11 +3031,13 @@ make_build_data(Relation rel, StatExtEntry *stat, int numrows, HeapTuple *rows,
 	/* Arrange for econtext's scan tuple to be the tuple under test */
 	econtext->ecxt_scantuple = slot;
 
-	/* Set up expression evaluation state */
-	exprstates = ExecPrepareExprList(stat->exprs, estate);
+	/* Set up expression evaluation state, for the complex expressions only */
+	exprstates = ExecPrepareExprList(cmplxexprs, estate);
 
 	for (i = 0; i < numrows; i++)
 	{
+		ListCell   *lc_state = list_head(exprstates);
+
 		/*
 		 * Reset the per-tuple context each time, to reclaim any cruft left
 		 * behind by evaluating the statistics object expressions.
@@ -2584,30 +3047,44 @@ make_build_data(Relation rel, StatExtEntry *stat, int numrows, HeapTuple *rows,
 		/* Set up for expression evaluation */
 		ExecStoreHeapTuple(rows[i], slot, false);
 
-		idx = bms_num_members(stat->columns);
-		foreach(lc, exprstates)
+		idx = 0;
+		foreach(lc, stat->exprs)
 		{
-			Datum		datum;
-			bool		isnull;
-			ExprState  *exprstate = (ExprState *) lfirst(lc);
+			Node	   *node = (Node *) lfirst(lc);
 
-			/*
-			 * XXX This probably leaks memory. Maybe we should use
-			 * ExecEvalExprSwitchContext but then we need to copy the result
-			 * somewhere else.
-			 */
-			datum = ExecEvalExpr(exprstate,
-								 GetPerTupleExprContext(estate),
-								 &isnull);
-			if (isnull)
+			if (bms_is_member(foreach_current_index(lc), stat->columns))
 			{
-				result->values[idx][i] = (Datum) 0;
-				result->nulls[idx][i] = true;
+				result->values[idx][i] =
+					heap_getattr(rows[i], ((Var *) node)->varattno,
+								 result->stats[idx]->tupDesc,
+								 &result->nulls[idx][i]);
 			}
 			else
 			{
-				result->values[idx][i] = datum;
-				result->nulls[idx][i] = false;
+				Datum		datum;
+				bool		isnull;
+				ExprState  *exprstate = (ExprState *) lfirst(lc_state);
+
+				lc_state = lnext(exprstates, lc_state);
+
+				/*
+				 * Avoid accumulating per-row evaluation memory in the
+				 * long-lived build context.
+				 */
+				datum = ExecEvalExprSwitchContext(exprstate, econtext, &isnull);
+				if (isnull)
+				{
+					result->values[idx][i] = (Datum) 0;
+					result->nulls[idx][i] = true;
+				}
+				else
+				{
+					result->values[idx][i] =
+						datumCopy(datum,
+								  result->stats[idx]->attrtype->typbyval,
+								  result->stats[idx]->attrtype->typlen);
+					result->nulls[idx][i] = false;
+				}
 			}
 
 			idx++;
