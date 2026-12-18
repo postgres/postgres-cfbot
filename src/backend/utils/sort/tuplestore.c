@@ -2362,7 +2362,7 @@ tuplestore_get_stats(Tuplestorestate *state, bool *used_disk, int64 *max_space)
  * Returns true if the tuplestore has not spilled to disk since it was
  * created or last cleared.
  *
- * XXX exposing this is a violation of modularity ... should get rid of it.
+ * Not used in core; kept for extensions.
  */
 bool
 tuplestore_in_memory(Tuplestorestate *state)
