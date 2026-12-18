@@ -289,13 +289,17 @@ void
 ExecEndCteScan(CteScanState *node)
 {
 	/*
-	 * If I am the leader, free the tuplestore.
+	 * If I am the leader, free the tuplestore.  Otherwise give back my read
+	 * pointer, unless the leader ended first: an EvalPlanQual tree that is
+	 * rebuilt, as LockRows does on each pass, takes a new one each time.
 	 */
 	if (node->leader == node)
 	{
 		tuplestore_end(node->cte_table);
 		node->cte_table = NULL;
 	}
+	else if (node->leader->cte_table != NULL)
+		tuplestore_free_read_pointer(node->leader->cte_table, node->readptr);
 }
 
 /* ----------------------------------------------------------------

@@ -167,6 +167,18 @@ step selectjoinforupdate	{
 	select * from jointest a join jointest b on a.id=b.id for update;
 }
 
+# a LockRows rescanned for each outer row rebuilds its EvalPlanQual tree on
+# each recheck, so its CTE scan frees a read pointer and takes one again;
+# the result is the same whether or not the pointer is freed
+step lockrowscte	{
+	WITH c AS MATERIALIZED (SELECT generate_series(1, 10) AS x)
+	SELECT o.k, (SELECT jt.id FROM jointest jt
+	              WHERE jt.id = o.k
+	                AND jt.id = (SELECT x FROM c WHERE x = jt.id LIMIT 1)
+	              FOR UPDATE OF jt) AS id
+	  FROM generate_series(1, 5) o(k);
+}
+
 # these tests exercise Result plan nodes participating in EPQ
 
 step selectresultforupdate	{
@@ -247,6 +259,7 @@ step updateforcip3	{
 }
 step wrtwcte	{ UPDATE table_a SET value = 'tableAValue2' WHERE id = 1; }
 step wrjt	{ UPDATE jointest SET data = 42 WHERE id = 7; }
+step wrjt2	{ UPDATE jointest SET data = 42 WHERE id IN (2, 4); }
 
 step tid2 { UPDATE accounts SET balance = balance + 200 WHERE ctid = '(0,1)' RETURNING accountid, balance; }
 step tidrange2 { UPDATE accounts SET balance = balance + 200 WHERE ctid BETWEEN '(0,1)' AND '(0,1)' RETURNING accountid, balance; }
@@ -416,6 +429,7 @@ permutation updateforcip updateforcip3 c1 c2 read_a
 permutation wrtwcte readwcte c1 c2
 permutation wrjt selectjoinforupdate c2 c1
 permutation wrjt selectresultforupdate c2 c1
+permutation wrjt2 lockrowscte c2 c1
 permutation wrtwcte multireadwcte c1 c2
 permutation tid1 tid2 c1 c2 read
 permutation tid1 tidsucceed2 c1 c2 read
