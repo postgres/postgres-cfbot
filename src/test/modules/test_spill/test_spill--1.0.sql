@@ -19,6 +19,7 @@ CREATE FUNCTION test_spill_tuplestore_stress(seed int8, nops int4,
 RETURNS text
 AS 'MODULE_PATHNAME' LANGUAGE C STRICT;
 
-CREATE FUNCTION test_spill_tuplestore_failed_put(spilled bool, trimmed bool)
+CREATE FUNCTION test_spill_tuplestore_failed_put(spilled bool, trimmed bool,
+												 backward bool DEFAULT true)
 RETURNS bool
 AS 'MODULE_PATHNAME' LANGUAGE C STRICT;

@@ -3,8 +3,9 @@
 # Random BufFile operations checked against a model, on temporary and fileset
 # files, near the start of a file and around the end of its first 1GB
 # segment (about 1GB written per seed); and random tuplestore calls on a
-# store that stays in memory and one that spills, checked against each other.
-# The summary goes to stress-<label>.txt.
+# store that stays in memory and one that spills, checked against each other,
+# also with rows of a few bytes, many of them for the size of the spilled
+# store.  The summary goes to stress-<label>.txt.
 #
 # SPILL_STRESS_SEEDS (default 200) and SPILL_STRESS_BOUNDARY_SEEDS (default
 # 4) set the number of seeds, SPILL_STRESS_OPS (default 20000) the
@@ -37,7 +38,7 @@ my @rows;
 # Run one call per seed; record the count of failures and the first one
 sub run_seeds
 {
-	my ($what, $n, $call) = @_;
+	my ($what, $n, $call, $ops) = @_;
 	my ($fail, $first) = (0, '');
 
 	for my $seed (1 .. $n)
@@ -51,7 +52,7 @@ sub run_seeds
 			($first = "$sql: $err") =~ s/\s+/ /g;
 		}
 	}
-	push @rows, [ $what, $n, $nops, $fail, $first ];
+	push @rows, [ $what, $n, $ops // $nops, $fail, $first ];
 	is($fail, 0, "$what, $n seeds") or diag($first);
 }
 
@@ -72,6 +73,15 @@ foreach my $kind (0, 1)
 }
 run_seeds('tuplestore, memory against spilled',
 	$seeds, sub { "test_spill_tuplestore_stress($_[0], $nops, 70000)" });
+
+# Narrow rows need more operations to make a long store: fewer seeds, each
+# longer
+my $narrow_ops = 8 * $nops;
+run_seeds(
+	'tuplestore, narrow rows',
+	int(($seeds + 7) / 8),
+	sub { "test_spill_tuplestore_stress($_[0], $narrow_ops, 0)" },
+	$narrow_ops);
 
 my $file = SpillResult::write_table('stress', $node,
 	[ 'test', 'seeds', 'ops', 'failures', 'first failure' ], \@rows);

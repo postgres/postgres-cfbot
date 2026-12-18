@@ -7,8 +7,8 @@
  * test_spill_buffile_stress() drives a BufFile with random operations and
  * checks every result against an in-memory model.
  *
- * test_spill_buffile_semantics() checks fixed BufFile cases, and reports
- * whether each holds.
+ * test_spill_buffile_semantics() checks fixed BufFile cases and seeks in a
+ * spilled tuplestore, and reports whether each holds.
  *
  * test_spill_tuplestore_stress() applies the same random calls to a
  * tuplestore that stays in memory and to one that spills, and checks that
@@ -852,6 +852,126 @@ put_check(ReturnSetInfo *rsinfo, const char *name, bool holds)
 }
 
 /*
+ * Seeks in a spilled store of many rows: three read pointers in turn reach
+ * rows far apart, pointer 2 just past pointer 1, and must read back the right
+ * keys.
+ */
+static bool
+check_index_seeks(void)
+{
+	int			eflags = EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND;
+	int64		nrows = 300000;
+	int64		prev = 0;
+	TupleDesc	desc;
+	Tuplestorestate *ts;
+	TupleTableSlot *slot;
+	Datum		values[1];
+	bool		nulls[1] = {false};
+	bool		isnull;
+	bool		ok = true;
+
+	desc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(desc, 1, "k", INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	ts = tuplestore_begin_heap(true, false, 64);
+	tuplestore_set_eflags(ts, eflags);
+	for (int p = 1; p < 3; p++)
+		(void) tuplestore_alloc_read_pointer(ts, eflags);
+	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	for (int64 i = 0; i < nrows; i++)
+	{
+		values[0] = Int64GetDatum(i);
+		tuplestore_putvalues(ts, desc, values, nulls);
+	}
+
+	for (int64 k = 0; ok && k < 300; k++)
+	{
+		int			p = k % 3;
+		int64		target = p == 2 ? prev + 3 : (k * 7919) % nrows;
+
+		tuplestore_select_read_pointer(ts, p);
+		ok = tuplestore_seek(ts, target) &&
+			tuplestore_gettupleslot(ts, true, false, slot) &&
+			DatumGetInt64(slot_getattr(slot, 1, &isnull)) == target;
+		prev = target;
+	}
+
+	/* After the last row, and at EOF, where going back gives the last row */
+	ok = ok && tuplestore_seek(ts, nrows) &&
+		tuplestore_gettupleslot(ts, false, false, slot) &&
+		DatumGetInt64(slot_getattr(slot, 1, &isnull)) == nrows - 2;
+	ok = ok && tuplestore_seek(ts, nrows + 1) &&
+		tuplestore_gettupleslot(ts, false, false, slot) &&
+		DatumGetInt64(slot_getattr(slot, 1, &isnull)) == nrows - 1;
+	ok = ok && !tuplestore_seek(ts, nrows + 2);
+
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(ts);
+	return ok;
+}
+
+/*
+ * Seeks in a spilled store with no backward scan, which has no index file:
+ * three read pointers in turn step forward over rows, starting again from
+ * the start when a target is behind them.
+ */
+static bool
+check_forward_seeks(void)
+{
+	int			eflags = EXEC_FLAG_REWIND;
+	int64		nrows = 300000;
+	int64		at[3] = {0, 0, 0};
+	TupleDesc	desc;
+	Tuplestorestate *ts;
+	TupleTableSlot *slot;
+	Datum		values[1];
+	bool		nulls[1] = {false};
+	bool		isnull;
+	bool		ok = true;
+
+	desc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(desc, 1, "k", INT8OID, -1, 0);
+	TupleDescFinalize(desc);
+	ts = tuplestore_begin_heap(false, false, 64);
+	tuplestore_set_eflags(ts, eflags);
+	for (int p = 1; p < 3; p++)
+		(void) tuplestore_alloc_read_pointer(ts, eflags);
+	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
+	for (int64 i = 0; i < nrows; i++)
+	{
+		values[0] = Int64GetDatum(i);
+		tuplestore_putvalues(ts, desc, values, nulls);
+	}
+
+	for (int64 k = 0; ok && k < 60; k++)
+	{
+		int			p = k % 3;
+		int64		target = (k * 7919) % nrows;
+
+		tuplestore_select_read_pointer(ts, p);
+		if (target < at[p])
+			tuplestore_rescan(ts);
+		ok = tuplestore_seek(ts, target) &&
+			tuplestore_gettupleslot(ts, true, false, slot) &&
+			DatumGetInt64(slot_getattr(slot, 1, &isnull)) == target;
+		at[p] = target + 1;
+	}
+
+	/* After the last row nothing is read; then EOF, and past it no seek */
+	ok = ok && tuplestore_seek(ts, nrows) &&
+		!tuplestore_gettupleslot(ts, true, false, slot);
+	tuplestore_rescan(ts);
+	ok = ok && tuplestore_seek(ts, nrows + 1) &&
+		tuplestore_tell(ts) == nrows + 1 &&
+		!tuplestore_gettupleslot(ts, true, false, slot);
+	ok = ok && !tuplestore_seek(ts, nrows + 2);
+
+	ExecDropSingleTupleTableSlot(slot);
+	tuplestore_end(ts);
+	return ok;
+}
+
+/*
  * Checks that write near the end of a 1GB segment need that much disk where
  * files are not sparse, so they run only if 'segments' is true
  */
@@ -885,6 +1005,8 @@ test_spill_buffile_semantics(PG_FUNCTION_ARGS)
 	check_wide_memory(&write_kept, &read_kept);
 	put_check(rsinfo, "wide_sequential_write_keeps_memory", write_kept);
 	put_check(rsinfo, "wide_sequential_read_keeps_memory", read_kept);
+	put_check(rsinfo, "tuplestore_seeks_by_index", check_index_seeks());
+	put_check(rsinfo, "tuplestore_seeks_forward", check_forward_seeks());
 	return (Datum) 0;
 }
 
@@ -912,6 +1034,7 @@ typedef struct TupstoreSpillStress
 	int32	   *width;			/* payload width by key */
 	int64		widthsize;
 	int			maxwidth;
+	bool		narrow;			/* rows of a few bytes, rarely cleared */
 	int64		bytes;
 	char	   *payload;
 	pg_prng_state rng;
@@ -949,7 +1072,9 @@ ts_put(TupstoreSpillStress *t)
 	bool		nulls[2] = {false, false};
 	text	   *p;
 
-	if (c < 60)
+	if (t->narrow)
+		w = ts_rnd(t, 1, 8);
+	else if (c < 60)
 		w = ts_rnd(t, 1, 200);
 	else if (c < 85)
 		w = ts_rnd(t, 200, 2000);
@@ -1090,7 +1215,8 @@ ts_pointer(TupstoreSpillStress *t)
 	}
 	else
 	{
-		if (!t->trimming)
+		/* With narrow rows only early on, or the store would never spill */
+		if (!t->trimming || (t->narrow && t->nextkey >= 500))
 			return;
 		snprintf(t->lastop, sizeof(t->lastop), "trim");
 		for (int i = 0; i < 2; i++)
@@ -1114,9 +1240,11 @@ ts_compare_state(TupstoreSpillStress *t)
  * test_spill_tuplestore_stress(seed, nops, maxwidth)
  *
  * Runs nops random calls on both stores, with rows up to maxwidth bytes.
- * Some seeds trim and never move backward; the others give their read
- * pointers random BACKWARD and REWIND flags and never trim, as trimming one
- * store but not the other could not be compared.
+ * With maxwidth 0 the rows are 1 to 8 bytes and the stores are rarely
+ * cleared, so that the spilled one gets many rows for the size of its file.
+ * tuplestore_trim() acts only on a store in memory, so seeds that trim never
+ * move backward; the other seeds give their read pointers random BACKWARD
+ * and REWIND flags and never trim.
  */
 PG_FUNCTION_INFO_V1(test_spill_tuplestore_stress);
 Datum
@@ -1130,6 +1258,7 @@ test_spill_tuplestore_stress(PG_FUNCTION_ARGS)
 
 	memset(&t, 0, sizeof(t));
 	pg_prng_seed(&t.rng, (uint64) seed);
+	t.narrow = maxwidth == 0;
 	t.maxwidth = Max(maxwidth, 9000);
 	t.payload = palloc(t.maxwidth);
 	t.widthsize = 1024;
@@ -1180,7 +1309,7 @@ test_spill_tuplestore_stress(PG_FUNCTION_ARGS)
 			ts_seek(&t);
 		else if (c < 998)
 			ts_pointer(&t);
-		else
+		else if (!t.narrow || ts_rnd(&t, 0, 399) == 0)
 		{
 			snprintf(t.lastop, sizeof(t.lastop), "clear");
 			for (int i = 0; i < 2; i++)
@@ -1315,8 +1444,9 @@ ts_put_until_failure(Tuplestorestate *ts, TupleDesc desc, Datum *values,
  * A put past temp_file_limit leaves the store usable as it was, also when
  * cleared right after.  The put is refused before the dump, or with
  * 'spilled' fails part way into the file.  With 'trimmed' the store cannot go
- * back and has a trimmed row in memory when the dump is refused.  Errors out
- * on a failed check, else returns true.
+ * back and has a trimmed row in memory when the dump is refused.  Without
+ * 'backward' the spilled store has no index file.  Errors out on a failed
+ * check, else returns true.
  */
 PG_FUNCTION_INFO_V1(test_spill_tuplestore_failed_put);
 Datum
@@ -1324,7 +1454,9 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 {
 	bool		spilled = PG_GETARG_BOOL(0);
 	bool		trimmed = PG_GETARG_BOOL(1);
-	int			eflags = trimmed ? 0 : EXEC_FLAG_BACKWARD | EXEC_FLAG_REWIND;
+	bool		backward = PG_GETARG_BOOL(2) && !trimmed;
+	int			eflags = trimmed ? 0 :
+		(backward ? EXEC_FLAG_BACKWARD : 0) | EXEC_FLAG_REWIND;
 	int64		back;
 	TupleDesc	desc;
 	Tuplestorestate *ts;
@@ -1342,7 +1474,7 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 	values[1] = PointerGetDatum(cstring_to_text_with_len(payload,
 														 sizeof(payload)));
 
-	ts = tuplestore_begin_heap(!trimmed, false, 64);
+	ts = tuplestore_begin_heap(backward, false, 64);
 	tuplestore_set_eflags(ts, eflags);
 	(void) tuplestore_alloc_read_pointer(ts, eflags);
 	slot = MakeSingleTupleTableSlot(desc, &TTSOpsMinimalTuple);
@@ -1378,7 +1510,7 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 							   spilled ? "1024" : "16", &back);
 
 	/* The pointer that was at the end still has the same row behind it */
-	if (!trimmed)
+	if (backward)
 	{
 		tuplestore_select_read_pointer(ts, 1);
 		ts_expect_row(ts, slot, false, back);
@@ -1408,8 +1540,11 @@ test_spill_tuplestore_failed_put(PG_FUNCTION_ARGS)
 		(void) tuplestore_skiptuples(ts, 30000, true);
 		ts_expect_row(ts, slot, true, 30000);
 		/* Going back starts from the row before the one just fetched */
-		(void) tuplestore_skiptuples(ts, 20000, false);
-		ts_expect_row(ts, slot, false, 9999);
+		if (backward)
+		{
+			(void) tuplestore_skiptuples(ts, 20000, false);
+			ts_expect_row(ts, slot, false, 9999);
+		}
 		tuplestore_select_read_pointer(ts, 1);
 		tuplestore_rescan(ts);
 		(void) tuplestore_skiptuples(ts, 45000, true);
