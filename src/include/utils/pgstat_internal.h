@@ -293,6 +293,13 @@ typedef struct PgStat_KindInfo
 	bool		own_hash:1;
 
 	/*
+	 * Can pending stats of this kind be flushed within a transaction?  If
+	 * not, flush_pending_cb and flush_static_cb are only called with
+	 * xact_boundary true; see them for the rules when it is false.
+	 */
+	bool		flush_in_transaction:1;
+
+	/*
 	 * The size of an entry pointed to by PgStatShared_HashEntry->body.  For
 	 * fixed-numbered statistics, this is the size of an entry in
 	 * PgStat_ShmemControl->custom_data.
@@ -418,6 +425,10 @@ typedef struct PgStat_KindInfo
 	 * contention for example. Optional.
 	 *
 	 * xact_boundary is as for flush_pending_cb.  Built-in kinds ignore it.
+	 * There is no partial result, so with flush_in_transaction a kind must
+	 * flush all its pending stats even when xact_boundary is false; a kind
+	 * that needs to keep some until the transaction ends should not set
+	 * flush_in_transaction.
 	 *
 	 * "pgstat_report_fixed" needs to be set to trigger the flush of pending
 	 * stats.

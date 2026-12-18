@@ -16,7 +16,8 @@ SELECT backend_type, object, context FROM pg_stat_io
 
 -- List of registered statistics kinds.
 SELECT id, name, fixed_amount,
-    accessed_across_databases AS across_db, write_to_file
+    accessed_across_databases AS across_db, write_to_file,
+    flush_in_transaction AS in_xact
   FROM pg_stat_kind_info
   WHERE builtin
   ORDER BY id;

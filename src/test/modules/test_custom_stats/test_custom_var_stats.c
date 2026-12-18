@@ -133,6 +133,7 @@ static const PgStat_KindInfo custom_stats_own_hash = {
 	.track_entry_count = true,	/* count active entries */
 	.accessed_across_databases = true,	/* global statistics */
 	.own_hash = true,			/* use dedicated dshash */
+	.flush_in_transaction = true,	/* flush_pending_cb handles xact_boundary */
 	.shared_size = sizeof(PgStatShared_CustomVarEntry),
 	.shared_data_off = offsetof(PgStatShared_CustomVarEntry, stats),
 	.shared_data_len = sizeof(((PgStatShared_CustomVarEntry *) 0)->stats),
@@ -145,6 +146,27 @@ static const PgStat_KindInfo custom_stats_own_hash = {
 
 static const PgStat_KindInfo custom_stats_shared_hash = {
 	.name = "test_custom_var_stats",
+	.fixed_amount = false,		/* variable number of entries */
+	.write_to_file = true,		/* persist across restarts */
+	.track_entry_count = true,	/* count active entries */
+	.accessed_across_databases = true,	/* global statistics */
+	.flush_in_transaction = true,	/* flush_pending_cb handles xact_boundary */
+	.shared_size = sizeof(PgStatShared_CustomVarEntry),
+	.shared_data_off = offsetof(PgStatShared_CustomVarEntry, stats),
+	.shared_data_len = sizeof(((PgStatShared_CustomVarEntry *) 0)->stats),
+	.pending_size = sizeof(PgStat_StatCustomVarEntry),
+	.flush_pending_cb = test_custom_stats_var_flush_pending_cb,
+	.to_serialized_data = test_custom_stats_var_to_serialized_data,
+	.from_serialized_data = test_custom_stats_var_from_serialized_data,
+	.finish = test_custom_stats_var_finish,
+};
+
+/*
+ * Same as custom_stats_shared_hash, but without flush_in_transaction, so
+ * its pending stats are only flushed at a transaction boundary.
+ */
+static const PgStat_KindInfo custom_stats_xact_boundary = {
+	.name = "test_custom_var_stats_xact_boundary",
 	.fixed_amount = false,		/* variable number of entries */
 	.write_to_file = true,		/* persist across restarts */
 	.track_entry_count = true,	/* count active entries */
@@ -182,6 +204,9 @@ _PG_init(void)
 	else if (strcmp(test_custom_stats_kind, custom_stats_own_hash.name) == 0)
 		pgstat_register_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS,
 							 &custom_stats_own_hash);
+	else if (strcmp(test_custom_stats_kind, custom_stats_xact_boundary.name) == 0)
+		pgstat_register_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS,
+							 &custom_stats_xact_boundary);
 	else
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),

@@ -3602,6 +3602,19 @@ description | Waiting for a newly initialized WAL file to reach durable storage
      <row>
       <entry role="catalog_table_entry">
        <para role="column_definition">
+        <structfield>flush_in_transaction</structfield> <type>boolean</type>
+       </para>
+       <para>
+        True if pending statistics of this kind can be flushed within a
+        transaction, false if the kind has no pending statistics to flush,
+        or flushes them only at the end of a transaction.
+       </para>
+      </entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry">
+       <para role="column_definition">
         <structfield>entry_count</structfield> <type>bigint</type>
        </para>
        <para>

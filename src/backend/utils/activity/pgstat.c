@@ -331,6 +331,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 		/* so pg_stat_database entries can be seen in all databases */
 		.accessed_across_databases = true,
 
@@ -348,6 +349,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.shared_size = sizeof(PgStatShared_Relation),
 		.shared_data_off = offsetof(PgStatShared_Relation, stats),
@@ -364,6 +366,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.shared_size = sizeof(PgStatShared_Index),
 		.shared_data_off = offsetof(PgStatShared_Index, stats),
@@ -380,6 +383,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.shared_size = sizeof(PgStatShared_Function),
 		.shared_data_off = offsetof(PgStatShared_Function, stats),
@@ -412,6 +416,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 		/* so pg_stat_subscription_stats entries can be seen in all databases */
 		.accessed_across_databases = true,
 
@@ -429,6 +434,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = false,
+		.flush_in_transaction = true,
 
 		.accessed_across_databases = true,
 
@@ -495,6 +501,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, io),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, io),
@@ -512,6 +519,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, lock),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, lock),
@@ -529,6 +537,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, slru),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, slru),
@@ -546,6 +555,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, wal),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, wal),
@@ -909,6 +919,8 @@ pgstat_report_stat_internal(bool force, bool nowait)
 		/* flush of other stats kinds */
 		if (pgstat_report_fixed)
 		{
+			bool		xact_boundary = IsCompletelyOutOfTransaction();
+
 			/*
 			 * Clear this first, so that stats added by the callbacks set it
 			 * again.  Only kinds not fully flushed set it again.
@@ -925,9 +937,20 @@ pgstat_report_stat_internal(bool force, bool nowait)
 				if (!kind_info->flush_static_cb)
 					continue;
 
+				/*
+				 * Within a transaction, skip kinds without
+				 * flush_in_transaction, keeping pgstat_report_fixed set for
+				 * the transaction boundary.
+				 */
+				if (!xact_boundary && !kind_info->flush_in_transaction)
+				{
+					pgstat_report_fixed = true;
+					partial_flush = true;
+					continue;
+				}
+
 				pgStatFlushInCallback = true;
-				partial = kind_info->flush_static_cb(nowait,
-													 IsCompletelyOutOfTransaction());
+				partial = kind_info->flush_static_cb(nowait, xact_boundary);
 				pgStatFlushInCallback = false;
 
 				if (partial)
@@ -1605,6 +1628,21 @@ pgstat_flush_pending_entries(bool nowait)
 
 		Assert(!kind_info->fixed_amount);
 		Assert(kind_info->flush_pending_cb != NULL);
+
+		/*
+		 * Within a transaction, skip kinds without flush_in_transaction.
+		 * Don't mark the entry visited, so that data added to it later in
+		 * this pass doesn't re-queue it.
+		 */
+		if (!xact_boundary && !kind_info->flush_in_transaction)
+		{
+			have_pending = true;
+			if (dlist_has_next(&pgStatPending, cur))
+				cur = dlist_next_node(&pgStatPending, cur);
+			else
+				cur = NULL;
+			continue;
+		}
 
 		/* flush the stats, if possible */
 		pgStatCurrentFlushEntry = entry_ref;
