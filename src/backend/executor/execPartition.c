@@ -2199,22 +2199,23 @@ CreatePartitionPruneState(EState *estate, PartitionPruneInfo *pruneinfo,
 												partrel);
 
 			/*
-			 * Initialize the subplan_map and subpart_map.
+			 * Initialize the subplan_map, subpart_map, leafpart_rti_map, and
+			 * present_parts.
 			 *
 			 * The set of partitions that exist now might not be the same that
 			 * existed when the plan was made.  The normal case is that it is;
 			 * optimize for that case with a quick comparison, and just copy
-			 * the subplan_map and make subpart_map, leafpart_rti_map point to
-			 * the ones in PruneInfo.
+			 * the subplan_map and present_parts and make subpart_map,
+			 * leafpart_rti_map point to the ones in PruneInfo.
 			 *
 			 * For the case where they aren't identical, we could have more
 			 * partitions on either side; or even exactly the same number of
 			 * them on both but the set of OIDs doesn't match fully.  Handle
-			 * this by creating new subplan_map and subpart_map arrays that
-			 * corresponds to the ones in the PruneInfo where the new
-			 * partition descriptor's OIDs match.  Any that don't match can be
-			 * set to -1, as if they were pruned.  By construction, both
-			 * arrays are in partition bounds order.
+			 * this by creating new maps and present_parts that correspond to
+			 * the ones in the PruneInfo where the new partition descriptor's
+			 * OIDs match.  Any that don't match can be set to -1, as if they
+			 * were pruned.  By construction, both arrays are in partition
+			 * bounds order.
 			 */
 			pprune->nparts = partdesc->nparts;
 			pprune->subplan_map = palloc_array(int, partdesc->nparts);
@@ -2227,6 +2228,8 @@ CreatePartitionPruneState(EState *estate, PartitionPruneInfo *pruneinfo,
 				pprune->leafpart_rti_map = pinfo->leafpart_rti_map;
 				memcpy(pprune->subplan_map, pinfo->subplan_map,
 					   sizeof(int) * pinfo->nparts);
+				/* present_parts is also subject to later modification */
+				pprune->present_parts = bms_copy(pinfo->present_parts);
 			}
 			else
 			{
@@ -2246,6 +2249,7 @@ CreatePartitionPruneState(EState *estate, PartitionPruneInfo *pruneinfo,
 				 */
 				pprune->subpart_map = palloc_array(int, partdesc->nparts);
 				pprune->leafpart_rti_map = palloc_array(int, partdesc->nparts);
+				pprune->present_parts = NULL;
 
 				for (pp_idx = 0; pp_idx < partdesc->nparts; pp_idx++)
 				{
@@ -2265,6 +2269,9 @@ CreatePartitionPruneState(EState *estate, PartitionPruneInfo *pruneinfo,
 							pinfo->subpart_map[pd_idx];
 						pprune->leafpart_rti_map[pp_idx] =
 							pinfo->leafpart_rti_map[pd_idx];
+						if (bms_is_member(pd_idx, pinfo->present_parts))
+							pprune->present_parts =
+								bms_add_member(pprune->present_parts, pp_idx);
 						pd_idx++;
 						continue;
 					}
@@ -2305,9 +2312,6 @@ CreatePartitionPruneState(EState *estate, PartitionPruneInfo *pruneinfo,
 					pprune->leafpart_rti_map[pp_idx] = 0;
 				}
 			}
-
-			/* present_parts is also subject to later modification */
-			pprune->present_parts = bms_copy(pinfo->present_parts);
 
 			/*
 			 * Only initial_context is initialized here.  exec_context is
