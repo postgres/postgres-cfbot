@@ -906,9 +906,9 @@ test ! -f /mnt/server/archivedir/00000001000000A900000065 &amp;&amp; cp pg_wal/0
     are required to supply the blocks omitted from the incremental backup.
     See <xref linkend="app-pgcombinebackup"/> for further information about
     this requirement. Note that there are restrictions on the use of
-    <literal>pg_combinebackup</literal> when the checksum status of the
+    <application>pg_combinebackup</application> when the checksum status of the
     cluster has been changed; see
-    <link linkend="app-pgcombinebackup-limitations">pg_combinebackup
+    <link linkend="app-pgcombinebackup-limitations"><application>pg_combinebackup</application>
     limitations</link>.
    </para>
 
@@ -921,7 +921,7 @@ test ! -f /mnt/server/archivedir/00000001000000A900000065 &amp;&amp; cp pg_wal/0
     and perform recovery, as described in
     <xref linkend="backup-pitr-recovery" />. The requirement to have earlier
     backups available at restore time and to use
-    <literal>pg_combinebackup</literal> is an additional requirement on top of
+    <application>pg_combinebackup</application> is an additional requirement on top of
     everything else. Keep in mind that <application>PostgreSQL</application>
     has no built-in mechanism to figure out which backups are still needed as
     a basis for restoring later incremental backups. You must keep track of

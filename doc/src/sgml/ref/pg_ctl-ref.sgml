@@ -159,7 +159,7 @@ PostgreSQL documentation
    The <option>init</option> or <option>initdb</option> mode creates a new
    <productname>PostgreSQL</productname> database cluster, that is,
    a collection of databases that will be managed by a single
-   server instance.  This mode invokes the <command>initdb</command>
+   server instance.  This mode invokes the <application>initdb</application>
    command.  See <xref linkend="app-initdb"/> for details.
   </para>
 
@@ -172,7 +172,7 @@ PostgreSQL documentation
    standard output (not standard error).  The standard output of
    <application>pg_ctl</application> should then be redirected to a
    file or piped to another process such as a log rotating program
-   like <application>rotatelogs</application>; otherwise <command>postgres</command>
+   like <application>rotatelogs</application>; otherwise <application>postgres</application>
    will write its output to the controlling terminal (from the
    background) and will not leave the shell's process group.  On
    Windows, by default the server's standard output and standard error
@@ -199,7 +199,7 @@ PostgreSQL documentation
 
   <para>
    <option>restart</option> mode effectively executes a stop followed
-   by a start.  This allows changing the <command>postgres</command>
+   by a start.  This allows changing the <application>postgres</application>
    command-line options, or changing configuration-file options that
    cannot be changed without restarting the server.
    If relative paths were used on the command line during server
@@ -210,7 +210,7 @@ PostgreSQL documentation
 
   <para>
    <option>reload</option> mode simply sends the
-   <command>postgres</command> server process a <systemitem>SIGHUP</systemitem>
+   <application>postgres</application> server process a <systemitem>SIGHUP</systemitem>
    signal, causing it to reread its configuration files
    (<filename>postgresql.conf</filename>,
    <filename>pg_hba.conf</filename>, etc.).  This allows changing
@@ -326,7 +326,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         Specifies options to be passed directly to the
-        <command>postgres</command> command.
+        <application>postgres</application> command.
         <option>-o</option> can be specified multiple times, with all the given
         options being passed through.
        </para>
@@ -343,7 +343,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         Specifies options to be passed directly to the
-        <command>initdb</command> command.
+        <application>initdb</application> command.
         <option>-o</option> can be specified multiple times, with all the given
         options being passed through.
        </para>
@@ -360,7 +360,7 @@ PostgreSQL documentation
        <para>
         Specifies the location of the <filename>postgres</filename>
         executable.  By default the <filename>postgres</filename> executable is taken from the same
-        directory as <command>pg_ctl</command>, or failing that, the hard-wired
+        directory as <application>pg_ctl</application>, or failing that, the hard-wired
         installation directory.  It is not necessary to use this
         option unless you are doing something unusual and get errors
         that the <filename>postgres</filename> executable was not found.
@@ -419,19 +419,19 @@ PostgreSQL documentation
        </para>
 
        <para>
-        When waiting, <command>pg_ctl</command> repeatedly checks the
+        When waiting, <application>pg_ctl</application> repeatedly checks the
         server's <acronym>PID</acronym> file, sleeping for a short amount
         of time between checks.  Startup is considered complete when
         the <acronym>PID</acronym> file indicates that the server is ready to
         accept connections.  Shutdown is considered complete when the server
         removes the <acronym>PID</acronym> file.
-        <command>pg_ctl</command> returns an exit code based on the
+        <application>pg_ctl</application> returns an exit code based on the
         success of the startup or shutdown.
        </para>
 
        <para>
         If the operation does not complete within the timeout (see
-        option <option>-t</option>), then <command>pg_ctl</command> exits with
+        option <option>-t</option>), then <application>pg_ctl</application> exits with
         a nonzero exit status.  But note that the operation might continue in
         the background and eventually succeed.
        </para>
@@ -574,7 +574,7 @@ PostgreSQL documentation
   </variablelist>
 
   <para>
-   Most <command>pg_ctl</command> modes require knowing the data directory
+   Most <application>pg_ctl</application> modes require knowing the data directory
    location; therefore, the <option>-D</option> option is required
    unless <envar>PGDATA</envar> is set.
   </para>
@@ -661,7 +661,7 @@ PostgreSQL documentation
    <para>
     Restarting the server is almost equivalent to stopping the
     server and starting it again, except that by default,
-    <command>pg_ctl</command> saves and reuses the command line options that
+    <application>pg_ctl</application> saves and reuses the command line options that
     were passed to the previously-running instance.  To restart
     the server using the same options as before, use:
 <screen>

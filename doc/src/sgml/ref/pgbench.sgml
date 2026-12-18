@@ -226,10 +226,10 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
            </para>
            <para>
             With <literal>g</literal> (client-side data generation),
-            data is generated in <command>pgbench</command> client and then
+            data is generated in <application>pgbench</application> client and then
             sent to the server. This uses the client/server bandwidth
             extensively through a <command>COPY</command>.
-            <command>pgbench</command> uses the <option>FREEZE</option> option
+            <application>pgbench</application> uses the <option>FREEZE</option> option
             to load data into ordinary (non-partition) tables with version 14
             or later of <productname>PostgreSQL</productname> to speed up
             subsequent <command>VACUUM</command>.
@@ -239,7 +239,7 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
            </para>
            <para>
             With <literal>G</literal> (server-side data generation),
-            only small queries are sent from the <command>pgbench</command>
+            only small queries are sent from the <application>pgbench</application>
             client and then data is actually generated in the server.
             No significant bandwidth is required for this variant, but
             the server will do more work.
@@ -874,7 +874,7 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
         <literal>time</literal> (the default, the seed is based on the current time),
         <literal>rand</literal> (use a strong random source, failing if none
         is available), or an unsigned decimal integer value.
-        The random generator is invoked explicitly from a pgbench script
+        The random generator is invoked explicitly from a <application>pgbench</application> script
         (<literal>random...</literal> functions) or implicitly (for instance option
         <option>--rate</option> uses it to schedule transactions).
         When explicitly set, the value used for seeding is shown on the terminal.
@@ -885,10 +885,10 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
         first or use the environment variable.
       </para>
       <para>
-        Setting the seed explicitly allows to reproduce a <command>pgbench</command>
+        Setting the seed explicitly allows to reproduce a <application>pgbench</application>
         run exactly, as far as random numbers are concerned.
         As the random state is managed per thread, this means the exact same
-        <command>pgbench</command> run for an identical invocation if there is one
+        <application>pgbench</application> run for an identical invocation if there is one
         client per thread and there are no external or data dependencies.
         From a statistical viewpoint reproducing runs exactly is a bad idea because
         it can hide the performance variability or improve performance unduly,
@@ -1170,7 +1170,7 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
   </para>
 
    <table id="pgbench-automatic-variables">
-    <title>pgbench Automatic Variables</title>
+    <title><application>pgbench</application> Automatic Variables</title>
     <tgroup cols="2">
      <colspec colname="col1" colwidth="1*"/>
      <colspec colname="col2" colwidth="2*"/>
@@ -1276,7 +1276,7 @@ SELECT 4 AS four \; SELECT 5 AS five \aset
     <listitem>
      <para>
       This group of commands implements nestable conditional blocks,
-      similarly to <literal>psql</literal>'s <xref linkend="psql-metacommand-if"/>.
+      similarly to <application>psql</application>'s <xref linkend="psql-metacommand-if"/>.
       Conditional expressions are identical to those with <literal>\set</literal>,
       with non-zero values interpreted as true.
      </para>
@@ -1447,7 +1447,7 @@ SELECT 4 AS four \; SELECT 5 AS five \aset
   </para>
 
    <table id="pgbench-operators">
-    <title>pgbench Operators</title>
+    <title><application>pgbench</application> Operators</title>
     <tgroup cols="1">
      <thead>
       <row>
@@ -1815,7 +1815,7 @@ SELECT 4 AS four \; SELECT 5 AS five \aset
 
    <!-- list pgbench functions in alphabetical order -->
    <table id="pgbench-functions">
-    <title>pgbench Functions</title>
+    <title><application>pgbench</application> Functions</title>
     <tgroup cols="1">
      <thead>
       <row>
@@ -2976,11 +2976,11 @@ statement latencies in milliseconds, failures and retries:
 
   <para>
    You may specify the <link linkend="tableam">Table Access Method</link>
-   for the pgbench tables.  The environment variable <envar>PGOPTIONS</envar>
+   for the <application>pgbench</application> tables.  The environment variable <envar>PGOPTIONS</envar>
    specifies database configuration options that are passed to PostgreSQL via
    the command line (See <xref linkend="config-setting-shell"/>).
    For example, a hypothetical default Table Access Method for the tables that
-   pgbench creates called <literal>wuzza</literal> can be specified with:
+   <application>pgbench</application> creates called <literal>wuzza</literal> can be specified with:
 <programlisting>
 PGOPTIONS='-c default_table_access_method=wuzza'
 </programlisting>

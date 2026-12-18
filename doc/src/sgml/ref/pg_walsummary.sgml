@@ -71,7 +71,7 @@ PostgreSQL documentation
       <term><option>--individual</option></term>
       <listitem>
        <para>
-        By default, <literal>pg_walsummary</literal> prints one line of output
+        By default, <application>pg_walsummary</application> prints one line of output
         for each range of one or more consecutive modified blocks. This can
         make the output a lot briefer, since a relation where all blocks from
         0 through 999 were modified will produce only one line of output rather

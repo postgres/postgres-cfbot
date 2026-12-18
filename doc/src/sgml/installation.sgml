@@ -1495,7 +1495,7 @@ build-postgresql:
          It is recommended, though not absolutely required, that this value
          be a power of 2.
          Note that changing this value breaks on-disk database compatibility,
-         meaning you cannot use <command>pg_upgrade</command> to upgrade to
+         meaning you cannot use <application>pg_upgrade</application> to upgrade to
          a build with a different segment size.
         </para>
        </listitem>
@@ -1511,7 +1511,7 @@ build-postgresql:
          in special cases.
          The value must be a power of 2 between 1 and 32 (kilobytes).
          Note that changing this value breaks on-disk database compatibility,
-         meaning you cannot use <command>pg_upgrade</command> to upgrade to
+         meaning you cannot use <application>pg_upgrade</application> to upgrade to
          a build with a different block size.
         </para>
        </listitem>
@@ -1527,7 +1527,7 @@ build-postgresql:
          in special cases.
          The value must be a power of 2 between 1 and 64 (kilobytes).
          Note that changing this value breaks on-disk database compatibility,
-         meaning you cannot use <command>pg_upgrade</command> to upgrade to
+         meaning you cannot use <application>pg_upgrade</application> to upgrade to
          a build with a different WAL block size.
         </para>
        </listitem>
@@ -2141,7 +2141,7 @@ ninja
 
    <para>
     To run pg_regress and pg_isolation_regress tests against a running
-    postgres instance, specify <userinput>--setup running</userinput> as an
+    <application>postgres</application> instance, specify <userinput>--setup running</userinput> as an
     argument to <userinput>meson test</userinput>.
    </para>
   </step>
@@ -3589,7 +3589,7 @@ meson setup ...
        To do this, enter the command <literal>/usr/sbin/cygserver
        &amp;</literal>.  This program needs to be running anytime you
        start the PostgreSQL server or initialize a database cluster
-       (<command>initdb</command>).  The
+       (<application>initdb</application>).  The
        default <command>cygserver</command> configuration may need to
        be changed (e.g., increase <symbol>SEMMNS</symbol>) to prevent
        PostgreSQL from failing due to a lack of system resources.
@@ -3824,7 +3824,7 @@ configure ... LDFLAGS="-R /usr/sfw/lib:/opt/sfw/lib:/usr/local/lib"
    <para>
     Native builds of <application>psql</application> don't support command
     line editing. The <productname>Cygwin</productname> build does support
-    command line editing, so it should be used where psql is needed for
+    command line editing, so it should be used where <application>psql</application> is needed for
     interactive use on <productname>Windows</productname>.
    </para>
 
