@@ -1,7 +1,10 @@
 Parsed test spec with 2 sessions
 
-starting permutation: s1_copy s2_drop_both s2_wakeup s1_check_slots
-step s1_copy: 
+starting permutation: s2_create_logical s1_copy_logical s2_drop_both s2_wakeup s1_check_slots
+step s2_create_logical: 
+	SELECT FROM pg_create_logical_replication_slot('src_slot', 'pgoutput');
+
+step s1_copy_logical: 
 	SELECT slot_name FROM pg_copy_logical_replication_slot('src_slot', 'dst_slot');
  <waiting ...>
 step s2_drop_both: 
@@ -11,7 +14,32 @@ step s2_drop_both:
 step s2_wakeup: 
 	SELECT FROM injection_points_wakeup('replication-slot-create-begin');
 
-step s1_copy: <... completed>
+step s1_copy_logical: <... completed>
+ERROR:  could not copy replication slot "src_slot"
+step s1_check_slots: 
+	SELECT slot_name FROM pg_replication_slots
+	WHERE slot_name IN ('src_slot', 'dst_slot');
+
+slot_name
+---------
+(0 rows)
+
+
+starting permutation: s2_create_physical s1_copy_physical s2_drop_both s2_wakeup s1_check_slots
+step s2_create_physical: 
+	SELECT FROM pg_create_physical_replication_slot('src_slot', true);
+
+step s1_copy_physical: 
+	SELECT slot_name FROM pg_copy_physical_replication_slot('src_slot', 'dst_slot');
+ <waiting ...>
+step s2_drop_both: 
+	SELECT FROM pg_drop_replication_slot('slot_copy_drop_0');
+	SELECT FROM pg_drop_replication_slot('src_slot');
+
+step s2_wakeup: 
+	SELECT FROM injection_points_wakeup('replication-slot-create-begin');
+
+step s1_copy_physical: <... completed>
 ERROR:  could not copy replication slot "src_slot"
 step s1_check_slots: 
 	SELECT slot_name FROM pg_replication_slots
