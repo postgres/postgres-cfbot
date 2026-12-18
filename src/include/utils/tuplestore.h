@@ -59,6 +59,7 @@ extern void tuplestore_putvalues(Tuplestorestate *state, TupleDesc tdesc,
 								 const Datum *values, const bool *isnull);
 
 extern int	tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags);
+extern void tuplestore_free_read_pointer(Tuplestorestate *state, int ptr);
 
 extern void tuplestore_select_read_pointer(Tuplestorestate *state, int ptr);
 
