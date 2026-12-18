@@ -2003,7 +2003,9 @@ include_dir 'conf.d'
         default extra one, three for each file.  When a block is no longer
         held, its buffer is kept for reuse until the file is closed, so the
         memory a file uses depends on the largest number of blocks held at
-        one time.
+        one time.  Hash join and parallel hash
+        join batch files, of which there can be many, use at most one buffer
+        each.
        </para>
       </listitem>
      </varlistentry>
