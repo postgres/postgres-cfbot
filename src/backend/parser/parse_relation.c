@@ -1898,6 +1898,7 @@ addRangeTableEntryForFunction(ParseState *pstate,
 		{
 			/* Composite data type, e.g. a table's row type */
 			Assert(tupdesc);
+			recordRowtypeDependency(pstate, tupdesc->tdtypeid);
 		}
 		else if (functypclass == TYPEFUNC_SCALAR)
 		{
@@ -2747,6 +2748,35 @@ addNSItemToQuery(ParseState *pstate, ParseNamespaceItem *nsitem,
 		nsitem->p_lateral_ok = true;
 		pstate->p_namespace = lappend(pstate->p_namespace, nsitem);
 	}
+}
+
+/*
+ * Record a dependency on the column definitions of a named composite type.
+ * We can't always infer this from the analyzed query: expanding .* on an
+ * empty rowtype leaves no field references at all.  Collect dependencies
+ * for the whole statement, since that is what we'll have to reanalyze.
+ *
+ * The caller should have stripped any domain over the composite type.
+ * Return the relation OID, if any, to save transformAssignmentIndirection
+ * a second lookup.  If pstate is NULL, just do the lookup.
+ */
+Oid
+recordRowtypeDependency(ParseState *pstate, Oid typeId)
+{
+	Oid			relid;
+
+	if (typeId == RECORDOID)
+		return InvalidOid;
+
+	relid = typeidTypeRelid(typeId);
+	if (pstate && OidIsValid(relid))
+	{
+		while (pstate->parentParseState)
+			pstate = pstate->parentParseState;
+		pstate->p_rowtypeDeps = list_append_unique_oid(pstate->p_rowtypeDeps,
+													   relid);
+	}
+	return relid;
 }
 
 /*

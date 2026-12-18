@@ -122,6 +122,7 @@ extern Param *find_minmax_agg_replacement_param(PlannerInfo *root,
 												Aggref *aggref);
 extern void record_plan_function_dependency(PlannerInfo *root, Oid funcid);
 extern void record_plan_type_dependency(PlannerInfo *root, Oid typid);
+extern void record_plan_rowtype_dependencies(PlannerInfo *root, const Query *query);
 extern bool extract_query_dependencies_walker(Node *node, PlannerInfo *context);
 
 #endif							/* PLANMAIN_H */

@@ -289,6 +289,10 @@ coerce_type(ParseState *pstate, Node *node,
 
 		baseType = typeidType(baseTypeId);
 
+		/* record_in() will form a constant using the current row layout. */
+		if (pstate && !con->constisnull && OidIsValid(typeTypeRelid(baseType)))
+			recordRowtypeDependency(pstate, baseTypeId);
+
 		newcon->consttype = baseTypeId;
 		newcon->consttypmod = inputTypeMod;
 		newcon->constcollid = typeTypeCollation(baseType);
@@ -1075,6 +1079,10 @@ coerce_record_to_complex(ParseState *pstate, Node *node,
 	 */
 	baseTypeId = getBaseTypeAndTypmod(targetTypeId, &baseTypeMod);
 	tupdesc = lookup_rowtype_tupdesc(baseTypeId, baseTypeMod);
+
+	/* The positions of the arguments depend on dropped columns, too. */
+	if (pstate)
+		recordRowtypeDependency(pstate, baseTypeId);
 
 	/* Process the fields */
 	newargs = NIL;

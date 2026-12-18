@@ -24,6 +24,7 @@
 #include "funcapi.h"
 #include "nodes/makefuncs.h"
 #include "parser/parse_node.h"
+#include "parser/parse_relation.h"
 #include "plpgsql.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -1101,8 +1102,8 @@ resolve_column_ref(ParseState *pstate, PLpgSQL_expr *expr,
 
 	/*
 	 * We use the function's current estate to resolve parameter data types.
-	 * This is really pretty bogus because there is no provision for updating
-	 * plans when those types change ...
+	 * We can track changes to named rowtypes, but not a RECORD variable being
+	 * assigned a row of a different type.
 	 */
 	estate = expr->func->cur_estate;
 
@@ -1210,7 +1211,17 @@ resolve_column_ref(ParseState *pstate, PLpgSQL_expr *expr,
 						   fld->recparentno == nse->itemno);
 					if (strcmp(fld->fieldname, colname) == 0)
 					{
-						return make_datum_param(expr, i, cref->location);
+						Node	   *param = make_datum_param(expr, i, cref->location);
+
+						/*
+						 * Only the field's type is visible in the Param.
+						 * Remember the rowtype that supplied it, too.
+						 * make_datum_param has instantiated the record, so we
+						 * can use its actual type even for a domain.
+						 */
+						Assert(rec->erh != NULL);
+						recordRowtypeDependency(pstate, rec->erh->er_typeid);
+						return param;
 					}
 					i = fld->nextfield;
 				}

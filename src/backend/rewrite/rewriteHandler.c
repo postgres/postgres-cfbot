@@ -4708,7 +4708,8 @@ QueryRewrite(Query *parsetree)
 	 *
 	 * Apply all the RIR rules on each query
 	 *
-	 * This is also a handy place to mark each query with the original queryId
+	 * Mark each query with the original queryId and rowtype dependencies. An
+	 * INSTEAD rule can discard the original query altogether.
 	 */
 	results = NIL;
 	foreach(l, querylist)
@@ -4718,6 +4719,7 @@ QueryRewrite(Query *parsetree)
 		query = fireRIRrules(query, NIL);
 
 		query->queryId = input_query_id;
+		query->rowtypeDeps = parsetree->rowtypeDeps;
 
 		results = lappend(results, query);
 	}

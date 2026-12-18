@@ -258,8 +258,8 @@ parse_sub_analyze(Node *parseTree, ParseState *parentParseState,
  * transformTopLevelStmt -
  *	  transform a Parse tree into a Query tree.
  *
- * This function is just responsible for transferring statement location data
- * from the RawStmt into the finished Query.
+ * Transfer statement location data and rowtype dependencies to the
+ * top-level Query.
  */
 Query *
 transformTopLevelStmt(ParseState *pstate, RawStmt *parseTree)
@@ -271,6 +271,7 @@ transformTopLevelStmt(ParseState *pstate, RawStmt *parseTree)
 
 	result->stmt_location = parseTree->stmt_location;
 	result->stmt_len = parseTree->stmt_len;
+	result->rowtypeDeps = pstate->p_rowtypeDeps;
 
 	return result;
 }
