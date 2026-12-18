@@ -209,6 +209,10 @@ static void ExecHashJoinFillOuterGroup(PlanState *outerNode,
 static void ExecHashJoinPrefetchTuples(HashJoinState *hjstate, int n);
 static void ExecHashJoinClearOuterGroup(HashJoinState *hjstate);
 static void ExecHashJoinFillSavedGroup(HashJoinState *hjstate);
+static void ExecParallelHashJoinFillOuterGroup(PlanState *outerNode,
+											   HashJoinState *hjstate);
+static void ExecParallelHashJoinPrefetchTuples(HashJoinState *hjstate, int n);
+static void ExecParallelHashJoinFillSavedGroup(HashJoinState *hjstate);
 static TupleTableSlot *ExecParallelHashJoinOuterGetTuple(PlanState *outerNode,
 														 HashJoinState *hjstate,
 														 uint32 *hashvalue,
@@ -1356,6 +1360,125 @@ ExecHashJoinFillSavedGroup(HashJoinState *hjstate)
 }
 
 /*
+ * ExecHashJoinFillOuterGroup variant for a single-batch Parallel Hash table.
+ */
+static void
+ExecParallelHashJoinFillOuterGroup(PlanState *outerNode,
+								   HashJoinState *hjstate)
+{
+	HashJoinTable hashtable = hjstate->hj_HashTable;
+	ExprContext *econtext = hjstate->js.ps.ps_ExprContext;
+	int			n = 0;
+
+	while (n < hjstate->hj_OuterGroupTarget)
+	{
+		TupleTableSlot *slot = ExecProcNode(outerNode);
+		TupleTableSlot *dst = hjstate->hj_OuterGroup[n];
+		uint32		hashvalue;
+		bool		is_null;
+		int			bucketno = -1;
+
+		if (TupIsNull(slot))
+		{
+			hjstate->hj_OuterGroupDone = true;
+			break;
+		}
+
+		ExecCopySlot(dst, slot);
+		econtext->ecxt_outertuple = dst;
+		ResetExprContext(econtext);
+		hashvalue = DatumGetUInt32(ExecEvalExprSwitchContext(hjstate->hj_OuterHash,
+															 econtext,
+															 &is_null));
+
+		if (!is_null)
+		{
+			int			batchno;
+
+			ExecHashGetBucketAndBatch(hashtable, hashvalue, &bucketno, &batchno);
+			pg_prefetch_mem(&hashtable->buckets.shared[bucketno]);
+		}
+		else if (!hjstate->hj_KeepNullTuples)
+			continue;
+
+		hjstate->hj_OuterGroupHash[n] = hashvalue;
+		hjstate->hj_OuterGroupNull[n] = is_null;
+		hjstate->hj_OuterGroupBucket[n] = bucketno;
+		n++;
+	}
+
+	ExecParallelHashJoinPrefetchTuples(hjstate, n);
+
+	hjstate->hj_OuterGroupLen = n;
+	hjstate->hj_OuterGroupPos = 0;
+}
+
+/*
+ * ExecHashJoinPrefetchTuples variant for a Parallel Hash table.
+ */
+static void
+ExecParallelHashJoinPrefetchTuples(HashJoinState *hjstate, int n)
+{
+	HashJoinTable hashtable = hjstate->hj_HashTable;
+
+	for (int i = 0; i < n; i++)
+	{
+		int			bucketno = hjstate->hj_OuterGroupBucket[i];
+		dsa_pointer p;
+		HashJoinTuple tuple;
+
+		if (bucketno < 0)
+			continue;
+		p = dsa_pointer_atomic_read(&hashtable->buckets.shared[bucketno]);
+		tuple = (HashJoinTuple) dsa_get_address(hashtable->area, p);
+		if (tuple != NULL)
+			pg_prefetch_mem(tuple);
+	}
+}
+
+/*
+ * ExecHashJoinFillSavedGroup variant for a multi-batch Parallel Hash table.
+ */
+static void
+ExecParallelHashJoinFillSavedGroup(HashJoinState *hjstate)
+{
+	HashJoinTable hashtable = hjstate->hj_HashTable;
+	SharedTuplestoreAccessor *outer_tuples =
+		hashtable->batches[hashtable->curbatch].outer_tuples;
+	int			n;
+
+	for (n = 0; n < hjstate->hj_OuterGroupTarget; n++)
+	{
+		TupleTableSlot *dst = hjstate->hj_OuterGroup[n];
+		MinimalTuple tuple;
+		uint32		hashvalue;
+		int			bucketno;
+		int			batchno;
+
+		tuple = sts_parallel_scan_next(outer_tuples, &hashvalue);
+		if (tuple == NULL)
+		{
+			hjstate->hj_OuterGroupDone = true;
+			break;
+		}
+		/* The next read overwrites the tuple, so copy it. */
+		ExecForceStoreMinimalTuple(tuple, dst, false);
+		ExecMaterializeSlot(dst);
+		ExecHashGetBucketAndBatch(hashtable, hashvalue, &bucketno, &batchno);
+		pg_prefetch_mem(&hashtable->buckets.shared[bucketno]);
+		hjstate->hj_OuterGroupHash[n] = hashvalue;
+		/* null keys are never saved in batch files */
+		hjstate->hj_OuterGroupNull[n] = false;
+		hjstate->hj_OuterGroupBucket[n] = bucketno;
+	}
+
+	ExecParallelHashJoinPrefetchTuples(hjstate, n);
+
+	hjstate->hj_OuterGroupLen = n;
+	hjstate->hj_OuterGroupPos = 0;
+}
+
+/*
  * ExecHashJoinOuterGetTuple variant for the parallel case.
  */
 static TupleTableSlot *
@@ -1365,71 +1488,38 @@ ExecParallelHashJoinOuterGetTuple(PlanState *outerNode,
 								  bool *is_null)
 {
 	HashJoinTable hashtable = hjstate->hj_HashTable;
-	int			curbatch = hashtable->curbatch;
-	TupleTableSlot *slot;
+	int			pos;
 
-	/*
-	 * In the Parallel Hash case we only run the outer plan directly for
-	 * single-batch hash joins.  Otherwise we have to go to batch files, even
-	 * for batch 0.
-	 */
-	if (curbatch == 0 && hashtable->nbatch == 1)
+	if (hjstate->hj_OuterGroupPos == hjstate->hj_OuterGroupLen)
 	{
-		slot = ExecProcNode(outerNode);
-
-		while (!TupIsNull(slot))
+		if (!hjstate->hj_OuterGroupDone)
 		{
-			ExprContext *econtext = hjstate->js.ps.ps_ExprContext;
-
-			econtext->ecxt_outertuple = slot;
-
-			ResetExprContext(econtext);
-
-			*hashvalue = DatumGetUInt32(ExecEvalExprSwitchContext(hjstate->hj_OuterHash,
-																  econtext,
-																  is_null));
-
-			if (!*is_null)
-			{
-				/* normal case with a non-null join key */
-				return slot;
-			}
-			else if (hjstate->hj_KeepNullTuples)
-			{
-				/* null join key, but we must return tuple to be emitted */
-				return slot;
-			}
-
 			/*
-			 * That tuple couldn't match because of a NULL, so discard it and
-			 * continue with the next one.
+			 * In the Parallel Hash case we only run the outer plan directly
+			 * for single-batch hash joins.  Otherwise we have to go to batch
+			 * files, even for batch 0.
 			 */
-			slot = ExecProcNode(outerNode);
-		}
-	}
-	else if (curbatch < hashtable->nbatch)
-	{
-		MinimalTuple tuple;
+			if (hashtable->curbatch == 0 && hashtable->nbatch == 1)
+				ExecParallelHashJoinFillOuterGroup(outerNode, hjstate);
+			else
+				ExecParallelHashJoinFillSavedGroup(hjstate);
 
-		tuple = sts_parallel_scan_next(hashtable->batches[curbatch].outer_tuples,
-									   hashvalue);
-		if (tuple != NULL)
+			/* As in ExecHashJoinOuterGetTuple */
+			hjstate->hj_OuterGroupTarget = Min(hjstate->hj_OuterGroupTarget * 2,
+											   HJ_OUTER_GROUP_SIZE);
+		}
+		if (hjstate->hj_OuterGroupPos == hjstate->hj_OuterGroupLen)
 		{
-			ExecForceStoreMinimalTuple(tuple,
-									   hjstate->hj_OuterTupleSlot,
-									   false);
-			*is_null = false;	/* else it'd not be in the batch file */
-			slot = hjstate->hj_OuterTupleSlot;
-			return slot;
+			/* End of this batch */
+			hashtable->batches[hashtable->curbatch].outer_eof = true;
+			ExecHashJoinClearOuterGroup(hjstate);
+			return NULL;
 		}
-		else
-			ExecClearTuple(hjstate->hj_OuterTupleSlot);
 	}
-
-	/* End of this batch */
-	hashtable->batches[curbatch].outer_eof = true;
-
-	return NULL;
+	pos = hjstate->hj_OuterGroupPos++;
+	*hashvalue = hjstate->hj_OuterGroupHash[pos];
+	*is_null = hjstate->hj_OuterGroupNull[pos];
+	return hjstate->hj_OuterGroup[pos];
 }
 
 /*
@@ -1678,6 +1768,9 @@ ExecParallelHashJoinNewBatch(HashJoinState *hjstate)
 					 */
 					ExecParallelHashTableSetCurrentBatch(hashtable, batchno);
 					sts_begin_parallel_scan(hashtable->batches[batchno].outer_tuples);
+
+					/* We'll read ahead the outer tuples of this batch */
+					hjstate->hj_OuterGroupDone = false;
 
 					return true;
 				case PHJ_BATCH_SCAN:
