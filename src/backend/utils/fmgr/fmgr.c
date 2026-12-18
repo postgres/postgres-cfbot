@@ -1674,6 +1674,45 @@ DirectInputFunctionCallSafe(PGFunction func, const char *str,
 }
 
 /*
+ * Call a directly-named one-argument function, with non-exception handling
+ * of "soft" errors.
+ *
+ * This is like DirectFunctionCall1Coll, except that escontext is passed as
+ * fcinfo->context, so that a function supporting soft errors can report them
+ * there instead of throwing them.
+ */
+bool
+DirectFunctionCall1CollSafe(PGFunction func, Oid collation, Datum arg1,
+							Node *escontext,
+							Datum *result)
+{
+	LOCAL_FCINFO(fcinfo, 1);
+
+	InitFunctionCallInfoData(*fcinfo, NULL, 1, collation, escontext, NULL);
+
+	fcinfo->args[0].value = arg1;
+	fcinfo->args[0].isnull = false;
+
+	*result = (*func) (fcinfo);
+
+	/*
+	 * If an error was reported softly, the result value is garbage and could
+	 * be null, so return a dummy value instead.
+	 */
+	if (SOFT_ERROR_OCCURRED(escontext))
+	{
+		*result = (Datum) 0;
+		return false;
+	}
+
+	/* Check for null result, since caller is clearly not expecting one */
+	if (fcinfo->isnull)
+		elog(ERROR, "function %p returned NULL", (void *) func);
+
+	return true;
+}
+
+/*
  * Call a previously-looked-up datatype output function.
  *
  * Do not call this on NULL datums.
