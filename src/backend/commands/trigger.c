@@ -5103,14 +5103,18 @@ MakeTransitionCaptureState(TriggerDesc *trigdesc, Oid relid, CmdType cmdType)
 	saveResourceOwner = CurrentResourceOwner;
 	CurrentResourceOwner = CurTransactionResourceOwner;
 
+	/*
+	 * Random access gives a spilled table its index file, so that the scans
+	 * sharing read pointer 0 jump back to their rows.
+	 */
 	if (need_old_upd && upd_table->old_tuplestore == NULL)
-		upd_table->old_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		upd_table->old_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 	if (need_new_upd && upd_table->new_tuplestore == NULL)
-		upd_table->new_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		upd_table->new_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 	if (need_old_del && del_table->old_tuplestore == NULL)
-		del_table->old_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		del_table->old_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 	if (need_new_ins && ins_table->new_tuplestore == NULL)
-		ins_table->new_tuplestore = tuplestore_begin_heap(false, false, work_mem);
+		ins_table->new_tuplestore = tuplestore_begin_heap(true, false, work_mem);
 
 	CurrentResourceOwner = saveResourceOwner;
 	MemoryContextSwitchTo(oldcxt);
