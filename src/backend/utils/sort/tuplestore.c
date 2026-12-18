@@ -37,12 +37,12 @@
  *
  * Note: in TSS_WRITEFILE state, the temp file's seek position is the
  * current write position, or within a tuple whose put failed (see
- * putstart_file), and the write-position variables in the tuplestore
- * aren't kept up to date.  Similarly, in TSS_READFILE state the temp file's
- * seek position is the active read pointer's position, or anywhere if that
- * pointer is at EOF after a failed read or seek (see TSReadPointer), and that
- * read pointer isn't kept up to date.  We update the appropriate variables
- * using BufFileTell() before switching to the other state or activating a
+ * putstart), and the write position in the tuplestore isn't kept up to
+ * date.  Similarly, in TSS_READFILE state the temp file's seek position is
+ * the active read pointer's position, or anywhere if that pointer is at EOF
+ * after a failed read or seek (see TSReadPointer), and that read pointer
+ * isn't kept up to date.  We update the appropriate variables using
+ * BufFileTellPos() before switching to the other state or activating a
  * different read pointer.
  *
  *
@@ -91,7 +91,7 @@ typedef enum
  * eof_reached is set true when the pointer is moved to EOF, as by a forward
  * read that fails to fetch another tuple.  While it is true, the pointer's
  * read position is implicitly equal to the write position, and we do not
- * maintain row/current/file/offset.  This rule saves us from having to
+ * maintain row/current/pos.  This rule saves us from having to
  * update such read pointers each time we write.  A read or seek in a file
  * state also sets it until it is done, so that one that fails part way leaves
  * the pointer at EOF; whatever leaves EOF then goes back to the write
@@ -105,14 +105,13 @@ typedef enum
  * current is valid only in state INMEM: it is the pointer's current read
  * position as an index into the in-memory array.
  *
- * file/offset are valid in the non-INMEM states: they denote the pointer's
- * current read position in the underlying BufFile.  In state WRITEFILE,
- * all pointers' file/offset fields are valid.  In state READFILE, inactive
- * read pointers have valid file/offset, but the active read pointer
- * implicitly has position equal to the temp file's seek position, and we
- * do not update its file/offset fields.  Until undo_failed_put() finishes a
- * dump that failed part way, pointers at rows still in memory keep using
- * current.
+ * pos is valid in the non-INMEM states: it is the pointer's current read
+ * position in the underlying BufFile.  In state WRITEFILE, all pointers' pos
+ * fields are valid.  In state READFILE, inactive read pointers have valid
+ * pos, but the active read pointer implicitly has position equal to the temp
+ * file's seek position, and we do not update its pos field.  Until
+ * undo_failed_put() finishes a dump that failed part way, pointers at rows
+ * still in memory keep using current.
  */
 typedef struct
 {
@@ -123,8 +122,7 @@ typedef struct
 	/* fields only valid in INMEM state: */
 	int			current;		/* next array index to read */
 	/* fields only valid in WRITEFILE/READFILE state: */
-	int			file;			/* temp file# */
-	pgoff_t		offset;			/* byte offset in file */
+	int64		pos;			/* byte position in temp file */
 } TSReadPointer;
 
 /*
@@ -218,17 +216,14 @@ struct Tuplestorestate
 	 * positions; the read positions are in the read pointers.
 	 *
 	 * In state WRITEFILE, the current file seek position is the write point;
-	 * in state READFILE, the write position is remembered in writepos_xxx.
-	 * (The write position is the same as EOF, but since BufFileSeek doesn't
-	 * currently implement SEEK_END, we have to remember it explicitly.)
+	 * in state READFILE, the write position is remembered in writepos.
 	 */
 	TSReadPointer *readptrs;	/* array of read pointers */
 	int			activeptr;		/* index of the active read pointer */
 	int			readptrcount;	/* number of pointers currently valid */
 	int			readptrsize;	/* allocated length of readptrs array */
 
-	int			writepos_file;	/* file# (valid if READFILE state) */
-	pgoff_t		writepos_offset;	/* offset (valid if READFILE state) */
+	int64		writepos;		/* write position (valid if READFILE state) */
 
 	/*
 	 * putstart is where the row being written to the file started, for a put
@@ -236,8 +231,7 @@ struct Tuplestorestate
 	 * can leave either one set, for undo_failed_put().  They are -1 and NULL
 	 * when no put is under way.
 	 */
-	int			putstart_file;
-	pgoff_t		putstart_offset;
+	int64		putstart;
 	void	   *puttuple;
 };
 
@@ -250,12 +244,12 @@ struct Tuplestorestate
 
 /*
  * A put that failed part way, leaving work for undo_failed_put(): its tuple
- * to free, a write to cut back to putstart_file, or rows in memory that a
+ * to free, a write to cut back to putstart, or rows in memory that a
  * dump did not finish writing to the file (a dump that completes leaves
  * memtupcount at zero).
  */
 #define PUT_FAILED(state) \
-	((state)->puttuple != NULL || (state)->putstart_file >= 0 || \
+	((state)->puttuple != NULL || (state)->putstart >= 0 || \
 	 ((state)->status != TSS_INMEM && (state)->memtupcount > 0))
 
 /*--------------------
@@ -344,7 +338,7 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->status = TSS_INMEM;
 	state->eflags = eflags;
 	state->interXact = interXact;
-	state->putstart_file = -1;
+	state->putstart = -1;
 	state->usedDisk = false;
 	state->maxSpace = 0;
 	state->allowedMem = maxKBytes * (int64) 1024;
@@ -507,9 +501,8 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 	if (state->status == TSS_READFILE &&
 		state->activeptr == 0 &&
 		!state->readptrs[0].eof_reached)
-		BufFileTell(state->myfile,
-					&state->readptrs[state->readptrcount].file,
-					&state->readptrs[state->readptrcount].offset);
+		state->readptrs[state->readptrcount].pos =
+			BufFileTellPos(state->myfile);
 
 	state->eflags |= eflags;
 
@@ -534,7 +527,7 @@ tuplestore_clear(Tuplestorestate *state)
 	if (state->myfile)
 		BufFileClose(state->myfile);
 	state->myfile = NULL;
-	state->putstart_file = -1;
+	state->putstart = -1;
 
 #ifdef USE_ASSERT_CHECKING
 	{
@@ -637,9 +630,7 @@ tuplestore_select_read_pointer(Tuplestorestate *state, int ptr)
 			 * become inactive.
 			 */
 			if (!oldptr->eof_reached)
-				BufFileTell(state->myfile,
-							&oldptr->file,
-							&oldptr->offset);
+				oldptr->pos = BufFileTellPos(state->myfile);
 
 			/*
 			 * We have to make the temp file's seek position equal to the
@@ -647,26 +638,13 @@ tuplestore_select_read_pointer(Tuplestorestate *state, int ptr)
 			 * state, that's the EOF, which we have available from the saved
 			 * write position.
 			 */
-			if (readptr->eof_reached)
-			{
-				if (BufFileSeek(state->myfile,
-								state->writepos_file,
-								state->writepos_offset,
-								SEEK_SET) != 0)
-					ereport(ERROR,
-							(errcode_for_file_access(),
-							 errmsg("could not seek in tuplestore temporary file")));
-			}
-			else
-			{
-				if (BufFileSeek(state->myfile,
-								readptr->file,
-								readptr->offset,
-								SEEK_SET) != 0)
-					ereport(ERROR,
-							(errcode_for_file_access(),
-							 errmsg("could not seek in tuplestore temporary file")));
-			}
+			if (BufFileSeekPos(state->myfile,
+							   readptr->eof_reached ?
+							   state->writepos : readptr->pos,
+							   SEEK_SET) != 0)
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not seek in tuplestore temporary file")));
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -924,8 +902,7 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 {
 	TSReadPointer *readptr;
 	int			i;
-	int			startfile;
-	pgoff_t		startoffset;
+	int64		start;
 
 	check_read_pointer_rows(state);
 
@@ -1026,12 +1003,9 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			 * Switch from reading to writing.
 			 */
 			if (!state->readptrs[state->activeptr].eof_reached)
-				BufFileTell(state->myfile,
-							&state->readptrs[state->activeptr].file,
-							&state->readptrs[state->activeptr].offset);
-			if (BufFileSeek(state->myfile,
-							state->writepos_file, state->writepos_offset,
-							SEEK_SET) != 0)
+				state->readptrs[state->activeptr].pos =
+					BufFileTellPos(state->myfile);
+			if (BufFileSeekPos(state->myfile, state->writepos, SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
@@ -1048,9 +1022,8 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			 * written, so that a failed write can be undone by truncating the
 			 * file back to where it started.
 			 */
-			BufFileTell(state->myfile, &startfile, &startoffset);
-			state->putstart_file = startfile;
-			state->putstart_offset = startoffset;
+			start = BufFileTellPos(state->myfile);
+			state->putstart = start;
 			state->puttuple = tuple;
 			WRITETUP(state, tuple);
 			state->puttuple = NULL;
@@ -1063,13 +1036,12 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 				{
 					readptr->eof_reached = false;
 					readptr->row = state->tuples;
-					readptr->file = startfile;
-					readptr->offset = startoffset;
+					readptr->pos = start;
 				}
 			}
 
 			state->tuples++;
-			state->putstart_file = -1;
+			state->putstart = -1;
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -1189,15 +1161,13 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 			 */
 			waseof = readptr->eof_reached;
 			if (waseof &&
-				BufFileSeek(state->myfile,
-							state->writepos_file, state->writepos_offset,
-							SEEK_SET) != 0)
+				BufFileSeekPos(state->myfile, state->writepos, SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
 			readptr->eof_reached = true;
-			if (BufFileSeek(state->myfile, 0, -(pgoff_t) sizeof(unsigned int),
-							SEEK_CUR) != 0)
+			if (BufFileSeekPos(state->myfile, -(int64) sizeof(unsigned int),
+							   SEEK_CUR) != 0)
 			{
 				/* even a failed backwards fetch gets you out of eof state */
 				readptr->eof_reached = false;
@@ -1217,9 +1187,9 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 				/*
 				 * Back up to get ending length word of tuple before it.
 				 */
-				if (BufFileSeek(state->myfile, 0,
-								-(pgoff_t) (tuplen + 2 * sizeof(unsigned int)),
-								SEEK_CUR) != 0)
+				if (BufFileSeekPos(state->myfile,
+								   -(int64) (tuplen + 2 * sizeof(unsigned int)),
+								   SEEK_CUR) != 0)
 				{
 					/*
 					 * If that fails, presumably the prev tuple is the first
@@ -1227,9 +1197,9 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 					 * in forward direction (not obviously right, but that is
 					 * what in-memory case does).
 					 */
-					if (BufFileSeek(state->myfile, 0,
-									-(pgoff_t) (tuplen + sizeof(unsigned int)),
-									SEEK_CUR) != 0)
+					if (BufFileSeekPos(state->myfile,
+									   -(int64) (tuplen + sizeof(unsigned int)),
+									   SEEK_CUR) != 0)
 						ereport(ERROR,
 								(errcode_for_file_access(),
 								 errmsg("could not seek in tuplestore temporary file")));
@@ -1247,9 +1217,7 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 			 * Note: READTUP expects we are positioned after the initial
 			 * length word of the tuple, so back up to that point.
 			 */
-			if (BufFileSeek(state->myfile, 0,
-							-(pgoff_t) tuplen,
-							SEEK_CUR) != 0)
+			if (BufFileSeekPos(state->myfile, -(int64) tuplen, SEEK_CUR) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
@@ -1463,9 +1431,8 @@ tuplestore_seek(Tuplestorestate *state, int64 row)
 				 * the write position, as a read or seek that failed may have
 				 * left the file elsewhere.
 				 */
-				if (BufFileSeek(state->myfile,
-								state->writepos_file, state->writepos_offset,
-								SEEK_SET) != 0)
+				if (BufFileSeekPos(state->myfile, state->writepos,
+								   SEEK_SET) != 0)
 					ereport(ERROR,
 							(errcode_for_file_access(),
 							 errmsg("could not seek in tuplestore temporary file")));
@@ -1515,7 +1482,7 @@ tuplestore_seek(Tuplestorestate *state, int64 row)
  * dumptuples - remove tuples from memory and write to tape
  *
  * As a side effect, we must convert each read pointer's position from
- * "current" to file/offset format.  But eof_reached pointers don't
+ * "current" to file position format.  But eof_reached pointers don't
  * need to change state.
  */
 static void
@@ -1534,17 +1501,15 @@ dumptuples(Tuplestorestate *state)
 		for (j = 0; j < state->readptrcount; readptr++, j++)
 		{
 			if (i == readptr->current && !readptr->eof_reached)
-				BufFileTell(state->myfile,
-							&readptr->file, &readptr->offset);
+				readptr->pos = BufFileTellPos(state->myfile);
 		}
 		if (i >= state->memtupcount)
 			break;
 
 		/* Note where the row starts, so that a failed write can be undone */
-		BufFileTell(state->myfile,
-					&state->putstart_file, &state->putstart_offset);
+		state->putstart = BufFileTellPos(state->myfile);
 		WRITETUP(state, state->memtuples[i]);
-		state->putstart_file = -1;
+		state->putstart = -1;
 
 		/*
 		 * Increase memtupdeleted to track the fact that we just deleted that
@@ -1586,12 +1551,9 @@ switch_to_readfile(Tuplestorestate *state)
 	Assert(state->status == TSS_WRITEFILE);
 	if (unlikely(PUT_FAILED(state)))
 		undo_failed_put(state);
-	BufFileTell(state->myfile,
-				&state->writepos_file, &state->writepos_offset);
+	state->writepos = BufFileTellPos(state->myfile);
 	if (!readptr->eof_reached)
-		if (BufFileSeek(state->myfile,
-						readptr->file, readptr->offset,
-						SEEK_SET) != 0)
+		if (BufFileSeekPos(state->myfile, readptr->pos, SEEK_SET) != 0)
 			ereport(ERROR,
 					(errcode_for_file_access(),
 					 errmsg("could not seek in tuplestore temporary file")));
@@ -1619,12 +1581,11 @@ undo_failed_put(Tuplestorestate *state)
 	}
 	if (state->status == TSS_INMEM)
 		return;
-	if (state->putstart_file >= 0)
+	if (state->putstart >= 0)
 	{
 		/* This also moves the file's position back to there */
-		BufFileTruncate(state->myfile, state->putstart_file,
-						state->putstart_offset);
-		state->putstart_file = -1;
+		BufFileTruncatePos(state->myfile, state->putstart);
+		state->putstart = -1;
 	}
 	if (state->memtupcount > 0)
 		dumptuples(state);
@@ -1639,7 +1600,7 @@ static bool
 step_record_forward(Tuplestorestate *state)
 {
 	unsigned int tuplen = getlen(state, true);
-	pgoff_t		rest;
+	int64		rest;
 
 	if (tuplen == 0)
 		return false;
@@ -1647,7 +1608,7 @@ step_record_forward(Tuplestorestate *state)
 		rest = tuplen;
 	else
 		rest = tuplen - sizeof(unsigned int);
-	if (BufFileSeek(state->myfile, 0, rest, SEEK_CUR) != 0)
+	if (BufFileSeekPos(state->myfile, rest, SEEK_CUR) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not seek in tuplestore temporary file")));
@@ -1665,13 +1626,13 @@ step_record_backward(Tuplestorestate *state)
 	unsigned int tuplen;
 
 	Assert(state->backward);
-	if (BufFileSeek(state->myfile, 0, -(pgoff_t) sizeof(unsigned int),
-					SEEK_CUR) != 0)
+	if (BufFileSeekPos(state->myfile, -(int64) sizeof(unsigned int),
+					   SEEK_CUR) != 0)
 		return false;
 	tuplen = getlen(state, false);
-	if (BufFileSeek(state->myfile, 0,
-					-(pgoff_t) (tuplen + sizeof(unsigned int)),
-					SEEK_CUR) != 0)
+	if (BufFileSeekPos(state->myfile,
+					   -(int64) (tuplen + sizeof(unsigned int)),
+					   SEEK_CUR) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not seek in tuplestore temporary file")));
@@ -1698,18 +1659,17 @@ tuplestore_rescan(Tuplestorestate *state)
 			readptr->current = 0;
 			break;
 		case TSS_WRITEFILE:
-			/* Finish a failed dump first, as it sets file/offset from current */
+			/* Finish a failed dump first, as it sets pos from current */
 			if (unlikely(PUT_FAILED(state)))
 				undo_failed_put(state);
 			readptr->eof_reached = false;
 			readptr->row = 0;
-			readptr->file = 0;
-			readptr->offset = 0;
+			readptr->pos = 0;
 			break;
 		case TSS_READFILE:
 			/* Stay at EOF until the seek completes, as a read does */
 			readptr->eof_reached = true;
-			if (BufFileSeek(state->myfile, 0, 0, SEEK_SET) != 0)
+			if (BufFileSeekPos(state->myfile, 0, SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
@@ -1773,35 +1733,22 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 			 */
 			if (destptr == state->activeptr)
 			{
-				if (dptr->eof_reached)
-				{
-					if (BufFileSeek(state->myfile,
-									state->writepos_file,
-									state->writepos_offset,
-									SEEK_SET) != 0)
-						ereport(ERROR,
-								(errcode_for_file_access(),
-								 errmsg("could not seek in tuplestore temporary file")));
-				}
-				else
-				{
-					/* Stay at EOF until the seek completes, as a read does */
-					dptr->eof_reached = true;
-					if (BufFileSeek(state->myfile,
-									dptr->file, dptr->offset,
-									SEEK_SET) != 0)
-						ereport(ERROR,
-								(errcode_for_file_access(),
-								 errmsg("could not seek in tuplestore temporary file")));
-					dptr->eof_reached = false;
-				}
+				/* Stay at EOF until the seek completes, as a read does */
+				bool		eof = dptr->eof_reached;
+
+				dptr->eof_reached = true;
+				if (BufFileSeekPos(state->myfile,
+								   eof ? state->writepos : dptr->pos,
+								   SEEK_SET) != 0)
+					ereport(ERROR,
+							(errcode_for_file_access(),
+							 errmsg("could not seek in tuplestore temporary file")));
+				dptr->eof_reached = eof;
 			}
 			else if (srcptr == state->activeptr)
 			{
 				if (!dptr->eof_reached)
-					BufFileTell(state->myfile,
-								&dptr->file,
-								&dptr->offset);
+					dptr->pos = BufFileTellPos(state->myfile);
 			}
 			break;
 		default:
