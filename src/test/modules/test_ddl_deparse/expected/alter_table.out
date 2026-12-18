@@ -141,3 +141,25 @@ ALTER TYPE comptype ALTER ATTRIBUTE r TYPE bigint;
 NOTICE:  DDL test: type alter table, tag ALTER TYPE
 NOTICE:    subcommand: type ALTER COLUMN SET TYPE desc column r of composite type comptype
 NOTICE:    subcommand: type (re) ADD DOMAIN CONSTRAINT desc type dcomptype
+CREATE TABLE gtest20_pk (x varchar(10), y int, PRIMARY KEY (x, y));
+NOTICE:  DDL test: type simple, tag CREATE TABLE
+NOTICE:  DDL test: type simple, tag CREATE INDEX
+CREATE TABLE gtest20_fk (
+  f varchar(10),
+  a int,
+  e int GENERATED ALWAYS AS (a) STORED,
+  g int GENERATED ALWAYS AS (a) STORED,
+  FOREIGN KEY (f, e) REFERENCES gtest20_pk);
+NOTICE:  DDL test: type simple, tag CREATE TABLE
+NOTICE:  DDL test: type alter table, tag ALTER TABLE
+NOTICE:    subcommand: type ADD CONSTRAINT (and recurse) desc constraint gtest20_fk_f_e_fkey on table gtest20_fk
+ALTER TABLE gtest20_fk DROP COLUMN g,
+    ALTER COLUMN f TYPE varchar(20),
+    ADD COLUMN g int GENERATED ALWAYS AS (100 / a) VIRTUAL,
+    ALTER COLUMN g SET EXPRESSION AS (a + 1);
+NOTICE:  DDL test: type alter table, tag ALTER TABLE
+NOTICE:    subcommand: type DROP COLUMN (and recurse) desc column ........pg.dropped.4........ of table gtest20_fk
+NOTICE:    subcommand: type ALTER COLUMN SET TYPE desc column f of table gtest20_fk
+NOTICE:    subcommand: type ADD COLUMN (and recurse) desc column g of table gtest20_fk
+NOTICE:    subcommand: type SET EXPRESSION desc column g of table gtest20_fk
+NOTICE:    subcommand: type (re) ADD CONSTRAINT desc constraint gtest20_fk_f_e_fkey on table gtest20_fk
