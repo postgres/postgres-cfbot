@@ -2000,7 +2000,9 @@ include_dir 'conf.d'
         buffer and the extra ones.  So each file uses at most a buffer for
         each such block, one more, and this many: with one read position and
         the write position, one held block's buffer, the file's own and the
-        default extra one, three for each file.
+        default extra one, three for each file.  Hash join and parallel hash
+        join batch files, of which there can be many, use at most one buffer
+        each.
        </para>
       </listitem>
      </varlistentry>
