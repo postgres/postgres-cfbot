@@ -39,12 +39,11 @@
  * actually happen.)
  *
  * Note: in TSS_WRITEFILE state, the temp file's seek position is the
- * current write position, or within a tuple whose put failed (see
- * putstart), and the write position in the tuplestore isn't kept up to
- * date.  Similarly, in TSS_READFILE state the temp file's seek position is
- * the active read pointer's position, or anywhere if that pointer is at EOF
- * after a failed read or seek (see TSReadPointer), and that read pointer
- * isn't kept up to date.  We update the appropriate variables using
+ * current write position, which is always the end of the file, or is within
+ * a tuple whose put failed (see putstart).  In TSS_READFILE state the temp
+ * file's seek position is the active read pointer's position, or anywhere
+ * if that pointer is at EOF after a failed read or seek (see TSReadPointer),
+ * and that read pointer isn't kept up to date.  We update it using
  * BufFileTellPos() before switching to the other state or activating a
  * different read pointer.
  *
@@ -121,6 +120,8 @@ typedef struct
 {
 	int			eflags;			/* capability flags */
 	bool		eof_reached;	/* read has reached EOF */
+	int64		heldblk;		/* file block it holds in BufFile, -1 if none */
+	int64		idxheldblk;		/* index file block it holds, -1 if none */
 	/* remaining fields are only valid when !eof_reached */
 	int64		row;			/* next absolute row number to read */
 	/* fields only valid in INMEM state: */
@@ -137,6 +138,7 @@ struct Tuplestorestate
 	TupStoreStatus status;		/* enumerated value as shown above */
 	int			eflags;			/* capability flags (OR of pointers' flags) */
 	bool		interXact;		/* keep open through transactions? */
+	bool		use_stones;		/* see tuplestore_use_stepping_stones() */
 	bool		usedDisk;		/* used by tuplestore_get_stats() */
 	int64		maxSpace;		/* used by tuplestore_get_stats() */
 	int64		availMem;		/* remaining memory available, in bytes */
@@ -213,18 +215,13 @@ struct Tuplestorestate
 	int64		rowstrimmed;	/* number of rows trimmed so far */
 
 	/*
-	 * These variables are used to keep track of the current read and write
-	 * positions; the read positions are in the read pointers.
-	 *
-	 * In state WRITEFILE, the current file seek position is the write point;
-	 * in state READFILE, the write position is remembered in writepos.
+	 * The read positions are in the read pointers.  The write position is
+	 * always the end of the file.
 	 */
 	TSReadPointer *readptrs;	/* array of read pointers */
 	int			activeptr;		/* index of the active read pointer */
 	int			readptrcount;	/* number of pointers currently valid */
 	int			readptrsize;	/* allocated length of readptrs array */
-
-	int64		writepos;		/* write position (valid if READFILE state) */
 
 	/*
 	 * In file states, idxfile has the data file position of absolute row
@@ -237,6 +234,10 @@ struct Tuplestorestate
 	BufFile    *idxfile;
 	int64		idxbase;
 	int64		idxentries;		/* entries written in full */
+
+	/* The block the write end holds in BufFile, or -1; see hold_block() */
+	int64		writeblk;
+	int64		idxwriteblk;	/* and in the index file */
 
 	/*
 	 * putstart is where the row being written to the file started, for a put
@@ -296,7 +297,11 @@ struct Tuplestorestate
  *
  * We count space allocated for tuples against the maxKBytes limit,
  * plus the space used by the variable-size array memtuples.
- * Fixed-size space (primarily the BufFile I/O buffers) is not counted.
+ * The BufFiles' buffers are not counted.  The write end and the read
+ * pointers hold at most one block of each file, and the one of them that is
+ * moving holds none (see hold_block()).  BufFile allocates a new buffer only
+ * while the pool has fewer than one per held block, one for the position
+ * that is moving, and temp_file_extra_buffers.
  * We don't worry about the size of the read pointer array, either.
  *
  * Note that we count actual space used (as shown by GetMemoryChunkSpace)
@@ -323,6 +328,11 @@ static bool seek_forward(Tuplestorestate *state, int64 row);
 static void release_heldtuple(Tuplestorestate *state);
 static void switch_to_readfile(Tuplestorestate *state);
 static void undo_failed_put(Tuplestorestate *state);
+static void forget_held_blocks(Tuplestorestate *state);
+static void hold_block(Tuplestorestate *state, int ptr, int64 blk);
+static void rest_position(Tuplestorestate *state, int ptr);
+static void start_moving(Tuplestorestate *state, int ptr);
+static void hold_pointers_at(Tuplestorestate *state, int current, int64 blk);
 #ifdef USE_ASSERT_CHECKING
 static void check_read_pointer_rows(Tuplestorestate *state);
 #else
@@ -391,6 +401,10 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->readptrs[0].eof_reached = false;
 	state->readptrs[0].row = 0;
 	state->readptrs[0].current = 0;
+	state->readptrs[0].heldblk = -1;
+	state->readptrs[0].idxheldblk = -1;
+	state->writeblk = -1;
+	state->idxwriteblk = -1;
 
 	return state;
 }
@@ -470,6 +484,25 @@ tuplestore_set_eflags(Tuplestorestate *state, int eflags)
 }
 
 /*
+ * tuplestore_use_stepping_stones
+ *
+ * Keep the temp file's spare buffers for the blocks that reads jump to, by
+ * letting a pass over adjacent blocks stay on two buffers; see
+ * BufFileUseSteppingStones().  This is for a caller that fetches rows by
+ * position, and not for one that comes back to rows it has just read
+ * through, as with a mark.
+ */
+void
+tuplestore_use_stepping_stones(Tuplestorestate *state)
+{
+	state->use_stones = true;
+	if (state->myfile)
+		BufFileUseSteppingStones(state->myfile);
+	if (state->idxfile)
+		BufFileUseSteppingStones(state->idxfile);
+}
+
+/*
  * tuplestore_alloc_read_pointer - allocate another read pointer.
  *
  * Returns the pointer's index.
@@ -515,7 +548,17 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 
 	state->eflags |= eflags;
 
-	return state->readptrcount++;
+	state->readptrcount++;
+	state->readptrs[state->readptrcount - 1].heldblk = -1;
+	state->readptrs[state->readptrcount - 1].idxheldblk = -1;
+	if (state->status != TSS_INMEM)
+		hold_block(state, state->readptrcount - 1,
+				   state->status != TSS_READFILE || state->activeptr != 0 ?
+				   state->readptrs[0].heldblk :
+				   state->readptrs[0].eof_reached ? -1 :
+				   BufFileRestBlock(state->myfile));
+
+	return state->readptrcount - 1;
 }
 
 /*
@@ -544,6 +587,7 @@ tuplestore_clear(Tuplestorestate *state)
 		BufFileClose(state->myfile);
 	state->myfile = NULL;
 	end_idxfile(state);
+	forget_held_blocks(state);
 	state->putstart = -1;
 
 #ifdef USE_ASSERT_CHECKING
@@ -658,20 +702,21 @@ tuplestore_select_read_pointer(Tuplestorestate *state, int ptr)
 			 */
 			if (!oldptr->eof_reached)
 				oldptr->pos = BufFileTellPos(state->myfile);
+			rest_position(state, state->activeptr);
 
 			/*
 			 * We have to make the temp file's seek position equal to the
 			 * logical position of the new read pointer.  In eof_reached
-			 * state, that's the EOF, which we have available from the saved
-			 * write position.
+			 * state, that's the EOF.
 			 */
 			if (BufFileSeekPos(state->myfile,
 							   readptr->eof_reached ?
-							   state->writepos : readptr->pos,
+							   BufFileSize(state->myfile) : readptr->pos,
 							   SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
+			start_moving(state, ptr);
 			break;
 		default:
 			elog(ERROR, "invalid tuplestore state");
@@ -996,6 +1041,8 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 				state->puttuple = NULL;
 			}
 
+			forget_held_blocks(state);
+
 			/*
 			 * Update the maximum space used before dumping the tuples.  It's
 			 * possible that more space will be used by the tuples in memory
@@ -1026,10 +1073,13 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 			if (!state->readptrs[state->activeptr].eof_reached)
 				state->readptrs[state->activeptr].pos =
 					BufFileTellPos(state->myfile);
-			if (BufFileSeekPos(state->myfile, state->writepos, SEEK_SET) != 0)
+			rest_position(state, state->activeptr);
+			if (BufFileSeekPos(state->myfile, BufFileSize(state->myfile),
+							   SEEK_SET) != 0)
 				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("could not seek in tuplestore temporary file")));
+			start_moving(state, -1);
 			state->status = TSS_WRITEFILE;
 			pg_fallthrough;
 
@@ -1062,6 +1112,7 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
 					readptr->eof_reached = false;
 					readptr->row = state->tuples;
 					readptr->pos = start;
+					hold_block(state, i, BufFilePosBlock(start));
 				}
 			}
 
@@ -1215,6 +1266,19 @@ tuplestore_gettuple(Tuplestorestate *state, bool forward,
 							(errcode_for_file_access(),
 							 errmsg("could not seek in tuplestore index file")));
 				BufFileReadExact(state->idxfile, ext, sizeof(ext));
+
+				/*
+				 * Touch the tuple's last block first.  The row after it was
+				 * just read from there, and as the most recently used buffer
+				 * it then outlives the blocks this read takes buffers for.
+				 */
+				if ((ext[1] - 1) / BLCKSZ != ext[0] / BLCKSZ)
+				{
+					char		byte;
+
+					seek_data(state, ext[1] - 1);
+					BufFileReadExact(state->myfile, &byte, 1);
+				}
 				seek_data(state, ext[0]);
 				tup = READTUP(state, (unsigned int) (ext[1] - ext[0]));
 			}
@@ -1468,6 +1532,8 @@ dumptuples(Tuplestorestate *state)
 	{
 		int64		pos = BufFileTellPos(state->myfile);
 		TSReadPointer *readptr = state->readptrs;
+		int64		blk = BufFileTellBlock(state->myfile);
+		bool		here = false;
 
 		if (i == nextcur)
 		{
@@ -1477,18 +1543,29 @@ dumptuples(Tuplestorestate *state)
 				if (readptr->eof_reached)
 					continue;
 				if (readptr->current == i)
+				{
 					readptr->pos = pos;
+					here = true;
+				}
 				else if (readptr->current > i)
 					nextcur = Min(nextcur, readptr->current);
 			}
 		}
 		if (i >= state->memtupcount)
+		{
+			if (here)
+				hold_pointers_at(state, i, blk);
 			break;
+		}
 
 		/* Note where the row starts, so that a failed write can be undone */
 		state->putstart = pos;
 		WRITETUP(state, state->memtuples[i]);
 		state->putstart = -1;
+
+		/* Pointers at this row hold its block, now that it can be buffered */
+		if (here)
+			hold_pointers_at(state, i, blk);
 
 		/*
 		 * Increase memtupdeleted to track the fact that we just deleted that
@@ -1516,6 +1593,10 @@ dumptuples(Tuplestorestate *state)
 /*
  * begin_idxfile - create the index file at the spill, with the position of
  * the first row
+ *
+ * Like the data file, it has BufFile's own buffers and stepping stones if
+ * the data file has them, and each position at rest holds the block of its
+ * row's entry; see hold_block().
  */
 static void
 begin_idxfile(Tuplestorestate *state)
@@ -1533,6 +1614,8 @@ begin_idxfile(Tuplestorestate *state)
 	CurrentResourceOwner = state->resowner;
 	oldcxt = MemoryContextSwitchTo(state->context->parent);
 	state->idxfile = BufFileCreateTemp(state->interXact);
+	if (state->use_stones)
+		BufFileUseSteppingStones(state->idxfile);
 	MemoryContextSwitchTo(oldcxt);
 	CurrentResourceOwner = oldowner;
 
@@ -1648,7 +1731,7 @@ release_heldtuple(Tuplestorestate *state)
 /*
  * switch_to_readfile - switch from state TSS_WRITEFILE to TSS_READFILE
  *
- * Save the write position and seek to the active read pointer's position.
+ * Seek to the active read pointer's position, unless that is the end.
  */
 static void
 switch_to_readfile(Tuplestorestate *state)
@@ -1658,12 +1741,13 @@ switch_to_readfile(Tuplestorestate *state)
 	Assert(state->status == TSS_WRITEFILE);
 	if (unlikely(PUT_FAILED(state)))
 		undo_failed_put(state);
-	state->writepos = BufFileTellPos(state->myfile);
+	rest_position(state, -1);
 	if (!readptr->eof_reached)
 		if (BufFileSeekPos(state->myfile, readptr->pos, SEEK_SET) != 0)
 			ereport(ERROR,
 					(errcode_for_file_access(),
 					 errmsg("could not seek in tuplestore temporary file")));
+	start_moving(state, state->activeptr);
 	state->status = TSS_READFILE;
 }
 
@@ -1736,6 +1820,7 @@ tuplestore_rescan(Tuplestorestate *state)
 			readptr->eof_reached = false;
 			readptr->row = 0;
 			readptr->pos = 0;
+			hold_block(state, state->activeptr, 0);
 			break;
 		case TSS_READFILE:
 			/* Stay at EOF until the seek completes, as a read does */
@@ -1762,6 +1847,8 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 {
 	TSReadPointer *sptr = &state->readptrs[srcptr];
 	TSReadPointer *dptr = &state->readptrs[destptr];
+	int64		dheld;
+	int64		diheld;
 
 	Assert(srcptr >= 0 && srcptr < state->readptrcount);
 	Assert(destptr >= 0 && destptr < state->readptrcount);
@@ -1771,6 +1858,10 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 		return;
 
 	check_read_pointer_rows(state);
+
+	/* Keep dptr's own holds, which hold_block() below must release */
+	dheld = dptr->heldblk;
+	diheld = dptr->idxheldblk;
 
 	if (dptr->eflags != sptr->eflags)
 	{
@@ -1786,6 +1877,8 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 	}
 	else
 		*dptr = *sptr;
+	dptr->heldblk = dheld;
+	dptr->idxheldblk = diheld;
 
 	switch (state->status)
 	{
@@ -1809,7 +1902,7 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 
 				dptr->eof_reached = true;
 				if (BufFileSeekPos(state->myfile,
-								   eof ? state->writepos : dptr->pos,
+								   eof ? BufFileSize(state->myfile) : dptr->pos,
 								   SEEK_SET) != 0)
 					ereport(ERROR,
 							(errcode_for_file_access(),
@@ -1826,6 +1919,14 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 			elog(ERROR, "invalid tuplestore state");
 			break;
 	}
+	/* Hold dptr's new block, unless it is the one moving, which holds none */
+	if (state->status == TSS_READFILE && destptr == state->activeptr)
+		hold_block(state, destptr, -1);
+	else if (state->status == TSS_READFILE && srcptr == state->activeptr)
+		hold_block(state, destptr, dptr->eof_reached ? -1 :
+				   BufFileRestBlock(state->myfile));
+	else if (state->status != TSS_INMEM)
+		hold_block(state, destptr, sptr->heldblk);
 }
 
 /*
@@ -1973,6 +2074,30 @@ check_read_pointer_rows(Tuplestorestate *state)
 			Assert(readptr->row == base + readptr->current);
 		/* in the file states there's no equivalently simple check */
 	}
+
+	/*
+	 * The position that moves holds no block, nor does a pointer at EOF, and
+	 * BufFile has the holds of the others; see hold_block().
+	 */
+	if (state->status != TSS_READFILE)
+		Assert(state->writeblk == -1);
+	if (state->status == TSS_READFILE)
+		Assert(state->readptrs[state->activeptr].heldblk == -1);
+	if (state->myfile != NULL)
+	{
+		int			nholds = state->writeblk >= 0 ? 1 : 0;
+
+		for (int i = 0; i < state->readptrcount; i++)
+		{
+			TSReadPointer *readptr = &state->readptrs[i];
+
+			if (readptr->heldblk < 0)
+				continue;
+			Assert(!readptr->eof_reached && state->status != TSS_INMEM);
+			nholds++;
+		}
+		Assert(nholds == BufFileCountHolds(state->myfile, -1));
+	}
 }
 #endif
 
@@ -1999,6 +2124,8 @@ create_tempfile(Tuplestorestate *state)
 	oldcxt = MemoryContextSwitchTo(state->context->parent);
 
 	state->myfile = BufFileCreateTemp(state->interXact);
+	if (state->use_stones)
+		BufFileUseSteppingStones(state->myfile);
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -2057,6 +2184,127 @@ bool
 tuplestore_in_memory(Tuplestorestate *state)
 {
 	return (state->status == TSS_INMEM);
+}
+
+
+/*
+ * Holds on the blocks of the read and write positions
+ */
+
+/*
+ * forget_held_blocks - clear the holds of the positions
+ *
+ * The holds went away with the old file, or a new one has none yet.
+ */
+static void
+forget_held_blocks(Tuplestorestate *state)
+{
+	for (int i = 0; i < state->readptrcount; i++)
+	{
+		state->readptrs[i].heldblk = -1;
+		state->readptrs[i].idxheldblk = -1;
+	}
+	state->writeblk = -1;
+	state->idxwriteblk = -1;
+}
+
+/*
+ * hold_pointers_at - read pointers at memtuples index 'current' hold 'blk'
+ */
+static void
+hold_pointers_at(Tuplestorestate *state, int current, int64 blk)
+{
+	for (int j = 0; j < state->readptrcount; j++)
+	{
+		if (state->readptrs[j].current == current &&
+			!state->readptrs[j].eof_reached)
+			hold_block(state, j, blk);
+	}
+}
+
+/*
+ * hold_block - make read pointer 'ptr', or the write end for -1, hold block
+ * 'blk' in place of its current one
+ *
+ * BufFile never reuses the buffer of a held block, so a position finds it there
+ * when it moves again.  With 'blk' -1, or a block that is not in a buffer, it
+ * holds none.
+ *
+ * One position moves in the file at a time: the write end in state
+ * WRITEFILE, the active read pointer in state READFILE.  It holds no block
+ * (see BufFileStartWalk()).  Every other position is at rest and holds the
+ * block it stopped in, except a read pointer at EOF, which holds none.
+ */
+static void
+hold_block(Tuplestorestate *state, int ptr, int64 blk)
+{
+	int64	   *held = ptr >= 0 ? &state->readptrs[ptr].heldblk : &state->writeblk;
+
+	/* The index block of the position's row goes along with its data block */
+	if (state->idxfile)
+	{
+		int64	   *iheld = ptr >= 0 ? &state->readptrs[ptr].idxheldblk :
+			&state->idxwriteblk;
+		int64		iblk = -1;
+
+		if (blk >= 0)
+			iblk = ((ptr >= 0 ? state->readptrs[ptr].row : state->tuples) -
+					state->idxbase) * (int64) sizeof(int64) / BLCKSZ;
+		if (*iheld != iblk)
+		{
+			if (*iheld >= 0)
+				BufFileUnholdBlock(state->idxfile, *iheld);
+			*iheld = iblk >= 0 && BufFileHoldBlock(state->idxfile, iblk) ?
+				iblk : -1;
+		}
+	}
+
+	if (*held == blk)
+		return;
+	if (*held >= 0)
+		BufFileUnholdBlock(state->myfile, *held);
+	*held = blk >= 0 && BufFileHoldBlock(state->myfile, blk) ? blk : -1;
+}
+
+/*
+ * rest_position - read pointer 'ptr', or the write end for -1, stops moving
+ * at the file's current position and holds its block
+ */
+static void
+rest_position(Tuplestorestate *state, int ptr)
+{
+	bool		eof = ptr >= 0 && state->readptrs[ptr].eof_reached;
+
+	hold_block(state, ptr, eof ? -1 : BufFileRestBlock(state->myfile));
+}
+
+/*
+ * start_moving - read pointer 'ptr', or the write end for -1, starts moving
+ * from the file's current position, to which the caller has sought
+ *
+ * It gives up its hold, and its block becomes the first of its walk.
+ */
+static void
+start_moving(Tuplestorestate *state, int ptr)
+{
+	int64	   *held = ptr >= 0 ? &state->readptrs[ptr].heldblk : &state->writeblk;
+	int64		blk = *held;
+
+	if (blk >= 0)
+		BufFileUnholdBlock(state->myfile, blk);
+	*held = -1;
+	BufFileStartWalk(state->myfile, blk);
+
+	if (state->idxfile)
+	{
+		int64	   *iheld = ptr >= 0 ? &state->readptrs[ptr].idxheldblk :
+			&state->idxwriteblk;
+
+		if (*iheld >= 0)
+			BufFileUnholdBlock(state->idxfile, *iheld);
+		BufFileStartWalk(state->idxfile, *iheld);
+		*iheld = -1;
+	}
 }
 
 

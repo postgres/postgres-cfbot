@@ -279,6 +279,13 @@ my @cases = (
 		  . '(SELECT i, repeat(md5(i::text), 400) AS p FROM generate_series(1, 5000) i OFFSET 0) a '
 		  . 'JOIN (SELECT i, repeat(md5(i::text), 400) AS p FROM generate_series(1, 5000) i OFFSET 0) b USING (i);',
 		'hash join 5k x 5k of 12.8kB rows, 1MB'),
+	(   map {
+			my ($tag, $n) = @$_;
+			one("$hj SET temp_file_extra_buffers = $n;",
+				$tag,
+				"SELECT /*$tag*/ count(*), sum(length(b.pad)) FROM rw a JOIN rw b USING (i);",
+				"hash join 200k x 200k, 1MB, temp_file_extra_buffers = $n")
+		} ([ 'H3', 1 ], [ 'H4', 16 ], [ 'H5', 256 ])),
 
 	(   map {
 			my ($tag, $n) = @$_;

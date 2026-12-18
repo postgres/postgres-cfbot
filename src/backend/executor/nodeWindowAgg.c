@@ -1164,6 +1164,13 @@ prepare_tuplestore(WindowAggState *winstate)
 	/* reset default REWIND capability bit for current ptr */
 	tuplestore_set_eflags(winstate->buffer, 0);
 
+	/*
+	 * Window functions and frames fetch rows by position, so keep the spare
+	 * buffers of a spilled store for the blocks they jump to, rather than for
+	 * the blocks a pointer reads through in order.
+	 */
+	tuplestore_use_stepping_stones(winstate->buffer);
+
 	/* create read pointers for aggregates, if needed */
 	if (winstate->numaggs > 0)
 	{

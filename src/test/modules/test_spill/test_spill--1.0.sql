@@ -23,3 +23,8 @@ CREATE FUNCTION test_spill_tuplestore_failed_put(spilled bool, trimmed bool,
 												 backward bool DEFAULT true)
 RETURNS bool
 AS 'MODULE_PATHNAME' LANGUAGE C STRICT;
+
+CREATE FUNCTION test_spill_tuplestore_buffers(OUT property text,
+											  OUT holds bool)
+RETURNS SETOF record
+AS 'MODULE_PATHNAME' LANGUAGE C STRICT;

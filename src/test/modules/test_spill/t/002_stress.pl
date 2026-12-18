@@ -5,7 +5,8 @@
 # segment (about 1GB written per seed); and random tuplestore calls on a
 # store that stays in memory and one that spills, checked against each other,
 # also with rows of a few bytes, many of them for the size of the spilled
-# store.  The summary goes to stress-<label>.txt.
+# store.  Both run with several settings of temp_file_extra_buffers.
+# The summary goes to stress-<label>.txt.
 #
 # SPILL_STRESS_SEEDS (default 200) and SPILL_STRESS_BOUNDARY_SEEDS (default
 # 4) set the number of seeds, SPILL_STRESS_OPS (default 20000) the
@@ -35,15 +36,21 @@ $node->safe_psql('postgres', 'CREATE EXTENSION test_spill');
 
 my @rows;
 
-# Run one call per seed; record the count of failures and the first one
+# Run $call for $n seeds from $from (default 1), each after $setup, which may
+# be a function of the seed.  Add a row with the count of failures, the first
+# one and $ops (default $nops), which is only reported.
 sub run_seeds
 {
-	my ($what, $n, $call, $ops) = @_;
+	my ($what, $n, $call, $setup, $from, $ops) = @_;
 	my ($fail, $first) = (0, '');
 
-	for my $seed (1 .. $n)
+	$from //= 1;
+	for my $seed ($from .. $from + $n - 1)
 	{
-		my $sql = "SELECT " . $call->($seed);
+		my $sql =
+			(ref $setup ? $setup->($seed) : $setup // '')
+		  . "SELECT "
+		  . $call->($seed);
 		my ($ret, $out, $err) = $node->psql('postgres', $sql);
 		next if $ret == 0 && $out =~ /^ok/;
 		$fail++;
@@ -56,23 +63,50 @@ sub run_seeds
 	is($fail, 0, "$what, $n seeds") or diag($first);
 }
 
+# Numbers of extra buffers to try near the start of a file
+my @nbufs = (1, 3, 16);
+
+# Around the end of a segment: four seeds run 1 and 16 each with and without
+# stones, and the next four swap the odd and the even seeds
+my $boundary_setup = sub {
+	"SET temp_file_extra_buffers = "
+	  . (16, 16, 1, 1, 1, 1, 16, 16)[ ($_[0] - 1) % 8 ] . ";\n";
+};
+
 foreach my $kind (0, 1)
 {
 	foreach my $boundary (0, 1)
 	{
-		run_seeds(
-			'buffile '
-			  . ($kind     ? 'fileset'            : 'temporary')
-			  . ($boundary ? ', segment boundary' : ', file start'),
-			$boundary ? $bseeds : $seeds,
-			sub {
-				"test_spill_buffile_stress($_[0], $nops, $kind, "
-				  . ($boundary ? 'true' : 'false') . ")";
-			});
+		foreach my $i ($boundary ? (undef) : (0 .. $#nbufs))
+		{
+			my $nb = defined $i ? $nbufs[$i] : undef;
+			# seeds split among the buffer counts, rounded up
+			my $n = $boundary ? $bseeds : int(($seeds + $#nbufs) / @nbufs);
+
+			run_seeds(
+				'buffile '
+				  . ($kind       ? 'fileset'             : 'temporary')
+				  . ($boundary   ? ', segment boundary'  : ', file start')
+				  . (defined $nb ? ", $nb extra buffers" : ''),
+				$n,
+				sub {
+					"test_spill_buffile_stress($_[0], $nops, $kind, "
+					  . ($boundary ? 'true' : 'false') . ")";
+				},
+				defined $nb
+				? "SET temp_file_extra_buffers = $nb;\n"
+				: $boundary_setup,
+				defined $i ? 1 + $i * $n : 1);
+		}
 	}
 }
+# More extra buffers than the default, for every fourth seed
+my $store_setup =
+  sub { $_[0] % 4 ? '' : "SET temp_file_extra_buffers = 256;\n" };
+
 run_seeds('tuplestore, memory against spilled',
-	$seeds, sub { "test_spill_tuplestore_stress($_[0], $nops, 70000)" });
+	$seeds, sub { "test_spill_tuplestore_stress($_[0], $nops, 70000)" },
+	$store_setup);
 
 # Narrow rows need more operations to make a long store: fewer seeds, each
 # longer
@@ -81,7 +115,7 @@ run_seeds(
 	'tuplestore, narrow rows',
 	int(($seeds + 7) / 8),
 	sub { "test_spill_tuplestore_stress($_[0], $narrow_ops, 0)" },
-	$narrow_ops);
+	$store_setup, 1, $narrow_ops);
 
 my $file = SpillResult::write_table('stress', $node,
 	[ 'test', 'seeds', 'ops', 'failures', 'first failure' ], \@rows);

@@ -8,13 +8,13 @@ much on the build, to run by default, and run only when PG_TEST_EXTRA names
 them.
 
 t/001_semantics.pl runs by default.  It checks BufFile behaviors that the
-stress test does not reach, such as the memory a file holds, seeks in a
-spilled tuplestore of many rows, and that a tuplestore stays usable after a
-put fails on temp_file_limit, and fails if any does not hold.  A put that
-fails after writing its row but before writing the row's index entry is not
-covered.  The checks that write near the 1GB end of a segment, which takes
-that much disk where files are not sparse, run only with
-PG_TEST_EXTRA=spill_stress.
+stress test does not reach, such as holes across segments, appending and the
+memory a file holds, seeks in a spilled tuplestore of many rows, and that a
+tuplestore stays usable after a put fails on temp_file_limit, and fails if
+any does not hold.  A put that fails after writing its row but before
+writing the row's index entry is not covered.  The checks that write near
+the 1GB end of a segment, which takes that much disk where files are not
+sparse, run only with PG_TEST_EXTRA=spill_stress.
 
 t/002_stress.pl runs with PG_TEST_EXTRA=spill_stress.  Random operations on
 temporary and fileset BufFiles are checked against an in-memory model, near
@@ -22,9 +22,18 @@ the start of a file and around the end of its first 1GB segment; the latter
 writes about 1GB per seed.  Random calls on a tuplestore that stays in memory
 and one that spills are checked against each other, also with rows of a few
 bytes, which take an eighth of the seeds and eight times the operations to
-give the spilled store many rows.  SPILL_STRESS_SEEDS,
-SPILL_STRESS_BOUNDARY_SEEDS and SPILL_STRESS_OPS set its size.  The first
-failure of each row is recorded with the statement that repeats it.
+give the spilled store many rows.  Every other eight of these seeds use
+stepping stones.  Near the start of a file the BufFile operations run with
+temp_file_extra_buffers set to 1, 3 and 16, the seeds split among them; around
+a segment's end every four seeds run 1 and 16 each with and without stones;
+and every fourth tuplestore seed has 256.  Only the odd BufFile seeds keep
+that number to the end: the even ones also lower it at random with
+BufFileLimitBuffers(), for the rest of a temporary file and until a fileset
+file is next reopened.  All of them hold and release blocks and start walks at
+random, and every other pair of seeds walks on stones, as after
+BufFileUseSteppingStones().  SPILL_STRESS_SEEDS, SPILL_STRESS_BOUNDARY_SEEDS
+and SPILL_STRESS_OPS set its size.  The first failure of each row is recorded
+with the statement that repeats it.
 
 t/003_window.pl runs with PG_TEST_EXTRA=spill_stress.  Random window queries
 (frame mode, bounds, exclusion, partitioning and function) and fixed cursor,
@@ -43,7 +52,7 @@ case.  Cases are named by area:
     F   FETCH NEXT (odd) and PRIOR (even) loops over a held cursor
     T   CTEs of large tuples, 5kB to 64kB
     A   hash aggregation that spills
-    H   hash join
+    H   hash join; H3 to H5 set temp_file_extra_buffers
     R   a CTE read by both sides of a merge join, one side ahead of the
         other by a group of equal keys
     M   a merge join whose inner side goes back over groups of equal keys
