@@ -186,7 +186,6 @@ typedef struct xl_btree_dedup
 typedef struct xl_btree_reuse_page
 {
 	RelFileLocator locator;
-	BlockNumber block;
 	FullTransactionId snapshotConflictHorizon;
 	bool		isCatalogRel;	/* to handle recovery conflict during logical
 								 * decoding on standby */
