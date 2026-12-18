@@ -394,5 +394,43 @@ SKIP:
 	$node->start;
 }
 
+# A kind that does not set flush_in_transaction keeps all its pending stats
+# until the transaction boundary, even when a flush is forced within the
+# transaction.
+$node->adjust_conf('postgresql.conf', 'test_custom_var_stats.kind',
+	"'test_custom_var_stats_xact_boundary'");
+$node->restart;
+
+$node->safe_psql('postgres',
+	q(select test_custom_stats_var_create('boundary_entry', 'Test boundary entry')));
+
+my $bg = $node->background_psql('postgres');
+$bg->query_safe('BEGIN');
+$bg->query_safe(q(select test_custom_stats_var_update('boundary_entry')));
+$bg->query_safe(q(select pg_stat_force_next_flush()));
+$bg->query_safe(q(select test_custom_stats_var_update('boundary_entry')));
+$bg->query_safe(q(select pg_stat_force_next_flush()));
+
+$result = $node->safe_psql('postgres',
+	q(select calls, calls_txn
+	  from test_custom_stats_var_report('boundary_entry')));
+is($result, "0|0",
+	"in-transaction flush skips a kind without flush_in_transaction");
+
+$bg->query_safe('COMMIT');
+
+# Check while the session is still connected, as its exit would flush all
+# pending stats.
+$node->poll_query_until('postgres',
+	q(select calls = 2 from test_custom_stats_var_report('boundary_entry')))
+  or die "timed out waiting for boundary-only stats to be flushed";
+$result = $node->safe_psql('postgres',
+	q(select calls, calls_txn
+	  from test_custom_stats_var_report('boundary_entry')));
+is($result, "2|0",
+	"kind without flush_in_transaction is flushed once at the transaction boundary"
+);
+$bg->quit;
+
 # Test completed successfully
 done_testing();

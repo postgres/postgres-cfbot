@@ -63,6 +63,7 @@ static const PgStat_KindInfo custom_stats = {
 	.reset_all_cb = test_custom_stats_fixed_reset_all_cb,
 	.snapshot_cb = test_custom_stats_fixed_snapshot_cb,
 	.flush_static_cb = test_custom_stats_fixed_flush_cb,
+	.flush_in_transaction = true,	/* nothing transactional to defer */
 };
 
 /*
