@@ -170,7 +170,7 @@ SELECT setval('myseq', 42, false);    <lineannotation>Next <function>nextval</fu
         sequence on a standby server.
        </para>
        <para>
-        This function is primarily intended for internal use by pg_dump and by
+        This function is primarily intended for internal use by <application>pg_dump</application> and by
         logical replication to synchronize sequences.
        </para></entry>
       </row>

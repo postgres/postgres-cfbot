@@ -1580,10 +1580,10 @@ EXEC SQL END DECLARE SECTION;
     <para>
      Multi-dimensional SQL-level arrays are not directly supported in ECPG.
      One-dimensional SQL-level arrays can be mapped into C array host
-     variables and vice-versa.  However, when creating a statement ecpg does
+     variables and vice-versa.  However, when creating a statement <application>ecpg</application> does
      not know the types of the columns, so that it cannot check if a C array
      is input into a corresponding SQL-level array.  When processing the
-     output of an SQL statement, ecpg has the necessary information and thus
+     output of an SQL statement, <application>ecpg</application> has the necessary information and thus
      checks if both are arrays.
     </para>
 

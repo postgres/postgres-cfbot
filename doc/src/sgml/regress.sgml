@@ -280,7 +280,7 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
      <listitem>
       <para>
        Runs additional tests for enabling data checksums which inject faults
-       to cause re-tries in the processing, as well as tests that run pgbench
+       to cause re-tries in the processing, as well as tests that run <application>pgbench</application>
        concurrently and randomly restarts the cluster.  Some of these test
        suites require injection points enabled in the installation.
        <literal>checksum_extended</literal> is an extended version with

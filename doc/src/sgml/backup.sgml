@@ -908,7 +908,7 @@ test ! -f /mnt/server/archivedir/00000001000000A900000065 &amp;&amp; cp pg_wal/0
     this requirement. Note that there are restrictions on the use of
     <application>pg_combinebackup</application> when the checksum status of the
     cluster has been changed; see
-    <link linkend="app-pgcombinebackup-limitations">pg_combinebackup
+    <link linkend="app-pgcombinebackup-limitations"><application>pg_combinebackup</application>
     limitations</link>.
    </para>
 
