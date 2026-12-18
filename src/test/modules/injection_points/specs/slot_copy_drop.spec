@@ -11,7 +11,6 @@ setup
 setup
 {
 	SELECT FROM pg_create_physical_replication_slot('slot_copy_drop_0', false);
-	SELECT FROM pg_create_logical_replication_slot('src_slot', 'pgoutput');
 }
 
 teardown
@@ -27,9 +26,13 @@ setup
 	SELECT FROM injection_points_set_local();
 	SELECT FROM injection_points_attach('replication-slot-create-begin', 'wait');
 }
-step s1_copy
+step s1_copy_logical
 {
 	SELECT slot_name FROM pg_copy_logical_replication_slot('src_slot', 'dst_slot');
+}
+step s1_copy_physical
+{
+	SELECT slot_name FROM pg_copy_physical_replication_slot('src_slot', 'dst_slot');
 }
 step s1_check_slots
 {
@@ -42,6 +45,14 @@ teardown
 }
 
 session s2
+step s2_create_logical
+{
+	SELECT FROM pg_create_logical_replication_slot('src_slot', 'pgoutput');
+}
+step s2_create_physical
+{
+	SELECT FROM pg_create_physical_replication_slot('src_slot', true);
+}
 step s2_drop_both
 {
 	SELECT FROM pg_drop_replication_slot('slot_copy_drop_0');
@@ -56,7 +67,16 @@ step s2_wakeup
 # is in progress causes the copy to fail cleanly without leaving dst_slot
 # behind when an earlier array entry is free.
 permutation
-	s1_copy
+	s2_create_logical
+	s1_copy_logical
+	s2_drop_both
+	s2_wakeup
+	s1_check_slots
+
+# Verify the same for pg_copy_physical_replication_slot().
+permutation
+	s2_create_physical
+	s1_copy_physical
 	s2_drop_both
 	s2_wakeup
 	s1_check_slots
