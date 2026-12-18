@@ -30,7 +30,8 @@ my @rows = map { [ split /\|/ ] } split /\n/, $res;
 foreach my $case (
 	[ 'refused_dump', 'false, false' ],
 	[ 'refused_dump_after_trim', 'false, true' ],
-	[ 'failed_write', 'true, false' ])
+	[ 'failed_write', 'true, false' ],
+	[ 'failed_write_forward_only', 'true, false, false' ])
 {
 	my ($ret, $out, $err) = $node->psql('postgres',
 		"SELECT test_spill_tuplestore_failed_put($case->[1])");
