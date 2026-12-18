@@ -1,0 +1,44 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_begin s3_update s2_begin s3_cluster s1_commit s2_commit s2_wakeup s3_check_rows
+step s1_begin: 
+	BEGIN ISOLATION LEVEL REPEATABLE READ;
+	SELECT 1;
+
+?column?
+--------
+       1
+(1 row)
+
+step s3_update: 
+	UPDATE rewrite_test SET data = repeat('z', 7900) WHERE id = 1;
+
+step s2_begin: 
+	BEGIN;
+	CREATE TEMP TABLE xid_holder (x int);
+
+step s3_cluster: 
+	CLUSTER rewrite_test USING rewrite_test_k_idx;
+ <waiting ...>
+step s1_commit: COMMIT;
+step s2_commit: COMMIT;
+step s2_wakeup: 
+	SELECT FROM injection_points_detach('heap-rewrite-before-sort');
+	SELECT FROM injection_points_wakeup('heap-rewrite-before-sort');
+
+step s3_cluster: <... completed>
+step s3_check_rows: 
+	SELECT id, k, length(data), left(data, 1) FROM rewrite_test ORDER BY id;
+	SELECT reltuples FROM pg_class WHERE oid = 'rewrite_test'::regclass;
+
+id|k|length|left
+--+-+------+----
+ 1|a|  7900|z   
+ 2|b|  7900|y   
+(2 rows)
+
+reltuples
+---------
+        3
+(1 row)
+
