@@ -131,13 +131,29 @@ QTNodeCompare(QTNode *an, QTNode *bn)
 	{
 		QueryOperand *ao = &an->valnode->qoperand;
 		QueryOperand *bo = &bn->valnode->qoperand;
+		int			res;
 
 		if (ao->valcrc != bo->valcrc)
 		{
 			return (ao->valcrc > bo->valcrc) ? -1 : 1;
 		}
 
-		return tsCompareString(an->word, ao->length, bn->word, bo->length, false);
+		res = tsCompareString(an->word, ao->length, bn->word, bo->length, false);
+		if (res != 0)
+			return res;
+
+		/*
+		 * Operands with the same word but different weight restrictions or
+		 * prefix flags match different documents, so they must not compare
+		 * equal.  Compare these last, so that the ordering of operands with
+		 * different words does not change.
+		 */
+		if (ao->weight != bo->weight)
+			return (ao->weight > bo->weight) ? -1 : 1;
+		if (ao->prefix != bo->prefix)
+			return ao->prefix ? -1 : 1;
+
+		return 0;
 	}
 	else
 	{
