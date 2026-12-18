@@ -1392,17 +1392,6 @@ spool_tuples(WindowAggState *winstate, int64 pos)
 		pos = -1;
 	}
 
-	/*
-	 * If the tuplestore has spilled to disk, alternate reading and writing
-	 * becomes quite expensive due to frequent buffer flushes.  It's cheaper
-	 * to force the entire partition to get spooled in one go.
-	 *
-	 * XXX this is a horrid kluge --- it'd be better to fix the performance
-	 * problem inside tuplestore.  FIXME
-	 */
-	else if (!tuplestore_in_memory(winstate->buffer))
-		pos = -1;
-
 	outerPlan = outerPlanState(winstate);
 
 	/* Must be in query context to call outerplan */
