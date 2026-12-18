@@ -3808,3 +3808,577 @@ SELECT * FROM stats_ext_tbl_mcelem WHERE (a || a) @> '{1}';
 (0 rows)
 
 DROP TABLE stats_ext_tbl_mcelem;
+-- Bound the completed selectivity estimate using a full unique-key match.
+-- Each zero is common, but the pair occurs only once.
+CREATE TABLE unique_sel (a int, b int, c int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_sel
+  SELECT 0, 0, 0
+  UNION ALL SELECT 0, i, i % 2 FROM generate_series(1, 500) s(i)
+  UNION ALL SELECT i, 0, i % 2 FROM generate_series(1, 500) s(i);
+ANALYZE unique_sel;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND b = 0');
+ estimated | actual 
+-----------+--------
+       251 |      1
+(1 row)
+
+CREATE UNIQUE INDEX unique_sel_ab ON unique_sel (a, b) INCLUDE (c);
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND b = 0');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE 0 = a AND 0 = b');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+-- Having enough clauses is insufficient: all keys must be constrained to
+-- pseudoconstants.  Multiple conditions on the same key do not cover another.
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND c = 0');
+ estimated | actual 
+-----------+--------
+       251 |    251
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = b AND c = 0');
+ estimated | actual 
+-----------+--------
+         3 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND a + 0 = 0');
+ estimated | actual 
+-----------+--------
+         3 |    501
+(1 row)
+
+DROP INDEX unique_sel_ab;
+-- Neither ordinary indexes nor deferred uniqueness establish this bound.
+CREATE INDEX unique_sel_ab ON unique_sel (a, b);
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND b = 0');
+ estimated | actual 
+-----------+--------
+       251 |      1
+(1 row)
+
+DROP INDEX unique_sel_ab;
+ALTER TABLE unique_sel ADD UNIQUE (a, b) DEFERRABLE;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND b = 0');
+ estimated | actual 
+-----------+--------
+       251 |      1
+(1 row)
+
+ALTER TABLE unique_sel DROP CONSTRAINT unique_sel_a_b_key;
+-- A partial unique index requires the query to imply its predicate.
+CREATE UNIQUE INDEX unique_sel_ab ON unique_sel (a, b) WHERE c = 0;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND b = 0');
+ estimated | actual 
+-----------+--------
+       251 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a = 0 AND b = 0 AND c = 0');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+DROP INDEX unique_sel_ab;
+-- Expression keys work too, including when extended statistics are present.
+CREATE UNIQUE INDEX unique_sel_expr ON unique_sel ((a + 1), (b + 1));
+ANALYZE unique_sel;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a + 1 = 1 AND b + 1 = 1');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a + 1 = 1 AND c = 0');
+ estimated | actual 
+-----------+--------
+       251 |    251
+(1 row)
+
+CREATE STATISTICS unique_sel_mcv (mcv) ON (a + 1), (b + 1), c FROM unique_sel;
+ANALYZE unique_sel;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_sel WHERE a + 1 = 1 AND b + 1 = 1 AND c = 0');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+SET plan_cache_mode = force_generic_plan;
+PREPARE unique_sel_query (int, int) AS
+  SELECT * FROM unique_sel WHERE a + 1 = $1 AND b + 1 = $2;
+SELECT * FROM check_estimated_rows('EXECUTE unique_sel_query(1, 1)');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+DEALLOCATE unique_sel_query;
+RESET plan_cache_mode;
+-- The bound requires single-relation clauses.  Ordinary joins retain their
+-- existing estimates, even when their equalities cover a key.
+DROP STATISTICS unique_sel_mcv;
+DROP INDEX unique_sel_expr;
+CREATE TABLE unique_sel_outer (a int, b int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_sel_outer SELECT 0, 0 FROM generate_series(1, 100);
+ANALYZE unique_sel_outer;
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b');
+ estimated | actual 
+-----------+--------
+     25075 |    100
+(1 row)
+
+CREATE UNIQUE INDEX unique_sel_ab ON unique_sel (a, b);
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b');
+ estimated | actual 
+-----------+--------
+     25075 |    100
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel_outer o JOIN unique_sel t ON o.b = t.b AND o.a = t.a');
+ estimated | actual 
+-----------+--------
+     25075 |    100
+(1 row)
+
+-- Base filters and incomplete join keys retain the ordinary join estimates.
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b WHERE t.c = 0');
+ estimated | actual 
+-----------+--------
+     12550 |    100
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.c = o.b');
+ estimated | actual 
+-----------+--------
+     25075 |  25100
+(1 row)
+
+-- OFFSET prevents pull-up.  The inner planner sees outer values as Params,
+-- so its clauses can use the single-relation bound.
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel_outer o CROSS JOIN LATERAL (SELECT * FROM unique_sel t WHERE t.a = o.a AND t.b = o.b OFFSET 0) t');
+ estimated | actual 
+-----------+--------
+       100 |    100
+(1 row)
+
+-- Uniqueness on both join inputs does not make these single-relation clauses.
+CREATE TABLE unique_sel_other WITH (autovacuum_enabled = off) AS
+  SELECT * FROM unique_sel;
+CREATE UNIQUE INDEX unique_sel_other_ab ON unique_sel_other (a, b);
+ANALYZE unique_sel_other;
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_other o ON t.a = o.a AND t.b = o.b');
+ estimated | actual 
+-----------+--------
+     63126 |   1001
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_other o ON t.a = o.a AND t.b = o.b WHERE o.c = 0');
+ estimated | actual 
+-----------+--------
+     31595 |    501
+(1 row)
+
+-- Uniqueness of a base table does not imply uniqueness of a join input
+-- containing that table: a cross join can multiply each key.
+CREATE TABLE unique_sel_multiplier AS SELECT i FROM generate_series(1, 10) s(i);
+ANALYZE unique_sel_multiplier;
+SET join_collapse_limit = 1;
+SELECT * FROM check_estimated_rows('SELECT t.* FROM (unique_sel t CROSS JOIN unique_sel_multiplier m) JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b');
+ estimated | actual 
+-----------+--------
+    250750 |   1000
+(1 row)
+
+RESET join_collapse_limit;
+-- Partial-index and base-restriction combinations at a join also retain the
+-- ordinary join estimates.
+DROP INDEX unique_sel_ab;
+-- A base restriction alone does not make the join a single-relation list.
+CREATE UNIQUE INDEX unique_sel_abc ON unique_sel (a, b, c);
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b WHERE t.c = 0');
+ estimated | actual 
+-----------+--------
+     12550 |    100
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b');
+ estimated | actual 
+-----------+--------
+     25075 |    100
+(1 row)
+
+DROP INDEX unique_sel_abc;
+CREATE UNIQUE INDEX unique_sel_partial ON unique_sel (a, b) WHERE c = 0;
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b');
+ estimated | actual 
+-----------+--------
+     25075 |    100
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a = o.a AND t.b = o.b WHERE t.c = 0');
+ estimated | actual 
+-----------+--------
+     12550 |    100
+(1 row)
+
+DROP INDEX unique_sel_partial;
+CREATE UNIQUE INDEX unique_sel_expr ON unique_sel ((a + 1), (b + 1));
+ANALYZE unique_sel;
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a + 1 = o.a + 1 AND t.b + 1 = o.b + 1');
+ estimated | actual 
+-----------+--------
+         1 |    100
+(1 row)
+
+-- An additional join condition still contributes its own selectivity.
+SELECT * FROM check_estimated_rows('SELECT t.* FROM unique_sel t JOIN unique_sel_outer o ON t.a + 1 = o.a + 1 AND t.b + 1 = o.b + 1 AND t.c + 1 > o.a');
+ estimated | actual 
+-----------+--------
+         1 |    100
+(1 row)
+
+DROP TABLE unique_sel, unique_sel_outer, unique_sel_other, unique_sel_multiplier;
+-- Multiple-relation clauses must not assume a match exists for NULL keys,
+-- disjoint values, or a low fraction of matching outer rows.
+CREATE TABLE unique_match_outer (a int, b int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_match_outer
+  SELECT i, CASE WHEN i = 1 THEN 0 ELSE 1 END
+  FROM generate_series(1, 100) s(i);
+CREATE TABLE unique_match_null (a int, b int, UNIQUE (a, b))
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_match_null SELECT NULL, NULL FROM generate_series(1, 1000);
+CREATE TABLE unique_match_disjoint (a int, b int, UNIQUE (a, b))
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_match_disjoint
+  SELECT i, 0 FROM generate_series(1001, 2000) s(i);
+CREATE TABLE unique_match_rare (a int, b int, UNIQUE (a, b))
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_match_rare
+  SELECT i, 0 FROM generate_series(1, 1000) s(i);
+ANALYZE unique_match_outer;
+ANALYZE unique_match_null;
+ANALYZE unique_match_disjoint;
+ANALYZE unique_match_rare;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_match_outer o JOIN unique_match_null t ON o.a = t.a AND o.b = t.b');
+ estimated | actual 
+-----------+--------
+         1 |      0
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_match_outer o JOIN unique_match_disjoint t ON o.a = t.a AND o.b = t.b');
+ estimated | actual 
+-----------+--------
+         1 |      0
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_match_outer o JOIN unique_match_rare t ON o.a = t.a AND o.b = t.b');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+DROP TABLE unique_match_outer, unique_match_null, unique_match_disjoint, unique_match_rare;
+-- Single-relation ON conditions expose selectivities below the base scan's
+-- one-row floor.  A second unique key must not replace the observed MCV
+-- frequency with the product of two one-row estimates.
+CREATE TABLE unique_bound (a int, b int, c int, d int, common bool, rare bool)
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_bound
+  SELECT i, i, i, i, i < 100, i = 1 FROM generate_series(1, 100) i;
+CREATE STATISTICS unique_bound_st (mcv) ON a, b, c, d FROM unique_bound;
+ALTER STATISTICS unique_bound_st SET STATISTICS 1000;
+ANALYZE unique_bound;
+CREATE UNIQUE INDEX unique_bound_ab ON unique_bound (a, b);
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1 AND c = 1 AND d = 1');
+ estimated | actual 
+-----------+--------
+     10000 |  10099
+(1 row)
+
+CREATE UNIQUE INDEX unique_bound_cd ON unique_bound (c, d);
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1 AND c = 1 AND d = 1');
+ estimated | actual 
+-----------+--------
+     10000 |  10099
+(1 row)
+
+DROP STATISTICS unique_bound_st;
+DROP INDEX unique_bound_ab, unique_bound_cd;
+-- Predicate implication does not estimate its supporting clauses.  In
+-- particular, both bounds of a range must reach the range estimator, and a
+-- stronger equality must retain its selectivity beyond the index predicate.
+CREATE UNIQUE INDEX unique_bound_a ON unique_bound (a) WHERE c > 0;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 1 AND c > 90 AND c < 20');
+ estimated | actual 
+-----------+--------
+       100 |    100
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 1 AND c > 90 AND c < 92');
+ estimated | actual 
+-----------+--------
+       102 |    100
+(1 row)
+
+DROP INDEX unique_bound_a;
+CREATE UNIQUE INDEX unique_bound_ab ON unique_bound (a, b) WHERE c IS NOT NULL;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1 AND c = 50');
+ estimated | actual 
+-----------+--------
+       100 |    100
+(1 row)
+
+DROP INDEX unique_bound_ab;
+-- Either flag proves this predicate.  The estimate must account for both,
+-- regardless of the order in which they are written.
+CREATE UNIQUE INDEX unique_bound_a ON unique_bound (a) WHERE common OR rare;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 100 AND common AND rare');
+ estimated | actual 
+-----------+--------
+       100 |    100
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 100 AND rare AND common');
+ estimated | actual 
+-----------+--------
+       100 |    100
+(1 row)
+
+DROP INDEX unique_bound_a;
+-- An always-false clause can imply any partial-index predicate.  It must
+-- still be estimated as zero, even though the index's predicate is proved.
+CREATE UNIQUE INDEX unique_bound_ab ON unique_bound (a, b) WHERE d < 0;
+SELECT * FROM check_estimated_rows($q$SELECT * FROM unique_bound LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1 AND c = ANY('{}'::int[])$q$);
+ estimated | actual 
+-----------+--------
+       100 |    100
+(1 row)
+
+DROP TABLE unique_bound;
+-- Preserve zeros from ordinary statistics, not just extended statistics.
+-- Empty tables must not be assigned selectivity one by a uniqueness bound.
+CREATE TABLE unique_bound_null (a int, b int, UNIQUE (a, b))
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_bound_null SELECT NULL, i FROM generate_series(1, 100) i;
+ANALYZE unique_bound_null;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound_null LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1');
+ estimated | actual 
+-----------+--------
+       100 |    100
+(1 row)
+
+TRUNCATE unique_bound_null;
+ANALYZE unique_bound_null;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound_null LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1');
+ estimated | actual 
+-----------+--------
+         1 |      0
+(1 row)
+
+DROP TABLE unique_bound_null;
+-- The first matching index may change after recreating indexes, but the
+-- upper bound must be independent of which overlapping unique key is found.
+CREATE TABLE unique_bound_order (a int, b int, c int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_bound_order
+  SELECT 0, 0, 0
+  UNION ALL SELECT 0, i, i FROM generate_series(1, 500) i
+  UNION ALL SELECT i, 0, i FROM generate_series(1, 500) i;
+ANALYZE unique_bound_order;
+CREATE UNIQUE INDEX unique_bound_order_ab ON unique_bound_order (a, b);
+CREATE UNIQUE INDEX unique_bound_order_bc ON unique_bound_order (b, c);
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound_order LEFT JOIN generate_series(1, 1000) s ON a = 0 AND b = 0 AND c = 999');
+ estimated | actual 
+-----------+--------
+      1001 |   1001
+(1 row)
+
+DROP INDEX unique_bound_order_ab, unique_bound_order_bc;
+CREATE UNIQUE INDEX unique_bound_order_bc ON unique_bound_order (b, c);
+CREATE UNIQUE INDEX unique_bound_order_ab ON unique_bound_order (a, b);
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_bound_order LEFT JOIN generate_series(1, 1000) s ON a = 0 AND b = 0 AND c = 999');
+ estimated | actual 
+-----------+--------
+      1001 |   1001
+(1 row)
+
+DROP TABLE unique_bound_order;
+-- Sampling reduces the probability of seeing a particular unique key.
+-- Compare estimates only, independently of which rows the sample contains.
+CREATE TABLE unique_bound_sample (a int, b int, UNIQUE (a, b))
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_bound_sample
+  SELECT a, b FROM generate_series(1, 10) a, generate_series(1, 10) b;
+ANALYZE unique_bound_sample;
+SELECT estimated FROM check_estimated_rows('SELECT * FROM unique_bound_sample TABLESAMPLE BERNOULLI (100) REPEATABLE (1) LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1');
+ estimated 
+-----------
+     10000
+(1 row)
+
+SELECT estimated FROM check_estimated_rows('SELECT * FROM unique_bound_sample TABLESAMPLE BERNOULLI (10) REPEATABLE (1) LEFT JOIN generate_series(1, 10000) s ON a = 1 AND b = 1');
+ estimated 
+-----------
+      1000
+(1 row)
+
+DROP TABLE unique_bound_sample;
+-- Dependency statistics must not relax the unique-key upper bound.
+-- Without that bound they overestimate this row.
+CREATE TABLE unique_cap (a int, b int, c int, d int, UNIQUE (a, b))
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_cap
+  SELECT 0, 0, 0, 0
+  UNION ALL SELECT 0, i, 0, i FROM generate_series(1, 500) i
+  UNION ALL SELECT i, 0, i, 0 FROM generate_series(1, 500) i;
+CREATE STATISTICS unique_cap_st (dependencies) ON a, b, c, d FROM unique_cap;
+ANALYZE unique_cap;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_cap WHERE a = 0 AND b = 0 AND c = 0 AND d = 0');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+DROP TABLE unique_cap;
+-- Duplicate keys outside a partial index must not be treated as unique.
+-- Predicate proof conditions and unrelated restrictions both retain their
+-- normal selectivity estimates.
+CREATE TABLE unique_partial (a int, b int, c int, d int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_partial
+  SELECT 0, 0, 1, 0
+  UNION ALL SELECT 0, i, 1, i % 2 FROM generate_series(1, 500) i
+  UNION ALL SELECT i, 0, 1, i % 2 FROM generate_series(1, 500) i
+  UNION ALL SELECT 0, 0, 0, 0 FROM generate_series(1, 10);
+CREATE UNIQUE INDEX unique_partial_ab ON unique_partial (a, b) WHERE c > 0;
+ANALYZE unique_partial;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_partial WHERE a = 0 AND b = 0');
+ estimated | actual 
+-----------+--------
+       258 |     11
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_partial WHERE a = 0 AND b = 0 AND c = 0');
+ estimated | actual 
+-----------+--------
+         3 |     10
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_partial WHERE a = 0 AND b = 0 AND c > 0');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_partial WHERE a = 0 AND b = 0 AND c = 1');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_partial WHERE a = 0 AND b = 0 AND c > 0 AND d = 0');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+-- A generic parameter cannot establish the predicate.  An explicit predicate
+-- still permits parameterized key equalities in a generic plan.
+SET plan_cache_mode = force_generic_plan;
+PREPARE unique_partial_query (int) AS
+  SELECT * FROM unique_partial WHERE a = 0 AND b = 0 AND c = $1;
+SELECT * FROM check_estimated_rows('EXECUTE unique_partial_query(0)');
+ estimated | actual 
+-----------+--------
+       129 |     10
+(1 row)
+
+DEALLOCATE unique_partial_query;
+PREPARE unique_partial_query (int, int) AS
+  SELECT * FROM unique_partial WHERE a = $1 AND b = $2 AND c > 0;
+SELECT * FROM check_estimated_rows('EXECUTE unique_partial_query(0, 0)');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+DEALLOCATE unique_partial_query;
+RESET plan_cache_mode;
+-- The equality clauses themselves can imply an expression index's predicate.
+DROP INDEX unique_partial_ab;
+CREATE UNIQUE INDEX unique_partial_expr
+  ON unique_partial ((a + 1), (b + 1)) WHERE (a + 1) > 1;
+CREATE STATISTICS unique_partial_expr_st (mcv)
+  ON (a + 1), (b + 1) FROM unique_partial;
+ALTER STATISTICS unique_partial_expr_st SET STATISTICS 10000;
+ANALYZE unique_partial;
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_partial WHERE a + 1 = 2 AND b + 1 = 1');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_partial WHERE a + 1 = 1 AND b + 1 = 1');
+ estimated | actual 
+-----------+--------
+        11 |     11
+(1 row)
+
+DROP TABLE unique_partial;
+-- Repeated NULL-containing keys keep ordinary parameter estimates above one
+-- row.  Ordinary indexes provide the same expression statistics, allowing
+-- the generic-plan and expression-key checks to distinguish uniqueness.
+CREATE TABLE unique_param (a int, b int, c int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO unique_param
+  SELECT 0, 0, 1
+  UNION ALL SELECT 0, NULL, 1 FROM generate_series(1, 500)
+  UNION ALL SELECT NULL, 0, 1 FROM generate_series(1, 500);
+CREATE INDEX unique_param_ab ON unique_param (a, b) WHERE c > 0;
+CREATE INDEX unique_param_expr ON unique_param ((a + 1), (b + 1));
+ANALYZE unique_param;
+SET plan_cache_mode = force_generic_plan;
+PREPARE unique_param_query (int, int) AS
+  SELECT * FROM unique_param WHERE a = $1 AND b = $2 AND c > 0;
+SELECT * FROM check_estimated_rows('EXECUTE unique_param_query(0, 0)');
+ estimated | actual 
+-----------+--------
+       251 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_param WHERE a + 1 = 1 AND b + 1 = 1 AND c > 0');
+ estimated | actual 
+-----------+--------
+       251 |      1
+(1 row)
+
+DROP INDEX unique_param_ab, unique_param_expr;
+CREATE UNIQUE INDEX unique_param_ab ON unique_param (a, b) WHERE c > 0;
+CREATE UNIQUE INDEX unique_param_expr ON unique_param ((a + 1), (b + 1));
+ANALYZE unique_param;
+SELECT * FROM check_estimated_rows('EXECUTE unique_param_query(0, 0)');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+SELECT * FROM check_estimated_rows('SELECT * FROM unique_param WHERE a + 1 = 1 AND b + 1 = 1 AND c > 0');
+ estimated | actual 
+-----------+--------
+         1 |      1
+(1 row)
+
+DEALLOCATE unique_param_query;
+RESET plan_cache_mode;
+DROP TABLE unique_param;

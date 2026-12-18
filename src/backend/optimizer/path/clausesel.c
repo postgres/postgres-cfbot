@@ -18,6 +18,7 @@
 #include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
 #include "optimizer/plancat.h"
 #include "statistics/statistics.h"
 #include "utils/fmgroids.h"
@@ -42,6 +43,8 @@ static void addRangeClause(RangeQueryClause **rqlist, Node *clause,
 						   bool varonleft, bool isLTsel, Selectivity s2);
 static RelOptInfo *find_single_rel_for_clauses(PlannerInfo *root,
 											   List *clauses);
+static bool clauses_match_unique_index(PlannerInfo *root, RelOptInfo *rel,
+									   List *clauses);
 static Selectivity clauselist_selectivity_or(PlannerInfo *root,
 											 List *clauses,
 											 int varRelid,
@@ -111,7 +114,7 @@ clauselist_selectivity(PlannerInfo *root,
  * clauselist_selectivity_ext -
  *	  Extended version of clauselist_selectivity().  If "use_extended_stats"
  *	  is false, all extended statistics will be ignored, and only per-column
- *	  statistics will be used.
+ *	  statistics will be used.  Unique-index bounds are also disabled.
  */
 Selectivity
 clauselist_selectivity_ext(PlannerInfo *root,
@@ -262,6 +265,7 @@ clauselist_selectivity_ext(PlannerInfo *root,
 		/* Not the right form, so treat it generically. */
 		s1 = s1 * s2;
 	}
+	bms_free(estimatedclauses);
 
 	/*
 	 * Now scan the rangequery pair list.
@@ -337,6 +341,24 @@ clauselist_selectivity_ext(PlannerInfo *root,
 		pfree(rqlist);
 		rqlist = rqnext;
 	}
+
+	/*
+	 * A complete unique-key match limits the conjunction to at most one row.
+	 * Apply that bound only after all ordinary estimates, including range
+	 * pairs, so zeros and smaller estimates are preserved.  Conditions that
+	 * prove a partial index's predicate must still contribute their normal
+	 * selectivities.  One matching index suffices, regardless of how many
+	 * other unique keys the clauses constrain.
+	 *
+	 * Avoid probing when the estimate already meets the bound, or when an
+	 * internal extended-statistics calculation requests per-column estimates.
+	 * A nonzero varRelid must identify the relation being estimated.
+	 */
+	if (use_extended_stats && rel && rel->rtekind == RTE_RELATION &&
+		rel->tuples >= 1.0 && s1 > 1.0 / rel->tuples &&
+		(varRelid == 0 || varRelid == rel->relid) &&
+		clauses_match_unique_index(root, rel, clauses))
+		s1 = 1.0 / rel->tuples;
 
 	return s1;
 }
@@ -414,6 +436,7 @@ clauselist_selectivity_or(PlannerInfo *root,
 
 		s1 = s1 + s2 - s1 * s2;
 	}
+	bms_free(estimatedclauses);
 
 	return s1;
 }
@@ -511,6 +534,90 @@ addRangeClause(RangeQueryClause **rqlist, Node *clause,
 	}
 	rqelem->next = *rqlist;
 	*rqlist = rqelem;
+}
+
+/*
+ * Check whether single-relation conditions constrain every key of a unique
+ * index.  The caller guarantees that clauses reference only rel.  Prepare
+ * the pseudoconstant side for the shared matcher, which handles expression
+ * keys, operator families, and collations.  For partial indexes, the complete
+ * clause list must imply the predicate.  This is only an upper-bound proof:
+ * no clauses are marked as estimated or removed from other estimators.
+ */
+static bool
+clauses_match_unique_index(PlannerInfo *root, RelOptInfo *rel, List *clauses)
+{
+	List	   *candidates = NIL;
+	List	   *predicate_clauses = NIL;
+	Bitmapset  *saved_outer_is_left = NULL;
+	ListCell   *lc;
+	bool		found = false;
+
+	/*
+	 * Avoid building clause lists for relations without usable unique
+	 * indexes.
+	 */
+	foreach(lc, rel->indexlist)
+	{
+		IndexOptInfo *index = lfirst_node(IndexOptInfo, lc);
+
+		if (index->unique && index->immediate)
+		{
+			found = true;
+			break;
+		}
+	}
+	if (!found)
+		return false;
+
+	foreach(lc, clauses)
+	{
+		RestrictInfo *rinfo;
+
+		if (!IsA(lfirst(lc), RestrictInfo))
+			continue;
+		rinfo = lfirst_node(RestrictInfo, lc);
+		if (rinfo->pseudoconstant || rinfo->norm_selec > 1)
+			continue;
+
+		/* Predicate proofs can also use inequalities and other conditions. */
+		predicate_clauses = lappend(predicate_clauses, rinfo);
+		if (rinfo->mergeopfamilies == NIL || !is_opclause(rinfo->clause) ||
+			!op_strict(((OpExpr *) rinfo->clause)->opno))
+			continue;
+
+		/* Both sides referencing the table cannot fix a key's value. */
+		if (!bms_is_empty(rinfo->left_relids) &&
+			!bms_is_empty(rinfo->right_relids))
+			continue;
+
+		/* Save all directions before changing any, as nodes may repeat. */
+		if (rinfo->outer_is_left)
+			saved_outer_is_left = bms_add_member(saved_outer_is_left,
+												 list_length(candidates));
+		candidates = lappend(candidates, rinfo);
+	}
+
+	foreach(lc, candidates)
+	{
+		lfirst_node(RestrictInfo, lc)->outer_is_left =
+			bms_is_empty(lfirst_node(RestrictInfo, lc)->left_relids);
+	}
+
+	/* Candidates are already prepared; do not add base restrictions again. */
+	found = relation_has_unique_index_ext(root, rel, candidates, NIL,
+										  predicate_clauses);
+
+	foreach(lc, candidates)
+	{
+		lfirst_node(RestrictInfo, lc)->outer_is_left =
+			bms_is_member(foreach_current_index(lc), saved_outer_is_left);
+	}
+
+	bms_free(saved_outer_is_left);
+	list_free(candidates);
+	list_free(predicate_clauses);
+	return found;
 }
 
 /*
@@ -678,7 +785,7 @@ clause_selectivity(PlannerInfo *root,
  * clause_selectivity_ext -
  *	  Extended version of clause_selectivity().  If "use_extended_stats" is
  *	  false, all extended statistics will be ignored, and only per-column
- *	  statistics will be used.
+ *	  statistics will be used.  Unique-index bounds are also disabled.
  */
 Selectivity
 clause_selectivity_ext(PlannerInfo *root,
