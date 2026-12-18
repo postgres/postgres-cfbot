@@ -42,8 +42,9 @@ teardown
     DROP FUNCTION test_stat_func_ifexists();
 }
 
+# Statement-boundary flushes depend on timing; explicit flushes still work.
 session s1
-setup { SET stats_fetch_consistency = 'none'; }
+setup { SET stats_fetch_consistency = 'none'; SET stats_flush_in_transaction = off; }
 step s1_fetch_consistency_none { SET stats_fetch_consistency = 'none'; }
 step s1_fetch_consistency_cache { SET stats_fetch_consistency = 'cache'; }
 step s1_fetch_consistency_snapshot { SET stats_fetch_consistency = 'snapshot'; }
@@ -151,7 +152,7 @@ step s1_slru_check_stats {
 
 
 session s2
-setup { SET stats_fetch_consistency = 'none'; }
+setup { SET stats_fetch_consistency = 'none'; SET stats_flush_in_transaction = off; }
 step s2_begin { BEGIN; }
 step s2_commit { COMMIT; }
 step s2_commit_prepared_a { COMMIT PREPARED 'a'; }

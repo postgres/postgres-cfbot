@@ -9364,6 +9364,33 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-stats-flush-in-transaction" xreflabel="stats_flush_in_transaction">
+      <term><varname>stats_flush_in_transaction</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>stats_flush_in_transaction</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Enables flushing, within a transaction, of pending statistics that do
+        not depend on its outcome, such as scan counts.  They are flushed when
+        the session becomes idle in the transaction, that is after each
+        command, or after a pipeline or a query string containing multiple
+        statements completes, at most once per second.  A flush skipped for
+        that reason happens within about 10 seconds if the session is still
+        waiting for the client, which can also be in the middle of a
+        pipeline.  Other statistics are flushed when the transaction ends.
+        These flushes do not wait for locks; anything they cannot flush is
+        flushed later.  Custom statistics kinds are flushed only if the extension
+        supports it.  Logical replication apply workers are not affected,
+        nor is <function>pg_stat_force_next_flush</function>.
+        The default is <literal>on</literal>.
+        Only superusers and users with the appropriate <literal>SET</literal>
+        privilege can change this setting.
+       </para>
+      </listitem>
+     </varlistentry>
+
      </variablelist>
     </sect2>
 

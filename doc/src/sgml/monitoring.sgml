@@ -238,9 +238,11 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
    accumulated statistics to shared memory just before going idle, but not
    more frequently than once per <varname>PGSTAT_MIN_INTERVAL</varname>
    milliseconds (1 second unless altered while building the server); so a
-   query or transaction still in progress does not affect the displayed totals
-   and the displayed information lags behind actual activity, unless the
-   session calls <function>pg_stat_force_next_flush</function>.  However,
+   query still in progress does not affect the displayed totals, a transaction
+   still in progress affects them only partially (see
+   <xref linkend="guc-stats-flush-in-transaction"/>), and the displayed
+   information lags behind actual activity, unless the session calls
+   <function>pg_stat_force_next_flush</function>.  However,
    current-query information collected by <varname>track_activities</varname>
    is always up-to-date.
   </para>
@@ -5989,7 +5991,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         Forces the statistics accumulated by the current session to be
         flushed without waiting for the <varname>PGSTAT_MIN_INTERVAL</varname>
         delay between flushes. When called within a transaction,
-        nontransactional counters are flushed right away, while
+        nontransactional counters of the statistics kinds that support it
+        are flushed right away, while
         transactional counters, such as tuple inserts, updates, and
         deletes, are flushed when the top-level transaction ends, or right
         away for rolled-back subtransactions. This is useful in tests, and

@@ -29,6 +29,10 @@ SET enable_indexscan TO on;
 SET enable_indexonlyscan TO off;
 -- not enabled by default, but we want to test it...
 SET track_functions TO 'all';
+-- Statement-boundary flushes within a transaction depend on timing, and
+-- the checks below expect stats to stay pending until transaction end.  Set
+-- again after each reconnect.
+SET stats_flush_in_transaction TO off;
 
 -- record dboid for later use
 SELECT oid AS dboid from pg_database where datname = current_database() \gset
@@ -570,6 +574,7 @@ SELECT stats_reset > :'shared_db_reset_before'::timestamptz AS has_updated
 -- Test that sessions is incremented when a new session is started in pg_stat_database
 SELECT sessions AS db_stat_sessions FROM pg_stat_database WHERE datname = current_database() \gset
 \c
+SET stats_flush_in_transaction TO off;
 SELECT pg_stat_force_next_flush();
 SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = current_database();
 
@@ -907,6 +912,7 @@ DROP TABLE test_io_shared;
 -- inserted tuples. Do so in a new session in case temporary tables have been
 -- accessed by previous tests in this session.
 \c
+SET stats_flush_in_transaction TO off;
 SET temp_buffers TO 100;
 CREATE TEMPORARY TABLE test_io_local(a int, b TEXT);
 SELECT sum(extends) AS extends, sum(evictions) AS evictions, sum(writes) AS writes
@@ -1052,6 +1058,7 @@ UPDATE brin_hot SET val = -3 WHERE id = 42;
 -- timeout to elapse, let's just start a new session.  The old one will
 -- then send its stats before dying.
 \c -
+SET stats_flush_in_transaction TO off;
 
 SELECT wait_for_hot_stats();
 SELECT pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid);

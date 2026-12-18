@@ -47,7 +47,8 @@
  * entries. For most kinds of variable-numbered pending stats data is stored
  * in PgStat_EntryRef->pending. All entries with pending data are in the
  * pgStatPending list. Pending statistics updates are flushed out by
- * pgstat_report_stat().
+ * pgstat_report_stat(), and within a transaction by
+ * pgstat_report_stat_in_xact().
  *
  * It is possible for external modules to define custom statistics kinds,
  * that can use the same properties as any built-in stats kinds.  Each custom
@@ -105,6 +106,7 @@
 
 #include "access/xact.h"
 #include "lib/dshash.h"
+#include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -205,6 +207,7 @@ static inline bool pgstat_is_kind_valid(PgStat_Kind kind);
 
 bool		pgstat_track_counts = false;
 int			pgstat_fetch_consistency = PGSTAT_FETCH_CONSISTENCY_CACHE;
+bool		pgstat_flush_in_transaction = true;
 
 
 /* ----------
@@ -251,6 +254,12 @@ static dlist_head pgStatPending = DLIST_STATIC_INIT(pgStatPending);
  */
 static bool pgStatForceNextFlush = false;
 
+/*
+ * Time of the last flush within a transaction, or of backend start, for
+ * pgstat_report_stat_in_xact().
+ */
+static instr_time pgStatLastInXactFlush;
+
 /* Set while pgstat_report_stat() flushes pending entries. */
 static bool pgStatFlushInProgress = false;
 
@@ -288,6 +297,9 @@ pgstat_cleanup_interrupted_flush(void)
 
 	pgstat_end_flush();
 }
+
+/* Set if the last flush left an entry pending because of a lock conflict. */
+static bool pgStatFlushLockConflict = false;
 
 /* Generation number of the current pgstat_flush_pending_entries() pass. */
 static uint64 pgStatFlushGeneration = 0;
@@ -760,6 +772,9 @@ pgstat_initialize(void)
 		kind_info->init_backend_cb();
 	}
 
+	/* Start the interval for flushes within a transaction */
+	INSTR_TIME_SET_CURRENT_FAST(pgStatLastInXactFlush);
+
 	/* Set up a process-exit hook to clean up */
 	before_shmem_exit(pgstat_shutdown_hook, 0);
 
@@ -822,6 +837,8 @@ pgstat_report_stat_internal(bool force, bool nowait)
 	TimestampTz now;
 
 	pgstat_assert_is_up();
+
+	pgStatFlushLockConflict = false;
 
 	/*
 	 * A forced flush may run inside a live transaction, but never while a
@@ -957,6 +974,7 @@ pgstat_report_stat_internal(bool force, bool nowait)
 				{
 					pgstat_report_fixed = true;
 					partial_flush = true;
+					pgStatFlushLockConflict = true;
 				}
 			}
 		}
@@ -972,7 +990,12 @@ pgstat_report_stat_internal(bool force, bool nowait)
 
 	pgstat_end_flush();
 
-	last_flush = now;
+	/*
+	 * In-transaction flushes don't advance last_flush or pending_since, so
+	 * that they don't delay the flush at transaction end.
+	 */
+	if (IsCompletelyOutOfTransaction())
+		last_flush = now;
 
 	/* Let the caller know when to retry after a partial flush. */
 	if (partial_flush)
@@ -981,7 +1004,7 @@ pgstat_report_stat_internal(bool force, bool nowait)
 		Assert(!force || !IsCompletelyOutOfTransaction());
 
 		/* remember since when stats have been pending */
-		if (pending_since == 0)
+		if (pending_since == 0 && IsCompletelyOutOfTransaction())
 			pending_since = now;
 
 		return PGSTAT_IDLE_INTERVAL;
@@ -990,6 +1013,58 @@ pgstat_report_stat_internal(bool force, bool nowait)
 	pending_since = 0;
 
 	return 0;
+}
+
+/*
+ * Flush the pending stats that needn't wait for the end of the current
+ * transaction, at most once per PGSTAT_MIN_INTERVAL unless 'force'.  Called
+ * when idle in a transaction.  Doesn't wait for locks, and holds off cancel
+ * interrupts so that a cancel can't abort the idle transaction.  Returns
+ * PGSTAT_IDLE_INTERVAL if the flush was skipped or hit a lock conflict,
+ * else 0.
+ */
+long
+pgstat_report_stat_in_xact(bool force)
+{
+	instr_time	now;
+
+	/* stats of an aborted transaction wait for its end */
+	if (!pgstat_flush_in_transaction || !IsTransactionState())
+		return 0;
+
+	/*
+	 * Don't expend a clock check if nothing to do, so that a statement
+	 * without stats, like BEGIN, doesn't delay the flush of the next one.
+	 */
+	if (dlist_is_empty(&pgStatPending) && !pgstat_report_fixed)
+		return 0;
+
+	INSTR_TIME_SET_CURRENT_FAST(now);
+
+	if (!force)
+	{
+		instr_time	elapsed;
+
+		elapsed = now;
+		INSTR_TIME_SUBTRACT(elapsed, pgStatLastInXactFlush);
+
+		/* a negative interval means timing_clock_source changed */
+		if (INSTR_TIME_GET_NANOSEC(elapsed) >= 0 &&
+			INSTR_TIME_GET_MILLISEC(elapsed) < PGSTAT_MIN_INTERVAL)
+			return PGSTAT_IDLE_INTERVAL;
+	}
+
+	pgStatLastInXactFlush = now;
+
+	HOLD_CANCEL_INTERRUPTS();
+	(void) pgstat_report_stat_internal(true, true);
+	RESUME_CANCEL_INTERRUPTS();
+
+	/*
+	 * Within a transaction, entries stay pending even once flushed, so only a
+	 * lock conflict leaves stats to retry before the transaction ends.
+	 */
+	return pgStatFlushLockConflict ? PGSTAT_IDLE_INTERVAL : 0;
 }
 
 /*
@@ -1622,7 +1697,11 @@ pgstat_flush_pending_entries(bool nowait)
 		PgStat_FlushResult result;
 		dlist_node *next;
 
-		/* Within a transaction an error is tolerable, so allow interrupts. */
+		/*
+		 * Within a transaction, allow interrupts.  The automatic flush holds
+		 * off cancel interrupts, so that only an explicit flush can be
+		 * canceled with an ERROR here.
+		 */
 		if (!xact_boundary)
 			CHECK_FOR_INTERRUPTS();
 
@@ -1663,6 +1742,8 @@ pgstat_flush_pending_entries(bool nowait)
 		/* Mark visited, so new data added during this pass re-queues it. */
 		if (result != PGSTAT_FLUSH_LOCK_CONFLICT)
 			entry_ref->flushed_generation = pgStatFlushGeneration;
+		else
+			pgStatFlushLockConflict = true;
 
 		/*
 		 * Determine the next entry after the callback ran (it may have
