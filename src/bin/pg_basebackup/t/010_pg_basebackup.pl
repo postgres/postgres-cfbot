@@ -324,6 +324,85 @@ $node->command_ok(
 ok(-f "$tempdir/tarbackup/base.tar", 'backup tar was created');
 rmtree("$tempdir/tarbackup");
 
+# The "client-blackhole" target receives the whole backup but throws it away.
+$node->command_ok(
+	[
+		@pg_basebackup_defs,
+		'--target' => 'client-blackhole',
+		'--format' => 'plain',
+		'--wal-method' => 'none'
+	],
+	'client-blackhole target in plain format');
+$node->command_ok(
+	[
+		@pg_basebackup_defs,
+		'--target' => 'client-blackhole',
+		'--format' => 'tar',
+		'--wal-method' => 'fetch'
+	],
+	'client-blackhole target in tar format');
+
+# Check --no-fallocate
+$node->command_ok(
+	[
+		@pg_basebackup_defs,
+		'--pgdata' => "$tempdir/backup_nofalloc",
+		'--format' => 'plain',
+		'--no-fallocate'
+	],
+	'--no-fallocate in plain format');
+rmtree("$tempdir/backup_nofalloc");
+
+# Check the new --transfer-mode
+foreach my $fmt ('plain', 'tar')
+{
+	# --no-fallocate should work with any available transfer mode
+	$node->command_ok(
+		[
+			@pg_basebackup_defs,
+			'--pgdata' => "$tempdir/backup_tmode_$fmt",
+			'--format' => $fmt,
+			'--no-fallocate'
+		],
+		"--no-fallocate with default transfer mode in $fmt format");
+	rmtree("$tempdir/backup_tmode_$fmt");
+
+	$node->command_ok(
+		[
+			@pg_basebackup_defs,
+			'--pgdata' => "$tempdir/backup_tmode_$fmt",
+			'--format' => $fmt,
+			'--transfer-mode' => 'no_io_uring'
+		],
+		"--transfer-mode=no_io_uring in $fmt format");
+	rmtree("$tempdir/backup_tmode_$fmt");
+
+	if (check_pg_config("#define USE_LIBURING 1"))
+	{
+		$node->command_ok(
+			[
+				@pg_basebackup_defs,
+				'--pgdata' => "$tempdir/backup_tmode_$fmt",
+				'--format' => $fmt,
+				'--transfer-mode' => 'io_uring'
+			],
+			"--transfer-mode=io_uring in $fmt format");
+		rmtree("$tempdir/backup_tmode_$fmt");
+	}
+	else
+	{
+		$node->command_fails_like(
+			[
+				@pg_basebackup_defs,
+				'--pgdata' => "$tempdir/backup_tmode_$fmt",
+				'--format' => $fmt,
+				'--transfer-mode' => 'io_uring'
+			],
+			qr/transfer mode "io_uring" is not supported by this build/,
+			"--transfer-mode=io_uring fails without liburing ($fmt)");
+	}
+}
+
 $node->command_fails_like(
 	[
 		@pg_basebackup_defs,
@@ -694,13 +773,13 @@ $node->command_ok(
 	'pg_basebackup --wal-method fetch runs');
 
 $node->command_fails_like(
-	[ @pg_basebackup_defs, '--target' => 'blackhole' ],
+	[ @pg_basebackup_defs, '--target' => 'server-blackhole' ],
 	qr/WAL cannot be streamed when a backup target is specified/,
 	'backup target requires --wal-method');
 $node->command_fails_like(
 	[
 		@pg_basebackup_defs,
-		'--target' => 'blackhole',
+		'--target' => 'server-blackhole',
 		'--wal-method' => 'stream'
 	],
 	qr/WAL cannot be streamed when a backup target is specified/,
@@ -712,7 +791,7 @@ $node->command_fails_like(
 $node->command_fails_like(
 	[
 		@pg_basebackup_defs,
-		'--target' => 'blackhole',
+		'--target' => 'server-blackhole',
 		'--wal-method' => 'none',
 		'--pgdata' => "$tempdir/blackhole"
 	],
@@ -721,7 +800,7 @@ $node->command_fails_like(
 $node->command_fails_like(
 	[
 		@pg_basebackup_defs,
-		'--target' => 'blackhole',
+		'--target' => 'server-blackhole',
 		'--wal-method' => 'none',
 		'--format' => 'tar'
 	],
@@ -730,7 +809,7 @@ $node->command_fails_like(
 $node->command_ok(
 	[
 		@pg_basebackup_defs,
-		'--target' => 'blackhole',
+		'--target' => 'server-blackhole',
 		'--wal-method' => 'none'
 	],
 	'backup target blackhole');
@@ -791,7 +870,7 @@ $node->command_fails_like(
 $node->command_fails_like(
 	[
 		@pg_basebackup_defs,
-		'--target' => 'blackhole',
+		'--target' => 'server-blackhole',
 		'--pgdata' => "$tempdir/blackhole"
 	],
 	qr/options -D\/--pgdata and -t\/--target cannot be used together/,
