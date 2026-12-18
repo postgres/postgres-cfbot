@@ -3256,10 +3256,12 @@ deparseConst(Const *node, deparse_expr_cxt *context, int showtype)
 		case NUMERICOID:
 			{
 				/*
-				 * No need to quote unless it's a special value such as 'NaN'.
-				 * See comments in get_const_expr().
+				 * No need to quote unless it's a special value such as 'NaN'
+				 * or a float negative zero, which would lose its sign if
+				 * printed as an integer.  See comments in get_const_expr().
 				 */
-				if (strspn(extval, "0123456789+-eE.") == strlen(extval))
+				if (strspn(extval, "0123456789+-eE.") == strlen(extval) &&
+					strcmp(extval, "-0") != 0)
 				{
 					if (extval[0] == '+' || extval[0] == '-')
 						appendStringInfo(buf, "(%s)", extval);

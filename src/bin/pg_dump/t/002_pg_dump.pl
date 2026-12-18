@@ -2000,10 +2000,11 @@ my %tests = (
 	'COPY test_fifth_table' => {
 		create_order => 54,
 		create_sql =>
-		  'INSERT INTO dump_test.test_fifth_table VALUES (NULL, true, false, \'11001\'::bit(5), \'NaN\');',
+		  'INSERT INTO dump_test.test_fifth_table VALUES (NULL, true, false, \'11001\'::bit(5), \'NaN\'),
+							(NULL, true, false, \'11001\'::bit(5), \'-0\');',
 		regexp => qr/^
 			\QCOPY dump_test.test_fifth_table (col1, col2, col3, col4, col5) FROM stdin;\E
-			\n\\N\tt\tf\t11001\tNaN\n\\\.\n
+			\n\\N\tt\tf\t11001\tNaN\n\\N\tt\tf\t11001\t-0\n\\\.\n
 			/xm,
 		like => {
 			%full_runs,
@@ -2113,7 +2114,8 @@ my %tests = (
 
 	'INSERT INTO test_fifth_table' => {
 		regexp =>
-		  qr/^\QINSERT INTO dump_test.test_fifth_table (col1, col2, col3, col4, col5) VALUES (NULL, true, false, B'11001', 'NaN');\E/m,
+		  qr/^\QINSERT INTO dump_test.test_fifth_table (col1, col2, col3, col4, col5) VALUES (NULL, true, false, B'11001', 'NaN');\E\n
+			\QINSERT INTO dump_test.test_fifth_table (col1, col2, col3, col4, col5) VALUES (NULL, true, false, B'11001', '-0');\E/xm,
 		like => { column_inserts => 1, },
 	},
 
