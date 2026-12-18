@@ -193,10 +193,22 @@
 /* Returns true if doing null-fill on inner relation */
 #define HJ_FILL_INNER(hjstate)	((hjstate)->hj_NullOuterTupleSlot != NULL)
 
+/* Maximum outer tuples read ahead, so that their cache misses overlap */
+#ifdef PG_HAVE_PREFETCH_MEM
+#define HJ_OUTER_GROUP_SIZE 16
+#else
+#define HJ_OUTER_GROUP_SIZE 1
+#endif
+
 static TupleTableSlot *ExecHashJoinOuterGetTuple(PlanState *outerNode,
 												 HashJoinState *hjstate,
 												 uint32 *hashvalue,
 												 bool *is_null);
+static void ExecHashJoinFillOuterGroup(PlanState *outerNode,
+									   HashJoinState *hjstate);
+static void ExecHashJoinPrefetchTuples(HashJoinState *hjstate, int n);
+static void ExecHashJoinClearOuterGroup(HashJoinState *hjstate);
+static void ExecHashJoinFillSavedGroup(HashJoinState *hjstate);
 static TupleTableSlot *ExecParallelHashJoinOuterGetTuple(PlanState *outerNode,
 														 HashJoinState *hjstate,
 														 uint32 *hashvalue,
@@ -908,6 +920,16 @@ ExecInitHashJoin(HashJoin *node, EState *estate, int eflags)
 	ops = ExecGetResultSlotOps(outerPlanState(hjstate), NULL);
 	hjstate->hj_OuterTupleSlot = ExecInitExtraTupleSlot(estate, outerDesc,
 														ops);
+	hjstate->hj_OuterGroup = palloc_array(TupleTableSlot *,
+										  HJ_OUTER_GROUP_SIZE);
+	for (int i = 0; i < HJ_OUTER_GROUP_SIZE; i++)
+		hjstate->hj_OuterGroup[i] = ExecInitExtraTupleSlot(estate,
+														   outerDesc,
+														   ops);
+	hjstate->hj_OuterGroupHash = palloc_array(uint32, HJ_OUTER_GROUP_SIZE);
+	hjstate->hj_OuterGroupBucket = palloc_array(int, HJ_OUTER_GROUP_SIZE);
+	hjstate->hj_OuterGroupNull = palloc_array(bool, HJ_OUTER_GROUP_SIZE);
+	hjstate->hj_OuterGroupTarget = 1;
 
 	/*
 	 * detect whether we need only consider the first matching inner tuple
@@ -1131,11 +1153,57 @@ ExecHashJoinOuterGetTuple(PlanState *outerNode,
 						  bool *is_null)
 {
 	HashJoinTable hashtable = hjstate->hj_HashTable;
-	int			curbatch = hashtable->curbatch;
-	TupleTableSlot *slot;
+	int			pos;
 
-	if (curbatch == 0)			/* if it is the first pass */
+	if (hjstate->hj_OuterGroupPos == hjstate->hj_OuterGroupLen)
 	{
+		if (!hjstate->hj_OuterGroupDone)
+		{
+			if (hashtable->curbatch == 0)	/* if it is the first pass */
+				ExecHashJoinFillOuterGroup(outerNode, hjstate);
+			else
+				ExecHashJoinFillSavedGroup(hjstate);
+
+			/*
+			 * Start small and read further ahead each time, so that a plan
+			 * that stops early (as under LIMIT or EXISTS) reads little more
+			 * than it needs.
+			 */
+			hjstate->hj_OuterGroupTarget = Min(hjstate->hj_OuterGroupTarget * 2,
+											   HJ_OUTER_GROUP_SIZE);
+		}
+		if (hjstate->hj_OuterGroupPos == hjstate->hj_OuterGroupLen)
+		{
+			/* End of this batch */
+			ExecHashJoinClearOuterGroup(hjstate);
+			return NULL;
+		}
+	}
+	pos = hjstate->hj_OuterGroupPos++;
+	*hashvalue = hjstate->hj_OuterGroupHash[pos];
+	*is_null = hjstate->hj_OuterGroupNull[pos];
+	return hjstate->hj_OuterGroup[pos];
+}
+
+/*
+ * Read up to hj_OuterGroupTarget outer tuples of the first batch, and
+ * prefetch their buckets and the first tuple in each bucket.
+ */
+static void
+ExecHashJoinFillOuterGroup(PlanState *outerNode, HashJoinState *hjstate)
+{
+	HashJoinTable hashtable = hjstate->hj_HashTable;
+	ExprContext *econtext = hjstate->js.ps.ps_ExprContext;
+	int			n = 0;
+
+	while (n < hjstate->hj_OuterGroupTarget)
+	{
+		TupleTableSlot *slot;
+		TupleTableSlot *dst = hjstate->hj_OuterGroup[n];
+		uint32		hashvalue;
+		bool		is_null;
+		int			bucketno = -1;
+
 		/*
 		 * Check to see if first outer tuple was already fetched by
 		 * ExecHashJoin() and not used yet.
@@ -1145,67 +1213,146 @@ ExecHashJoinOuterGetTuple(PlanState *outerNode,
 			hjstate->hj_FirstOuterTupleSlot = NULL;
 		else
 			slot = ExecProcNode(outerNode);
-
-		while (!TupIsNull(slot))
+		if (TupIsNull(slot))
 		{
-			/*
-			 * We have to compute the tuple's hash value.
-			 */
-			ExprContext *econtext = hjstate->js.ps.ps_ExprContext;
-
-			econtext->ecxt_outertuple = slot;
-
-			ResetExprContext(econtext);
-
-			*hashvalue = DatumGetUInt32(ExecEvalExprSwitchContext(hjstate->hj_OuterHash,
-																  econtext,
-																  is_null));
-
-			if (!*is_null)
-			{
-				/* normal case with a non-null join key */
-				/* remember outer relation is not empty for possible rescan */
-				hjstate->hj_OuterNotEmpty = true;
-
-				return slot;
-			}
-			else if (hjstate->hj_KeepNullTuples)
-			{
-				/* null join key, but we must return tuple to be emitted */
-				return slot;
-			}
-
-			/*
-			 * That tuple couldn't match because of a NULL, so discard it and
-			 * continue with the next one.
-			 */
-			slot = ExecProcNode(outerNode);
+			hjstate->hj_OuterGroupDone = true;
+			break;
 		}
+
+		/*
+		 * Copy before hashing, so that the attributes deformed for the hash
+		 * keys stay available in the copy.
+		 */
+		ExecCopySlot(dst, slot);
+		econtext->ecxt_outertuple = dst;
+		ResetExprContext(econtext);
+		hashvalue = DatumGetUInt32(ExecEvalExprSwitchContext(hjstate->hj_OuterHash,
+															 econtext,
+															 &is_null));
+
+		if (!is_null)
+		{
+			int			batchno;
+
+			/* remember outer relation is not empty for possible rescan */
+			hjstate->hj_OuterNotEmpty = true;
+
+			ExecHashGetBucketAndBatch(hashtable, hashvalue, &bucketno, &batchno);
+			if (batchno != hashtable->curbatch &&
+				ExecHashGetSkewBucket(hashtable, hashvalue) == INVALID_SKEW_BUCKET_NO)
+			{
+				bool		shouldFree;
+				MinimalTuple mintuple = ExecFetchSlotMinimalTuple(dst,
+																  &shouldFree);
+
+				/* belongs to a later batch, so save it now */
+				ExecHashJoinSaveTuple(mintuple, hashvalue,
+									  &hashtable->outerBatchFile[batchno],
+									  hashtable);
+				if (shouldFree)
+					heap_free_minimal_tuple(mintuple);
+				continue;
+			}
+			if (batchno == hashtable->curbatch)
+				pg_prefetch_mem(&hashtable->buckets.unshared[bucketno]);
+			else
+				bucketno = -1;
+		}
+		else if (!hjstate->hj_KeepNullTuples)
+		{
+			/* can't match because of a NULL, so discard it */
+			continue;
+		}
+
+		hjstate->hj_OuterGroupHash[n] = hashvalue;
+		hjstate->hj_OuterGroupNull[n] = is_null;
+		hjstate->hj_OuterGroupBucket[n] = bucketno;
+		n++;
 	}
-	else if (curbatch < hashtable->nbatch)
+
+	ExecHashJoinPrefetchTuples(hjstate, n);
+
+	hjstate->hj_OuterGroupLen = n;
+	hjstate->hj_OuterGroupPos = 0;
+}
+
+/*
+ * Prefetch the first hash table tuple in each outer tuple's bucket, now that
+ * the buckets prefetched while reading the group are likely to be in cache.
+ */
+static void
+ExecHashJoinPrefetchTuples(HashJoinState *hjstate, int n)
+{
+	HashJoinTable hashtable = hjstate->hj_HashTable;
+
+	for (int i = 0; i < n; i++)
 	{
-		BufFile    *file = hashtable->outerBatchFile[curbatch];
+		int			bucketno = hjstate->hj_OuterGroupBucket[i];
+		HashJoinTuple tuple;
+
+		if (bucketno < 0)
+			continue;
+		tuple = hashtable->buckets.unshared[bucketno];
+		if (tuple != NULL)
+			pg_prefetch_mem(tuple);
+	}
+}
+
+/*
+ * Forget the outer tuples read ahead, releasing any buffer pins they hold.
+ */
+static void
+ExecHashJoinClearOuterGroup(HashJoinState *hjstate)
+{
+	for (int i = 0; i < HJ_OUTER_GROUP_SIZE; i++)
+		ExecClearTuple(hjstate->hj_OuterGroup[i]);
+	hjstate->hj_OuterGroupLen = 0;
+	hjstate->hj_OuterGroupPos = 0;
+}
+
+/*
+ * Read up to hj_OuterGroupTarget outer tuples of a later batch from its batch
+ * file, and prefetch their buckets and the first tuple in each bucket.
+ */
+static void
+ExecHashJoinFillSavedGroup(HashJoinState *hjstate)
+{
+	HashJoinTable hashtable = hjstate->hj_HashTable;
+	BufFile    *file = hashtable->outerBatchFile[hashtable->curbatch];
+	int			n;
+
+	for (n = 0; n < hjstate->hj_OuterGroupTarget; n++)
+	{
+		uint32		hashvalue;
+		int			bucketno;
+		int			batchno;
 
 		/*
 		 * In outer-join cases, we could get here even though the batch file
 		 * is empty.
 		 */
-		if (file == NULL)
-			return NULL;
-
-		slot = ExecHashJoinGetSavedTuple(hjstate,
-										 file,
-										 hashvalue,
-										 hjstate->hj_OuterTupleSlot);
-		if (!TupIsNull(slot))
+		if (file == NULL ||
+			ExecHashJoinGetSavedTuple(hjstate, file, &hashvalue,
+									  hjstate->hj_OuterGroup[n]) == NULL)
 		{
-			*is_null = false;	/* else it'd not be in the batch file */
-			return slot;
+			hjstate->hj_OuterGroupDone = true;
+			break;
 		}
+		ExecHashGetBucketAndBatch(hashtable, hashvalue, &bucketno, &batchno);
+		if (batchno == hashtable->curbatch)
+			pg_prefetch_mem(&hashtable->buckets.unshared[bucketno]);
+		else
+			bucketno = -1;
+		hjstate->hj_OuterGroupHash[n] = hashvalue;
+		/* null keys are never saved in batch files */
+		hjstate->hj_OuterGroupNull[n] = false;
+		hjstate->hj_OuterGroupBucket[n] = bucketno;
 	}
 
-	/* End of this batch */
-	return NULL;
+	ExecHashJoinPrefetchTuples(hjstate, n);
+
+	hjstate->hj_OuterGroupLen = n;
+	hjstate->hj_OuterGroupPos = 0;
 }
 
 /*
@@ -1379,6 +1526,9 @@ ExecHashJoinNewBatch(HashJoinState *hjstate)
 		return false;			/* no more batches */
 
 	hashtable->curbatch = curbatch;
+
+	/* We'll read ahead the outer tuples of the new batch from its file */
+	hjstate->hj_OuterGroupDone = false;
 
 	/*
 	 * Reload the hash table with the new inner batch (which could be empty)
@@ -1668,6 +1818,10 @@ ExecReScanHashJoin(HashJoinState *node)
 {
 	PlanState  *outerPlan = outerPlanState(node);
 	PlanState  *innerPlan = innerPlanState(node);
+
+	ExecHashJoinClearOuterGroup(node);
+	node->hj_OuterGroupTarget = 1;
+	node->hj_OuterGroupDone = false;
 
 	/*
 	 * We're always going to rescan the outer rel, so drop the associated
