@@ -1032,9 +1032,27 @@ tupledesc_match(TupleDesc dst_tupdesc, TupleDesc src_tupdesc)
 		Form_pg_attribute dattr = TupleDescAttr(dst_tupdesc, i);
 		Form_pg_attribute sattr = TupleDescAttr(src_tupdesc, i);
 
-		if (IsBinaryCoercible(sattr->atttypid, dattr->atttypid))
-			continue;			/* no worries */
-		if (!dattr->attisdropped)
+		if (dattr->attisdropped)
+		{
+			if (dattr->attlen != sattr->attlen ||
+				dattr->attalign != sattr->attalign)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATATYPE_MISMATCH),
+						 errmsg("function return row and query-specified return row do not match"),
+						 errdetail("Physical storage mismatch on dropped attribute at ordinal position %d.",
+								   i + 1)));
+			continue;
+		}
+
+		if (sattr->attisdropped)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("function return row and query-specified return row do not match"),
+					 errdetail("Returned row contains a dropped attribute at ordinal position %d, but query expects %s.",
+							   i + 1,
+							   format_type_be(dattr->atttypid))));
+
+		if (!IsBinaryCoercible(sattr->atttypid, dattr->atttypid))
 			ereport(ERROR,
 					(errcode(ERRCODE_DATATYPE_MISMATCH),
 					 errmsg("function return row and query-specified return row do not match"),
@@ -1042,13 +1060,5 @@ tupledesc_match(TupleDesc dst_tupdesc, TupleDesc src_tupdesc)
 							   format_type_be(sattr->atttypid),
 							   i + 1,
 							   format_type_be(dattr->atttypid))));
-
-		if (dattr->attlen != sattr->attlen ||
-			dattr->attalign != sattr->attalign)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("function return row and query-specified return row do not match"),
-					 errdetail("Physical storage mismatch on dropped attribute at ordinal position %d.",
-							   i + 1)));
 	}
 }
