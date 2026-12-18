@@ -190,6 +190,10 @@
  *   pg_subscription.subretentionactive is updated to true within a new
  *   transaction, and the worker will be restarted.
  *
+ * Retention is also stopped, from any phase, if the apply worker has not
+ * advanced the non-removable transaction ID within max_slot_xid_age
+ * transactions, and resumed once it catches up.
+ *
  * The overall state progression is: GET_CANDIDATE_XID ->
  * REQUEST_PUBLISHER_STATUS -> WAIT_FOR_PUBLISHER_STATUS -> (loop to
  * REQUEST_PUBLISHER_STATUS till concurrent remote transactions end) ->
@@ -450,6 +454,8 @@ typedef struct RetainDeadTuplesData
 
 	TransactionId candidate_xid;	/* candidate for the non-removable
 									 * transaction ID */
+	TransactionId candidate_next_xid;	/* next transaction ID when the
+										 * candidate_xid is decided */
 	TimestampTz flushpos_update_time;	/* when the remote flush position was
 										 * updated in final phase
 										 * (RDT_WAIT_FOR_LOCAL_FLUSH) */
@@ -599,7 +605,9 @@ static void wait_for_publisher_status(RetainDeadTuplesData *rdt_data,
 									  bool status_received);
 static void wait_for_local_flush(RetainDeadTuplesData *rdt_data);
 static bool should_stop_conflict_info_retention(RetainDeadTuplesData *rdt_data);
-static void stop_conflict_info_retention(RetainDeadTuplesData *rdt_data);
+static void maybe_stop_retention_for_xid_age(RetainDeadTuplesData *rdt_data);
+static void stop_conflict_info_retention(RetainDeadTuplesData *rdt_data,
+										 bool xid_aged);
 static void resume_conflict_info_retention(RetainDeadTuplesData *rdt_data);
 static bool update_retention_status(bool active);
 static void reset_retention_data_fields(RetainDeadTuplesData *rdt_data);
@@ -4506,6 +4514,12 @@ maybe_advance_nonremovable_xid(RetainDeadTuplesData *rdt_data,
 	if (!can_advance_nonremovable_xid(rdt_data))
 		return;
 
+	/*
+	 * Stop retention from any phase, as waiting for the publisher status or
+	 * for table synchronization can take long.
+	 */
+	maybe_stop_retention_for_xid_age(rdt_data);
+
 	process_rdt_phase_transition(rdt_data, status_received);
 }
 
@@ -4554,7 +4568,7 @@ process_rdt_phase_transition(RetainDeadTuplesData *rdt_data,
 			wait_for_local_flush(rdt_data);
 			break;
 		case RDT_STOP_CONFLICT_INFO_RETENTION:
-			stop_conflict_info_retention(rdt_data);
+			stop_conflict_info_retention(rdt_data, false);
 			break;
 		case RDT_RESUME_CONFLICT_INFO_RETENTION:
 			resume_conflict_info_retention(rdt_data);
@@ -4619,6 +4633,7 @@ get_candidate_xid(RetainDeadTuplesData *rdt_data)
 	adjust_xid_advance_interval(rdt_data, true);
 
 	rdt_data->candidate_xid = oldest_running_xid;
+	rdt_data->candidate_next_xid = ReadNextTransactionId();
 	rdt_data->phase = RDT_REQUEST_PUBLISHER_STATUS;
 
 	/* process the next phase */
@@ -4845,7 +4860,12 @@ wait_for_local_flush(RetainDeadTuplesData *rdt_data)
 	 * max_retention_duration or max_retention_duration is set to 0.
 	 *
 	 * Therefore, if conflict info retention was previously stopped due to a
-	 * timeout, it is now safe to resume retention.
+	 * timeout, it is now safe to resume retention. The same applies if it was
+	 * stopped due to max_slot_xid_age.
+	 *
+	 * XXX: Unlike max_retention_duration, retention resumes even if catching
+	 * up took more than max_slot_xid_age transactions, so a worker that
+	 * always lags that much keeps stopping and resuming retention.
 	 */
 	if (!MySubscription->retentionactive)
 	{
@@ -4914,10 +4934,43 @@ should_stop_conflict_info_retention(RetainDeadTuplesData *rdt_data)
 }
 
 /*
- * Workhorse for the RDT_STOP_CONFLICT_INFO_RETENTION phase.
+ * Stop conflict information retention if more than max_slot_xid_age
+ * transactions have been assigned since the candidate xid was decided.
+ *
+ * The age of the candidate or of the non-removable xid is not used, as either
+ * can be old while the apply worker is not lagging, say because of a
+ * long-running transaction.
  */
 static void
-stop_conflict_info_retention(RetainDeadTuplesData *rdt_data)
+maybe_stop_retention_for_xid_age(RetainDeadTuplesData *rdt_data)
+{
+	TransactionId limit;
+
+	if (max_slot_xid_age == 0 || !MySubscription->retentionactive ||
+		!TransactionIdIsValid(rdt_data->candidate_next_xid))
+		return;
+
+	/*
+	 * The retention status cannot be updated inside a transaction, so wait
+	 * for it to end. This also avoids reading the next transaction ID for
+	 * every change applied.
+	 */
+	if (IsTransactionState())
+		return;
+
+	limit = TransactionIdRetreatedBy(ReadNextTransactionId(),
+									 max_slot_xid_age);
+
+	if (TransactionIdPrecedes(rdt_data->candidate_next_xid, limit))
+		stop_conflict_info_retention(rdt_data, true);
+}
+
+/*
+ * Workhorse for the RDT_STOP_CONFLICT_INFO_RETENTION phase, and for stopping
+ * from any phase once max_slot_xid_age is exceeded.
+ */
+static void
+stop_conflict_info_retention(RetainDeadTuplesData *rdt_data, bool xid_aged)
 {
 	/* Stop retention if not yet */
 	if (MySubscription->retentionactive)
@@ -4937,7 +4990,9 @@ stop_conflict_info_retention(RetainDeadTuplesData *rdt_data)
 		ereport(LOG,
 				errmsg("logical replication worker for subscription \"%s\" has stopped retaining the information for detecting conflicts",
 					   MySubscription->name),
-				errdetail("Retention is stopped because the apply process has not caught up with the publisher within the configured max_retention_duration."));
+		/* translator: %s is a GUC variable name */
+				errdetail("Retention is stopped because the apply process has not caught up with the publisher within the configured \"%s\".",
+						  xid_aged ? "max_slot_xid_age" : "max_retention_duration"));
 	}
 
 	Assert(!TransactionIdIsValid(MyLogicalRepWorker->oldest_nonremovable_xid));
@@ -4947,8 +5002,12 @@ stop_conflict_info_retention(RetainDeadTuplesData *rdt_data)
 	 * resuming retention. This reset is required to recalculate the current
 	 * wait time and resume retention if the time falls within
 	 * max_retention_duration.
+	 *
+	 * The fields are not reset when max_slot_xid_age is exceeded, as the
+	 * apply worker may still be waiting for the publisher status.
 	 */
-	reset_retention_data_fields(rdt_data);
+	if (!xid_aged)
+		reset_retention_data_fields(rdt_data);
 }
 
 /*
@@ -4964,8 +5023,8 @@ resume_conflict_info_retention(RetainDeadTuplesData *rdt_data)
 	ereport(LOG,
 			errmsg("logical replication worker for subscription \"%s\" will resume retaining the information for detecting conflicts",
 				   MySubscription->name),
-			MySubscription->maxretention
-			? errdetail("Retention is re-enabled because the apply process has caught up with the publisher within the configured max_retention_duration.")
+			MySubscription->maxretention || max_slot_xid_age > 0
+			? errdetail("Retention is re-enabled because the apply process has caught up with the publisher.")
 			: errdetail("Retention is re-enabled because max_retention_duration has been set to unlimited."));
 
 	/*
@@ -5043,6 +5102,7 @@ reset_retention_data_fields(RetainDeadTuplesData *rdt_data)
 	rdt_data->reply_time = 0;
 	rdt_data->remote_wait_for = InvalidFullTransactionId;
 	rdt_data->candidate_xid = InvalidTransactionId;
+	rdt_data->candidate_next_xid = InvalidTransactionId;
 	rdt_data->table_sync_wait_time = 0;
 }
 
