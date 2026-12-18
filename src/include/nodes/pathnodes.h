@@ -1437,6 +1437,7 @@ typedef struct IndexOptInfo
 	 * (IndexAmRoutine).  These fields are not set for partitioned indexes.
 	 */
 	bool		amcanorderbyop;
+	bool		amcanguardorderbyop;
 	bool		amoptionalkey;
 	bool		amsearcharray;
 	bool		amsearchnulls;

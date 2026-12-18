@@ -225,11 +225,14 @@ typedef struct IndexScanBatchData *IndexScanBatch;
  * current read position by _multiple_ batches/index pages.  The further out
  * the table AM reads ahead like this, the further it can see into the future.
  * That way the table AM is able to reorder work as aggressively as desired.
+ * Index scans sometimes need to readahead by several dozen batches in order
+ * to maintain an optimal I/O prefetch distance (for reading table blocks).
  */
 typedef struct BatchRingBuffer
 {
 	/* current positions in IndexScanDescData.batchbuf[] for scan */
 	BatchRingItemPos scanPos;	/* scan's read position */
+	BatchRingItemPos prefetchPos;	/* prefetching position */
 	BatchRingItemPos markPos;	/* mark/restore position */
 
 	/* markPos's batch (not in ring buffer when markBatch != scanBatch) */
@@ -271,14 +274,12 @@ struct IndexScanInstrumentation;
  * caches up to INDEX_SCAN_CACHE_BATCHES of them.
  *
  * The ring buffer used by amgetbatch scans is stored here as a fixed array of
- * pointers to batches.  We need a minimum of two ring buffer batches, since
- * table AMs only remove a batch after they've already called amgetbatch again
- * and appended the returned batch.  INDEX_SCAN_MAX_BATCHES is left at that
- * minimum for now.  It will be useful to increase it once table AMs have a
- * reason to read further ahead in the index (e.g., to prefetch table blocks).
+ * pointers to batches.  We need a minimum of two ring buffer batches (but use
+ * INDEX_SCAN_MAX_BATCHES), since table AMs only remove a batch after they've
+ * already called amgetbatch again and appended the returned batch.
  */
 #define INDEX_SCAN_CACHE_BATCHES	2
-#define INDEX_SCAN_MAX_BATCHES		2
+#define INDEX_SCAN_MAX_BATCHES		64
 
 typedef struct IndexScanDescData
 {
@@ -369,6 +370,11 @@ typedef struct IndexScanDescData
 	uint32		batch_table_opaque_size;	/* table AM opaque area size */
 
 	/*
+	 * Optional dynamic opaque size, also set by index AM in ambeginscan
+	 */
+	uint32		batch_index_opaque_dyn;
+
+	/*
 	 * Offset used by index_scan_batch_base (set on first batch alloc)
 	 */
 	size_t		batch_base_offset;
@@ -417,6 +423,8 @@ typedef struct IndexScanDescData
  *
  *   [table AM opaque area]    <- table AM area (batch_table_opaque_size),
  *                                optionally requested by table AM
+ *   [index AM dyn opaque]     <- index AM area (batch_index_opaque_dyn),
+ *                                optionally requested by index AM
  *   [index AM static opaque]  <- index AM area (batch_index_opaque_static),
  *                                mandatory fixed-size index page info
  *   [IndexScanBatchData]      <- batch pointer, returned by amgetbatch
@@ -424,12 +432,12 @@ typedef struct IndexScanDescData
  *   [tuples workspace]        <- index tuple area (BLCKSZ bytes), only used
  *                                during index-only scans
  *
- * batch_base_offset combines the table AM opaque area and the static index AM
- * opaque area into a single offset from the batch pointer to the true
- * allocation base.  We pfree a batch by passing pfree a pointer returned by
- * index_scan_batch_base.  We rely on the assumption that batches have a fixed
- * layout for the duration of an index scan (batches are cached for reuse to
- * avoid palloc churn).
+ * batch_base_offset combines the table AM opaque area, the optional dynamic
+ * index AM opaque area, and the static index AM opaque area into a single
+ * offset from the batch pointer to the true allocation base.  We pfree a
+ * batch by passing pfree a pointer returned by index_scan_batch_base.  We
+ * rely on the assumption that batches have a fixed layout for the duration of
+ * an index scan (batches are cached for reuse to avoid palloc churn).
  *
  * The table AM accesses its opaque area (sized batch_table_opaque_size) using
  * the index_scan_batch_table_area shim accessor.  The table AM is permitted
@@ -445,6 +453,17 @@ typedef struct IndexScanDescData
  * area.  Access to the area is cheap (a compile-time-constant subtraction),
  * but its size cannot vary from scan to scan.  Index AMs typically use this
  * area to store things like index page sibling link block numbers.
+ *
+ * Index AMs can use a second, optional dynamically-sized private area
+ * (batch_index_opaque_dyn) that sits just before the static area.  Its size
+ * is chosen at scan start rather than at compile time.  It is accessed via
+ * index_scan_batch_index_opaque_dyn.  This second area is generally only used
+ * during scans where large amounts of supplemental metadata are required,
+ * that cannot reasonably be allocated for every scan.  Typically, this is
+ * granular information about the batch's items for use by the index AM's
+ * amgettransform routine (the tuples themselves are stored separately, in
+ * on-disk format, in the tuples workspace; amgettransform converts each
+ * one into the scan's returnable tuple).
  * ----------------------------------------------------------------------------
  */
 
@@ -482,6 +501,18 @@ index_scan_batch_table_area(struct IndexScanDescData *scan, IndexScanBatch batch
 #define index_scan_batch_index_opaque_static(scan, batch, type) \
 	(AssertMacro((scan)->batch_index_opaque_static == MAXALIGN(sizeof(type))), \
 	 ((type *) ((char *) (batch) - MAXALIGN(sizeof(type)))))
+
+/*
+ * Return a pointer to the index AM's dynamic opaque area
+ */
+static inline void *
+index_scan_batch_index_opaque_dyn(struct IndexScanDescData *scan, IndexScanBatch batch)
+{
+	Assert(scan->batch_index_opaque_dyn > 0);
+
+	return (char *) batch - scan->batch_index_opaque_static -
+		MAXALIGN(scan->batch_index_opaque_dyn);
+}
 
 /* Generic structure for parallel scans */
 typedef struct ParallelIndexScanDescData

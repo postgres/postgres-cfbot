@@ -113,6 +113,8 @@ typedef struct IndexAmRoutine
     bool        amcanorder;
     /* does AM support ORDER BY result of an operator on indexed column? */
     bool        amcanorderbyop;
+    /* can amcanorderbyop scans keep their TID recycling interlock? */
+    bool        amcanguardorderbyop;
     /* does AM support hashing using API consistent with the hash AM? */
     bool        amcanhash;
     /* do operators within an opfamily have consistent equality semantics? */
@@ -175,6 +177,7 @@ typedef struct IndexAmRoutine
     amgetbatch_function amgetbatch; /* can be NULL */
     amunguardbatch_function amunguardbatch; /* can be NULL */
     amkillitemsbatch_function amkillitemsbatch; /* can be NULL */
+    amgettransform_function amgettransform; /* can be NULL */
     amgettuple_function amgettuple;     /* can be NULL */
     amgetbitmap_function amgetbitmap;   /* can be NULL */
     amendscan_function amendscan;
@@ -710,15 +713,42 @@ ambeginscan (Relation indexRelation,
     </listitem>
     <listitem>
      <para>
-      <literal>scan-&gt;xs_recheck</literal>: whether the scan keys need to be
-      rechecked.  The value applies to every item the scan returns: a recheck
-      requirement that varies from one matching item to the next is not
-      currently supported (see <function>amgetbatch</function> below).  The
-      value set here persists across any subsequent
-      <function>amrescan</function> calls.
+      <literal>scan-&gt;batch_index_opaque_dyn</literal>: the size of an
+      optional second per-batch opaque area, or 0 if the index AM does not
+      need one.  Unlike the area above, its size need not be known at compile
+      time; the index AM may choose it at the start of each scan.  It sits
+      immediately before the static area, and core code treats it as a single
+      opaque allocation that the index AM lays out however it likes (for
+      example, to carry per-item match metadata, such as a recheck flag or
+      order-by distances, that must travel with the batch).
      </para>
     </listitem>
    </itemizedlist>
+  </para>
+
+  <para>
+   These batch fields are usually set in <function>ambeginscan</function>, but
+   an index access method may instead set any of them in
+   <function>amrescan</function> when their value cannot be determined until
+   then.  For example, the size of the dynamic opaque area might depend on
+   whether this is an <link linkend="indexes-index-only-scans">index-only
+   scan</link> (<literal>scan-&gt;xs_want_itup</literal>), which core code
+   only sets after <function>ambeginscan</function> has returned; such an
+   access method sizes <literal>scan-&gt;batch_index_opaque_dyn</literal> in
+   <function>amrescan</function> instead.  This is safe because no batch is
+   ever allocated before the first <function>amrescan</function> call.
+  </para>
+
+  <para>
+   An <function>amgetbatch</function> access method whose recheck requirement
+   is a fixed property of the whole scan (rather than something that varies
+   from one matching item to the next) should also set
+   <literal>scan-&gt;xs_recheck</literal> here, in
+   <function>ambeginscan</function>: the value then applies to every item the
+   scan returns, and persists across any subsequent
+   <function>amrescan</function> calls.  See <function>amgetbatch</function>
+   below, which describes both this whole-scan case and the per-item case in
+   detail.
   </para>
 
   <para>
@@ -738,6 +768,13 @@ amrescan (IndexScanDesc scan,
    feature is used when a new outer tuple is selected by a nested-loop join
    and so a new key comparison value is needed, but the scan key structure
    remains the same.
+  </para>
+
+  <para>
+   <function>amrescan</function> is also where an
+   <function>amgetbatch</function> access method sets any of the batch fields
+   described under <function>ambeginscan</function> above whose value could
+   not be determined until now.
   </para>
 
   <para>
@@ -765,7 +802,8 @@ amgetbatch (IndexScanDesc scan,
    used for plain index scans, but it returns one matching entry per call, not
    a batch.  By returning all matching index entries from a single index page
    together, the table AM gains visibility into which table blocks will be
-   needed in the near future.
+   needed in the near future.  It can therefore read ahead in the index and
+   prefetch those blocks.
   </para>
 
   <para>
@@ -898,24 +936,20 @@ amgetbatch (IndexScanDesc scan,
    executor against the table tuple after fetching it.  This provision
    supports <quote>lossy</quote> index operators.  Note that rechecking will
    extend only to the scan conditions; a partial index predicate (if any) is
-   never rechecked by the caller.  However,
-   <literal>scan-&gt;xs_recheck</literal> must be set consistently for an
-   entire scan (in <function>ambeginscan</function>) rather than varying on a
-   per-tuple basis.  This is a key difference from
-   <function>amgettuple</function> (described below), which can set
-   <literal>scan-&gt;xs_recheck</literal> independently for each tuple it
-   returns.  Index access methods that require granular control over
-   <literal>scan-&gt;xs_recheck</literal> must use the
-   <function>amgettuple</function> interface instead of
-   <function>amgetbatch</function>.
-  </para>
-
-  <para>
-   The <function>amgetbatch</function> interface does not currently support
-   ordering operators either (see <xref linkend="index-scanning"/>).  Index
-   access methods that set <structfield>amcanorderbyop</structfield> to true
-   must use the <function>amgettuple</function> interface instead of
-   <function>amgetbatch</function>.
+   never rechecked by the caller.  An <function>amgetbatch</function> access
+   method cannot set <literal>scan-&gt;xs_recheck</literal> at the point an
+   individual item is returned, because the interface decouples the order of
+   <function>amgetbatch</function> calls from the order in which items are
+   later returned to the scan.  When the recheck requirement is a fixed
+   property of the whole scan, the index access method instead sets
+   <literal>scan-&gt;xs_recheck</literal> once, at scan start (in its
+   <function>ambeginscan</function> routine): B-tree always sets it false, and
+   hash always sets it true.  When the requirement instead varies from one
+   matching item to the next, the index access method records the per-item
+   value in the batch and provides an <function>amgettransform</function>
+   callback (see below), which the table AM invokes for each returned item to
+   set <literal>scan-&gt;xs_recheck</literal> from that recorded state; GiST
+   and SP-GiST work this way.
   </para>
 
   <para>
@@ -923,20 +957,51 @@ amgetbatch (IndexScanDesc scan,
    scans</link> (i.e., <function>amcanreturn</function> returns true for any
    of its columns), the access method must also check
    <literal>scan-&gt;xs_want_itup</literal>, and if that is true it must
-   supply the originally indexed data for each matching item.  An
-   <function>amgetbatch</function> access method supplies this data by storing
-   each matching tuple in the batch's <structfield>tuples</structfield>
-   workspace as an on-disk <structname>IndexTuple</structname> whose layout
-   matches <literal>scan-&gt;xs_itupdesc</literal>.  The workspace is always
-   <literal>BLCKSZ</literal> bytes, which is enough for all of the matching
-   tuples from one index page.  The <function>amgetbatch</function> interface
-   does not currently provide a way to return data that the access method
-   reconstructs, so an access method whose index tuples store a different
-   representation of the indexed data cannot support index-only scans through
-   <function>amgetbatch</function>.  (The <function>amgettuple</function>
-   interface, described below, allows such an access method to return the
-   reconstructed data in the form of a <structname>HeapTuple</structname>
-   pointer stored in <literal>scan-&gt;xs_hitup</literal>.)
+   supply the originally indexed data for each matching item.  Columns for
+   which <function>amcanreturn</function> returns false can be returned as
+   nulls.  An <function>amgetbatch</function> access method must supply this
+   returnable tuple in one of exactly two ways.  Which one applies is a fixed
+   property of the access method, determined by whether it provides an
+   <function>amgettransform</function> callback:
+   <itemizedlist>
+    <listitem>
+     <para>
+      If the index access method does <emphasis>not</emphasis> provide
+      <function>amgettransform</function>, it must store each matching tuple
+      in the batch's <structfield>tuples</structfield> workspace as an on-disk
+      <structname>IndexTuple</structname> whose layout is exactly what
+      <literal>scan-&gt;xs_itupdesc</literal> describes.  The table AM exposes
+      those stored bytes directly as <literal>scan-&gt;xs_itup</literal> and
+      deforms them against <literal>xs_itupdesc</literal>; the index access
+      method must not set <literal>scan-&gt;xs_itup</literal> itself.  Among
+      the core access methods only B-tree uses this path, because it stores
+      the original indexed values unchanged, so the stored tuple already
+      matches <literal>xs_itupdesc</literal>.
+     </para>
+    </listitem>
+    <listitem>
+     <para>
+      Otherwise the index access method must provide an
+      <function>amgettransform</function> callback that produces the
+      returnable tuple in <literal>scan-&gt;xs_hitup</literal> (a
+      <structname>HeapTuple</structname> matching
+      <literal>scan-&gt;xs_hitupdesc</literal>).  This gives the access method
+      complete freedom to form that tuple from whatever it stored in
+      <structfield>tuples</structfield>, in whatever on-disk format suits it.
+      GiST and SP-GiST use this path, because the representation they store
+      differs from the indexed value and so could not satisfy the
+      <literal>xs_itupdesc</literal> layout directly.
+     </para>
+    </listitem>
+   </itemizedlist>
+   The first path is generic, but useful only to an access method that &mdash;
+   like B-tree &mdash; already stores tuples in exactly the indexed-attribute
+   format; an access method that stores some other representation must take
+   the second path.  The two paths are mutually exclusive: an
+   <function>amgetbatch</function> access method takes one or the other, never
+   both.  Either way, the <structfield>tuples</structfield> workspace is
+   always <literal>BLCKSZ</literal> bytes, which is enough for all of the
+   matching tuples from one index page.
   </para>
 
   <para>
@@ -962,11 +1027,13 @@ amunguardbatch (IndexScanDesc scan,
    its per-batch opaque area, and for that reason is not even required to use
    the standard helper <function>batchscan_unlock</function> to manage it.  In
    practice, though, most or all index AMs will use that helper and hold the
-   simplest possible interlock: each guarded B-tree or hash batch keeps a
-   single buffer pin on the one index page the batch came from, which prevents
-   <command>VACUUM</command> from acquiring a cleanup lock on that page.  See
-   <xref linkend="index-locking"/> for details on buffer pin management during
-   index scans.
+   simplest possible interlock: each guarded B-tree, hash, GiST, or SP-GiST
+   batch keeps a single buffer pin on the one index page the batch came from,
+   which prevents <command>VACUUM</command> from acquiring a cleanup lock on
+   that page.  (The <quote>virtual</quote> nearest-neighbor batches that GiST
+   and SP-GiST use for ordered scans are not guarded, and hold no such pin.)
+   See <xref linkend="index-locking"/> for details on buffer pin management
+   during index scans.
   </para>
 
   <para>
@@ -984,7 +1051,8 @@ amunguardbatch (IndexScanDesc scan,
     cannot be split or compacted during the scan).  It must release them in
     <function>amendscan</function> at the latest (and typically in
     <function>amrescan</function> too), and must keep their number fixed and
-    small.
+    small, because they count against the same per-backend buffer pin limit as
+    the pins that the table AM's index scan prefetching holds on table blocks.
    </para>
   </note>
 
@@ -1012,10 +1080,12 @@ amkillitemsbatch (IndexScanDesc scan,
    <function>amgetbatch</function> index AMs (those that don't can leave the
    field set to <literal>NULL</literal>), but doing so is recommended for
    performance, as it allows future scans to skip known-dead index entries.
-   Both core index access methods that currently support
-   <function>amgetbatch</function> (B-tree and hash) implement
-   <literal>LP_DEAD</literal> marking, though third-party index access methods
-   are free to choose whether to implement this feature.
+   B-tree, hash, and GiST implement <literal>LP_DEAD</literal> marking;
+   SP-GiST is an example of a core <function>amgetbatch</function> access
+   method that leaves it unimplemented (it still holds the leaf-page interlock
+   pin for index-only scans, but never sets <literal>LP_DEAD</literal> bits),
+   and third-party index access methods are likewise free to choose whether to
+   implement this feature.
   </para>
 
   <para>
@@ -1085,6 +1155,42 @@ amkillitemsbatch (IndexScanDesc scan,
 
   <para>
 <programlisting>
+void
+amgettransform (IndexScanDesc scan,
+                IndexScanBatch batch,
+                int item);
+</programlisting>
+   Called by the table AM as it returns each matching item
+   (<replaceable>item</replaceable> is an index into the batch's
+   <structfield>items</structfield> array) of an
+   <function>amgetbatch</function> scan, to set up the scan's per-tuple output
+   from per-item state that the access method recorded in the batch.  This is
+   needed when that output cannot be a fixed property of the whole scan.  An
+   access method may use it to set <literal>scan-&gt;xs_recheck</literal>
+   (when the need to recheck the scan conditions varies from one matching item
+   to the next), to set <structfield>xs_orderbyvals</structfield> and
+   <structfield>xs_recheckorderby</structfield> for an ordered
+   (nearest-neighbor) scan, and to set <literal>scan-&gt;xs_hitup</literal>
+   for an index-only scan whose returnable tuple must be reconstructed rather
+   than returned directly as a stored index tuple.
+  </para>
+
+  <para>
+   Implementing <function>amgettransform</function> is optional, and is only
+   meaningful together with <function>amgetbatch</function>.  An access method
+   need only provide it when some part of its per-tuple output varies from one
+   matching item to the next.  When every such output is instead a fixed
+   property of the whole scan &mdash; or, for index-only scans, is the on-disk
+   index tuple returned directly via <literal>scan-&gt;xs_itup</literal>
+   &mdash; the field can be left <literal>NULL</literal>, as B-tree and hash
+   do.  GiST and SP-GiST provide one because parts of their per-tuple output
+   (the recheck flag, the <literal>ORDER BY</literal> distances, and the
+   reconstructed index-only tuples) vary per matching item, as described
+   above.
+  </para>
+
+  <para>
+<programlisting>
 bool
 amgettuple (IndexScanDesc scan,
             ScanDirection direction);
@@ -1109,7 +1215,8 @@ amgettuple (IndexScanDesc scan,
    matching entry per call, and the index AM maintains the scan position
    itself rather than leaving that to the caller.  Such scans are necessarily
    <quote>synchronous</quote>, in the sense described in
-   <xref linkend="index-locking"/>.
+   <xref linkend="index-locking"/>, so they cannot benefit from I/O
+   prefetching.
   </para>
 
   <para>
@@ -1130,7 +1237,12 @@ amgettuple (IndexScanDesc scan,
    management of the data referenced by the pointer is the access method's
    responsibility.  The data must remain good at least until the next
    <function>amgettuple</function>, <function>amrescan</function>, or <function>amendscan</function>
-   call for the scan.
+   call for the scan.  For historical reasons an
+   <function>amgettuple</function> access method is even allowed to set both
+   <literal>scan-&gt;xs_itup</literal> and
+   <literal>scan-&gt;xs_hitup</literal> for the same scan, in which case the
+   heap-tuple form is used; that latitude is a legacy quirk that
+   <function>amgetbatch</function> deliberately does not repeat.
   </para>
 
   <para>
@@ -1450,9 +1562,30 @@ amtranslatecmptype (CompareType cmptype, Oid opfamily, Oid opcintype);
   </para>
 
   <para>
-   Note that <function>amgetbatch</function> scans do not currently support
-   ordering operators.  This restriction may be lifted in a future version of
-   <productname>PostgreSQL</productname>.
+   An <function>amgetbatch</function> access method can support ordering
+   operators by providing an <function>amgettransform</function> callback: it
+   records each matching item's ordering values in the batch, and the table AM
+   calls <function>amgettransform</function> as it returns each item to set
+   <structfield>xs_orderbyvals</structfield> and
+   <structfield>xs_recheckorderby</structfield> from that recorded state.
+   GiST and SP-GiST use this for nearest-neighbor scans.  As with
+   <literal>scan-&gt;xs_recheck</literal>, these values cannot be set directly
+   as items are returned.
+  </para>
+
+  <para>
+   An access method that supports ordering operators should set
+   <structfield>amcanguardorderbyop</structfield> to true only if a scan that
+   uses them can keep the interlock against concurrent TID recycling, in the
+   same way as any other scan (see <xref linkend="index-locking"/>).  An
+   ordered scan that collects matching items from many index leaf pages
+   without retaining a buffer pin on any of them (the <quote>virtual</quote>
+   nearest-neighbor batches of GiST and SP-GiST work this way) has no pin to
+   serve as that interlock, so GiST and SP-GiST set
+   <structfield>amcanguardorderbyop</structfield> to false.  When it is false,
+   a scan that uses ordering operators cannot be an index-only scan, and
+   cannot use a non-MVCC snapshot.  The planner costs and executes such scans
+   as plain index scans, which always fetch and recheck the heap tuple.
   </para>
 
   <para>
@@ -1678,10 +1811,11 @@ amtranslatecmptype (CompareType cmptype, Oid opfamily, Oid opcintype);
    interlock, the access method keeps a pin on the index page holding the item
    that it last returned.  An <function>amgetbatch</function> index scan can
    be asynchronous: the table access method can read batches of items from
-   many index pages before it visits their heap tuples.  This is only possible
-   with an MVCC snapshot.  A scan that uses a non-MVCC snapshot would have to
-   hold the interlock on every index page that it reads ahead, which is
-   impractical.  The core system determines whether an
+   many index pages before it visits their heap tuples, which allows it to
+   prefetch heap blocks well ahead of the current scan position.  This is only
+   possible with an MVCC snapshot.  A scan that uses a non-MVCC snapshot would
+   have to hold the interlock on every index page that it reads ahead, which
+   is impractical.  The core system determines whether an
    <function>amgetbatch</function> scan needs the interlock, and the table
    access method determines when to drop it, as described in
    <xref linkend="index-batch-scans"/>.
@@ -1792,6 +1926,24 @@ amtranslatecmptype (CompareType cmptype, Oid opfamily, Oid opcintype);
    </para>
 
    <para>
+    The <structfield>prefetchPos</structfield> field tracks the position used
+    for I/O prefetching.  The table AM moves it ahead of
+    <structfield>scanPos</structfield> in order to prefetch table blocks
+    pointed to by items well before <structfield>scanPos</structfield> reaches
+    them (the heap AM does this within a read stream callback).
+    <structfield>prefetchPos</structfield> starts at
+    <structfield>scanPos</structfield>, but as prefetching ramps up it can get
+    many batches ahead, if that is what it takes to maintain an optimal I/O
+    prefetch distance for table block reads.  The table AM calls
+    <function>amgetbatch</function> when
+    <structfield>prefetchPos</structfield> needs the next batch, which can be
+    long before <structfield>scanPos</structfield> reaches that batch.  The
+    batches that <structfield>prefetchPos</structfield> has moved through stay
+    in the ring buffer until <structfield>scanPos</structfield> is done with
+    them.
+   </para>
+
+   <para>
     A scan can also return to an earlier position.  The executor can reverse
     the direction of a scan, and can mark a position and later restore it
     (when the index AM sets <structfield>amcanbackward</structfield> and
@@ -1883,6 +2035,18 @@ amtranslatecmptype (CompareType cmptype, Oid opfamily, Oid opcintype);
     rely on the visibility cache, and must not repeat the check for those
     items: a repeated check could show a recycled TID as visible to all
     transactions.
+   </para>
+
+   <para>
+    A buffer pin that serves as the interlock counts against the same
+    per-backend pin limit as the pins that the table AM's prefetching holds on
+    table blocks.  A table AM that prefetches should not let guarded batches
+    accumulate.  A scan that uses a non-MVCC snapshot keeps every batch
+    guarded until it has finished with the batch's items, which is why the
+    heap AM only prefetches when the scan uses an MVCC snapshot.  While
+    prefetching is underway during an index-only scan, the heap AM fills in
+    the visibility cache of each new batch up front, so that it can unguard
+    the batch right away.
    </para>
   </sect2>
 
