@@ -786,6 +786,16 @@ heapam_index_scanpos_lastinblock(IndexScanDesc scan, IndexScanHeapData *hscan,
 	}
 
 	/*
+	 * Do not mark index entries LP_DEAD for a relation whose tuples we must
+	 * keep until the rewrite is done; see heap_page_prune_opt_disable().
+	 * SnapshotToast currently ignores xmax, so this would not fire today, but
+	 * we must not depend on that.
+	 */
+	if (scan->heapRelation != NULL &&
+		unlikely(heap_page_prune_opt_is_disabled(RelationGetRelid(scan->heapRelation))))
+		return;
+
+	/*
 	 * We deliberately don't consider the batch after scanBatch, because doing
 	 * so would add complexity for little benefit.  It's okay if we spuriously
 	 * return false.
