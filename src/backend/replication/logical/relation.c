@@ -80,11 +80,7 @@ logicalrep_relmap_invalidate_cb(Datum arg, Oid reloid)
 		while ((entry = (LogicalRepRelMapEntry *) hash_seq_search(&status)) != NULL)
 		{
 			if (entry->localreloid == reloid)
-			{
 				entry->localrelvalid = false;
-				hash_seq_term(&status);
-				break;
-			}
 		}
 	}
 	else
