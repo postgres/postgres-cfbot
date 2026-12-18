@@ -26,7 +26,9 @@
  * over the rows in between.
  *
  * Upon creation, a tuplestore supports a single read pointer, numbered 0.
- * Additional read pointers can be created using tuplestore_alloc_read_pointer.
+ * Additional read pointers can be created using tuplestore_alloc_read_pointer,
+ * and given back with tuplestore_free_read_pointer when done; a later
+ * allocation reuses the freed slot.  Pointer 0 cannot be freed.
  * Mark/restore behavior is supported by copying read pointers.
  *
  * Backward scan is allowed only when the caller requests that capability.
@@ -100,6 +102,10 @@ typedef enum
  * outright (from the index, a saved pos, the file's start, or for a put the
  * row just written) and never trusts where the file was left.
  *
+ * unused is set by tuplestore_free_read_pointer(); the slot then stays at
+ * EOF, holds no block, and waits for tuplestore_alloc_read_pointer() to
+ * reuse it.
+ *
  * row is the absolute row number of the next record to be read by this
  * pointer, counting from 0 as the first record inserted after tuplestore
  * creation or tuplestore_clear().  (Note that tuplestore_trim() does not
@@ -120,6 +126,7 @@ typedef struct
 {
 	int			eflags;			/* capability flags */
 	bool		eof_reached;	/* read has reached EOF */
+	bool		unused;			/* freed, waiting to be reused */
 	int64		heldblk;		/* file block it holds in BufFile, -1 if none */
 	int64		idxheldblk;		/* index file block it holds, -1 if none */
 	/* remaining fields are only valid when !eof_reached */
@@ -220,7 +227,8 @@ struct Tuplestorestate
 	 */
 	TSReadPointer *readptrs;	/* array of read pointers */
 	int			activeptr;		/* index of the active read pointer */
-	int			readptrcount;	/* number of pointers currently valid */
+	int			readptrcount;	/* number of slots in use or freed */
+	int			readptrsinuse;	/* number of slots in use */
 	int			readptrsize;	/* allocated length of readptrs array */
 
 	/*
@@ -424,11 +432,13 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 
 	state->activeptr = 0;
 	state->readptrcount = 1;
+	state->readptrsinuse = 1;
 	state->readptrsize = 8;		/* arbitrary */
 	state->readptrs = palloc_array(TSReadPointer, state->readptrsize);
 
 	state->readptrs[0].eflags = eflags;
 	state->readptrs[0].eof_reached = false;
+	state->readptrs[0].unused = false;
 	state->readptrs[0].row = 0;
 	state->readptrs[0].current = 0;
 	state->readptrs[0].heldblk = -1;
@@ -542,11 +552,13 @@ tuplestore_use_stepping_stones(Tuplestorestate *state)
  * The new pointer initially copies the position of read pointer 0.
  * It can have its own eflags, but if any data has been inserted into
  * the tuplestore, these eflags must not represent an increase in
- * requirements.
+ * requirements.  A slot freed by tuplestore_free_read_pointer() is reused.
  */
 int
 tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 {
+	int			ptr;
+
 	/* Check for possible increase of requirements */
 	if (state->status != TSS_INMEM || state->tuples != 0)
 	{
@@ -554,8 +566,18 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 			elog(ERROR, "too late to require new tuplestore eflags");
 	}
 
-	/* Make room for another read pointer if needed */
-	if (state->readptrcount >= state->readptrsize)
+	/* Reuse a freed slot if there is one, else make room for another */
+	ptr = state->readptrcount;
+	if (state->readptrsinuse < state->readptrcount)
+	{
+		for (ptr = 1; ptr < state->readptrcount; ptr++)
+		{
+			if (state->readptrs[ptr].unused)
+				break;
+		}
+	}
+	if (ptr == state->readptrcount &&
+		state->readptrcount >= state->readptrsize)
 	{
 		int			newcnt = state->readptrsize * 2;
 
@@ -564,8 +586,9 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 	}
 
 	/* And set it up */
-	state->readptrs[state->readptrcount] = state->readptrs[0];
-	state->readptrs[state->readptrcount].eflags = eflags;
+	state->readptrs[ptr] = state->readptrs[0];
+	state->readptrs[ptr].eflags = eflags;
+	state->readptrs[ptr].unused = false;
 
 	/*
 	 * In READFILE state the active read pointer's position is the temp file's
@@ -575,22 +598,51 @@ tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags)
 	if (state->status == TSS_READFILE &&
 		state->activeptr == 0 &&
 		!state->readptrs[0].eof_reached)
-		state->readptrs[state->readptrcount].pos =
-			BufFileTellPos(state->myfile);
+		state->readptrs[ptr].pos = BufFileTellPos(state->myfile);
 
 	state->eflags |= eflags;
 
-	state->readptrcount++;
-	state->readptrs[state->readptrcount - 1].heldblk = -1;
-	state->readptrs[state->readptrcount - 1].idxheldblk = -1;
+	if (ptr == state->readptrcount)
+		state->readptrcount++;
+	state->readptrsinuse++;
+	state->readptrs[ptr].heldblk = -1;
+	state->readptrs[ptr].idxheldblk = -1;
 	if (state->status != TSS_INMEM)
-		hold_block(state, state->readptrcount - 1,
+		hold_block(state, ptr,
 				   state->status != TSS_READFILE || state->activeptr != 0 ?
 				   state->readptrs[0].heldblk :
 				   state->readptrs[0].eof_reached ? -1 :
 				   BufFileRestBlock(state->myfile));
 
-	return state->readptrcount - 1;
+	return ptr;
+}
+
+/*
+ * tuplestore_free_read_pointer - give back a read pointer that is done
+ *
+ * Its slot holds no block and waits for tuplestore_alloc_read_pointer() to
+ * reuse it.  If it is active, read pointer 0 becomes active.  Read pointer 0
+ * cannot be freed, as new pointers copy it.  The freed slot keeps its eflags,
+ * so the overall eflags do not change until the slot is reused; dropping a
+ * flag here would make a later allocation that needs it fail.
+ */
+void
+tuplestore_free_read_pointer(Tuplestorestate *state, int ptr)
+{
+	TSReadPointer *readptr = &state->readptrs[ptr];
+
+	Assert(ptr > 0 && ptr < state->readptrcount);
+	Assert(!readptr->unused);
+
+	if (ptr == state->activeptr)
+		tuplestore_select_read_pointer(state, 0);
+
+	hold_block(state, ptr, -1);
+	readptr->eof_reached = true;
+	readptr->unused = true;
+	state->readptrsinuse--;
+
+	check_read_pointer_rows(state);
 }
 
 /*
@@ -675,6 +727,8 @@ tuplestore_clear(Tuplestorestate *state)
 	readptr = state->readptrs;
 	for (i = 0; i < state->readptrcount; readptr++, i++)
 	{
+		if (readptr->unused)
+			continue;
 		readptr->eof_reached = false;
 		readptr->row = 0;
 		readptr->current = 0;
@@ -711,6 +765,8 @@ tuplestore_select_read_pointer(Tuplestorestate *state, int ptr)
 	TSReadPointer *oldptr;
 
 	Assert(ptr >= 0 && ptr < state->readptrcount);
+	if (unlikely(state->readptrs[ptr].unused))
+		elog(ERROR, "cannot use freed tuplestore read pointer %d", ptr);
 
 	check_read_pointer_rows(state);
 
@@ -1063,7 +1119,8 @@ put_inmem(Tuplestorestate *state, void *tuple)
 		readptr = state->readptrs;
 		for (i = 0; i < state->readptrcount; readptr++, i++)
 		{
-			if (readptr->eof_reached && i != state->activeptr)
+			if (readptr->eof_reached && !readptr->unused &&
+				i != state->activeptr)
 			{
 				readptr->eof_reached = false;
 				readptr->row = state->tuples - 1;
@@ -1157,7 +1214,8 @@ put_writefile(Tuplestorestate *state, void *tuple)
 	readptr = state->readptrs;
 	for (i = 0; i < state->readptrcount; readptr++, i++)
 	{
-		if (readptr->eof_reached && i != state->activeptr)
+		if (readptr->eof_reached && !readptr->unused &&
+			i != state->activeptr)
 		{
 			readptr->eof_reached = false;
 			readptr->row = state->tuples;
@@ -1965,6 +2023,9 @@ tuplestore_copy_read_pointer(Tuplestorestate *state,
 
 	Assert(srcptr >= 0 && srcptr < state->readptrcount);
 	Assert(destptr >= 0 && destptr < state->readptrcount);
+	if (unlikely(sptr->unused || dptr->unused))
+		elog(ERROR, "cannot use freed tuplestore read pointer %d",
+			 sptr->unused ? srcptr : destptr);
 
 	/* Assigning to self is a no-op */
 	if (srcptr == destptr)
@@ -2171,13 +2232,23 @@ check_read_pointer_rows(Tuplestorestate *state)
 	/* base is the row number of memtuples[0], if we're in INMEM state */
 	int64		base = state->tuples - state->memtupcount;
 
+	int			inuse = 0;
+
 	if (state->status == TSS_INMEM)
 		Assert(base == state->rowstrimmed - state->memtupdeleted);
 
 	for (int i = 0; i < state->readptrcount; i++)
 	{
+		if (!state->readptrs[i].unused)
+			inuse++;
+	}
+	Assert(inuse == state->readptrsinuse);
+
+	for (int i = 0; i < state->readptrcount; i++)
+	{
 		TSReadPointer *readptr = &state->readptrs[i];
 
+		Assert(readptr->eof_reached || !readptr->unused);
 		if (readptr->eof_reached)
 			continue;			/* row is not valid in eof_reached state */
 		/* row mustn't be before oldest tuple, nor beyond the EOF point */
@@ -2352,6 +2423,8 @@ static void
 hold_block(Tuplestorestate *state, int ptr, int64 blk)
 {
 	int64	   *held = ptr >= 0 ? &state->readptrs[ptr].heldblk : &state->writeblk;
+
+	Assert(ptr < 0 || blk < 0 || !state->readptrs[ptr].unused);
 
 	/* The index block of the position's row goes along with its data block */
 	if (state->idxfile)

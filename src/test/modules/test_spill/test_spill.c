@@ -3724,6 +3724,97 @@ check_store_pool_follows_pointers(void)
 }
 
 /*
+ * Fifty short scans, each taking a pointer of its own, stop in a block of
+ * their own and free their pointer.  Every scan reuses slot 1, and
+ * the pool does not grow by the blocks they stopped in.
+ */
+static bool
+check_freed_pointers_drop_holds(void)
+{
+	MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext,
+											  "test_spill free",
+											  ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
+	TupstoreSpillBuf b;
+	int64		before;
+	bool		ok = true;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 1, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 0, true, 1);
+	before = context_used(cxt);
+
+	/* Rows of 100 bytes, about 70 a block: scan i stops in block i */
+	for (int i = 0; i < 50 && ok; i++)
+	{
+		int			ptr = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+
+		ok = ptr == 1;
+		tuplestore_select_read_pointer(b.ts, ptr);
+		tuplestore_rescan(b.ts);
+		for (int64 k = 0; k <= (int64) i * 70 && ok; k++)
+		{
+			bool		isnull;
+
+			ok = tuplestore_gettupleslot(b.ts, true, false, b.slot) &&
+				DatumGetInt64(slot_getattr(b.slot, 1, &isnull)) == k &&
+				!isnull;
+		}
+		tuplestore_free_read_pointer(b.ts, ptr);
+	}
+	/* Without backward scan only the data file, whose pool may fill */
+	ok = ok && context_used(cxt) - before < 3 * BLCKSZ;
+	ok = tsb_end(&b) && ok;
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
+	return ok;
+}
+
+/*
+ * Pointers freed at rest and while active stay freed as rows are added, the
+ * store is cleared and it spills again; then allocation reuses the lowest
+ * freed slot first and the reused pointer, a copy of pointer 0, reads from
+ * the start.  Only assertions in tuplestore.c catch a freed pointer that
+ * comes back to life.
+ */
+static bool
+check_freed_pointers_stay_freed(void)
+{
+	TupstoreSpillBuf b;
+	bool		ok;
+	bool		isnull;
+	int			p1;
+	int			p2;
+	int			p3;
+
+	tsb_begin(&b, EXEC_FLAG_REWIND, 3, 100);
+	tsb_put(&b, 4000);
+	(void) tsb_read(&b, 1, true, 2000);
+	(void) tsb_read(&b, 2, true, 1000);
+	tuplestore_free_read_pointer(b.ts, 1);
+	tuplestore_free_read_pointer(b.ts, 2);
+	b.active = 0;
+	tsb_put(&b, 1000);
+	tuplestore_clear(b.ts);
+	b.nextkey = 0;
+	b.pos[0] = 0;
+	b.eof[0] = false;
+	tsb_put(&b, 4000);
+
+	p1 = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+	p2 = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+	p3 = tuplestore_alloc_read_pointer(b.ts, EXEC_FLAG_REWIND);
+	ok = p1 == 1 && p2 == 2 && p3 == 3;
+
+	tuplestore_select_read_pointer(b.ts, p2);
+	for (int64 k = 0; k < 100 && ok; k++)
+		ok = tuplestore_gettupleslot(b.ts, true, false, b.slot) &&
+			DatumGetInt64(slot_getattr(b.slot, 1, &isnull)) == k && !isnull;
+	ok = ok && tsb_read(&b, 0, true, 4000) == 4000;
+	return tsb_end(&b) && ok;
+}
+
+/*
  * A file of 'nblocks' blocks and 'tail' more bytes of 'a'.  The blocks in
  * 'held' are read in part so that a buffer has them; none is held with
  * BufFileHoldBlock().  If 'dirtyblk' is not -1, 100 bytes of 'c' are written
@@ -4103,6 +4194,10 @@ test_spill_tuplestore_buffers(PG_FUNCTION_ARGS)
 			  check_store_restore_keeps_blocks());
 	put_check(rsinfo, "store_pool_follows_pointers",
 			  check_store_pool_follows_pointers());
+	put_check(rsinfo, "freed_pointers_drop_holds",
+			  check_freed_pointers_drop_holds());
+	put_check(rsinfo, "freed_pointers_stay_freed",
+			  check_freed_pointers_stay_freed());
 	put_check(rsinfo, "pointer_switch_is_free",
 			  check_pointer_switch_is_free());
 	put_check(rsinfo, "resting_pointer_keeps_neighbor",
