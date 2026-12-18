@@ -782,6 +782,25 @@ ReplicationSlotRelease(void)
 	if (am_walsender)
 		slotname = pstrdup(NameStr(slot->data.name));
 
+	/*
+	 * Clear PROC_IN_LOGICAL_DECODING before the slot's data xmin is reset
+	 * below.  Otherwise, nothing would hold back the xmin horizon for a
+	 * snapshot this backend exported, and pruning could remove tuples it
+	 * still needs.
+	 *
+	 * Update statusFlags only if PROC_IN_LOGICAL_DECODING is set.  An
+	 * auxiliary process (checkpointer or startup process) may invalidate a
+	 * slot.  Auxiliary processes are not in the proc array, and pgxactoff
+	 * would point at something which is not its own.
+	 */
+	if (MyProc->statusFlags & PROC_IN_LOGICAL_DECODING)
+	{
+		LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+		MyProc->statusFlags &= ~PROC_IN_LOGICAL_DECODING;
+		ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+		LWLockRelease(ProcArrayLock);
+	}
+
 	if (slot->data.persistency == RS_EPHEMERAL)
 	{
 		/*
@@ -805,6 +824,7 @@ ReplicationSlotRelease(void)
 			slot->effective_xmin = InvalidTransactionId;
 			SpinLockRelease(&slot->mutex);
 			ReplicationSlotsComputeRequiredXmin(false);
+			INJECTION_POINT("replication-slot-release-after-xmin-reset", NULL);
 		}
 
 		/*
@@ -829,20 +849,6 @@ ReplicationSlotRelease(void)
 			ReplicationSlotSetInactiveSince(slot, now, true);
 
 		MyReplicationSlot = NULL;
-	}
-
-	/*
-	 * Update statusFlags only if PROC_IN_LOGICAL_DECODING is set.  An
-	 * auxiliary process (checkpointer or startup process) may invalidate a
-	 * slot.  Auxiliary processes are not in the proc array, and pgxactoff
-	 * would point at something which is not its own.
-	 */
-	if (MyProc->statusFlags & PROC_IN_LOGICAL_DECODING)
-	{
-		LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
-		MyProc->statusFlags &= ~PROC_IN_LOGICAL_DECODING;
-		ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
-		LWLockRelease(ProcArrayLock);
 	}
 
 	if (am_walsender)
