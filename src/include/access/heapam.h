@@ -442,6 +442,8 @@ extern bool heap_hot_search_buffer(ItemPointer tid, Relation relation,
 								   bool *all_dead, bool first_call);
 
 /* in heap/pruneheap.c */
+extern void heap_page_prune_opt_disable(Oid relid);
+extern bool heap_page_prune_opt_is_disabled(Oid relid);
 extern void heap_page_prune_opt(Relation relation, Buffer buffer,
 								Buffer *vmbuffer, bool rel_read_only);
 extern void heap_page_prune_and_freeze(PruneFreezeParams *params,

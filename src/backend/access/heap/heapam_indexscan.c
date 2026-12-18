@@ -559,6 +559,16 @@ heapam_index_kill_item(IndexScanDesc scan)
 		return;
 
 	/*
+	 * Do not mark index entries LP_DEAD for a relation whose tuples we must
+	 * keep until the rewrite is done; see heap_page_prune_opt_disable().
+	 * SnapshotToast currently ignores xmax, so this would not fire today, but
+	 * we must not depend on that.
+	 */
+	if (scan->heapRelation != NULL &&
+		unlikely(heap_page_prune_opt_is_disabled(RelationGetRelid(scan->heapRelation))))
+		return;
+
+	/*
 	 * Tell amgettuple-based index AM to kill its entry for that TID.  The
 	 * next tableam_index_getnext_tid call will pass that along to the index
 	 * AM, before unsetting the flag again.
