@@ -18,7 +18,7 @@ extern PGresult *ExecuteSqlQuery(Archive *AHX, const char *query,
 								 ExecStatusType status);
 extern PGresult *ExecuteSqlQueryForSingleRow(Archive *fout, const char *query);
 
-extern void EndDBCopyMode(Archive *AHX, const char *tocEntryTag);
+extern int64 EndDBCopyMode(Archive *AHX, const char *tocEntryTag);
 
 extern void StartTransaction(Archive *AHX);
 extern void CommitTransaction(Archive *AHX);
