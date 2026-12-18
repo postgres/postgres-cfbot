@@ -4143,6 +4143,25 @@ bool
 relation_has_unique_index_for(PlannerInfo *root, RelOptInfo *rel,
 							  List *restrictlist, List *base_restrictions)
 {
+	return relation_has_unique_index_ext(root, rel, restrictlist,
+										 base_restrictions, NIL);
+}
+
+/*
+ * relation_has_unique_index_ext
+ *	  As above, but also consider partial indexes whose predicates follow from
+ * predicate_clauses.  These must be conditions known to hold for the estimate
+ * being made.  We cannot rely on predOK, which can use conditions from joins.
+ * Pass NIL to retain the original exclusion of partial indexes.
+ *
+ * Like relation_has_unique_index_for(), this may modify restrictlist and
+ * base_restrictions' outer_is_left flags.
+ */
+bool
+relation_has_unique_index_ext(PlannerInfo *root, RelOptInfo *rel,
+							  List *restrictlist, List *base_restrictions,
+							  List *predicate_clauses)
+{
 	ListCell   *ic;
 
 	/* Short-circuit if no indexes... */
@@ -4197,14 +4216,12 @@ relation_has_unique_index_for(PlannerInfo *root, RelOptInfo *rel,
 		int			c;
 
 		/*
-		 * If the index is not unique, or not immediately enforced, or if it's
-		 * a partial index, it's useless here.  We're unable to make use of
-		 * predOK partial unique indexes due to the fact that
-		 * check_index_predicates() also makes use of join predicates to
-		 * determine if the partial index is usable. Here we need proofs that
-		 * hold true before any joins are evaluated.
+		 * The original callers require an immediately enforced, non-partial
+		 * unique index.  Extended callers can provide their own conditions
+		 * for proving a partial index's predicate after matching its keys.
 		 */
-		if (!ind->unique || !ind->immediate || ind->indpred != NIL)
+		if (!ind->unique || !ind->immediate ||
+			(ind->indpred != NIL && predicate_clauses == NIL))
 			continue;
 
 		/*
@@ -4254,7 +4271,12 @@ relation_has_unique_index_for(PlannerInfo *root, RelOptInfo *rel,
 
 		/* Matched all key columns of this index? */
 		if (c == ind->nkeycolumns)
-			return true;
+		{
+			/* Only the supplied conditions may establish a partial predicate. */
+			if (ind->indpred == NIL ||
+				predicate_implied_by(ind->indpred, predicate_clauses, false))
+				return true;
+		}
 	}
 
 	return false;
