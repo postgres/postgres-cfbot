@@ -3834,3 +3834,48 @@ ERROR:  null value in column "parentnotnull" of relation "trignulldiff_child" vi
 DETAIL:  Failing row contains (2, 444, null).
 DROP TABLE IF EXISTS trignulldiff_parent CASCADE;
 DROP FUNCTION IF EXISTS trignulldiff_return_parent();
+-- Scans of one transition table that interleave: a subplan rescanned for
+-- each outer row stops past it, before it, or at the end
+create table trans_interleave (a int);
+create function trans_interleave_trig() returns trigger language plpgsql as $$
+begin
+  raise notice 'next %, behind %, rest %',
+    (select sum((select b.a from new_table b where b.a > n.a limit 1))
+       from new_table n),
+    (select sum((select b.a from new_table b where b.a > n.a - 3 limit 1))
+       from new_table n),
+    (select sum((select count(*) from new_table b where b.a > n.a))
+       from new_table n);
+  return null;
+end $$;
+create trigger trans_interleave_trig after insert on trans_interleave
+  referencing new table as new_table
+  for each statement execute function trans_interleave_trig();
+insert into trans_interleave select generate_series(1, 10);
+NOTICE:  next 54, behind 38, rest 45
+drop table trans_interleave;
+drop function trans_interleave_trig();
+-- The same in a spilled table, where the scans jump back to their rows
+create table trans_interleave_spill (a int, p text);
+create function trans_interleave_spill_trig() returns trigger
+language plpgsql as $$
+begin
+  raise notice 'next %, behind %, rest %',
+    (select sum((select b.a from new_table b where b.a > n.a limit 1))
+       from new_table n where n.a % 100 = 0),
+    (select sum((select b.a from new_table b where b.a > n.a - 3 limit 1))
+       from new_table n where n.a % 100 = 0),
+    (select sum((select count(*) from new_table b where b.a > n.a))
+       from new_table n where n.a % 100 = 0);
+  return null;
+end $$;
+create trigger trans_interleave_spill_trig after insert
+  on trans_interleave_spill referencing new table as new_table
+  for each statement execute function trans_interleave_spill_trig();
+set work_mem = '64kB';
+insert into trans_interleave_spill
+  select i, repeat('x', 100) from generate_series(1, 2000) i;
+NOTICE:  next 19019, behind 20960, rest 19000
+reset work_mem;
+drop table trans_interleave_spill;
+drop function trans_interleave_spill_trig();

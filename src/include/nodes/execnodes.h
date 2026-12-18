@@ -2060,13 +2060,14 @@ typedef struct CteScanState
  *		named prior to execution of the query.  An example is a transition
  *		table for an AFTER trigger.
  *
- * Multiple NamedTuplestoreScan nodes can read out from the same Tuplestore.
+ * Multiple NamedTuplestoreScan nodes can read out from the same Tuplestore,
+ * all through its read pointer 0.
  * ----------------
  */
 typedef struct NamedTuplestoreScanState
 {
 	ScanState	ss;				/* its first field is NodeTag */
-	int			readptr;		/* index of my tuplestore read pointer */
+	int64		row;			/* my next row, as by tuplestore_tell() */
 	TupleDesc	tupdesc;		/* format of the tuples in the tuplestore */
 	Tuplestorestate *relation;	/* the rows */
 } NamedTuplestoreScanState;

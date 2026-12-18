@@ -333,6 +333,56 @@ END $$;
 CREATE TRIGGER e1t AFTER UPDATE ON e1 REFERENCING NEW TABLE AS newt
   FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.e1_trig();
 UPDATE e1 SET i = i + 1;
+},
+	# Results only; that the scans take no read pointer of their own is not
+	# checked here
+	'transition table queries that stop or fail part way' => q{
+CREATE TEMP TABLE e2 (i int, p text);
+INSERT INTO e2 SELECT i, repeat('x', 100) FROM generate_series(1, 20000) i;
+CREATE FUNCTION pg_temp.e2_trig() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE s bigint := 0; v int; n int := 0;
+BEGIN
+  -- each query stops in a different block of the spilled table
+  FOR k IN 0..19999 BY 97 LOOP
+    SELECT i INTO v FROM newt OFFSET k LIMIT 1;
+    s := s + v;
+  END LOOP;
+  IF s <> (SELECT sum(k + 2) FROM generate_series(0, 19999, 97) k) THEN
+    RAISE EXCEPTION 'offset sum %', s;
+  END IF;
+  RAISE NOTICE 'sum %', s;
+  -- each query fails part way, and the error is caught
+  FOR k IN 1..20000 BY 97 LOOP
+    BEGIN
+      PERFORM 1 FROM newt WHERE 1 / (i - 1 - k) IS NULL;
+    EXCEPTION WHEN division_by_zero THEN
+      n := n + 1;
+    END;
+  END LOOP;
+  RAISE NOTICE 'caught %', n;
+  -- an outer scan and a subplan rescanned for each of its rows interleave;
+  -- the subplan stops past the outer row, before it, or at the end
+  SELECT sum((SELECT b.i FROM newt b WHERE b.i > a.i LIMIT 1)) INTO s
+    FROM newt a WHERE a.i % 1000 = 0;
+  IF s <> (SELECT sum(a + 1) FROM generate_series(1000, 20000, 1000) a) THEN
+    RAISE EXCEPTION 'next %', s;
+  END IF;
+  SELECT sum((SELECT b.i FROM newt b WHERE b.i > a.i - 500 LIMIT 1)) INTO s
+    FROM newt a WHERE a.i % 1000 = 0;
+  IF s <> (SELECT sum(a - 499) FROM generate_series(1000, 20000, 1000) a) THEN
+    RAISE EXCEPTION 'behind %', s;
+  END IF;
+  SELECT sum((SELECT count(*) FROM newt b WHERE b.i > a.i)) INTO s
+    FROM newt a WHERE a.i % 1000 = 0;
+  IF s <> (SELECT sum(20001 - a) FROM generate_series(1000, 20000, 1000) a) THEN
+    RAISE EXCEPTION 'rest %', s;
+  END IF;
+  RAISE NOTICE 'interleaved ok';
+  RETURN NULL;
+END $$;
+CREATE TRIGGER e2t AFTER UPDATE ON e2 REFERENCING NEW TABLE AS newt
+  FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.e2_trig();
+UPDATE e2 SET i = i + 1;
 },);
 
 foreach my $name (sort keys %scenarios)

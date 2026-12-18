@@ -3320,6 +3320,11 @@ _SPI_find_ENR_by_name(const char *name)
  * connection; if SPI_register_relation() is called, all portals created on
  * this SPI connection must be closed.  Remaining portals (e.g. returned using
  * a refcursor) will be closed at SPI_finish time.
+ *
+ * Scans of the ENR read its tuplestore through read pointer 0, each seeking
+ * to its own row, so the tuplestore must allow rewind.  It should also allow
+ * random access: otherwise, once spilled, interleaved scans step from the
+ * start to get back to their rows.
  */
 int
 SPI_register_relation(EphemeralNamedRelation enr)
