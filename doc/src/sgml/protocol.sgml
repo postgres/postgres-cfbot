@@ -2547,6 +2547,13 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
           The transaction will be decoded and transmitted at
           <literal>PREPARE TRANSACTION</literal> time.
          </para>
+         <para>
+          When disabling this option, ensure that the client has no pending
+          prepared transactions decoded from this slot. Otherwise, the changes
+          of already prepared transactions may be decoded and transmitted again
+          when they are committed, leading to duplicate data or errors on the
+          client.
+         </para>
         </listitem>
        </varlistentry>
       </variablelist>
