@@ -118,8 +118,8 @@ typedef struct TapeBlockTrailer
  * TAPE_WRITE_PREALLOC_MIN blocks up to TAPE_WRITE_PREALLOC_MAX blocks.
  *
  * No filesystem operations are performed for preallocation; only the block
- * numbers are reserved. This may lead to sparse writes, which will cause
- * ltsWriteBlock() to fill in holes with zeros.
+ * numbers are reserved. This may lead to sparse writes, which leave holes
+ * that BufFile reads as zeros.
  */
 #define TAPE_WRITE_PREALLOC_MIN 8
 #define TAPE_WRITE_PREALLOC_MAX 128
@@ -192,11 +192,10 @@ struct LogicalTapeSet
 
 	/*
 	 * File size tracking.  nBlocksWritten is the size of the underlying file,
-	 * in BLCKSZ blocks.  nBlocksAllocated is the number of blocks allocated
-	 * by ltsReleaseBlock(), and it is always greater than or equal to
-	 * nBlocksWritten.  Blocks between nBlocksAllocated and nBlocksWritten are
-	 * blocks that have been allocated for a tape, but have not been written
-	 * to the underlying file yet.  nHoleBlocks tracks the total number of
+	 * in BLCKSZ blocks, up to the highest block written.  nBlocksAllocated is
+	 * the number of blocks allocated by ltsGetFreeBlock(), and it is always
+	 * greater than or equal to nBlocksWritten.  Blocks below nBlocksWritten
+	 * may not have been written yet.  nHoleBlocks tracks the total number of
 	 * blocks that are in unused holes between worker spaces following BufFile
 	 * concatenation.
 	 */
@@ -238,38 +237,25 @@ static void
 ltsWriteBlock(LogicalTapeSet *lts, int64 blocknum, const void *buffer)
 {
 	/*
-	 * BufFile does not support "holes", so if we're about to write a block
-	 * that's past the current end of file, fill the space between the current
-	 * end of file and the target block with zeros.
+	 * A block past the current end of file leaves a hole, which BufFile reads
+	 * as zeros.  This can happen either when tapes preallocate blocks; or for
+	 * the last block of a tape which might not have been flushed.
 	 *
-	 * This can happen either when tapes preallocate blocks; or for the last
-	 * block of a tape which might not have been flushed.
-	 *
-	 * Note that BufFile concatenation can leave "holes" in BufFile between
-	 * worker-owned block ranges.  These are tracked for reporting purposes
-	 * only.  We never read from nor write to these hole blocks, and so they
-	 * are not considered here.
+	 * BufFile concatenation also leaves holes between worker-owned block
+	 * ranges; these are tracked in nHoleBlocks for reporting only and are
+	 * never read or written.
 	 */
-	while (blocknum > lts->nBlocksWritten)
-	{
-		PGIOAlignedBlock zerobuf;
-
-		MemSet(zerobuf.data, 0, sizeof(zerobuf));
-
-		ltsWriteBlock(lts, lts->nBlocksWritten, zerobuf.data);
-	}
-
-	/* Write the requested block */
 	if (BufFileSeekBlock(lts->pfile, blocknum) != 0)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not seek to block %" PRId64 " of temporary file",
 						blocknum)));
+
+	/* Write the requested block */
 	BufFileWrite(lts->pfile, buffer, BLCKSZ);
 
 	/* Update nBlocksWritten, if we extended the file */
-	if (blocknum == lts->nBlocksWritten)
-		lts->nBlocksWritten++;
+	lts->nBlocksWritten = Max(lts->nBlocksWritten, blocknum + 1);
 }
 
 /*
@@ -1172,8 +1158,10 @@ LogicalTapeTell(LogicalTape *lt, int64 *blocknum, int *offset)
 }
 
 /*
- * Obtain total disk space currently used by a LogicalTapeSet, in blocks. Does
- * not account for open write buffer, if any.
+ * Obtain the size of the file under a LogicalTapeSet, in blocks, less the
+ * holes between worker spaces.  Does not account for open write buffer, if
+ * any.  Blocks below the highest block written count even if not written
+ * yet.
  */
 int64
 LogicalTapeSetBlocks(LogicalTapeSet *lts)
