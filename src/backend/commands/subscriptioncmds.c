@@ -2837,7 +2837,6 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	char	   *subname;
 	char	   *conninfo = NULL;
 	char	   *slotname;
-	List	   *subworkers;
 	ListCell   *lc;
 	char		originname[NAMEDATALEN];
 	char	   *err = NULL;
@@ -2943,14 +2942,7 @@ DropSubscription(DropSubscriptionStmt *stmt, bool isTopLevel)
 	 * New workers won't be started because we hold an exclusive lock on the
 	 * subscription till the end of the transaction.
 	 */
-	subworkers = logicalrep_workers_find(subid, false, true);
-	foreach(lc, subworkers)
-	{
-		LogicalRepWorker *w = (LogicalRepWorker *) lfirst(lc);
-
-		logicalrep_worker_stop(w->type, w->subid, w->relid);
-	}
-	list_free(subworkers);
+	logicalrep_workers_stop(subid);
 
 	/*
 	 * Disallow dropping a subscription that has a conflict log table while it
@@ -3218,7 +3210,6 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 {
 	Form_pg_subscription form = (Form_pg_subscription) GETSTRUCT(tup);
 	AclResult	aclresult;
-	HeapTuple	curtup = tup;
 #ifdef USE_ASSERT_CHECKING
 	LOCKTAG		tag;
 
@@ -3279,23 +3270,49 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 	 */
 	if (OidIsValid(form->subconflictlogrelid))
 	{
-		Oid			subid = form->oid;
+		/*
+		 * Stop all the subscription workers before checking for prepared
+		 * transactions or locking the conflict log table, so that no worker
+		 * prepares a new transaction after the check or waits on the
+		 * subscription lock while holding a lock on the table. Any newly
+		 * launched worker will wait on the subscription lock in
+		 * InitializeLogRepWorker() until the end of the transaction.
+		 *
+		 * Stopping the workers does no harm, as they would be restarted on an
+		 * ownership change via maybe_reread_subscription() anyway; if the
+		 * command later fails (for example, because prepared transactions
+		 * exist), the launcher will simply restart them.
+		 */
+		logicalrep_workers_stop(form->oid);
+
+		/*
+		 * Reset the apply worker's last-start time so that the launcher will
+		 * restart it without waiting for wal_retrieve_retry_interval, as
+		 * apply_worker_exit() would have done.
+		 */
+		ApplyLauncherForgetWorkerStartTime(form->oid);
+
+		/*
+		 * Disallow changing the owner when prepared transactions exist, as a
+		 * prepared transaction may hold a lock on the conflict log table that
+		 * cannot be released while we hold the subscription lock. See
+		 * DropSubscription() for details.
+		 */
+		if (form->subtwophasestate != LOGICALREP_TWOPHASE_STATE_DISABLED &&
+			LookupGXactBySubid(form->oid))
+			ereport(ERROR,
+					errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					errmsg("cannot change owner of subscription \"%s\" when prepared transactions exist",
+						   NameStr(form->subname)),
+					errdetail("A prepared transaction of the subscription may hold a lock on the subscription's conflict log table."),
+					errhint("Resolve these transactions and try again."));
 
 		ATExecChangeOwner(form->subconflictlogrelid, newOwnerId, true,
 						  AccessExclusiveLock);
-
-		/*
-		 * The row may have been updated while we waited for the lock, so
-		 * update its current version.
-		 */
-		curtup = SearchSysCacheCopy1(SUBSCRIPTIONOID, ObjectIdGetDatum(subid));
-		if (!HeapTupleIsValid(curtup))
-			elog(ERROR, "cache lookup failed for subscription %u", subid);
-		form = (Form_pg_subscription) GETSTRUCT(curtup);
 	}
 
 	form->subowner = newOwnerId;
-	CatalogTupleUpdate(rel, &curtup->t_self, curtup);
+	CatalogTupleUpdate(rel, &tup->t_self, tup);
 
 	/* Update owner dependency reference */
 	changeDependencyOnOwner(SubscriptionRelationId,
@@ -3308,9 +3325,6 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 	/* Wake up related background processes to handle this change quickly. */
 	ApplyLauncherWakeupAtCommit();
 	LogicalRepWorkersWakeupAtCommit(form->oid);
-
-	if (curtup != tup)
-		heap_freetuple(curtup);
 }
 
 /*
