@@ -77,6 +77,7 @@ static List *rewriteTargetListIU(List *targetList,
 								 CmdType commandType,
 								 OverridingKind override,
 								 Relation target_relation,
+								 bool isAutoUpdatableView,
 								 RangeTblEntry *values_rte,
 								 int values_rte_index,
 								 Bitmapset **unused_values_attrnos);
@@ -87,6 +88,7 @@ static Node *get_assignment_input(Node *node);
 static Bitmapset *findDefaultOnlyColumns(RangeTblEntry *rte);
 static bool rewriteValuesRTE(Query *parsetree, RangeTblEntry *rte, int rti,
 							 Relation target_relation,
+							 bool isAutoUpdatableView,
 							 Bitmapset *unused_cols);
 static void rewriteValuesRTEToNulls(Query *parsetree, RangeTblEntry *rte);
 static void markQueryForLocking(Query *qry, Node *jtnode,
@@ -790,7 +792,10 @@ adjustJoinTreeList(Query *parsetree, bool removert, int rt_index)
  * planner will later insert NULLs for them, but there's no reason to slow
  * down rewriter processing with extra tlist nodes.)  Also, for both INSERT
  * and UPDATE, replace explicit DEFAULT specifications with column default
- * expressions.
+ * expressions.  In an UPDATE of an auto-updatable view, a DEFAULT for a
+ * column that has no default in the view is left untouched, so that the
+ * underlying base relation's default can be applied instead (when we later
+ * recurse to here after rewriting the query to refer to the base relation).
  *
  * 2. Merge multiple entries for the same target attribute, or declare error
  * if we can't.  Multiple entries are only allowed for INSERT/UPDATE of
@@ -822,6 +827,7 @@ rewriteTargetListIU(List *targetList,
 					CmdType commandType,
 					OverridingKind override,
 					Relation target_relation,
+					bool isAutoUpdatableView,
 					RangeTblEntry *values_rte,
 					int values_rte_index,
 					Bitmapset **unused_values_attrnos)
@@ -1054,13 +1060,15 @@ rewriteTargetListIU(List *targetList,
 			 * can omit the tlist entry in the INSERT case, since the planner
 			 * can insert a NULL for itself, and there's no point in spending
 			 * any more rewriter cycles on the entry.  But in the UPDATE case
-			 * we've got to explicitly set the column to NULL.
+			 * we've got to explicitly set the column to NULL, unless the
+			 * target relation is an auto-updatable view, in which case we
+			 * leave the DEFAULT untouched.
 			 */
 			if (!new_expr)
 			{
 				if (commandType == CMD_INSERT)
 					new_tle = NULL;
-				else
+				else if (!isAutoUpdatableView)
 					new_expr = coerce_null_to_domain(att_tup->atttypid,
 													 att_tup->atttypmod,
 													 att_tup->attcollation,
@@ -1461,11 +1469,11 @@ findDefaultOnlyColumns(RangeTblEntry *rte)
 static bool
 rewriteValuesRTE(Query *parsetree, RangeTblEntry *rte, int rti,
 				 Relation target_relation,
+				 bool isAutoUpdatableView,
 				 Bitmapset *unused_cols)
 {
 	List	   *newValues;
 	ListCell   *lc;
-	bool		isAutoUpdatableView;
 	bool		allReplaced;
 	int			numattrs;
 	int		   *attrnos;
@@ -1508,46 +1516,6 @@ rewriteValuesRTE(Query *parsetree, RangeTblEntry *rte, int rti,
 				attrnos[attrno - 1] = tle->resno;
 			}
 		}
-	}
-
-	/*
-	 * Check if the target relation is an auto-updatable view, in which case
-	 * unresolved defaults will be left untouched rather than being set to
-	 * NULL.
-	 */
-	isAutoUpdatableView = false;
-	if (target_relation->rd_rel->relkind == RELKIND_VIEW &&
-		!view_has_instead_trigger(target_relation, CMD_INSERT, NIL))
-	{
-		List	   *locks;
-		bool		hasUpdate;
-		bool		found;
-		ListCell   *l;
-
-		/* Look for an unconditional DO INSTEAD rule */
-		locks = matchLocks(CMD_INSERT, target_relation,
-						   parsetree->resultRelation, parsetree, &hasUpdate);
-
-		found = false;
-		foreach(l, locks)
-		{
-			RewriteRule *rule_lock = (RewriteRule *) lfirst(l);
-
-			if (rule_lock->isInstead &&
-				rule_lock->qual == NULL)
-			{
-				found = true;
-				break;
-			}
-		}
-
-		/*
-		 * If we didn't find an unconditional DO INSTEAD rule, assume that the
-		 * view is auto-updatable.  If it isn't, rewriteTargetView() will
-		 * throw an error.
-		 */
-		if (!found)
-			isAutoUpdatableView = true;
 	}
 
 	newValues = NIL;
@@ -1750,6 +1718,44 @@ matchLocks(CmdType event,
 	}
 
 	return matching_locks;
+}
+
+
+/*
+ * target_is_auto_updatable_view -
+ *	  check if a query's target relation is an auto-updatable view
+ *
+ * This is true if the target relation is a view with no INSTEAD OF triggers
+ * or unconditional DO INSTEAD rules for the query's command type.  We don't
+ * check that the view really is simple enough to be auto-updatable.  If it
+ * isn't, rewriteTargetView() will throw an error.
+ */
+static bool
+target_is_auto_updatable_view(Query *parsetree, Relation target_relation)
+{
+	List	   *locks;
+	bool		hasUpdate;
+	ListCell   *l;
+
+	if (target_relation->rd_rel->relkind != RELKIND_VIEW ||
+		view_has_instead_trigger(target_relation, parsetree->commandType,
+								 parsetree->mergeActionList))
+		return false;
+
+	/* Look for an unconditional DO INSTEAD rule */
+	locks = matchLocks(parsetree->commandType, target_relation,
+					   parsetree->resultRelation, parsetree, &hasUpdate);
+
+	foreach(l, locks)
+	{
+		RewriteRule *rule_lock = (RewriteRule *) lfirst(l);
+
+		if (rule_lock->isInstead &&
+			rule_lock->qual == NULL)
+			return false;
+	}
+
+	return true;
 }
 
 
@@ -4104,6 +4110,8 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		int			result_relation;
 		RangeTblEntry *rt_entry;
 		Relation	rt_entry_relation;
+		bool		isAutoUpdatableView;
+		Query	   *rule_parsetree;
 		List	   *locks;
 		int			product_orig_rt_length;
 		List	   *product_queries;
@@ -4121,6 +4129,14 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		 * AcquireRewriteLocks should have locked the rel already.
 		 */
 		rt_entry_relation = relation_open(rt_entry->relid, NoLock);
+
+		/*
+		 * Check if the target relation is an auto-updatable view, in which
+		 * case unresolved defaults will be left untouched rather than being
+		 * set to NULL.
+		 */
+		isAutoUpdatableView = target_is_auto_updatable_view(parsetree,
+															rt_entry_relation);
 
 		/*
 		 * Rewrite the targetlist as needed for the command type.
@@ -4166,12 +4182,14 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 															parsetree->commandType,
 															parsetree->override,
 															rt_entry_relation,
+															isAutoUpdatableView,
 															values_rte,
 															values_rte_index,
 															&unused_values_attrnos);
 				/* ... and the VALUES expression lists */
 				if (!rewriteValuesRTE(parsetree, values_rte, values_rte_index,
 									  rt_entry_relation,
+									  isAutoUpdatableView,
 									  unused_values_attrnos))
 					defaults_remaining = true;
 			}
@@ -4183,6 +4201,7 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 										parsetree->commandType,
 										parsetree->override,
 										rt_entry_relation,
+										isAutoUpdatableView,
 										NULL, 0, NULL);
 			}
 
@@ -4194,6 +4213,7 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 										CMD_UPDATE,
 										parsetree->override,
 										rt_entry_relation,
+										isAutoUpdatableView,
 										NULL, 0, NULL);
 			}
 		}
@@ -4205,6 +4225,7 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 									parsetree->commandType,
 									parsetree->override,
 									rt_entry_relation,
+									isAutoUpdatableView,
 									NULL, 0, NULL);
 		}
 		else if (event == CMD_MERGE)
@@ -4235,6 +4256,7 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 												action->commandType,
 												action->override,
 												rt_entry_relation,
+												isAutoUpdatableView,
 												NULL, 0, NULL);
 						break;
 					default:
@@ -4256,8 +4278,26 @@ RewriteQuery(Query *parsetree, List *rewrite_events, int orig_rt_length,
 		locks = matchLocks(event, rt_entry_relation,
 						   result_relation, parsetree, &hasUpdate);
 
+		/*
+		 * Any DEFAULT items left untouched above are only meant for the base
+		 * relation.  Rule actions are treated as being attached to a
+		 * rule-updatable view, so the rules must see NULLs instead.
+		 */
+		rule_parsetree = parsetree;
+		if (event == CMD_UPDATE && isAutoUpdatableView && locks != NIL)
+		{
+			rule_parsetree = copyObject(parsetree);
+			rule_parsetree->targetList =
+				rewriteTargetListIU(rule_parsetree->targetList,
+									rule_parsetree->commandType,
+									rule_parsetree->override,
+									rt_entry_relation,
+									false,
+									NULL, 0, NULL);
+		}
+
 		product_orig_rt_length = list_length(parsetree->rtable);
-		product_queries = fireRules(parsetree,
+		product_queries = fireRules(rule_parsetree,
 									result_relation,
 									event,
 									locks,
