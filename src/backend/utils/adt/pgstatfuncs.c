@@ -1984,7 +1984,7 @@ CppConcat(pg_stat_get_xact_idx_,stat)(PG_FUNCTION_ARGS) \
 	if (!tabentry)										\
 		result = 0;										\
 	else												\
-		result = (int64) (tabentry->idx.stat);		\
+		result = (int64) (tabentry->idx.counts.stat);	\
 														\
 	PG_RETURN_INT64(result);							\
 }
@@ -2058,7 +2058,7 @@ pg_stat_clear_snapshot(PG_FUNCTION_ARGS)
 }
 
 
-/* Force statistics to be reported at the next occasion */
+/* Flush pending statistics now, and force the next flush too */
 Datum
 pg_stat_force_next_flush(PG_FUNCTION_ARGS)
 {

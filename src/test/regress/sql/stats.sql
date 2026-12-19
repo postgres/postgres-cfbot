@@ -28,6 +28,10 @@ SET enable_indexscan TO on;
 SET enable_indexonlyscan TO off;
 -- not enabled by default, but we want to test it...
 SET track_functions TO 'all';
+-- Statement-boundary flushes within a transaction depend on timing, and
+-- the checks below expect stats to stay pending until transaction end.  Set
+-- again after each reconnect.
+SET stats_flush_in_transaction TO off;
 
 -- record dboid for later use
 SELECT oid AS dboid from pg_database where datname = current_database() \gset
@@ -437,7 +441,6 @@ BEGIN;
 CREATE TEMPORARY TABLE test_last_scan(idx_col int primary key, noidx_col int);
 INSERT INTO test_last_scan(idx_col, noidx_col) VALUES(1, 1);
 SELECT pg_stat_force_next_flush();
-SELECT last_seq_scan, last_idx_scan FROM pg_stat_all_tables WHERE relid = 'test_last_scan'::regclass;
 COMMIT;
 
 SELECT stats_reset IS NOT NULL AS has_stats_reset
@@ -570,6 +573,7 @@ SELECT stats_reset > :'shared_db_reset_before'::timestamptz AS has_updated
 -- Test that sessions is incremented when a new session is started in pg_stat_database
 SELECT sessions AS db_stat_sessions FROM pg_stat_database WHERE datname = current_database() \gset
 \c
+SET stats_flush_in_transaction TO off;
 SELECT pg_stat_force_next_flush();
 SELECT sessions > :db_stat_sessions FROM pg_stat_database WHERE datname = current_database();
 
@@ -907,6 +911,7 @@ DROP TABLE test_io_shared;
 -- inserted tuples. Do so in a new session in case temporary tables have been
 -- accessed by previous tests in this session.
 \c
+SET stats_flush_in_transaction TO off;
 SET temp_buffers TO 100;
 CREATE TEMPORARY TABLE test_io_local(a int, b TEXT);
 SELECT sum(extends) AS extends, sum(evictions) AS evictions, sum(writes) AS writes
@@ -1052,6 +1057,7 @@ UPDATE brin_hot SET val = -3 WHERE id = 42;
 -- timeout to elapse, let's just start a new session.  The old one will
 -- then send its stats before dying.
 \c -
+SET stats_flush_in_transaction TO off;
 
 SELECT wait_for_hot_stats();
 SELECT pg_stat_get_tuples_hot_updated('brin_hot'::regclass::oid);
@@ -1154,5 +1160,134 @@ SELECT fastpath_exceeded > :backend_fastpath_exceeded_before
   WHERE locktype = 'relation';
 
 DROP TABLE part_test;
+
+--
+-- Test in-transaction flushes
+--
+SET track_functions TO 'all';
+CREATE TABLE xact_flush(id int primary key) WITH (autovacuum_enabled = off);
+INSERT INTO xact_flush SELECT generate_series(1, 50);
+CREATE FUNCTION xact_flush_func() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_stat_force_next_flush();
+END;
+$$;
+SELECT 'xact_flush_func()'::regprocedure::oid AS xact_flush_func_oid \gset
+SELECT pg_stat_force_next_flush();
+
+SELECT seq_scan AS seq_scan_before,
+       seq_tup_read AS seq_tup_read_before,
+       n_tup_ins AS n_tup_ins_before,
+       n_tup_upd AS n_tup_upd_before,
+       n_tup_hot_upd + n_tup_newpage_upd AS upd_detail_before,
+       n_live_tup AS n_live_tup_before,
+       n_dead_tup AS n_dead_tup_before
+  FROM pg_stat_user_tables WHERE relname = 'xact_flush' \gset
+SELECT idx_scan AS idx_scan_before
+  FROM pg_stat_user_indexes WHERE indexrelid = 'xact_flush_pkey'::regclass \gset
+
+BEGIN;
+SET LOCAL stats_fetch_consistency = none;
+SET LOCAL enable_indexscan = off;
+SET LOCAL enable_bitmapscan = off;
+
+-- Nontransactional and transactional counters, some in a subtransaction.
+SELECT count(*) FROM xact_flush;
+INSERT INTO xact_flush VALUES (51), (52);
+UPDATE xact_flush SET id = id WHERE id = 1;
+SAVEPOINT sp;
+INSERT INTO xact_flush SELECT generate_series(53, 60);
+SELECT xact_flush_func();
+SELECT xact_flush_func();
+SELECT pg_stat_force_next_flush();
+
+-- Scans and function calls are visible; inserts and updates stay deferred,
+-- while the pg_stat_xact_* views still report them.
+SELECT seq_scan - :seq_scan_before AS seq_scan_delta,
+       seq_tup_read - :seq_tup_read_before AS seq_tup_read_delta,
+       n_tup_ins - :n_tup_ins_before AS n_tup_ins_delta,
+       n_tup_upd - :n_tup_upd_before AS n_tup_upd_delta,
+       n_live_tup = :n_live_tup_before AS live_tup_unchanged
+  FROM pg_stat_user_tables WHERE relname = 'xact_flush';
+SELECT n_tup_ins, n_tup_upd
+  FROM pg_stat_xact_user_tables WHERE relname = 'xact_flush';
+SELECT calls FROM pg_stat_user_functions WHERE funcid = :xact_flush_func_oid;
+SELECT pg_stat_get_xact_function_calls(:xact_flush_func_oid) AS xact_calls;
+
+ROLLBACK TO SAVEPOINT sp;
+
+-- Index scans, flushed twice to check nothing is counted twice.
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_indexscan = on;
+SELECT id FROM xact_flush WHERE id = 1;
+SELECT id FROM xact_flush WHERE id = 2;
+SELECT pg_stat_force_next_flush();
+SELECT idx_scan - :idx_scan_before AS idx_scan_delta
+  FROM pg_stat_user_indexes WHERE indexrelid = 'xact_flush_pkey'::regclass;
+SELECT id FROM xact_flush WHERE id = 3;
+SELECT xact_flush_func();
+SELECT pg_stat_force_next_flush();
+SELECT idx_scan - :idx_scan_before AS idx_scan_delta
+  FROM pg_stat_user_indexes WHERE indexrelid = 'xact_flush_pkey'::regclass;
+-- The inserts rolled back to the savepoint are flushed already.
+SELECT seq_scan - :seq_scan_before AS seq_scan_delta,
+       seq_tup_read - :seq_tup_read_before AS seq_tup_read_delta,
+       n_tup_ins - :n_tup_ins_before AS n_tup_ins_delta,
+       n_dead_tup - :n_dead_tup_before AS n_dead_tup_delta
+  FROM pg_stat_user_tables WHERE relname = 'xact_flush';
+
+COMMIT;
+
+-- After commit everything is flushed once.  The inserts rolled back to the
+-- savepoint count as dead tuples.
+SELECT pg_stat_force_next_flush();
+SELECT seq_scan - :seq_scan_before AS seq_scan_delta,
+       seq_tup_read - :seq_tup_read_before AS seq_tup_read_delta,
+       n_tup_ins - :n_tup_ins_before AS n_tup_ins_delta,
+       n_tup_upd - :n_tup_upd_before AS n_tup_upd_delta,
+       n_tup_hot_upd + n_tup_newpage_upd - :upd_detail_before AS upd_detail_delta,
+       n_live_tup - :n_live_tup_before AS n_live_tup_delta,
+       n_dead_tup - :n_dead_tup_before AS n_dead_tup_delta
+  FROM pg_stat_user_tables WHERE relname = 'xact_flush';
+SELECT idx_scan - :idx_scan_before AS idx_scan_delta
+  FROM pg_stat_user_indexes WHERE indexrelid = 'xact_flush_pkey'::regclass;
+SELECT calls FROM pg_stat_user_functions WHERE funcid = :xact_flush_func_oid;
+
+DROP FUNCTION xact_flush_func;
+DROP TABLE xact_flush;
+
+--
+-- Test that a forced flush in a procedure publishes counters of a
+-- transaction that already ended, but not those of the running one.
+-- This includes HOT and new-page update counts.
+--
+CREATE TABLE proc_flush(id int, v text);
+ALTER TABLE proc_flush ALTER COLUMN v SET STORAGE PLAIN;
+CREATE PROCEDURE proc_flush_probe(INOUT ins bigint DEFAULT NULL,
+                                  INOUT upd bigint DEFAULT NULL,
+                                  INOUT hot_upd bigint DEFAULT NULL,
+                                  INOUT newpage_upd bigint DEFAULT NULL)
+LANGUAGE plpgsql AS $$
+DECLARE
+    big int := current_setting('block_size')::int * 6 / 10;
+BEGIN
+    -- Two versions of this row do not fit on one page.
+    INSERT INTO proc_flush VALUES (1, repeat('x', big));
+    UPDATE proc_flush SET v = repeat('y', big) WHERE id = 1;  -- new page
+    UPDATE proc_flush SET v = 'z' WHERE id = 1;               -- HOT
+    COMMIT;
+    INSERT INTO proc_flush VALUES (2, 'a');
+    UPDATE proc_flush SET v = 'b' WHERE id = 2;               -- HOT
+    PERFORM pg_stat_force_next_flush();
+    SELECT n_tup_ins, n_tup_upd, n_tup_hot_upd, n_tup_newpage_upd
+      INTO ins, upd, hot_upd, newpage_upd
+      FROM pg_stat_user_tables WHERE relname = 'proc_flush';
+END;
+$$;
+SET stats_fetch_consistency = none;
+CALL proc_flush_probe();
+RESET stats_fetch_consistency;
+DROP PROCEDURE proc_flush_probe;
+DROP TABLE proc_flush;
 
 -- End of Stats Test

@@ -4058,6 +4058,13 @@ extern PgStat_Kind pgstat_register_kind(PgStat_Kind kind,
     <para>
      The details of the API for <literal>PgStat_KindInfo</literal> can
      be found in <filename>src/include/utils/pgstat_internal.h</filename>.
+     Pending statistics of a custom type are flushed within a transaction
+     only if it sets <literal>flush_in_transaction</literal>; its flush
+     callbacks must then handle being called before the transaction ends,
+     and must not raise an error.  A <literal>flush_static_cb</literal> has
+     no way to keep part of its pending statistics for later, so such a kind
+     must not set <literal>flush_in_transaction</literal> if it has
+     statistics that must wait for the end of the transaction.
     </para>
 
     <para>

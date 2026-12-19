@@ -42,7 +42,9 @@
  *
  * Once there are pending stats updates for a table PgStat_EntryRef->pending
  * is allocated to contain a working space for as-of-yet-unapplied stats
- * updates. Once the stats are flushed, PgStat_EntryRef->pending is freed.
+ * updates. Once the stats are fully flushed, PgStat_EntryRef->pending is
+ * freed.  During a transaction a flushed entry is instead retained until the
+ * transaction boundary.
  *
  * Each variable-numbered shared stats struct has PgStatShared_Common as the
  * first element.
@@ -190,6 +192,12 @@ typedef struct PgStat_EntryRef
 	 */
 	void	   *pending;
 	dlist_node	pending_node;	/* membership in pgStatPending list */
+
+	/*
+	 * pgStatFlushGeneration of the pass that last flushed this entry, 0 if
+	 * not flushed since it became pending.
+	 */
+	uint64		flushed_generation;
 } PgStat_EntryRef;
 
 
@@ -226,6 +234,29 @@ typedef struct PgStat_SubXactStatus
 
 
 /*
+ * Result of a flush_pending_cb call, used to decide whether the pending entry
+ * can be removed from the pending list.
+ */
+typedef enum PgStat_FlushResult
+{
+	/*
+	 * Lock not acquired with nowait; retry later.  Must be 0, as this used to
+	 * be a bool where false meant a lock conflict.
+	 */
+	PGSTAT_FLUSH_LOCK_CONFLICT = 0,
+
+	/* Fully flushed; the entry can be removed. */
+	PGSTAT_FLUSH_DONE,
+
+	/*
+	 * Nontransactional counters were flushed; transactional ones remain
+	 * pending until the transaction boundary.  Only valid when xact_boundary
+	 * is false, where the entry is kept either way.
+	 */
+	PGSTAT_FLUSH_PARTIAL,
+} PgStat_FlushResult;
+
+/*
  * Metadata for a specific kind of statistics.
  */
 typedef struct PgStat_KindInfo
@@ -260,6 +291,13 @@ typedef struct PgStat_KindInfo
 	 * of entries.
 	 */
 	bool		own_hash:1;
+
+	/*
+	 * Can pending stats of this kind be flushed within a transaction?  If
+	 * not, flush_pending_cb and flush_static_cb are only called with
+	 * xact_boundary true; see them for the rules when it is false.
+	 */
+	bool		flush_in_transaction:1;
 
 	/*
 	 * The size of an entry pointed to by PgStatShared_HashEntry->body.  For
@@ -307,8 +345,20 @@ typedef struct PgStat_KindInfo
 	 * For variable-numbered stats: flush pending stats. Required if pending
 	 * data is used. See flush_static_cb when dealing with stats data that
 	 * that cannot use PgStat_EntryRef->pending.
+	 *
+	 * If nowait is true and the lock cannot be acquired, return
+	 * PGSTAT_FLUSH_LOCK_CONFLICT.  When xact_boundary is false, a callback
+	 * must not flush the transactional counters of the running transaction.
+	 *
+	 * When xact_boundary is false, the entry stays pending and may be flushed
+	 * again, so the callback must merge only what is new since the last
+	 * flush.  It may add to other entries, e.g. relation to database stats,
+	 * but not to the entry being flushed or in a cycle, and must not call
+	 * pgstat_force_next_flush(), nor raise an ERROR, as an automatic flush
+	 * can run between the statements of a transaction.
 	 */
-	bool		(*flush_pending_cb) (PgStat_EntryRef *sr, bool nowait);
+	PgStat_FlushResult (*flush_pending_cb) (PgStat_EntryRef *sr, bool nowait,
+											bool xact_boundary);
 
 	/*
 	 * For variable-numbered stats: delete pending stats. Optional.
@@ -375,10 +425,16 @@ typedef struct PgStat_KindInfo
 	 * Returns true if some of the stats could not be flushed, due to lock
 	 * contention for example. Optional.
 	 *
+	 * xact_boundary is as for flush_pending_cb.  Built-in kinds ignore it.
+	 * There is no partial result, so with flush_in_transaction a kind must
+	 * flush all its pending stats even when xact_boundary is false; a kind
+	 * that needs to keep some until the transaction ends should not set
+	 * flush_in_transaction.
+	 *
 	 * "pgstat_report_fixed" needs to be set to trigger the flush of pending
 	 * stats.
 	 */
-	bool		(*flush_static_cb) (bool nowait);
+	bool		(*flush_static_cb) (bool nowait, bool xact_boundary);
 
 	/*
 	 * For fixed-numbered statistics: Reset All.
@@ -732,7 +788,7 @@ extern void pgstat_archiver_snapshot_cb(void);
 #define PGSTAT_BACKEND_FLUSH_ALL   (PGSTAT_BACKEND_FLUSH_IO | PGSTAT_BACKEND_FLUSH_WAL | PGSTAT_BACKEND_FLUSH_LOCK)
 
 extern bool pgstat_flush_backend(bool nowait, uint32 flags);
-extern bool pgstat_backend_flush_cb(bool nowait);
+extern bool pgstat_backend_flush_cb(bool nowait, bool xact_boundary);
 extern void pgstat_backend_reset_timestamp_cb(PgStatShared_Common *header,
 											  TimestampTz ts);
 
@@ -764,7 +820,8 @@ extern void AtEOXact_PgStat_Database(bool isCommit, bool parallel);
 
 extern PgStat_StatDBEntry *pgstat_prep_database_pending(Oid dboid);
 extern void pgstat_reset_database_timestamp(Oid dboid, TimestampTz ts);
-extern bool pgstat_database_flush_cb(PgStat_EntryRef *entry_ref, bool nowait);
+extern PgStat_FlushResult pgstat_database_flush_cb(PgStat_EntryRef *entry_ref,
+												   bool nowait, bool xact_boundary);
 extern void pgstat_database_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 
 
@@ -772,7 +829,8 @@ extern void pgstat_database_reset_timestamp_cb(PgStatShared_Common *header, Time
  * Functions in pgstat_function.c
  */
 
-extern bool pgstat_function_flush_cb(PgStat_EntryRef *entry_ref, bool nowait);
+extern PgStat_FlushResult pgstat_function_flush_cb(PgStat_EntryRef *entry_ref,
+												   bool nowait, bool xact_boundary);
 extern void pgstat_function_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 
 
@@ -782,7 +840,7 @@ extern void pgstat_function_reset_timestamp_cb(PgStatShared_Common *header, Time
 
 extern void pgstat_flush_io(bool nowait);
 
-extern bool pgstat_io_flush_cb(bool nowait);
+extern bool pgstat_io_flush_cb(bool nowait, bool xact_boundary);
 extern void pgstat_io_init_shmem_cb(void *stats);
 extern void pgstat_io_reset_all_cb(TimestampTz ts);
 extern void pgstat_io_snapshot_cb(void);
@@ -791,7 +849,7 @@ extern void pgstat_io_snapshot_cb(void);
  * Functions in pgstat_lock.c
  */
 
-extern bool pgstat_lock_flush_cb(bool nowait);
+extern bool pgstat_lock_flush_cb(bool nowait, bool xact_boundary);
 extern void pgstat_lock_init_shmem_cb(void *stats);
 extern void pgstat_lock_reset_all_cb(TimestampTz ts);
 extern void pgstat_lock_snapshot_cb(void);
@@ -805,7 +863,8 @@ extern void AtEOSubXact_PgStat_Relations(PgStat_SubXactStatus *xact_state, bool 
 extern void AtPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state);
 extern void PostPrepare_PgStat_Relations(PgStat_SubXactStatus *xact_state);
 
-extern bool pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref, bool nowait);
+extern PgStat_FlushResult pgstat_relation_flush_cb(PgStat_EntryRef *entry_ref,
+												   bool nowait, bool xact_boundary);
 extern void pgstat_relation_delete_pending_cb(PgStat_EntryRef *entry_ref);
 extern void pgstat_relation_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 
@@ -814,7 +873,8 @@ extern void pgstat_relation_reset_timestamp_cb(PgStatShared_Common *header, Time
  * Functions in pgstat_index.c
  */
 
-extern bool pgstat_index_flush_cb(PgStat_EntryRef *entry_ref, bool nowait);
+extern PgStat_FlushResult pgstat_index_flush_cb(PgStat_EntryRef *entry_ref,
+												bool nowait, bool xact_boundary);
 extern void pgstat_index_delete_pending_cb(PgStat_EntryRef *entry_ref);
 extern void pgstat_index_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 
@@ -833,7 +893,7 @@ extern bool pgstat_replslot_from_serialized_name_cb(const NameData *name, PgStat
  */
 
 extern void pgstat_attach_shmem(void);
-extern void pgstat_detach_shmem(void);
+extern void pgstat_detach_shmem(bool discard_pending);
 
 extern PgStat_EntryRef *pgstat_get_entry_ref(PgStat_Kind kind, Oid dboid, uint64 objid,
 											 bool create, bool *created_entry);
@@ -865,7 +925,7 @@ extern PgStatShared_Common *pgstat_init_entry(PgStat_Kind kind,
  * Functions in pgstat_slru.c
  */
 
-extern bool pgstat_slru_flush_cb(bool nowait);
+extern bool pgstat_slru_flush_cb(bool nowait, bool xact_boundary);
 extern void pgstat_slru_init_shmem_cb(void *stats);
 extern void pgstat_slru_reset_all_cb(TimestampTz ts);
 extern void pgstat_slru_snapshot_cb(void);
@@ -876,7 +936,7 @@ extern void pgstat_slru_snapshot_cb(void);
  */
 
 extern void pgstat_wal_init_backend_cb(void);
-extern bool pgstat_wal_flush_cb(bool nowait);
+extern bool pgstat_wal_flush_cb(bool nowait, bool xact_boundary);
 extern void pgstat_wal_init_shmem_cb(void *stats);
 extern void pgstat_wal_reset_all_cb(TimestampTz ts);
 extern void pgstat_wal_snapshot_cb(void);
@@ -886,7 +946,8 @@ extern void pgstat_wal_snapshot_cb(void);
  * Functions in pgstat_subscription.c
  */
 
-extern bool pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref, bool nowait);
+extern PgStat_FlushResult pgstat_subscription_flush_cb(PgStat_EntryRef *entry_ref,
+													   bool nowait, bool xact_boundary);
 extern void pgstat_subscription_reset_timestamp_cb(PgStatShared_Common *header, TimestampTz ts);
 
 

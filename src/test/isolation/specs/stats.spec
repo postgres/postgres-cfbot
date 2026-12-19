@@ -17,6 +17,9 @@ setup
 
     CREATE TABLE test_slru_stats(slru TEXT, stat TEXT, value INT);
 
+    CREATE TABLE test_stat_dblag(id int) WITH (autovacuum_enabled = off);
+    INSERT INTO test_stat_dblag SELECT generate_series(1, 100);
+
     -- calls test_stat_func, but hides error if it doesn't exist
     CREATE FUNCTION test_stat_func_ifexists() RETURNS VOID LANGUAGE plpgsql AS $$
     BEGIN
@@ -31,6 +34,7 @@ teardown
 {
     DROP TABLE test_stat_oid;
     DROP TABLE test_slru_stats;
+    DROP TABLE test_stat_dblag;
 
     DROP TABLE IF EXISTS test_stat_tab;
     DROP FUNCTION IF EXISTS test_stat_func();
@@ -38,8 +42,9 @@ teardown
     DROP FUNCTION test_stat_func_ifexists();
 }
 
+# Statement-boundary flushes depend on timing; explicit flushes still work.
 session s1
-setup { SET stats_fetch_consistency = 'none'; }
+setup { SET stats_fetch_consistency = 'none'; SET stats_flush_in_transaction = off; }
 step s1_fetch_consistency_none { SET stats_fetch_consistency = 'none'; }
 step s1_fetch_consistency_cache { SET stats_fetch_consistency = 'cache'; }
 step s1_fetch_consistency_snapshot { SET stats_fetch_consistency = 'snapshot'; }
@@ -53,6 +58,21 @@ step s1_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
 
 # Function stats steps
 step s1_ff { SELECT pg_stat_force_next_flush(); }
+# flush the database entry, then scan a table whose tuples feed it again
+step s1_dblag_prime {
+    SELECT pg_stat_force_next_flush();
+    SELECT set_config('stats_test.db_before', pg_stat_get_db_tuples_returned(oid)::text, false) IS NOT NULL AS saved
+    FROM pg_database WHERE datname = current_database();
+}
+step s1_dblag_scan {
+    SELECT count(*) FROM test_stat_dblag;
+    SELECT pg_stat_force_next_flush();
+    SELECT pg_stat_get_db_tuples_returned(oid) - current_setting('stats_test.db_before')::bigint >= 100 AS db_kept_up
+    FROM pg_database WHERE datname = current_database();
+}
+step s1_terminate_ff {
+    SELECT pg_terminate_backend(pg_backend_pid()), pg_stat_force_next_flush();
+}
 step s1_track_funcs_all { SET track_functions = 'all'; }
 step s1_track_funcs_none { SET track_functions = 'none'; }
 step s1_func_call { SELECT test_stat_func(); }
@@ -132,12 +152,41 @@ step s1_slru_check_stats {
 
 
 session s2
-setup { SET stats_fetch_consistency = 'none'; }
+setup { SET stats_fetch_consistency = 'none'; SET stats_flush_in_transaction = off; }
 step s2_begin { BEGIN; }
 step s2_commit { COMMIT; }
 step s2_commit_prepared_a { COMMIT PREPARED 'a'; }
 step s2_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
 step s2_ff { SELECT pg_stat_force_next_flush(); }
+step s2_save_s1 {
+    SELECT set_config('stats_test.s1_pid', a.pid::text, false) IS NOT NULL AND
+           set_config('stats_test.sessions_killed', d.sessions_killed::text, false) IS NOT NULL AS saved
+    FROM pg_stat_activity a, pg_stat_database d
+    WHERE a.application_name = 'isolation/stats/s1' AND
+          d.datname = current_database();
+}
+# wait for s1 to exit, after its shutdown hook has reported its stats
+step s2_wait_s1_exit {
+    SET client_min_messages = error;
+    SELECT pg_terminate_backend(current_setting('stats_test.s1_pid')::int, 180000) IS NOT NULL AS waited;
+}
+step s2_sessions_killed {
+    SELECT sessions_killed - current_setting('stats_test.sessions_killed')::bigint AS sessions_killed
+    FROM pg_stat_database WHERE datname = current_database();
+}
+step s2_table_stats {
+    SELECT
+        pg_stat_get_numscans(tso.oid) AS seq_scan,
+        pg_stat_get_tuples_returned(tso.oid) AS seq_tup_read,
+        pg_stat_get_tuples_inserted(tso.oid) AS n_tup_ins,
+        pg_stat_get_tuples_updated(tso.oid) AS n_tup_upd,
+        pg_stat_get_tuples_deleted(tso.oid) AS n_tup_del,
+        pg_stat_get_live_tuples(tso.oid) AS n_live_tup,
+        pg_stat_get_dead_tuples(tso.oid) AS n_dead_tup,
+        pg_stat_get_vacuum_count(tso.oid) AS vacuum_count
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
+}
 
 # Function stats steps
 step s2_track_funcs_all { SET track_functions = 'all'; }
@@ -765,3 +814,25 @@ permutation
   s1_clear_snapshot
   s1_func_stats
   s1_commit
+
+# A relation flushed within a transaction must carry its counts into the
+# database entry in the same pass, even if that entry was already flushed
+# earlier in the pass.
+permutation
+  s1_begin
+  s1_dblag_prime
+  s1_dblag_scan
+  s1_commit
+
+# A backend terminated while flushing its pending stats in a transaction
+# still reports them, and its session counts as killed.  This terminates s1,
+# so it must stay the last permutation.
+permutation
+  s2_save_s1
+  s1_begin
+  s1_table_select
+  s1_table_insert_k1
+  s1_terminate_ff
+  s2_wait_s1_exit
+  s2_sessions_killed
+  s2_table_stats

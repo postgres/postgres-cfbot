@@ -47,7 +47,8 @@
  * entries. For most kinds of variable-numbered pending stats data is stored
  * in PgStat_EntryRef->pending. All entries with pending data are in the
  * pgStatPending list. Pending statistics updates are flushed out by
- * pgstat_report_stat().
+ * pgstat_report_stat(), and within a transaction by
+ * pgstat_report_stat_in_xact().
  *
  * It is possible for external modules to define custom statistics kinds,
  * that can use the same properties as any built-in stats kinds.  Each custom
@@ -105,6 +106,7 @@
 
 #include "access/xact.h"
 #include "lib/dshash.h"
+#include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
@@ -187,6 +189,7 @@ static void pgstat_init_snapshot_fixed(void);
 
 static void pgstat_reset_after_failure(void);
 
+static long pgstat_report_stat_internal(bool force, bool nowait);
 static bool pgstat_flush_pending_entries(bool nowait);
 
 static void pgstat_prep_snapshot(void);
@@ -203,6 +206,7 @@ static inline bool pgstat_is_kind_valid(PgStat_Kind kind);
 
 bool		pgstat_track_counts = false;
 int			pgstat_fetch_consistency = PGSTAT_FETCH_CONSISTENCY_CACHE;
+bool		pgstat_flush_in_transaction = true;
 
 
 /* ----------
@@ -250,6 +254,65 @@ static dlist_head pgStatPending = DLIST_STATIC_INIT(pgStatPending);
 static bool pgStatForceNextFlush = false;
 
 /*
+ * Time of the last flush within a transaction, or of backend start, for
+ * pgstat_report_stat_in_xact().
+ */
+static instr_time pgStatLastInXactFlush;
+
+/* Set while pgstat_report_stat() flushes pending entries. */
+static bool pgStatFlushInProgress = false;
+
+/* Current pending entry callback executing, or NULL when none is active. */
+static PgStat_EntryRef *pgStatCurrentFlushEntry = NULL;
+
+/* Set while a flush_pending_cb or flush_static_cb callback runs. */
+static bool pgStatFlushInCallback = false;
+
+/* Was the flush in progress started during process exit? */
+static bool pgStatFlushStartedInExit = false;
+
+/*
+ * Set if a FATAL error was raised inside a flush callback; see
+ * pgstat_cleanup_interrupted_flush().
+ */
+static bool pgStatDiscardPending = false;
+
+/*
+ * Clear the state of a flush interrupted by a FATAL error, for the stats
+ * functions that exit callbacks can call before pgstat_shutdown_hook().
+ *
+ * If the FATAL was raised inside a flush callback, the stats being flushed
+ * may be partly written to shared memory, so the pending stats are discarded
+ * instead of flushed at exit.
+ *
+ * Callers that a flush callback can reach pass in_flush = true, so that a
+ * flush started during process exit, which may still be running, is left
+ * alone.
+ */
+static inline void
+pgstat_cleanup_interrupted_flush(bool in_flush)
+{
+	if (likely(!pgStatFlushInProgress) || !proc_exit_inprogress)
+		return;
+	if (in_flush && pgStatFlushStartedInExit)
+		return;
+
+	if (pgStatFlushInCallback)
+		pgStatDiscardPending = true;
+
+	pgStatCurrentFlushEntry = NULL;
+	pgStatFlushInCallback = false;
+	pgStatFlushInProgress = false;
+	pgStatFlushStartedInExit = false;
+}
+
+/* Set if the last flush left an entry pending because of a lock conflict. */
+static bool pgStatFlushLockConflict = false;
+
+/* Generation number of the current pgstat_flush_pending_entries() pass. */
+static uint64 pgStatFlushGeneration = 0;
+
+/*
  * Force-clear existing snapshot before next use when stats_fetch_consistency
  * is changed.
  */
@@ -288,6 +351,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 		/* so pg_stat_database entries can be seen in all databases */
 		.accessed_across_databases = true,
 
@@ -305,6 +369,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.shared_size = sizeof(PgStatShared_Relation),
 		.shared_data_off = offsetof(PgStatShared_Relation, stats),
@@ -321,6 +386,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.shared_size = sizeof(PgStatShared_Index),
 		.shared_data_off = offsetof(PgStatShared_Index, stats),
@@ -337,11 +403,12 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.shared_size = sizeof(PgStatShared_Function),
 		.shared_data_off = offsetof(PgStatShared_Function, stats),
 		.shared_data_len = sizeof(((PgStatShared_Function *) 0)->stats),
-		.pending_size = sizeof(PgStat_FunctionCounts),
+		.pending_size = sizeof(PgStat_FunctionStatus),
 
 		.flush_pending_cb = pgstat_function_flush_cb,
 		.reset_timestamp_cb = pgstat_function_reset_timestamp_cb,
@@ -369,6 +436,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 		/* so pg_stat_subscription_stats entries can be seen in all databases */
 		.accessed_across_databases = true,
 
@@ -386,6 +454,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = false,
 		.write_to_file = false,
+		.flush_in_transaction = true,
 
 		.accessed_across_databases = true,
 
@@ -452,6 +521,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, io),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, io),
@@ -469,6 +539,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, lock),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, lock),
@@ -486,6 +557,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, slru),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, slru),
@@ -503,6 +575,7 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 
 		.fixed_amount = true,
 		.write_to_file = true,
+		.flush_in_transaction = true,
 
 		.snapshot_ctl_off = offsetof(PgStat_Snapshot, wal),
 		.shared_ctl_off = offsetof(PgStat_ShmemControl, wal),
@@ -639,9 +712,9 @@ pgstat_before_server_shutdown(int code, Datum arg)
 /*
  * Shut down a single backend's statistics reporting at process exit.
  *
- * Flush out any remaining statistics counts.  Without this, operations
- * triggered during backend exit (such as temp table deletions) won't be
- * counted.
+ * Flush out any remaining statistics counts when possible.  Without this,
+ * operations triggered during backend exit (such as temp table deletions)
+ * won't be counted.
  */
 static void
 pgstat_shutdown_hook(int code, Datum arg)
@@ -649,26 +722,32 @@ pgstat_shutdown_hook(int code, Datum arg)
 	Assert(!pgstat_is_shutdown);
 	Assert(IsUnderPostmaster || !IsPostmasterEnvironment);
 
-	/*
-	 * If we got as far as discovering our own database ID, we can flush out
-	 * what we did so far.  Otherwise, we'd be reporting an invalid database
-	 * ID, so forget it.  (This means that accesses to pg_database during
-	 * failed backend starts might never get counted.)
-	 */
-	if (OidIsValid(MyDatabaseId))
-		pgstat_report_disconnect(MyDatabaseId);
+	/* in case a FATAL error was raised during a flush */
+	pgstat_cleanup_interrupted_flush(false);
 
-	pgstat_report_stat(true);
+	if (!pgStatDiscardPending)
+	{
+		/*
+		 * If we got as far as discovering our own database ID, we can flush
+		 * out what we did so far.  Otherwise, we'd be reporting an invalid
+		 * database ID, so forget it.  (This means that accesses to
+		 * pg_database during failed backend starts might never get counted.)
+		 */
+		if (OidIsValid(MyDatabaseId))
+			pgstat_report_disconnect(MyDatabaseId);
 
-	/* there shouldn't be any pending changes left */
-	Assert(dlist_is_empty(&pgStatPending));
-	dlist_init(&pgStatPending);
+		pgstat_report_stat(true);
+
+		/* there shouldn't be any pending changes left */
+		Assert(dlist_is_empty(&pgStatPending));
+		dlist_init(&pgStatPending);
+	}
 
 	/* drop the backend stats entry */
 	if (!pgstat_drop_entry(PGSTAT_KIND_BACKEND, InvalidOid, MyProcNumber, false))
 		pgstat_request_entry_refs_gc();
 
-	pgstat_detach_shmem();
+	pgstat_detach_shmem(pgStatDiscardPending);
 
 #ifdef USE_ASSERT_CHECKING
 	pgstat_is_shutdown = true;
@@ -701,6 +780,9 @@ pgstat_initialize(void)
 		kind_info->init_backend_cb();
 	}
 
+	/* Start the interval for flushes within a transaction */
+	INSTR_TIME_SET_CURRENT_FAST(pgStatLastInXactFlush);
+
 	/* Set up a process-exit hook to clean up */
 	before_shmem_exit(pgstat_shutdown_hook, 0);
 
@@ -731,23 +813,57 @@ pgstat_initialize(void)
  * a timeout after which to call pgstat_report_stat(true), but are not
  * required to do so.
  *
- * Note that this is called only when not within a transaction, so it is fair
- * to use transaction stop time as an approximation of current time.
+ * A nonforced flush happens only outside a transaction, so it is fair to use
+ * transaction stop time as an approximation of current time.
  */
 long
 pgstat_report_stat(bool force)
 {
+	return pgstat_report_stat_internal(force, false);
+}
+
+/*
+ * Workhorse for pgstat_report_stat().  With nowait, don't wait for lock
+ * acquisition even when forced; entries that can't be locked stay pending.
+ */
+static long
+pgstat_report_stat_internal(bool force, bool nowait)
+{
 	static TimestampTz pending_since = 0;
 	static TimestampTz last_flush = 0;
 	bool		partial_flush;
+	bool		fixed_partial_flush;
 	TimestampTz now;
-	bool		nowait;
 
 	pgstat_assert_is_up();
-	Assert(IsCompletelyOutOfTransaction());
 
-	/* "absorb" the forced flush even if there's nothing to flush */
-	if (pgStatForceNextFlush)
+	pgStatFlushLockConflict = false;
+
+	/*
+	 * A forced flush may run inside a live transaction, but never while a
+	 * transaction is being started or ended.
+	 */
+	Assert(IsCompletelyOutOfTransaction() || (force && IsTransactionState()));
+
+	/*
+	 * An exit callback may report stats after a FATAL error was raised during
+	 * a flush.  Don't flush if the pending stats are to be discarded.
+	 */
+	pgstat_cleanup_interrupted_flush(false);
+	if (pgStatDiscardPending)
+		return 0;
+
+	/* a prior flush must have cleared this, even if it errored out */
+	Assert(!pgStatFlushInProgress);
+	Assert(pgStatCurrentFlushEntry == NULL);
+	Assert(!pgStatFlushInCallback);
+
+	/*
+	 * "absorb" the forced flush even if there's nothing to flush.  Within a
+	 * transaction the flush is forced already, so don't reset
+	 * pgStatForceNextFlush; the flush at transaction end consumes it.
+	 */
+	if (pgStatForceNextFlush && IsCompletelyOutOfTransaction())
 	{
 		force = true;
 		pgStatForceNextFlush = false;
@@ -803,60 +919,168 @@ pgstat_report_stat(bool force)
 	pgstat_update_dbstats(now);
 
 	/* don't wait for lock acquisition when !force */
-	nowait = !force;
+	nowait = nowait || !force;
 
 	partial_flush = false;
+	fixed_partial_flush = false;
 
-	/* flush of variable-numbered stats tracked in pending entries list */
-	partial_flush |= pgstat_flush_pending_entries(nowait);
+	pgStatFlushInProgress = true;
+	pgStatFlushStartedInExit = proc_exit_inprogress;
 
-	/* flush of other stats kinds */
-	if (pgstat_report_fixed)
+	/* Clear flush-pass state before leaving this flush. */
+	PG_TRY();
 	{
-		for (PgStat_Kind kind = PGSTAT_KIND_MIN; kind <= PGSTAT_KIND_MAX; kind++)
+		/* flush of variable-numbered stats tracked in pending entries list */
+		partial_flush |= pgstat_flush_pending_entries(nowait);
+
+		/* flush of other stats kinds */
+		if (pgstat_report_fixed)
 		{
-			const PgStat_KindInfo *kind_info = pgstat_get_kind_info(kind);
+			bool		xact_boundary = IsCompletelyOutOfTransaction();
 
-			if (!kind_info)
-				continue;
-			if (!kind_info->flush_static_cb)
-				continue;
+			for (PgStat_Kind kind = PGSTAT_KIND_MIN; kind <= PGSTAT_KIND_MAX; kind++)
+			{
+				const PgStat_KindInfo *kind_info = pgstat_get_kind_info(kind);
 
-			partial_flush |= kind_info->flush_static_cb(nowait);
+				if (!kind_info)
+					continue;
+				if (!kind_info->flush_static_cb)
+					continue;
+
+				/*
+				 * Within a transaction, skip kinds without
+				 * flush_in_transaction, keeping pgstat_report_fixed set for
+				 * the transaction boundary.
+				 */
+				if (!xact_boundary && !kind_info->flush_in_transaction)
+				{
+					fixed_partial_flush = true;
+					continue;
+				}
+
+				pgStatFlushInCallback = true;
+				if (kind_info->flush_static_cb(nowait, xact_boundary))
+				{
+					fixed_partial_flush = true;
+					pgStatFlushLockConflict = true;
+				}
+				pgStatFlushInCallback = false;
+			}
 		}
 	}
-
-	last_flush = now;
+	PG_FINALLY();
+	{
+		pgStatCurrentFlushEntry = NULL;
+		pgStatFlushInCallback = false;
+		pgStatFlushInProgress = false;
+		pgStatFlushStartedInExit = false;
+	}
+	PG_END_TRY();
 
 	/*
-	 * If some of the pending stats could not be flushed due to lock
-	 * contention, let the caller know when to retry.
+	 * Once the fixed-numbered stats are all flushed, they don't need to be
+	 * flushed again, even if variable-numbered stats stay pending, as they do
+	 * within a transaction.
 	 */
+	if (!fixed_partial_flush)
+		pgstat_report_fixed = false;
+	partial_flush |= fixed_partial_flush;
+
+	/*
+	 * In-transaction flushes don't advance last_flush or pending_since, so
+	 * that they don't delay the flush at transaction end.
+	 */
+	if (IsCompletelyOutOfTransaction())
+		last_flush = now;
+
+	/* Let the caller know when to retry after a partial flush. */
 	if (partial_flush)
 	{
-		/* force should have prevented us from getting here */
-		Assert(!force);
+		/* with force, only active transaction state can cause a partial flush */
+		Assert(!force || !IsCompletelyOutOfTransaction());
 
 		/* remember since when stats have been pending */
-		if (pending_since == 0)
+		if (pending_since == 0 && IsCompletelyOutOfTransaction())
 			pending_since = now;
 
 		return PGSTAT_IDLE_INTERVAL;
 	}
 
 	pending_since = 0;
-	pgstat_report_fixed = false;
 
 	return 0;
 }
 
 /*
- * Force locally pending stats to be flushed during the next
- * pgstat_report_stat() call. This is useful for writing tests.
+ * Flush the pending stats that needn't wait for the end of the current
+ * transaction, at most once per PGSTAT_MIN_INTERVAL unless 'force'.  Called
+ * when idle in a transaction.  Doesn't wait for locks, and holds off cancel
+ * interrupts so that a cancel can't abort the idle transaction.  Returns
+ * PGSTAT_IDLE_INTERVAL if the flush was skipped or hit a lock conflict,
+ * else 0.
+ */
+long
+pgstat_report_stat_in_xact(bool force)
+{
+	instr_time	now;
+
+	/* stats of an aborted transaction wait for its end */
+	if (!pgstat_flush_in_transaction || !IsTransactionState())
+		return 0;
+
+	/*
+	 * Don't expend a clock check if nothing to do, so that a statement
+	 * without stats, like BEGIN, doesn't delay the flush of the next one.
+	 */
+	if (dlist_is_empty(&pgStatPending) && !pgstat_report_fixed)
+		return 0;
+
+	INSTR_TIME_SET_CURRENT_FAST(now);
+
+	if (!force)
+	{
+		instr_time	elapsed;
+
+		elapsed = now;
+		INSTR_TIME_SUBTRACT(elapsed, pgStatLastInXactFlush);
+
+		/* a negative interval means timing_clock_source changed */
+		if (INSTR_TIME_GET_NANOSEC(elapsed) >= 0 &&
+			INSTR_TIME_GET_MILLISEC(elapsed) < PGSTAT_MIN_INTERVAL)
+			return PGSTAT_IDLE_INTERVAL;
+	}
+
+	pgStatLastInXactFlush = now;
+
+	HOLD_CANCEL_INTERRUPTS();
+	(void) pgstat_report_stat_internal(true, true);
+	RESUME_CANCEL_INTERRUPTS();
+
+	/*
+	 * Within a transaction, entries stay pending even once flushed, so only a
+	 * lock conflict leaves stats to retry before the transaction ends.
+	 */
+	return pgStatFlushLockConflict ? PGSTAT_IDLE_INTERVAL : 0;
+}
+
+/*
+ * Force locally pending stats to be flushed.  Within a transaction, flush now;
+ * the next pgstat_report_stat() call is forced too.  This is useful for
+ * tests, and to make the stats of a long-running transaction visible before
+ * it ends.
  */
 void
 pgstat_force_next_flush(void)
 {
+	/* in case an exit callback calls this after a FATAL during a flush */
+	pgstat_cleanup_interrupted_flush(true);
+
+	/* A flush callback must not call this, as that would reenter the flush. */
+	Assert(!pgStatFlushInProgress);
+
+	if (!pgStatFlushInProgress && IsTransactionState())
+		pgstat_report_stat(true);
+
 	pgStatForceNextFlush = true;
 }
 
@@ -1388,6 +1612,12 @@ pgstat_prep_pending_from_entry_ref(PgStat_EntryRef *entry_ref)
 
 	Assert(entry_ref != NULL);
 
+	/* in case an exit callback adds stats after a FATAL during a flush */
+	pgstat_cleanup_interrupted_flush(true);
+
+	/* The entry currently being flushed must not be made pending again. */
+	Assert(entry_ref != pgStatCurrentFlushEntry);
+
 	kind = entry_ref->shared_entry->key.kind;
 
 	/* need to be able to flush out */
@@ -1408,7 +1638,18 @@ pgstat_prep_pending_from_entry_ref(PgStat_EntryRef *entry_ref)
 		}
 
 		entry_ref->pending = MemoryContextAllocZero(pgStatPendingContext, entrysize);
+		entry_ref->flushed_generation = 0;
 		dlist_push_tail(&pgStatPending, &entry_ref->pending_node);
+	}
+	else if (pgStatFlushInProgress &&
+			 entry_ref->flushed_generation == pgStatFlushGeneration)
+	{
+		/*
+		 * The entry is already pending and was already visited in the current
+		 * flush pass.  Move it to the tail so the data just accumulated into
+		 * it is flushed again before the pass ends.
+		 */
+		dlist_move_tail(&pgStatPending, &entry_ref->pending_node);
 	}
 }
 
@@ -1419,6 +1660,7 @@ static bool
 pgstat_flush_pending_entries(bool nowait)
 {
 	bool		have_pending = false;
+	bool		xact_boundary = IsCompletelyOutOfTransaction();
 	dlist_node *cur = NULL;
 
 	/*
@@ -1431,7 +1673,10 @@ pgstat_flush_pending_entries(bool nowait)
 	 * So we just keep track of the next pointer in each loop iteration.
 	 */
 	if (!dlist_is_empty(&pgStatPending))
+	{
 		cur = dlist_head_node(&pgStatPending);
+		pgStatFlushGeneration++;
+	}
 
 	while (cur)
 	{
@@ -1440,25 +1685,71 @@ pgstat_flush_pending_entries(bool nowait)
 		PgStat_HashKey key = entry_ref->shared_entry->key;
 		PgStat_Kind kind = key.kind;
 		const PgStat_KindInfo *kind_info = pgstat_get_kind_info(kind);
-		bool		did_flush;
+		PgStat_FlushResult result;
 		dlist_node *next;
+
+		/*
+		 * Within a transaction, allow interrupts.  The automatic flush holds
+		 * off cancel interrupts, so that only an explicit flush can be
+		 * canceled with an ERROR here.
+		 */
+		if (!xact_boundary)
+			CHECK_FOR_INTERRUPTS();
 
 		Assert(!kind_info->fixed_amount);
 		Assert(kind_info->flush_pending_cb != NULL);
 
+		/*
+		 * Within a transaction, skip kinds without flush_in_transaction.
+		 * Don't mark the entry visited, so that data added to it later in
+		 * this pass doesn't re-queue it.
+		 */
+		if (!xact_boundary && !kind_info->flush_in_transaction)
+		{
+			have_pending = true;
+			if (dlist_has_next(&pgStatPending, cur))
+				cur = dlist_next_node(&pgStatPending, cur);
+			else
+				cur = NULL;
+			continue;
+		}
+
 		/* flush the stats, if possible */
-		did_flush = kind_info->flush_pending_cb(entry_ref, nowait);
+		pgStatCurrentFlushEntry = entry_ref;
+		pgStatFlushInCallback = true;
+		result = kind_info->flush_pending_cb(entry_ref, nowait, xact_boundary);
+		pgStatFlushInCallback = false;
+		pgStatCurrentFlushEntry = NULL;
 
-		Assert(did_flush || nowait);
+		/*
+		 * A lock conflict can only happen when we allowed the callback to
+		 * give up without waiting for a lock, and a partial flush can only
+		 * happen inside a transaction.
+		 */
+		Assert(result == PGSTAT_FLUSH_DONE ||
+			   (result == PGSTAT_FLUSH_LOCK_CONFLICT && nowait) ||
+			   (result == PGSTAT_FLUSH_PARTIAL && !xact_boundary));
 
-		/* determine next entry, before deleting the pending entry */
+		/* Mark visited, so new data added during this pass re-queues it. */
+		if (result != PGSTAT_FLUSH_LOCK_CONFLICT)
+			entry_ref->flushed_generation = pgStatFlushGeneration;
+		else
+			pgStatFlushLockConflict = true;
+
+		/*
+		 * Determine the next entry after the callback ran (it may have
+		 * re-queued an entry) and before possibly deleting the current one.
+		 */
 		if (dlist_has_next(&pgStatPending, cur))
 			next = dlist_next_node(&pgStatPending, cur);
 		else
 			next = NULL;
 
-		/* if successfully flushed, remove entry */
-		if (did_flush)
+		/*
+		 * Within a transaction keep the entry, as more stats may accumulate
+		 * into it and callers hold pointers to it (e.g. rel->pgstat_info).
+		 */
+		if (result == PGSTAT_FLUSH_DONE && xact_boundary)
 			pgstat_delete_pending_entry(entry_ref);
 		else
 			have_pending = true;
