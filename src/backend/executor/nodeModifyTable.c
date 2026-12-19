@@ -1452,6 +1452,8 @@ ExecBatchInsert(ModifyTableState *mtstate,
 	if (canSetTag && numInserted > 0)
 		estate->es_processed += numInserted;
 
+	mtstate->mt_inserted += numInserted;
+
 	/* Clean up all the slots, ready for the next batch */
 	for (i = 0; i < numSlots; i++)
 	{
@@ -4466,6 +4468,7 @@ ExecModifyTable(PlanState *pstate)
 	PlanState  *subplanstate;
 	TupleTableSlot *slot;
 	TupleTableSlot *oldSlot;
+	TupleTableSlot *inserted_tuple;
 	ItemPointerData tuple_ctid;
 	HeapTupleData oldtupdata;
 	HeapTuple	oldtuple;
@@ -4791,8 +4794,17 @@ ExecModifyTable(PlanState *pstate)
 				if (unlikely(!resultRelInfo->ri_projectNewInfoValid))
 					ExecInitInsertProjection(node, resultRelInfo);
 				slot = ExecGetInsertNewTuple(resultRelInfo, context.planSlot);
+				inserted_tuple = NULL;
 				slot = ExecInsert(&context, resultRelInfo, slot,
-								  node->canSetTag, NULL, NULL);
+								  node->canSetTag, &inserted_tuple, NULL);
+
+				/*
+				 * Count the tuple if it was inserted.  A tuple queued for
+				 * batch insertion isn't reported as inserted here;
+				 * ExecBatchInsert() counts those.
+				 */
+				if (inserted_tuple != NULL)
+					node->mt_inserted += 1;
 				break;
 
 			case CMD_UPDATE:
@@ -5065,6 +5077,7 @@ ExecInitModifyTable(ModifyTable *node, EState *estate, int eflags)
 	mtstate->resultRelInfo = palloc_array(ResultRelInfo, nrels);
 
 	mtstate->mt_merge_pending_not_matched = NULL;
+	mtstate->mt_inserted = 0;
 	mtstate->mt_merge_inserted = 0;
 	mtstate->mt_merge_updated = 0;
 	mtstate->mt_merge_deleted = 0;
