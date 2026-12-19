@@ -919,6 +919,18 @@ ExecAlterOwnerStmt(AlterOwnerStmt *stmt)
 void
 AlterObjectOwner_internal(Oid classId, Oid objectId, Oid new_ownerId)
 {
+	AlterObjectOwner_extended(classId, objectId, new_ownerId, InvalidOid);
+}
+
+/*
+ * Like AlterObjectOwner_internal, but if expected_ownerId is valid, do
+ * nothing if the object no longer exists or is owned by another role.
+ * REASSIGN OWNED needs this, as the objects it found may have changed since.
+ */
+void
+AlterObjectOwner_extended(Oid classId, Oid objectId, Oid new_ownerId,
+						  Oid expected_ownerId)
+{
 	/* For large objects, the catalog to modify is pg_largeobject_metadata */
 	Oid			catalogId = (classId == LargeObjectRelationId) ? LargeObjectMetadataRelationId : classId;
 	AttrNumber	Anum_oid = get_object_attnum_oid(catalogId);
@@ -939,13 +951,29 @@ AlterObjectOwner_internal(Oid classId, Oid objectId, Oid new_ownerId)
 	oldtup =
 		get_catalog_object_by_oid_extended(rel, Anum_oid, objectId, true);
 	if (oldtup == NULL)
+	{
+		/* Dropped since the caller found it */
+		if (OidIsValid(expected_ownerId))
+		{
+			table_close(rel, RowExclusiveLock);
+			return;
+		}
 		elog(ERROR, "cache lookup failed for object %u of catalog \"%s\"",
 			 objectId, RelationGetRelationName(rel));
+	}
 
 	datum = heap_getattr(oldtup, Anum_owner,
 						 RelationGetDescr(rel), &isnull);
 	Assert(!isnull);
 	old_ownerId = DatumGetObjectId(datum);
+
+	/* Given to another owner since the caller found it */
+	if (OidIsValid(expected_ownerId) && old_ownerId != expected_ownerId)
+	{
+		UnlockTuple(rel, &oldtup->t_self, InplaceUpdateTupleLock);
+		table_close(rel, RowExclusiveLock);
+		return;
+	}
 
 	if (Anum_namespace != InvalidAttrNumber)
 	{
