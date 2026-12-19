@@ -82,3 +82,47 @@ SELECT name, statement, parameter_types, result_types FROM pg_prepared_statement
 DEALLOCATE ALL;
 SELECT name, statement, parameter_types FROM pg_prepared_statements
     ORDER BY name;
+
+-- EXECUTE refuses a transaction control statement.  Only a protocol-level
+-- Parse can prepare one.
+BEGIN \parse xact_begin
+SAVEPOINT s \parse xact_savepoint
+RELEASE s \parse xact_release
+ROLLBACK TO s \parse xact_rollback_to
+COMMIT \parse xact_commit
+ROLLBACK \parse xact_rollback
+\set VERBOSITY sqlstate
+EXECUTE xact_begin;
+\set VERBOSITY default
+EXECUTE xact_commit;
+BEGIN;
+SAVEPOINT s;
+EXECUTE xact_savepoint;
+ROLLBACK TO s;
+EXECUTE xact_release;
+ROLLBACK TO s;
+EXECUTE xact_rollback_to;
+ROLLBACK TO s;
+EXECUTE xact_commit;
+ROLLBACK TO s;
+EXECUTE xact_rollback;
+ROLLBACK;
+-- The statement after it in the same query string does not run.
+BEGIN;
+EXECUTE xact_savepoint \; SELECT 1;
+ROLLBACK;
+-- Nor can a function get around the check.
+DO $$BEGIN EXECUTE 'EXECUTE xact_savepoint'; END$$;
+CREATE FUNCTION execute_xact_savepoint() RETURNS void
+    LANGUAGE sql AS 'EXECUTE xact_savepoint';
+SELECT execute_xact_savepoint();
+DROP FUNCTION execute_xact_savepoint();
+CREATE TEMP TABLE xact_tab AS EXECUTE xact_begin;
+-- Bind and Execute messages still run them.
+BEGIN;
+\bind_named xact_savepoint \g
+ROLLBACK TO s;
+\bind_named xact_release \g
+\bind_named xact_commit \g
+ROLLBACK TO s;		-- fails, no transaction block
+DEALLOCATE ALL;

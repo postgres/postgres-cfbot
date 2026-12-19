@@ -167,6 +167,21 @@ ExecuteQuery(ParseState *pstate,
 	/* Look it up in the hash table */
 	entry = FetchPreparedStatement(stmt->name, true);
 
+	/*
+	 * PREPARE does not accept transaction control statements, but a Parse
+	 * message does.  Running one here would change the transaction state
+	 * behind the back of the caller, which does not know that the EXECUTE is
+	 * a transaction command and would carry on with the next statement before
+	 * the change is finished.
+	 */
+	if (entry->plansource->raw_parse_tree &&
+		IsA(entry->plansource->raw_parse_tree->stmt, TransactionStmt))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		/* translator: %s is a SQL statement name */
+				 errmsg("EXECUTE of transaction command %s is not allowed",
+						CreateCommandName(entry->plansource->raw_parse_tree->stmt))));
+
 	/* Shouldn't find a non-fixed-result cached plan */
 	if (!entry->plansource->fixed_result)
 		elog(ERROR, "EXECUTE does not support variable-result cached plans");
