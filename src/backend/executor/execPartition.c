@@ -87,6 +87,9 @@
  * max_partitions
  *		The current allocated size of the 'partitions' array.
  *
+ * partition_directory
+ *		Directory used to look up partition descriptors for tuple routing.
+ *
  * memcxt
  *		Memory context used to allocate subsidiary structs.
  *-----------------------
@@ -102,6 +105,7 @@ struct PartitionTupleRouting
 	bool	   *is_borrowed_rel;
 	int			num_partitions;
 	int			max_partitions;
+	PartitionDirectory partition_directory;
 	MemoryContext memcxt;
 };
 
@@ -167,8 +171,7 @@ static void ExecInitRoutingInfo(ModifyTableState *mtstate,
 								ResultRelInfo *partRelInfo,
 								int partidx,
 								bool is_borrowed_rel);
-static PartitionDispatch ExecInitPartitionDispatchInfo(EState *estate,
-													   PartitionTupleRouting *proute,
+static PartitionDispatch ExecInitPartitionDispatchInfo(PartitionTupleRouting *proute,
 													   Oid partoid, PartitionDispatch parent_pd,
 													   int partidx, ResultRelInfo *rootResultRelInfo);
 static void FormPartitionKeyDatum(PartitionDispatch pd,
@@ -235,11 +238,20 @@ ExecSetupPartitionTupleRouting(EState *estate, Relation rel)
 	/* Rest of members initialized by zeroing */
 
 	/*
+	 * Runtime pruning includes detach-pending partitions.  Use a separate
+	 * directory for routing so that read-committed transactions can omit
+	 * those partitions.
+	 */
+	proute->partition_directory =
+		CreatePartitionDirectory(estate->es_query_cxt,
+								 !IsolationUsesXactSnapshot());
+
+	/*
 	 * Initialize this table's PartitionDispatch object.  Here we pass in the
 	 * parent as NULL as we don't need to care about any parent of the target
 	 * partitioned table.
 	 */
-	ExecInitPartitionDispatchInfo(estate, proute, RelationGetRelid(rel),
+	ExecInitPartitionDispatchInfo(proute, RelationGetRelid(rel),
 								  NULL, 0, NULL);
 
 	return proute;
@@ -417,8 +429,7 @@ ExecFindPartition(ModifyTableState *mtstate,
 				 * Create the new PartitionDispatch.  We pass the current one
 				 * in as the parent PartitionDispatch
 				 */
-				subdispatch = ExecInitPartitionDispatchInfo(estate,
-															proute,
+				subdispatch = ExecInitPartitionDispatchInfo(proute,
 															partdesc->oids[partidx],
 															dispatch, partidx,
 															mtstate->rootResultRelInfo);
@@ -1207,8 +1218,7 @@ ExecInitRoutingInfo(ModifyTableState *mtstate,
  *		PartitionDispatch later.
  */
 static PartitionDispatch
-ExecInitPartitionDispatchInfo(EState *estate,
-							  PartitionTupleRouting *proute, Oid partoid,
+ExecInitPartitionDispatchInfo(PartitionTupleRouting *proute, Oid partoid,
 							  PartitionDispatch parent_pd, int partidx,
 							  ResultRelInfo *rootResultRelInfo)
 {
@@ -1217,19 +1227,6 @@ ExecInitPartitionDispatchInfo(EState *estate,
 	PartitionDispatch pd;
 	int			dispatchidx;
 	MemoryContext oldcxt;
-
-	/*
-	 * For data modification, it is better that executor does not include
-	 * partitions being detached, except when running in snapshot-isolation
-	 * mode.  This means that a read-committed transaction immediately gets a
-	 * "no partition for tuple" error when a tuple is inserted into a
-	 * partition that's being detached concurrently, but a transaction in
-	 * repeatable-read mode can still use such a partition.
-	 */
-	if (estate->es_partition_directory == NULL)
-		estate->es_partition_directory =
-			CreatePartitionDirectory(estate->es_query_cxt,
-									 !IsolationUsesXactSnapshot());
 
 	oldcxt = MemoryContextSwitchTo(proute->memcxt);
 
@@ -1242,7 +1239,7 @@ ExecInitPartitionDispatchInfo(EState *estate,
 		rel = table_open(partoid, RowExclusiveLock);
 	else
 		rel = proute->partition_root;
-	partdesc = PartitionDirectoryLookup(estate->es_partition_directory, rel);
+	partdesc = PartitionDirectoryLookup(proute->partition_directory, rel);
 
 	pd = (PartitionDispatch) palloc(offsetof(PartitionDispatchData, indexes) +
 									partdesc->nparts * sizeof(int));
@@ -1386,6 +1383,8 @@ ExecCleanupTupleRouting(ModifyTableState *mtstate,
 		ExecCloseIndices(resultRelInfo);
 		table_close(resultRelInfo->ri_RelationDesc, NoLock);
 	}
+
+	DestroyPartitionDirectory(proute->partition_directory);
 }
 
 /* ----------------
