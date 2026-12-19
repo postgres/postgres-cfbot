@@ -1932,8 +1932,10 @@ cost_recursive_union(Path *runion, Path *nrterm, Path *rterm)
  *		cpu = comparison_cost * t * log2(t)
  *
  * If the sort is bounded (i.e., only the first k result tuples are needed)
- * and k tuples can fit into sort_mem, we use a heap method that keeps only
- * k tuples in the heap; this will require about t*log2(k) tuple comparisons.
+ * and k tuples can fit into sort_mem, only the k smallest tuples are kept.
+ * Each input tuple then costs about one comparison to accept or reject, and
+ * arranging the k survivors adds about k*log2(k), so the whole bounded sort
+ * runs in roughly t + k*log2(k) comparisons.
  *
  * The disk traffic is assumed to be 3/4ths sequential and 1/4th random
  * accesses (XXX can't we refine that guess?)
@@ -2015,12 +2017,14 @@ cost_tuplesort(Cost *startup_cost, Cost *run_cost,
 	else if (tuples > 2 * output_tuples || input_bytes > sort_mem_bytes)
 	{
 		/*
-		 * We'll use a bounded heap-sort keeping just K tuples in memory, for
-		 * a total number of tuple comparisons of N log2 K; but the constant
-		 * factor is a bit higher than for quicksort.  Tweak it so that the
-		 * cost curve is continuous at the crossover point.
+		 * We'll use a bounded sort keeping just the K smallest tuples in
+		 * memory, for a total of about N comparisons plus K log2 K to sort
+		 * the survivors; but the constant factor is a bit higher than for
+		 * quicksort.  Tweak it so that the cost curve is continuous at the
+		 * crossover point.
 		 */
-		*startup_cost = comparison_cost * tuples * LOG2(2.0 * output_tuples);
+		*startup_cost = comparison_cost *
+			(tuples + output_tuples * LOG2(2.0 * output_tuples));
 	}
 	else
 	{
