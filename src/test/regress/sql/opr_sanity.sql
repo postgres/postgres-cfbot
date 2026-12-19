@@ -517,6 +517,11 @@ WHERE c.castmethod = 'b' AND
                     k.castsource = c.casttarget AND
                     k.casttarget = c.castsource);
 
+-- List built-in casts whose function is not error safe
+SELECT c.castsource::regtype, c.casttarget::regtype, p.proname, p.prosrc
+FROM pg_cast c JOIN pg_proc p ON p.oid = c.castfunc
+WHERE c.oid < 16384 AND NOT p.proerrorsafe
+ORDER BY 1, 2;
 
 -- **************** pg_conversion ****************
 
