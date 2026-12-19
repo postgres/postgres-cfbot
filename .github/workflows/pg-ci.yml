@@ -1226,7 +1226,7 @@ jobs:
         -Dsystemd=enabled
         -Duuid=ossp
 
-      PARALLEL_CHECKS: 7
+      PARALLEL_CHECKS: 8
 
     steps:
       - *nix_sysinfo_step
@@ -1328,20 +1328,24 @@ jobs:
           #
           # - Run both in the same ninja invocation to increase parallelism, use
           #   -k 0 to get the result of both
-          # - Use -fmax-errors, as particularly cpluspluscheck can be very verbose
+          # - Limit the number of reported errors, as particularly
+          #   cpluspluscheck can be very verbose
+          # - Run the checks with both compilers, they diagnose meaningfully
+          #   different things in headers, especially in C++ mode
           ###
-          - name: headerscheck + cpluspluscheck
+          - name: headerscheck + cpluspluscheck (gcc)
             if: ${{ !cancelled() }}
             env:
-              BUILD_DIR: build/headers_cplusplus
+              BUILD_DIR: build/headers_cplusplus-gcc
               CONF: ${{env.MESON_COMMON_FEATURES}} ${{env.MESON_FEATURES}}
               CC: ccache gcc
               CXX: ccache g++
               EXTRAFLAGS: -fmax-errors=10
-            run: |
+            run: &headerscheck_cmd |
               echo "::group::configure"
               meson setup \
                 -Dwerror=true \
+                -Dcassert=true \
                 -Ddebug=false \
                 ${{env.CONF}} \
                 "$BUILD_DIR"
@@ -1349,6 +1353,16 @@ jobs:
 
               ninja -C "$BUILD_DIR" --quiet -j "$NINJA_JOBS" -k 0 \
                 headerscheck cpluspluscheck
+
+          - name: headerscheck + cpluspluscheck (clang)
+            if: ${{ !cancelled() }}
+            env:
+              BUILD_DIR: build/headers_cplusplus-clang
+              CONF: ${{env.MESON_COMMON_FEATURES}} ${{env.MESON_FEATURES}}
+              CC: ccache clang
+              CXX: ccache clang++
+              EXTRAFLAGS: -ferror-limit=10
+            run: *headerscheck_cmd
 
       - *ccache_decide_save_step
       - *ccache_save_step
