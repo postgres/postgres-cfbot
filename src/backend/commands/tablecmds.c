@@ -772,6 +772,9 @@ static List *GetParentedForeignKeyRefs(Relation partition);
 static void ATDetachCheckNoForeignKeyRefs(Relation partition);
 static char GetAttributeCompression(Oid atttypid, const char *compression);
 static char GetAttributeStorage(Oid atttypid, const char *storagemode);
+static void ATPrepSetExpression(List **wqueue, AlteredTableInfo *tab, Relation rel,
+								AlterTableCmd *cmd, bool recurse, bool recursing,
+								LOCKMODE lockmode);
 
 
 /* ----------------------------------------------------------------
@@ -5098,6 +5101,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 			ATSimplePermissions(cmd->subtype, rel,
 								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_FOREIGN_TABLE);
 			ATSimpleRecursion(wqueue, rel, cmd, recurse, lockmode, context);
+			ATPrepSetExpression(wqueue, tab, rel, cmd, recurse, recursing, lockmode);
 			pass = AT_PASS_SET_EXPRESSION;
 			break;
 		case AT_DropExpression: /* ALTER COLUMN DROP EXPRESSION */
@@ -9420,6 +9424,90 @@ ATExecSetExpression(AlteredTableInfo *tab, Relation rel, const char *colName,
 	ObjectAddressSubSet(address, RelationRelationId,
 						RelationGetRelid(rel), attnum);
 	return address;
+}
+
+/*
+ * ALTER TABLE ALTER COLUMN SET EXPRESSION
+ */
+static void
+ATPrepSetExpression(List **wqueue, AlteredTableInfo *tab, Relation rel,
+					AlterTableCmd *cmd, bool recurse, bool recursing,
+					LOCKMODE lockmode)
+{
+	char	   *colName = cmd->name;
+	Form_pg_attribute attTup;
+	AttrNumber	attnum;
+	HeapTuple	tuple;
+
+	tuple = SearchSysCacheAttName(RelationGetRelid(rel),
+								  colName);
+	if (!HeapTupleIsValid(tuple))
+	{
+		/*
+		 * If a newly added generated column has its generation expression set
+		 * in the same command, the column has not been installed yet, so the
+		 * attribute lookup will return false.
+		 */
+		return;
+	}
+	attTup = (Form_pg_attribute) GETSTRUCT(tuple);
+	attnum = attTup->attnum;
+
+	ReleaseSysCache(tuple);
+
+	if (recursing)
+		return;
+
+	RememberAllDependentForRebuilding(tab, AT_SetExpression, rel, attnum, colName);
+
+	RememberWholeRowDependentForRebuilding(tab, AT_SetExpression, rel);
+
+	if (tab->changedConstraintOids != NIL || tab->changedIndexOids != NIL)
+	{
+		bool		has_children = has_subclass(RelationGetRelid(rel));
+		bool		has_parent = has_superclass(RelationGetRelid(rel));
+
+		/*
+		 * With ALTER TABLE ONLY, dependent objects such as constraints and
+		 * indexes can't be rebuilt when the table is part of an inheritance
+		 * or partitioning hierarchy.  For a parent table, the rebuild would
+		 * have to cascade to its children, which contradicts ONLY.  For a
+		 * child table, those objects may be inherited from its parent, so
+		 * they can't be rebuilt on the child alone.
+		 */
+		if (!recurse && (has_children || has_parent))
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("ALTER TABLE ONLY ... SET EXPRESSION is not supported for generated columns with dependent objects in an inheritance hierarchy"),
+					errdetail("Dependent objects, such as constraints and indexes, would also need to be rebuilt on related parent or child tables."));
+
+		/*
+		 * A child table's dependent objects may be inherited from its parent,
+		 * such as partitioned indexes, so they can't be rebuilt
+		 * independently.
+		 */
+		if (has_parent)
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("cannot use ALTER TABLE ... SET EXPRESSION on a child table with dependent objects"),
+					errdetail("Dependent objects, such as constraints and indexes, cannot be rebuilt on a child table independently of its parent."));
+	}
+
+	/*
+	 * This is phase 1, so it's fine to set these to NULL; they are looked up
+	 * again later.
+	 */
+	tab->changedConstraintOids = NIL;
+	tab->changedConstraintDefs = NIL;
+	tab->changedIndexOids = NIL;
+	tab->changedIndexDefs = NIL;
+	tab->replicaIdentityIndex = NULL;
+	tab->clusterOnIndex = NULL;
+	tab->changedStatisticsOids = NIL;
+	tab->changedStatisticsDefs = NIL;
+	tab->changedStatisticsOwners = NIL;
+	tab->changedConstraintOids = NIL;
+	tab->changedIndexOids = NIL;
 }
 
 /*
