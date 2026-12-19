@@ -16,6 +16,14 @@
 #include "catalog/index.h"
 #include "replication/logicalproto.h"
 
+/*
+ * Value of LogicalRepRelMapEntry.last_unapplied_state when nothing has been
+ * reported.  It is compared with the entry's sync state, so it must differ
+ * from every SUBREL_STATE_* value in pg_subscription_rel.h, including
+ * SUBREL_STATE_UNKNOWN ('\0').
+ */
+#define SUBREL_STATE_LAST_UNAPPLIED_NONE	'?'
+
 typedef struct LogicalRepRelMapEntry
 {
 	LogicalRepRelation remoterel;	/* key is remoterel.remoteid */
@@ -41,6 +49,22 @@ typedef struct LogicalRepRelMapEntry
 	/* Sync state. */
 	char		state;
 	XLogRecPtr	statelsn;
+
+	/*
+	 * What report_unapplied_change() last reported: the sync state, the local
+	 * relation, and the hash value of its SUBSCRIPTIONRELMAP syscache entry.
+	 * The state is SUBREL_STATE_LAST_UNAPPLIED_NONE if there is nothing to
+	 * remember, and must be set whenever the entry is zeroed, as zero is
+	 * SUBREL_STATE_UNKNOWN.
+	 *
+	 * These are kept when the entry is rebuilt for the same relation under
+	 * the same name.  The state is reset when changes for the relation are
+	 * applied or its pg_subscription_rel row changes, so a later skip is
+	 * reported again.  Not used in partition map entries.
+	 */
+	char		last_unapplied_state;
+	Oid			last_unapplied_relid;
+	uint32		last_unapplied_hashvalue;
 } LogicalRepRelMapEntry;
 
 extern void logicalrep_relmap_update(LogicalRepRelation *remoterel);
