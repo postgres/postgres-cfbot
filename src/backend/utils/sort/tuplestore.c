@@ -247,6 +247,14 @@ struct Tuplestorestate
 	 */
 	int64		putstart;
 	void	   *puttuple;
+
+	/*
+	 * The functions that put and get a tuple in the current state, chosen by
+	 * set_access() whenever the state changes.  put is put_undo while a put
+	 * that may fail is under way, and stays so if it failed.
+	 */
+	void		(*put) (Tuplestorestate *state, void *tuple);
+	void	   *(*get) (Tuplestorestate *state, bool forward, bool *should_free);
 };
 
 /*
@@ -270,6 +278,16 @@ struct Tuplestorestate
 #define PUT_FAILED(state) \
 	((state)->puttuple != NULL || (state)->putstart >= 0 || \
 	 ((state)->status != TSS_INMEM && (state)->memtuples != NULL))
+
+/*
+ * Undo a failed put before forming the next tuple, so that an error in the
+ * undo leaks no new tuple.  Only put_undo can mean that a put failed.
+ */
+#define UNDO_FAILED_PUT(state) \
+	do { \
+		if (unlikely((state)->put == put_undo)) \
+			undo_failed_put(state); \
+	} while (0)
 
 /*--------------------
  *
@@ -317,7 +335,19 @@ struct Tuplestorestate
 static Tuplestorestate *tuplestore_begin_common(int eflags,
 												bool interXact,
 												int maxKBytes);
-static void tuplestore_puttuple_common(Tuplestorestate *state, void *tuple);
+static void set_access(Tuplestorestate *state);
+static void put_inmem(Tuplestorestate *state, void *tuple);
+static void put_writefile(Tuplestorestate *state, void *tuple);
+static void put_readfile(Tuplestorestate *state, void *tuple);
+static void put_undo(Tuplestorestate *state, void *tuple);
+static void *get_inmem(Tuplestorestate *state, bool forward,
+					   bool *should_free);
+static void *get_writefile(Tuplestorestate *state, bool forward,
+						   bool *should_free);
+static void *get_readfile(Tuplestorestate *state, bool forward,
+						  bool *should_free);
+static void *get_readfile_index(Tuplestorestate *state, bool forward,
+								bool *should_free);
 static void dumptuples(Tuplestorestate *state);
 static void begin_idxfile(Tuplestorestate *state);
 static void end_idxfile(Tuplestorestate *state);
@@ -405,6 +435,8 @@ tuplestore_begin_common(int eflags, bool interXact, int maxKBytes)
 	state->readptrs[0].idxheldblk = -1;
 	state->writeblk = -1;
 	state->idxwriteblk = -1;
+
+	set_access(state);
 
 	return state;
 }
@@ -647,6 +679,7 @@ tuplestore_clear(Tuplestorestate *state)
 		readptr->row = 0;
 		readptr->current = 0;
 	}
+	set_access(state);
 }
 
 /*
@@ -903,9 +936,7 @@ tuplestore_puttupleslot(Tuplestorestate *state,
 	MinimalTuple tuple;
 	MemoryContext oldcxt;
 
-	/* Undo a failed put first, so that an error there leaks no new tuple */
-	if (unlikely(PUT_FAILED(state)))
-		undo_failed_put(state);
+	UNDO_FAILED_PUT(state);
 
 	oldcxt = MemoryContextSwitchTo(state->context);
 
@@ -915,7 +946,8 @@ tuplestore_puttupleslot(Tuplestorestate *state,
 	tuple = ExecCopySlotMinimalTuple(slot);
 	USEMEM(state, GetMemoryChunkSpace(tuple));
 
-	tuplestore_puttuple_common(state, tuple);
+	check_read_pointer_rows(state);
+	state->put(state, tuple);
 
 	MemoryContextSwitchTo(oldcxt);
 }
@@ -929,8 +961,7 @@ tuplestore_puttuple(Tuplestorestate *state, HeapTuple tuple)
 {
 	MemoryContext oldcxt;
 
-	if (unlikely(PUT_FAILED(state)))
-		undo_failed_put(state);
+	UNDO_FAILED_PUT(state);
 
 	oldcxt = MemoryContextSwitchTo(state->context);
 
@@ -940,7 +971,8 @@ tuplestore_puttuple(Tuplestorestate *state, HeapTuple tuple)
 	 */
 	tuple = COPYTUP(state, tuple);
 
-	tuplestore_puttuple_common(state, tuple);
+	check_read_pointer_rows(state);
+	state->put(state, tuple);
 
 	MemoryContextSwitchTo(oldcxt);
 }
@@ -956,173 +988,220 @@ tuplestore_putvalues(Tuplestorestate *state, TupleDesc tdesc,
 	MinimalTuple tuple;
 	MemoryContext oldcxt;
 
-	if (unlikely(PUT_FAILED(state)))
-		undo_failed_put(state);
+	UNDO_FAILED_PUT(state);
 
 	oldcxt = MemoryContextSwitchTo(state->context);
 
 	tuple = heap_form_minimal_tuple(tdesc, values, isnull, 0);
 	USEMEM(state, GetMemoryChunkSpace(tuple));
 
-	tuplestore_puttuple_common(state, tuple);
+	check_read_pointer_rows(state);
+	state->put(state, tuple);
 
 	MemoryContextSwitchTo(oldcxt);
 }
 
+/*
+ * set_access - choose the put and get functions for the store's state
+ *
+ * This runs right after every change of state, before anything that can
+ * fail, so that a put or a get does not test the state.  After a put that
+ * failed part way, put_undo is chosen.
+ */
 static void
-tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
+set_access(Tuplestorestate *state)
+{
+	switch (state->status)
+	{
+		case TSS_INMEM:
+			state->put = put_inmem;
+			state->get = get_inmem;
+			break;
+		case TSS_WRITEFILE:
+			state->put = put_writefile;
+			state->get = get_writefile;
+			break;
+		case TSS_READFILE:
+			state->put = put_readfile;
+			state->get = state->idxfile ? get_readfile_index : get_readfile;
+			break;
+	}
+	if (PUT_FAILED(state))
+		state->put = put_undo;
+}
+
+/*
+ * put_inmem - put a tuple into the array, or dump the store to a file
+ */
+static void
+put_inmem(Tuplestorestate *state, void *tuple)
+{
+	TSReadPointer *readptr;
+	int			i;
+
+	/*
+	 * Grow the array as needed.  We try while one free slot remains; if that
+	 * fails, the tuple is not stashed and we switch to tape-based operation.
+	 */
+	if (unlikely(state->memtupcount >= state->memtupsize - 1))
+	{
+		state->put = put_undo;
+		state->puttuple = tuple;
+		(void) grow_memtuples(state);
+		state->puttuple = NULL;
+		state->put = put_inmem;
+		Assert(state->memtupcount < state->memtupsize);
+	}
+
+	/* Stash the tuple if it leaves array slots and memory to spare */
+	if (likely(state->memtupcount + 1 < state->memtupsize && !LACKMEM(state)))
+	{
+		state->memtuples[state->memtupcount++] = tuple;
+		state->tuples++;
+
+		/* Update read pointers as needed; see API spec above */
+		readptr = state->readptrs;
+		for (i = 0; i < state->readptrcount; readptr++, i++)
+		{
+			if (readptr->eof_reached && i != state->activeptr)
+			{
+				readptr->eof_reached = false;
+				readptr->row = state->tuples - 1;
+				readptr->current = state->memtupcount - 1;
+			}
+		}
+		return;
+	}
+
+	/*
+	 * Nope; time to switch to tape-based operation.  Check temp_file_limit
+	 * for the whole dump and the tuple first, so that exceeding it refuses
+	 * only the tuple and leaves the store in memory, with no file.  The count
+	 * includes bytes that would stay in buffers.
+	 */
+	if (temp_file_limit >= 0 &&
+		TempFileLimitExceeded(dump_file_size(state, tuple)))
+	{
+		FREEMEM(state, GetMemoryChunkSpace(tuple));
+		heap_free_minimal_tuple(tuple);
+		ereport(ERROR,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("temporary file size exceeds \"temp_file_limit\" (%dkB)",
+						temp_file_limit)));
+	}
+
+	/* Then the file; a failure there leaves the store as it was */
+	state->put = put_undo;
+	if (state->myfile == NULL)
+	{
+		state->puttuple = tuple;
+		create_tempfile(state);
+		state->puttuple = NULL;
+	}
+
+	forget_held_blocks(state);
+
+	/*
+	 * Update the maximum space used before dumping the tuples.  It's possible
+	 * that more space will be used by the tuples in memory than the space
+	 * that will be used on disk.
+	 */
+	tuplestore_updatemax(state);
+
+	/*
+	 * A dump that fails part way leaves the tuple for the next put to free,
+	 * as undo_failed_put() then finishes the dump without it.  A get then
+	 * finishes it too, through get_writefile().
+	 */
+	state->puttuple = tuple;
+	begin_idxfile(state);
+	state->status = TSS_WRITEFILE;
+	set_access(state);
+	dumptuples(state);
+	state->puttuple = NULL;
+	set_access(state);
+
+	/* Now write the tuple as in the file state */
+	put_writefile(state, tuple);
+}
+
+/*
+ * put_writefile - write a tuple at the end of the file
+ */
+static void
+put_writefile(Tuplestorestate *state, void *tuple)
 {
 	TSReadPointer *readptr;
 	int			i;
 	int64		start;
 
-	check_read_pointer_rows(state);
+	/* The put functions undid any failed put before this one */
+	Assert(!PUT_FAILED(state));
 
-	switch (state->status)
+	/*
+	 * Write the tuple first, and change nothing else until it is all written,
+	 * so that a failed write can be undone by truncating the file back to
+	 * where it started.
+	 */
+	state->put = put_undo;
+	start = BufFileTellPos(state->myfile);
+	state->putstart = start;
+	state->puttuple = tuple;
+	WRITETUP(state, tuple);
+	state->puttuple = NULL;
+
+	if (state->idxfile)
+		append_tuple_end(state, state->tuples, BufFileTellPos(state->myfile));
+
+	/* Update read pointers as needed; see API spec above */
+	readptr = state->readptrs;
+	for (i = 0; i < state->readptrcount; readptr++, i++)
 	{
-		case TSS_INMEM:
-
-			/*
-			 * Grow the array as needed.  We try while one free slot remains;
-			 * if that fails, the tuple is not stashed and we switch to
-			 * tape-based operation.
-			 */
-			if (state->memtupcount >= state->memtupsize - 1)
-			{
-				state->puttuple = tuple;
-				(void) grow_memtuples(state);
-				state->puttuple = NULL;
-				Assert(state->memtupcount < state->memtupsize);
-			}
-
-			/* Stash the tuple if it leaves array slots and memory to spare */
-			if (state->memtupcount + 1 < state->memtupsize && !LACKMEM(state))
-			{
-				state->memtuples[state->memtupcount++] = tuple;
-				state->tuples++;
-
-				/* Update read pointers as needed; see API spec above */
-				readptr = state->readptrs;
-				for (i = 0; i < state->readptrcount; readptr++, i++)
-				{
-					if (readptr->eof_reached && i != state->activeptr)
-					{
-						readptr->eof_reached = false;
-						readptr->row = state->tuples - 1;
-						readptr->current = state->memtupcount - 1;
-					}
-				}
-				return;
-			}
-
-			/*
-			 * Nope; time to switch to tape-based operation.  Check
-			 * temp_file_limit for the whole dump and the tuple first, so that
-			 * exceeding it refuses only the tuple and leaves the store in
-			 * memory, with no file.  The count includes bytes that would stay
-			 * in buffers.
-			 */
-			if (temp_file_limit >= 0 &&
-				TempFileLimitExceeded(dump_file_size(state, tuple)))
-			{
-				FREEMEM(state, GetMemoryChunkSpace(tuple));
-				heap_free_minimal_tuple(tuple);
-				ereport(ERROR,
-						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-						 errmsg("temporary file size exceeds \"temp_file_limit\" (%dkB)",
-								temp_file_limit)));
-			}
-
-			/* Then the file; a failure there leaves the store as it was */
-			if (state->myfile == NULL)
-			{
-				state->puttuple = tuple;
-				create_tempfile(state);
-				state->puttuple = NULL;
-			}
-
-			forget_held_blocks(state);
-
-			/*
-			 * Update the maximum space used before dumping the tuples.  It's
-			 * possible that more space will be used by the tuples in memory
-			 * than the space that will be used on disk.
-			 */
-			tuplestore_updatemax(state);
-
-			/*
-			 * A dump that fails part way leaves the tuple for the next call
-			 * to free, as undo_failed_put() then finishes the dump without
-			 * it.
-			 */
-			state->puttuple = tuple;
-			begin_idxfile(state);
-			state->status = TSS_WRITEFILE;
-			dumptuples(state);
-			state->puttuple = NULL;
-
-			/* Now write the tuple as in the file state */
-			tuplestore_puttuple_common(state, tuple);
-			return;
-
-		case TSS_READFILE:
-
-			/*
-			 * Switch from reading to writing.
-			 */
-			if (!state->readptrs[state->activeptr].eof_reached)
-				state->readptrs[state->activeptr].pos =
-					BufFileTellPos(state->myfile);
-			rest_position(state, state->activeptr);
-			if (BufFileSeekPos(state->myfile, BufFileSize(state->myfile),
-							   SEEK_SET) != 0)
-				ereport(ERROR,
-						(errcode_for_file_access(),
-						 errmsg("could not seek in tuplestore temporary file")));
-			start_moving(state, -1);
-			state->status = TSS_WRITEFILE;
-			pg_fallthrough;
-
-		case TSS_WRITEFILE:
-
-			/* The put functions undid any failed put before this one */
-			Assert(!PUT_FAILED(state));
-
-			/*
-			 * Write the tuple first, and change nothing else until it is all
-			 * written, so that a failed write can be undone by truncating the
-			 * file back to where it started.
-			 */
-			start = BufFileTellPos(state->myfile);
-			state->putstart = start;
-			state->puttuple = tuple;
-			WRITETUP(state, tuple);
-			state->puttuple = NULL;
-
-			if (state->idxfile)
-				append_tuple_end(state, state->tuples,
-								 BufFileTellPos(state->myfile));
-
-			/* Update read pointers as needed; see API spec above */
-			readptr = state->readptrs;
-			for (i = 0; i < state->readptrcount; readptr++, i++)
-			{
-				if (readptr->eof_reached && i != state->activeptr)
-				{
-					readptr->eof_reached = false;
-					readptr->row = state->tuples;
-					readptr->pos = start;
-					hold_block(state, i, BufFilePosBlock(start));
-				}
-			}
-
-			state->tuples++;
-			state->putstart = -1;
-			break;
-		default:
-			elog(ERROR, "invalid tuplestore state");
-			break;
+		if (readptr->eof_reached && i != state->activeptr)
+		{
+			readptr->eof_reached = false;
+			readptr->row = state->tuples;
+			readptr->pos = start;
+			hold_block(state, i, BufFilePosBlock(start));
+		}
 	}
+
+	state->tuples++;
+	state->putstart = -1;
+	state->put = put_writefile;
+}
+
+/*
+ * put_readfile - switch from reading to writing, then write a tuple
+ */
+static void
+put_readfile(Tuplestorestate *state, void *tuple)
+{
+	if (!state->readptrs[state->activeptr].eof_reached)
+		state->readptrs[state->activeptr].pos = BufFileTellPos(state->myfile);
+	rest_position(state, state->activeptr);
+	if (BufFileSeekPos(state->myfile, BufFileSize(state->myfile),
+					   SEEK_SET) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not seek in tuplestore temporary file")));
+	start_moving(state, -1);
+	state->status = TSS_WRITEFILE;
+	set_access(state);
+	put_writefile(state, tuple);
+}
+
+/*
+ * put_undo - mark a put that may have failed
+ *
+ * The put entry points undo a failed put before forming the tuple, so this is
+ * not expected to run; it undoes and puts all the same.
+ */
+static void
+put_undo(Tuplestorestate *state, void *tuple)
+{
+	undo_failed_put(state);
+	state->put(state, tuple);
 }
 
 /*
@@ -1134,162 +1213,191 @@ tuplestore_puttuple_common(Tuplestorestate *state, void *tuple)
  * EXEC_FLAG_BACKWARD, as set via randomAccess, tuplestore_set_eflags()
  * or tuplestore_alloc_read_pointer().
  */
-static void *
+static inline void *
 tuplestore_gettuple(Tuplestorestate *state, bool forward,
 					bool *should_free)
+{
+	Assert(forward ||
+		   (state->readptrs[state->activeptr].eflags & EXEC_FLAG_BACKWARD));
+	check_read_pointer_rows(state);
+
+	return state->get(state, forward, should_free);
+}
+
+/*
+ * get_inmem - get a tuple from the array
+ */
+static void *
+get_inmem(Tuplestorestate *state, bool forward, bool *should_free)
+{
+	TSReadPointer *readptr = &state->readptrs[state->activeptr];
+
+	*should_free = false;
+	if (forward)
+	{
+		if (readptr->eof_reached)
+			return NULL;
+		if (readptr->current < state->memtupcount)
+		{
+			/* We have another tuple, so return it */
+			readptr->row++;
+			return state->memtuples[readptr->current++];
+		}
+		readptr->eof_reached = true;
+		return NULL;
+	}
+
+	/*
+	 * if all tuples are fetched already then we return last tuple, else tuple
+	 * before last returned.
+	 */
+	if (readptr->eof_reached)
+	{
+		readptr->row = state->tuples;
+		readptr->current = state->memtupcount;
+		readptr->eof_reached = false;
+	}
+	else
+	{
+		if (readptr->current <= state->memtupdeleted)
+		{
+			Assert(state->rowstrimmed == 0);
+			return NULL;
+		}
+		readptr->row--;			/* last returned tuple */
+		readptr->current--;
+	}
+	if (readptr->current <= state->memtupdeleted)
+	{
+		Assert(state->rowstrimmed == 0);
+		return NULL;
+	}
+	return state->memtuples[readptr->current - 1];
+}
+
+/*
+ * get_writefile - switch from writing to reading, then get a tuple
+ */
+static void *
+get_writefile(Tuplestorestate *state, bool forward, bool *should_free)
+{
+	/* Skip state change if we'll just return NULL */
+	if (forward && state->readptrs[state->activeptr].eof_reached)
+		return NULL;
+	switch_to_readfile(state);
+	return state->get(state, forward, should_free);
+}
+
+/*
+ * get_readfile - get the next tuple from a file without an index
+ *
+ * Such a store cannot be read backward; a length word precedes each tuple.
+ */
+static void *
+get_readfile(Tuplestorestate *state, bool forward, bool *should_free)
 {
 	TSReadPointer *readptr = &state->readptrs[state->activeptr];
 	unsigned int tuplen;
 	void	   *tup;
+
+	Assert(forward);
+	*should_free = true;
+
+	/*
+	 * Stay at EOF until the tuple is read, so that a read failing part way
+	 * leaves no position for a later read to trust.
+	 */
+	if (readptr->eof_reached)
+		return NULL;
+	readptr->eof_reached = true;
+	if (readptr->row >= state->tuples)
+		return NULL;
+	BufFileReadExact(state->myfile, &tuplen, sizeof(tuplen));
+	tup = READTUP(state, tuplen);
+	readptr->eof_reached = false;
+	readptr->row++;
+	return tup;
+}
+
+/*
+ * get_readfile_index - get a tuple from a file with an index
+ */
+static void *
+get_readfile_index(Tuplestorestate *state, bool forward, bool *should_free)
+{
+	TSReadPointer *readptr = &state->readptrs[state->activeptr];
+	void	   *tup;
 	int64		newrow;
+	int64		ext[2];
 
-	Assert(forward || (readptr->eflags & EXEC_FLAG_BACKWARD));
-
-	check_read_pointer_rows(state);
-
-	switch (state->status)
+	*should_free = true;
+	if (forward)
 	{
-		case TSS_INMEM:
-			*should_free = false;
-			if (forward)
-			{
-				if (readptr->eof_reached)
-					return NULL;
-				if (readptr->current < state->memtupcount)
-				{
-					/* We have another tuple, so return it */
-					readptr->row++;
-					return state->memtuples[readptr->current++];
-				}
-				readptr->eof_reached = true;
-				return NULL;
-			}
-			else
-			{
-				/*
-				 * if all tuples are fetched already then we return last
-				 * tuple, else tuple before last returned.
-				 */
-				if (readptr->eof_reached)
-				{
-					readptr->row = state->tuples;
-					readptr->current = state->memtupcount;
-					readptr->eof_reached = false;
-				}
-				else
-				{
-					if (readptr->current <= state->memtupdeleted)
-					{
-						Assert(state->rowstrimmed == 0);
-						return NULL;
-					}
-					readptr->row--; /* last returned tuple */
-					readptr->current--;
-				}
-				if (readptr->current <= state->memtupdeleted)
-				{
-					Assert(state->rowstrimmed == 0);
-					return NULL;
-				}
-				return state->memtuples[readptr->current - 1];
-			}
-			break;
-
-		case TSS_WRITEFILE:
-			/* Skip state change if we'll just return NULL */
-			if (readptr->eof_reached && forward)
-				return NULL;
-			switch_to_readfile(state);
-			pg_fallthrough;
-
-		case TSS_READFILE:
-			*should_free = true;
-			if (forward)
-			{
-				/*
-				 * Stay at EOF until the tuple is read, so that a read failing
-				 * part way leaves no position for a later read to trust.
-				 */
-				if (readptr->eof_reached)
-					return NULL;
-				readptr->eof_reached = true;
-				if (readptr->row < state->tuples)
-				{
-					if (state->idxfile)
-						tuplen = (unsigned int)
-							(lookup_tuple_pos(state, readptr->row + 1) -
-							 BufFileTellPos(state->myfile));
-					else
-						BufFileReadExact(state->myfile, &tuplen,
-										 sizeof(tuplen));
-					tup = READTUP(state, tuplen);
-					readptr->eof_reached = false;
-					readptr->row++;
-					return tup;
-				}
-				return NULL;
-			}
-
-			/*
-			 * Backward.
-			 *
-			 * if all tuples are fetched already then we return last tuple,
-			 * else tuple before last returned, stepping back over that one.
-			 * The position stays at the start of row readptr->row, just after
-			 * the tuple returned.  Stay at EOF until the tuple is read, as a
-			 * forward read does.
-			 */
-			if (readptr->eof_reached)
-				newrow = state->tuples;
-			else if (readptr->row > state->idxbase)
-				newrow = readptr->row - 1;
-			else
-				newrow = readptr->row;
-
-			if (newrow <= state->idxbase)
-			{
-				Assert(state->rowstrimmed == 0);
-				seek_data(state, lookup_tuple_pos(state, state->rowstrimmed));
-				readptr->eof_reached = false;
-				readptr->row = state->rowstrimmed;
-				return NULL;
-			}
-			readptr->eof_reached = true;
-			{
-				int64		ext[2];
-
-				/* Both ends of the tuple in one read of the index */
-				if (BufFileSeekPos(state->idxfile,
-								   (newrow - 1 - state->idxbase) *
-								   (int64) sizeof(int64), SEEK_SET) != 0)
-					ereport(ERROR,
-							(errcode_for_file_access(),
-							 errmsg("could not seek in tuplestore index file")));
-				BufFileReadExact(state->idxfile, ext, sizeof(ext));
-
-				/*
-				 * Touch the tuple's last block first.  The row after it was
-				 * just read from there, and as the most recently used buffer
-				 * it then outlives the blocks this read takes buffers for.
-				 */
-				if ((ext[1] - 1) / BLCKSZ != ext[0] / BLCKSZ)
-				{
-					char		byte;
-
-					seek_data(state, ext[1] - 1);
-					BufFileReadExact(state->myfile, &byte, 1);
-				}
-				seek_data(state, ext[0]);
-				tup = READTUP(state, (unsigned int) (ext[1] - ext[0]));
-			}
-			readptr->eof_reached = false;
-			readptr->row = newrow;
-			return tup;
-
-		default:
-			elog(ERROR, "invalid tuplestore state");
-			return NULL;		/* keep compiler quiet */
+		/* As in get_readfile(), but the length comes from the index */
+		if (readptr->eof_reached)
+			return NULL;
+		readptr->eof_reached = true;
+		if (readptr->row >= state->tuples)
+			return NULL;
+		tup = READTUP(state, (unsigned int)
+					  (lookup_tuple_pos(state, readptr->row + 1) -
+					   BufFileTellPos(state->myfile)));
+		readptr->eof_reached = false;
+		readptr->row++;
+		return tup;
 	}
+
+	/*
+	 * Backward.
+	 *
+	 * if all tuples are fetched already then we return last tuple, else tuple
+	 * before last returned, stepping back over that one.  The position stays
+	 * at the start of row readptr->row, just after the tuple returned.  Stay
+	 * at EOF until the tuple is read, as a forward read does.
+	 */
+	if (readptr->eof_reached)
+		newrow = state->tuples;
+	else if (readptr->row > state->idxbase)
+		newrow = readptr->row - 1;
+	else
+		newrow = readptr->row;
+
+	if (newrow <= state->idxbase)
+	{
+		Assert(state->rowstrimmed == 0);
+		seek_data(state, lookup_tuple_pos(state, state->rowstrimmed));
+		readptr->eof_reached = false;
+		readptr->row = state->rowstrimmed;
+		return NULL;
+	}
+	readptr->eof_reached = true;
+
+	/* Both ends of the tuple in one read of the index */
+	if (BufFileSeekPos(state->idxfile,
+					   (newrow - 1 - state->idxbase) * (int64) sizeof(int64),
+					   SEEK_SET) != 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not seek in tuplestore index file")));
+	BufFileReadExact(state->idxfile, ext, sizeof(ext));
+
+	/*
+	 * Touch the tuple's last block first.  The row after it was just read
+	 * from there, and as the most recently used buffer it then outlives the
+	 * blocks this read takes buffers for.
+	 */
+	if ((ext[1] - 1) / BLCKSZ != ext[0] / BLCKSZ)
+	{
+		char		byte;
+
+		seek_data(state, ext[1] - 1);
+		BufFileReadExact(state->myfile, &byte, 1);
+	}
+	seek_data(state, ext[0]);
+	tup = READTUP(state, (unsigned int) (ext[1] - ext[0]));
+	readptr->eof_reached = false;
+	readptr->row = newrow;
+	return tup;
 }
 
 /*
@@ -1749,6 +1857,7 @@ switch_to_readfile(Tuplestorestate *state)
 					 errmsg("could not seek in tuplestore temporary file")));
 	start_moving(state, state->activeptr);
 	state->status = TSS_READFILE;
+	set_access(state);
 }
 
 /*
@@ -1756,7 +1865,7 @@ switch_to_readfile(Tuplestorestate *state)
  *
  * The failed put's tuple was never added to the store, so it is freed here.
  * A failed write is undone by truncating the file back to putstart, as the
- * put changed nothing else (see tuplestore_puttuple_common()).  A dump that
+ * put changed nothing else (see put_writefile()).  A dump that
  * failed part way is finished without the tuple, so the store then holds the
  * rows it held before, in the file.  If that fails again, the next call
  * retries it.
@@ -1771,7 +1880,10 @@ undo_failed_put(Tuplestorestate *state)
 		state->puttuple = NULL;
 	}
 	if (state->status == TSS_INMEM)
+	{
+		set_access(state);
 		return;
+	}
 	if (state->putstart >= 0)
 	{
 		/* This also moves the file's position back to there */
@@ -1792,6 +1904,7 @@ undo_failed_put(Tuplestorestate *state)
 	}
 	if (state->memtuples != NULL)
 		dumptuples(state);
+	set_access(state);
 }
 
 /*
