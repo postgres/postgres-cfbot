@@ -380,7 +380,7 @@ WalSndErrorCleanup(void)
 {
 	LWLockReleaseAll();
 	ConditionVariableCancelSleep();
-	pgstat_report_wait_end();
+	pgstat_report_wait_end_abort();
 	pgaio_error_cleanup();
 
 	if (xlogreader != NULL && xlogreader->seg.ws_file >= 0)

@@ -98,6 +98,9 @@ InitPostmasterChild(void)
 {
 	IsUnderPostmaster = true;	/* we are a postmaster subprocess now */
 
+	/* don't inherit the postmaster's wait event timing state */
+	pgstat_wait_event_timing_child_init();
+
 	/*
 	 * Start our win32 signal implementation. This has to be done after we
 	 * read the backend variables, because we need to pick up the signal pipe
