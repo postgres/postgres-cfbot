@@ -42,6 +42,16 @@ EXECUTE <replaceable class="parameter">name</replaceable> [ ( <replaceable class
   </para>
 
   <para>
+   A statement prepared with the <literal>Parse</literal> message of the
+   extended query protocol (see <xref linkend="protocol-flow-ext-query"/>)
+   can also be executed with <command>EXECUTE</command>, unless it is a
+   transaction control statement such as <command>BEGIN</command>,
+   <command>COMMIT</command> or <command>SAVEPOINT</command>.  Such a
+   statement can only be executed with the protocol's
+   <literal>Bind</literal> and <literal>Execute</literal> messages.
+  </para>
+
+  <para>
    If the <command>PREPARE</command> statement that created the statement
    specified some parameters, a compatible set of parameters must be
    passed to the <command>EXECUTE</command> statement, or else an
