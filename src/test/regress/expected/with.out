@@ -2988,13 +2988,11 @@ SELECT q1 FROM
   SELECT q1, (SELECT q2 FROM t_cte WHERE t_cte.q1 = i8.q1) AS t_sub
   FROM int8_tbl i8
 ) ss;
-              QUERY PLAN              
---------------------------------------
- Subquery Scan on ss
-   Output: ss.q1
-   ->  Seq Scan on public.int8_tbl i8
-         Output: i8.q1, NULL::bigint
-(4 rows)
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on public.int8_tbl i8
+   Output: i8.q1
+(2 rows)
 
 SELECT q1 FROM
 (
@@ -3010,6 +3008,22 @@ SELECT q1 FROM
  4567890123456789
  4567890123456789
 (5 rows)
+
+-- (the CTE above is now inlined during subquery pullup, before its reference
+-- can go away; an EXISTS subplan still throws away its targetlist before
+-- inlining)
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT EXISTS (
+  WITH t_cte AS (SELECT * FROM int8_tbl t)
+  SELECT (SELECT q2 FROM t_cte WHERE t_cte.q1 = i8.q1) FROM int8_tbl i8
+);
+               QUERY PLAN               
+----------------------------------------
+ Result
+   Output: (InitPlan exists_1).col1
+   InitPlan exists_1
+     ->  Seq Scan on public.int8_tbl i8
+(4 rows)
 
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT q1 FROM
@@ -3921,3 +3935,575 @@ WHERE t1.two = 0 AND t2.two = 0 AND t1.thousand = t2.thousand;
                Filter: (two = 0)
 (11 rows)
 
+--
+-- Pullup of subqueries that have a WITH clause
+--
+CREATE TEMP TABLE cte_pullup_t (id int PRIMARY KEY, val text);
+INSERT INTO cte_pullup_t SELECT g, 'val' || g FROM generate_series(1, 100) g;
+CREATE TEMP TABLE cte_pullup_s (id int, tid int);
+INSERT INTO cte_pullup_s SELECT g, g % 10 + 1 FROM generate_series(1, 50) g;
+ANALYZE cte_pullup_t, cte_pullup_s;
+-- the CTE is inlined, so the subquery can be pulled up
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, val FROM cte_pullup_t)
+  SELECT * FROM c
+) t ON t.id = s.tid
+WHERE s.id < 5;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Merge Right Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(7 rows)
+
+-- likewise if the CTE is not referenced at all (same plan)
+CREATE TEMP VIEW cte_pullup_v AS
+  WITH unused AS (SELECT 1) SELECT id, val FROM cte_pullup_t;
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN cte_pullup_v t ON t.id = s.tid
+WHERE s.id < 5;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Merge Right Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(7 rows)
+
+-- even if that CTE is marked MATERIALIZED
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH unused AS MATERIALIZED (SELECT 1)
+  SELECT id, val FROM cte_pullup_t
+) t ON t.id = s.tid
+WHERE s.id < 5;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Merge Right Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(7 rows)
+
+-- but not if the CTE needs a plan of its own, nor with OFFSET 0
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS MATERIALIZED (SELECT id, val FROM cte_pullup_t)
+  SELECT * FROM c
+) t ON t.id = s.tid
+WHERE s.id < 5;
+               QUERY PLAN               
+----------------------------------------
+ Hash Right Join
+   Hash Cond: (c.id = s.tid)
+   ->  CTE Scan on c
+         CTE c
+           ->  Seq Scan on cte_pullup_t
+   ->  Hash
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(8 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, val FROM cte_pullup_t)
+  SELECT * FROM c OFFSET 0
+) t ON t.id = s.tid
+WHERE s.id < 5;
+               QUERY PLAN               
+----------------------------------------
+ Hash Right Join
+   Hash Cond: (cte_pullup_t.id = s.tid)
+   ->  Seq Scan on cte_pullup_t
+   ->  Hash
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(6 rows)
+
+-- a CTE referenced twice needs a plan of its own unless NOT MATERIALIZED
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, val FROM cte_pullup_t)
+  SELECT c1.id, c2.val FROM c c1 JOIN c c2 USING (id)
+) t ON t.id = s.tid
+WHERE s.id < 5;
+               QUERY PLAN               
+----------------------------------------
+ Hash Right Join
+   Hash Cond: (c1.id = s.tid)
+   ->  Hash Join
+         Hash Cond: (c1.id = c2.id)
+         CTE c
+           ->  Seq Scan on cte_pullup_t
+         ->  CTE Scan on c c1
+         ->  Hash
+               ->  CTE Scan on c c2
+   ->  Hash
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(12 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS NOT MATERIALIZED (SELECT id, val FROM cte_pullup_t)
+  SELECT c1.id, c2.val FROM c c1 JOIN c c2 USING (id)
+) t ON t.id = s.tid
+WHERE s.id < 5;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Merge Right Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(7 rows)
+
+-- so does a CTE calling a volatile function
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, random() AS r FROM cte_pullup_t)
+  SELECT * FROM c
+) t ON t.id = s.tid
+WHERE s.id < 5;
+               QUERY PLAN               
+----------------------------------------
+ Hash Right Join
+   Hash Cond: (c.id = s.tid)
+   ->  CTE Scan on c
+         CTE c
+           ->  Seq Scan on cte_pullup_t
+   ->  Hash
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(8 rows)
+
+-- references to the subquery's CTE must not reach the parent's CTE
+WITH c AS MATERIALIZED (SELECT 1 AS y)
+SELECT c.y AS outer_y, ss.* FROM c, (
+  WITH c AS NOT MATERIALIZED (SELECT 2 AS y)
+  SELECT (SELECT y FROM c) AS inner_y, n.y AS nested_y
+  FROM (SELECT y FROM c) n
+) ss;
+ outer_y | inner_y | nested_y 
+---------+---------+----------
+       1 |       2 |        2
+(1 row)
+
+-- a CTE kept after an inlined one is still found from a deeper level
+EXPLAIN (COSTS OFF)
+WITH a AS (SELECT 1 AS x), b AS MATERIALIZED (SELECT x + 1 AS y FROM a)
+SELECT * FROM b, (SELECT max(y) AS m FROM b) ss;
+          QUERY PLAN           
+-------------------------------
+ Nested Loop
+   CTE b
+     ->  Result
+   ->  CTE Scan on b
+   ->  Aggregate
+         ->  CTE Scan on b b_1
+(6 rows)
+
+WITH a AS (SELECT 1 AS x), b AS MATERIALIZED (SELECT x + 1 AS y FROM a)
+SELECT * FROM b, (SELECT max(y) AS m FROM b) ss;
+ y | m 
+---+---
+ 2 | 2
+(1 row)
+
+-- a WITH inside a recursive term may refer to the recursive CTE
+WITH RECURSIVE r AS (
+  SELECT 1 AS n
+  UNION ALL
+  SELECT x.n + 1 FROM (WITH w AS (SELECT n FROM r) SELECT n FROM w) x
+  WHERE x.n < 5
+)
+SELECT * FROM r;
+ n 
+---
+ 1
+ 2
+ 3
+ 4
+ 5
+(5 rows)
+
+-- LATERAL subquery whose CTE refers to the outer relation
+EXPLAIN (COSTS OFF)
+SELECT s.id, x.val FROM cte_pullup_s s, LATERAL (
+  WITH c AS (SELECT val FROM cte_pullup_t t WHERE t.id = s.tid)
+  SELECT * FROM c
+) x
+WHERE s.id < 5
+ORDER BY s.id;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Sort
+   Sort Key: s.id
+   ->  Merge Join
+         Merge Cond: (t.id = s.tid)
+         ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t t
+         ->  Sort
+               Sort Key: s.tid
+               ->  Seq Scan on cte_pullup_s s
+                     Filter: (id < 5)
+(9 rows)
+
+SELECT s.id, x.val FROM cte_pullup_s s, LATERAL (
+  WITH c AS (SELECT val FROM cte_pullup_t t WHERE t.id = s.tid)
+  SELECT * FROM c
+) x
+WHERE s.id < 5
+ORDER BY s.id;
+ id | val  
+----+------
+  1 | val2
+  2 | val3
+  3 | val4
+  4 | val5
+(4 rows)
+
+-- UNION ALL becomes an append relation, EXISTS and IN become joins
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s JOIN (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT id FROM c UNION ALL SELECT id FROM cte_pullup_t
+) u ON u.id = s.tid
+WHERE s.id = 1;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on cte_pullup_s s
+         Filter: (id = 1)
+   ->  Append
+         ->  Seq Scan on cte_pullup_t
+               Filter: (id = s.tid)
+         ->  Seq Scan on cte_pullup_t cte_pullup_t_1
+               Filter: (id = s.tid)
+(8 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT FROM c WHERE c.id = s.tid
+);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Merge Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Only Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(7 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s
+WHERE s.id < 5 AND s.tid IN (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT id FROM c
+);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Merge Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Only Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 5)
+(7 rows)
+
+-- the min/max optimization applies once the query's own WITH is inlined
+EXPLAIN (COSTS OFF)
+WITH c AS (SELECT unique1 FROM tenk1)
+SELECT max(unique1) FROM c;
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Result
+   Replaces: MinMaxAggregate
+   InitPlan minmax_1
+     ->  Limit
+           ->  Index Only Scan Backward using tenk1_unique1 on tenk1
+                 Index Cond: (unique1 IS NOT NULL)
+(6 rows)
+
+-- FOR UPDATE must still not lock the rows of a CTE
+EXPLAIN (COSTS OFF)
+SELECT ss.id FROM (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT s.id FROM cte_pullup_s s JOIN c ON c.id = s.tid
+) ss
+WHERE ss.id < 3
+ORDER BY ss.id
+FOR UPDATE;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ LockRows
+   ->  Sort
+         Sort Key: s.id
+         ->  Merge Join
+               Merge Cond: (cte_pullup_t.id = s.tid)
+               ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t
+               ->  Sort
+                     Sort Key: s.tid
+                     ->  Seq Scan on cte_pullup_s s
+                           Filter: (id < 3)
+(10 rows)
+
+BEGIN;
+SELECT ss.id FROM (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT s.id FROM cte_pullup_s s JOIN c ON c.id = s.tid
+) ss
+WHERE ss.id < 3
+ORDER BY ss.id
+FOR UPDATE;
+ id 
+----
+  1
+  2
+(2 rows)
+
+SELECT (SELECT count(*) FROM cte_pullup_s WHERE xmax <> '0') AS locked_s,
+       (SELECT count(*) FROM cte_pullup_t WHERE xmax <> '0') AS locked_t;
+ locked_s | locked_t 
+----------+----------
+        2 |        0
+(1 row)
+
+ROLLBACK;
+-- deeply nested WITH queries are all inlined, and the subquery pulled up
+EXPLAIN (COSTS OFF)
+SELECT s.id, t.val FROM cte_pullup_s s JOIN (
+  WITH c1 AS (
+    WITH c2 AS (SELECT id, val FROM cte_pullup_t)
+    SELECT * FROM (
+      WITH c3 AS (SELECT * FROM c2)
+      SELECT * FROM c3
+    ) x
+  )
+  SELECT * FROM c1
+) t ON t.id = s.tid
+WHERE s.id < 3;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Merge Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 3)
+(7 rows)
+
+SELECT s.id, t.val FROM cte_pullup_s s JOIN (
+  WITH c1 AS (
+    WITH c2 AS (SELECT id, val FROM cte_pullup_t)
+    SELECT * FROM (
+      WITH c3 AS (SELECT * FROM c2)
+      SELECT * FROM c3
+    ) x
+  )
+  SELECT * FROM c1
+) t ON t.id = s.tid
+WHERE s.id < 3
+ORDER BY s.id;
+ id | val  
+----+------
+  1 | val2
+  2 | val3
+(2 rows)
+
+-- EXISTS and WITH nested in each other (join methods fixed, as their costs
+-- are within one percent of each other here)
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+EXPLAIN (COSTS OFF)
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  WITH c AS (
+    SELECT t.id FROM cte_pullup_t t
+    WHERE EXISTS (
+      WITH d AS (SELECT id FROM cte_pullup_t WHERE id % 2 = 0)
+      SELECT FROM d WHERE d.id = t.id
+    )
+  )
+  SELECT FROM c WHERE c.id = s.tid
+);
+                QUERY PLAN                
+------------------------------------------
+ Nested Loop
+   Join Filter: (cte_pullup_t.id = s.tid)
+   ->  Seq Scan on cte_pullup_t
+         Filter: ((id % 2) = 0)
+   ->  Seq Scan on cte_pullup_s s
+         Filter: (id < 5)
+(6 rows)
+
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  WITH c AS (
+    SELECT t.id FROM cte_pullup_t t
+    WHERE EXISTS (
+      WITH d AS (SELECT id FROM cte_pullup_t WHERE id % 2 = 0)
+      SELECT FROM d WHERE d.id = t.id
+    )
+  )
+  SELECT FROM c WHERE c.id = s.tid
+)
+ORDER BY s.id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+-- SQL functions whose WITH queries call other such functions
+CREATE FUNCTION cte_pullup_inner() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH c AS (SELECT id, val FROM cte_pullup_t) SELECT * FROM c$$;
+CREATE FUNCTION cte_pullup_outer() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH c AS (SELECT * FROM cte_pullup_inner()) SELECT * FROM c$$;
+EXPLAIN (COSTS OFF)
+SELECT s.id, f.val FROM cte_pullup_s s JOIN cte_pullup_outer() f ON f.id = s.tid
+WHERE s.id < 3;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Merge Join
+   Merge Cond: (cte_pullup_t.id = s.tid)
+   ->  Index Scan using cte_pullup_t_pkey on cte_pullup_t
+   ->  Sort
+         Sort Key: s.tid
+         ->  Seq Scan on cte_pullup_s s
+               Filter: (id < 3)
+(7 rows)
+
+SELECT s.id, f.val FROM cte_pullup_s s JOIN cte_pullup_outer() f ON f.id = s.tid
+WHERE s.id < 3
+ORDER BY s.id;
+ id | val  
+----+------
+  1 | val2
+  2 | val3
+(2 rows)
+
+-- (join methods fixed again, for the same reason)
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+EXPLAIN (COSTS OFF)
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  SELECT FROM cte_pullup_outer() f WHERE f.id = s.tid AND f.id % 2 = 0
+);
+                QUERY PLAN                
+------------------------------------------
+ Nested Loop
+   Join Filter: (cte_pullup_t.id = s.tid)
+   ->  Seq Scan on cte_pullup_t
+         Filter: ((id % 2) = 0)
+   ->  Seq Scan on cte_pullup_s s
+         Filter: (id < 5)
+(6 rows)
+
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  SELECT FROM cte_pullup_outer() f WHERE f.id = s.tid AND f.id % 2 = 0
+)
+ORDER BY s.id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+DROP FUNCTION cte_pullup_outer(), cte_pullup_inner();
+-- views, SQL functions, WITH, UNION ALL and EXISTS nested in each other,
+-- two levels deep
+CREATE FUNCTION cte_pullup_f1() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH a AS (SELECT * FROM cte_pullup_t)
+SELECT * FROM a
+UNION ALL
+SELECT * FROM (WITH b AS (SELECT * FROM cte_pullup_t) SELECT * FROM b) x$$;
+CREATE TEMP VIEW cte_pullup_v1 AS
+WITH e AS (
+  SELECT t.* FROM cte_pullup_t t
+  WHERE EXISTS (
+    WITH g AS (SELECT * FROM cte_pullup_f1()) SELECT FROM g WHERE g.id = t.id
+  )
+)
+SELECT * FROM e;
+CREATE FUNCTION cte_pullup_f2() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH a AS (SELECT * FROM cte_pullup_v1)
+SELECT * FROM a
+UNION ALL
+SELECT * FROM (WITH b AS (SELECT * FROM cte_pullup_v1) SELECT * FROM b) x$$;
+CREATE TEMP VIEW cte_pullup_v2 AS
+WITH e AS (
+  SELECT t.* FROM cte_pullup_t t
+  WHERE EXISTS (
+    WITH g AS (SELECT * FROM cte_pullup_f2()) SELECT FROM g WHERE g.id = t.id
+  )
+)
+SELECT * FROM e;
+EXPLAIN (COSTS OFF)
+WITH top AS (SELECT * FROM cte_pullup_v2)
+SELECT * FROM top WHERE id < 3;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Hash Right Semi Join
+   Hash Cond: (unnamed_subquery.id = t.id)
+   ->  Append
+         ->  Subquery Scan on unnamed_subquery
+               ->  Hash Right Semi Join
+                     Hash Cond: (cte_pullup_t.id = t_1.id)
+                     ->  Append
+                           ->  Seq Scan on cte_pullup_t
+                           ->  Seq Scan on cte_pullup_t cte_pullup_t_1
+                     ->  Hash
+                           ->  Seq Scan on cte_pullup_t t_1
+         ->  Subquery Scan on unnamed_subquery_1
+               ->  Hash Right Semi Join
+                     Hash Cond: (cte_pullup_t_2.id = t_2.id)
+                     ->  Append
+                           ->  Seq Scan on cte_pullup_t cte_pullup_t_2
+                           ->  Seq Scan on cte_pullup_t cte_pullup_t_3
+                     ->  Hash
+                           ->  Seq Scan on cte_pullup_t t_2
+   ->  Hash
+         ->  Seq Scan on cte_pullup_t t
+               Filter: (id < 3)
+(22 rows)
+
+WITH top AS (SELECT * FROM cte_pullup_v2)
+SELECT * FROM top WHERE id < 3
+ORDER BY id;
+ id | val  
+----+------
+  1 | val1
+  2 | val2
+(2 rows)
+
+DROP VIEW cte_pullup_v2, cte_pullup_v1;
+DROP FUNCTION cte_pullup_f2(), cte_pullup_f1();
