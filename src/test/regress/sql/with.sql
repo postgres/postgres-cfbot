@@ -1439,6 +1439,15 @@ SELECT q1 FROM
   FROM int8_tbl i8
 ) ss;
 
+-- (the CTE above is now inlined during subquery pullup, before its reference
+-- can go away; an EXISTS subplan still throws away its targetlist before
+-- inlining)
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT EXISTS (
+  WITH t_cte AS (SELECT * FROM int8_tbl t)
+  SELECT (SELECT q2 FROM t_cte WHERE t_cte.q1 = i8.q1) FROM int8_tbl i8
+);
+
 EXPLAIN (VERBOSE, COSTS OFF)
 SELECT q1 FROM
 (
@@ -1840,3 +1849,297 @@ EXPLAIN (COSTS OFF)
 WITH cte AS (SELECT DISTINCT two, thousand FROM tenk1)
 SELECT * FROM cte t1, cte t2
 WHERE t1.two = 0 AND t2.two = 0 AND t1.thousand = t2.thousand;
+
+--
+-- Pullup of subqueries that have a WITH clause
+--
+CREATE TEMP TABLE cte_pullup_t (id int PRIMARY KEY, val text);
+INSERT INTO cte_pullup_t SELECT g, 'val' || g FROM generate_series(1, 100) g;
+CREATE TEMP TABLE cte_pullup_s (id int, tid int);
+INSERT INTO cte_pullup_s SELECT g, g % 10 + 1 FROM generate_series(1, 50) g;
+ANALYZE cte_pullup_t, cte_pullup_s;
+
+-- the CTE is inlined, so the subquery can be pulled up
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, val FROM cte_pullup_t)
+  SELECT * FROM c
+) t ON t.id = s.tid
+WHERE s.id < 5;
+
+-- likewise if the CTE is not referenced at all (same plan)
+CREATE TEMP VIEW cte_pullup_v AS
+  WITH unused AS (SELECT 1) SELECT id, val FROM cte_pullup_t;
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN cte_pullup_v t ON t.id = s.tid
+WHERE s.id < 5;
+
+-- even if that CTE is marked MATERIALIZED
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH unused AS MATERIALIZED (SELECT 1)
+  SELECT id, val FROM cte_pullup_t
+) t ON t.id = s.tid
+WHERE s.id < 5;
+
+-- but not if the CTE needs a plan of its own, nor with OFFSET 0
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS MATERIALIZED (SELECT id, val FROM cte_pullup_t)
+  SELECT * FROM c
+) t ON t.id = s.tid
+WHERE s.id < 5;
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, val FROM cte_pullup_t)
+  SELECT * FROM c OFFSET 0
+) t ON t.id = s.tid
+WHERE s.id < 5;
+
+-- a CTE referenced twice needs a plan of its own unless NOT MATERIALIZED
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, val FROM cte_pullup_t)
+  SELECT c1.id, c2.val FROM c c1 JOIN c c2 USING (id)
+) t ON t.id = s.tid
+WHERE s.id < 5;
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS NOT MATERIALIZED (SELECT id, val FROM cte_pullup_t)
+  SELECT c1.id, c2.val FROM c c1 JOIN c c2 USING (id)
+) t ON t.id = s.tid
+WHERE s.id < 5;
+
+-- so does a CTE calling a volatile function
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s LEFT JOIN (
+  WITH c AS (SELECT id, random() AS r FROM cte_pullup_t)
+  SELECT * FROM c
+) t ON t.id = s.tid
+WHERE s.id < 5;
+
+-- references to the subquery's CTE must not reach the parent's CTE
+WITH c AS MATERIALIZED (SELECT 1 AS y)
+SELECT c.y AS outer_y, ss.* FROM c, (
+  WITH c AS NOT MATERIALIZED (SELECT 2 AS y)
+  SELECT (SELECT y FROM c) AS inner_y, n.y AS nested_y
+  FROM (SELECT y FROM c) n
+) ss;
+
+-- a CTE kept after an inlined one is still found from a deeper level
+EXPLAIN (COSTS OFF)
+WITH a AS (SELECT 1 AS x), b AS MATERIALIZED (SELECT x + 1 AS y FROM a)
+SELECT * FROM b, (SELECT max(y) AS m FROM b) ss;
+WITH a AS (SELECT 1 AS x), b AS MATERIALIZED (SELECT x + 1 AS y FROM a)
+SELECT * FROM b, (SELECT max(y) AS m FROM b) ss;
+
+-- a WITH inside a recursive term may refer to the recursive CTE
+WITH RECURSIVE r AS (
+  SELECT 1 AS n
+  UNION ALL
+  SELECT x.n + 1 FROM (WITH w AS (SELECT n FROM r) SELECT n FROM w) x
+  WHERE x.n < 5
+)
+SELECT * FROM r;
+
+-- LATERAL subquery whose CTE refers to the outer relation
+EXPLAIN (COSTS OFF)
+SELECT s.id, x.val FROM cte_pullup_s s, LATERAL (
+  WITH c AS (SELECT val FROM cte_pullup_t t WHERE t.id = s.tid)
+  SELECT * FROM c
+) x
+WHERE s.id < 5
+ORDER BY s.id;
+
+SELECT s.id, x.val FROM cte_pullup_s s, LATERAL (
+  WITH c AS (SELECT val FROM cte_pullup_t t WHERE t.id = s.tid)
+  SELECT * FROM c
+) x
+WHERE s.id < 5
+ORDER BY s.id;
+
+-- UNION ALL becomes an append relation, EXISTS and IN become joins
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s JOIN (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT id FROM c UNION ALL SELECT id FROM cte_pullup_t
+) u ON u.id = s.tid
+WHERE s.id = 1;
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT FROM c WHERE c.id = s.tid
+);
+EXPLAIN (COSTS OFF)
+SELECT * FROM cte_pullup_s s
+WHERE s.id < 5 AND s.tid IN (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT id FROM c
+);
+
+-- the min/max optimization applies once the query's own WITH is inlined
+EXPLAIN (COSTS OFF)
+WITH c AS (SELECT unique1 FROM tenk1)
+SELECT max(unique1) FROM c;
+
+-- FOR UPDATE must still not lock the rows of a CTE
+EXPLAIN (COSTS OFF)
+SELECT ss.id FROM (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT s.id FROM cte_pullup_s s JOIN c ON c.id = s.tid
+) ss
+WHERE ss.id < 3
+ORDER BY ss.id
+FOR UPDATE;
+
+BEGIN;
+SELECT ss.id FROM (
+  WITH c AS (SELECT id FROM cte_pullup_t)
+  SELECT s.id FROM cte_pullup_s s JOIN c ON c.id = s.tid
+) ss
+WHERE ss.id < 3
+ORDER BY ss.id
+FOR UPDATE;
+SELECT (SELECT count(*) FROM cte_pullup_s WHERE xmax <> '0') AS locked_s,
+       (SELECT count(*) FROM cte_pullup_t WHERE xmax <> '0') AS locked_t;
+ROLLBACK;
+
+-- deeply nested WITH queries are all inlined, and the subquery pulled up
+EXPLAIN (COSTS OFF)
+SELECT s.id, t.val FROM cte_pullup_s s JOIN (
+  WITH c1 AS (
+    WITH c2 AS (SELECT id, val FROM cte_pullup_t)
+    SELECT * FROM (
+      WITH c3 AS (SELECT * FROM c2)
+      SELECT * FROM c3
+    ) x
+  )
+  SELECT * FROM c1
+) t ON t.id = s.tid
+WHERE s.id < 3;
+
+SELECT s.id, t.val FROM cte_pullup_s s JOIN (
+  WITH c1 AS (
+    WITH c2 AS (SELECT id, val FROM cte_pullup_t)
+    SELECT * FROM (
+      WITH c3 AS (SELECT * FROM c2)
+      SELECT * FROM c3
+    ) x
+  )
+  SELECT * FROM c1
+) t ON t.id = s.tid
+WHERE s.id < 3
+ORDER BY s.id;
+
+-- EXISTS and WITH nested in each other (join methods fixed, as their costs
+-- are within one percent of each other here)
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+EXPLAIN (COSTS OFF)
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  WITH c AS (
+    SELECT t.id FROM cte_pullup_t t
+    WHERE EXISTS (
+      WITH d AS (SELECT id FROM cte_pullup_t WHERE id % 2 = 0)
+      SELECT FROM d WHERE d.id = t.id
+    )
+  )
+  SELECT FROM c WHERE c.id = s.tid
+);
+
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  WITH c AS (
+    SELECT t.id FROM cte_pullup_t t
+    WHERE EXISTS (
+      WITH d AS (SELECT id FROM cte_pullup_t WHERE id % 2 = 0)
+      SELECT FROM d WHERE d.id = t.id
+    )
+  )
+  SELECT FROM c WHERE c.id = s.tid
+)
+ORDER BY s.id;
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+
+-- SQL functions whose WITH queries call other such functions
+CREATE FUNCTION cte_pullup_inner() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH c AS (SELECT id, val FROM cte_pullup_t) SELECT * FROM c$$;
+CREATE FUNCTION cte_pullup_outer() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH c AS (SELECT * FROM cte_pullup_inner()) SELECT * FROM c$$;
+
+EXPLAIN (COSTS OFF)
+SELECT s.id, f.val FROM cte_pullup_s s JOIN cte_pullup_outer() f ON f.id = s.tid
+WHERE s.id < 3;
+
+SELECT s.id, f.val FROM cte_pullup_s s JOIN cte_pullup_outer() f ON f.id = s.tid
+WHERE s.id < 3
+ORDER BY s.id;
+
+-- (join methods fixed again, for the same reason)
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+EXPLAIN (COSTS OFF)
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  SELECT FROM cte_pullup_outer() f WHERE f.id = s.tid AND f.id % 2 = 0
+);
+
+SELECT s.id FROM cte_pullup_s s
+WHERE s.id < 5 AND EXISTS (
+  SELECT FROM cte_pullup_outer() f WHERE f.id = s.tid AND f.id % 2 = 0
+)
+ORDER BY s.id;
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+
+DROP FUNCTION cte_pullup_outer(), cte_pullup_inner();
+
+-- views, SQL functions, WITH, UNION ALL and EXISTS nested in each other,
+-- two levels deep
+CREATE FUNCTION cte_pullup_f1() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH a AS (SELECT * FROM cte_pullup_t)
+SELECT * FROM a
+UNION ALL
+SELECT * FROM (WITH b AS (SELECT * FROM cte_pullup_t) SELECT * FROM b) x$$;
+CREATE TEMP VIEW cte_pullup_v1 AS
+WITH e AS (
+  SELECT t.* FROM cte_pullup_t t
+  WHERE EXISTS (
+    WITH g AS (SELECT * FROM cte_pullup_f1()) SELECT FROM g WHERE g.id = t.id
+  )
+)
+SELECT * FROM e;
+CREATE FUNCTION cte_pullup_f2() RETURNS TABLE (id int, val text)
+LANGUAGE sql STABLE AS
+$$WITH a AS (SELECT * FROM cte_pullup_v1)
+SELECT * FROM a
+UNION ALL
+SELECT * FROM (WITH b AS (SELECT * FROM cte_pullup_v1) SELECT * FROM b) x$$;
+CREATE TEMP VIEW cte_pullup_v2 AS
+WITH e AS (
+  SELECT t.* FROM cte_pullup_t t
+  WHERE EXISTS (
+    WITH g AS (SELECT * FROM cte_pullup_f2()) SELECT FROM g WHERE g.id = t.id
+  )
+)
+SELECT * FROM e;
+
+EXPLAIN (COSTS OFF)
+WITH top AS (SELECT * FROM cte_pullup_v2)
+SELECT * FROM top WHERE id < 3;
+
+WITH top AS (SELECT * FROM cte_pullup_v2)
+SELECT * FROM top WHERE id < 3
+ORDER BY id;
+
+DROP VIEW cte_pullup_v2, cte_pullup_v1;
+DROP FUNCTION cte_pullup_f2(), cte_pullup_f1();

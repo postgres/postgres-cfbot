@@ -90,7 +90,7 @@ static bool contain_dml(Node *node);
 static bool contain_dml_walker(Node *node, void *context);
 static bool contain_outer_selfref(Node *node);
 static bool contain_outer_selfref_walker(Node *node, Index *depth);
-static void inline_cte(PlannerInfo *root, CommonTableExpr *cte);
+static void inline_cte(Query *parse, CommonTableExpr *cte);
 static bool inline_cte_walker(Node *node, inline_cte_walker_context *context);
 static bool sublink_testexpr_is_not_nullable(PlannerInfo *root, SubLink *sublink);
 static int	add_antijoin_rte(Query *parse);
@@ -887,15 +887,53 @@ hash_ok_operator(OpExpr *expr)
 
 
 /*
- * SS_process_ctes: process a query's WITH list
+ * SS_inline_ctes: remove the CTEs of a query that need no plan of their own,
+ * and mark the rest MATERIALIZED
  *
- * Consider each CTE in the WITH list and either ignore it (if it's an
- * unreferenced SELECT), "inline" it to create a regular sub-SELECT-in-FROM,
- * or convert it to an initplan.
+ * Called by SS_process_ctes, and ahead of time on subqueries that we might
+ * flatten into their parent query.
+ */
+void
+SS_inline_ctes(Query *query)
+{
+	foreach_node(CommonTableExpr, cte, query->cteList)
+	{
+		CmdType		cmdType = ((Query *) cte->ctequery)->commandType;
+
+		/*
+		 * Inlining could change the side effects of a CTE that is not a plain
+		 * SELECT or has volatile functions.  For a multiply referenced CTE it
+		 * duplicates the computation, so by default we inline it only when it
+		 * is marked NOT MATERIALIZED, and never when it refers to a recursive
+		 * CTE outside itself, as that would give multiple recursive
+		 * self-references.  Volatile functions are checked last, as that is
+		 * the most expensive test.
+		 */
+		if (cmdType != CMD_SELECT ||
+			(cte->cterefcount > 0 &&
+			 (cte->cterecursive ||
+			  cte->ctematerialized == CTEMaterializeAlways ||
+			  (cte->cterefcount > 1 &&
+			   (cte->ctematerialized == CTEMaterializeDefault ||
+				contain_outer_selfref(cte->ctequery))) ||
+			  contain_dml(cte->ctequery) ||
+			  contain_volatile_functions(cte->ctequery))))
+		{
+			cte->ctematerialized = CTEMaterializeAlways;
+			continue;
+		}
+
+		inline_cte(query, cte);
+		query->cteList = foreach_delete_current(query->cteList, cte);
+	}
+}
+
+/*
+ * SS_process_ctes: process a query's WITH list
  *
  * A side effect is to fill in root->cte_plan_ids with a list that
  * parallels root->parse->cteList and provides the subplan ID for
- * each CTE's initplan, or a dummy ID (-1) if we didn't make an initplan.
+ * each CTE's initplan.
  */
 void
 SS_process_ctes(PlannerInfo *root)
@@ -904,10 +942,11 @@ SS_process_ctes(PlannerInfo *root)
 
 	Assert(root->cte_plan_ids == NIL);
 
+	SS_inline_ctes(root->parse);
+
 	foreach(lc, root->parse->cteList)
 	{
 		CommonTableExpr *cte = (CommonTableExpr *) lfirst(lc);
-		CmdType		cmdType = ((Query *) cte->ctequery)->commandType;
 		Query	   *subquery;
 		PlannerInfo *subroot;
 		RelOptInfo *final_rel;
@@ -915,63 +954,6 @@ SS_process_ctes(PlannerInfo *root)
 		Plan	   *plan;
 		SubPlan    *splan;
 		int			paramid;
-
-		/*
-		 * Ignore SELECT CTEs that are not actually referenced anywhere.
-		 */
-		if (cte->cterefcount == 0 && cmdType == CMD_SELECT)
-		{
-			/* Make a dummy entry in cte_plan_ids */
-			root->cte_plan_ids = lappend_int(root->cte_plan_ids, -1);
-			continue;
-		}
-
-		/*
-		 * Consider inlining the CTE (creating RTE_SUBQUERY RTE(s)) instead of
-		 * implementing it as a separately-planned CTE.
-		 *
-		 * We cannot inline if any of these conditions hold:
-		 *
-		 * 1. The user said not to (the CTEMaterializeAlways option).
-		 *
-		 * 2. The CTE is recursive.
-		 *
-		 * 3. The CTE has side-effects; this includes either not being a plain
-		 * SELECT, or containing volatile functions.  Inlining might change
-		 * the side-effects, which would be bad.
-		 *
-		 * 4. The CTE is multiply-referenced and contains a self-reference to
-		 * a recursive CTE outside itself.  Inlining would result in multiple
-		 * recursive self-references, which we don't support.
-		 *
-		 * Otherwise, we have an option whether to inline or not.  That should
-		 * always be a win if there's just a single reference, but if the CTE
-		 * is multiply-referenced then it's unclear: inlining adds duplicate
-		 * computations, but the ability to absorb restrictions from the outer
-		 * query level could outweigh that.  We do not have nearly enough
-		 * information at this point to tell whether that's true, so we let
-		 * the user express a preference.  Our default behavior is to inline
-		 * only singly-referenced CTEs, but a CTE marked CTEMaterializeNever
-		 * will be inlined even if multiply referenced.
-		 *
-		 * Note: we check for volatile functions last, because that's more
-		 * expensive than the other tests needed.
-		 */
-		if ((cte->ctematerialized == CTEMaterializeNever ||
-			 (cte->ctematerialized == CTEMaterializeDefault &&
-			  cte->cterefcount == 1)) &&
-			!cte->cterecursive &&
-			cmdType == CMD_SELECT &&
-			!contain_dml(cte->ctequery) &&
-			(cte->cterefcount <= 1 ||
-			 !contain_outer_selfref(cte->ctequery)) &&
-			!contain_volatile_functions(cte->ctequery))
-		{
-			inline_cte(root, cte);
-			/* Make a dummy entry in cte_plan_ids */
-			root->cte_plan_ids = lappend_int(root->cte_plan_ids, -1);
-			continue;
-		}
 
 		/*
 		 * Copy the source Query node.  Probably not necessary, but let's keep
@@ -1154,7 +1136,7 @@ contain_outer_selfref_walker(Node *node, Index *depth)
  * inline_cte: convert RTE_CTE references to given CTE into RTE_SUBQUERYs
  */
 static void
-inline_cte(PlannerInfo *root, CommonTableExpr *cte)
+inline_cte(Query *parse, CommonTableExpr *cte)
 {
 	struct inline_cte_walker_context context;
 
@@ -1163,7 +1145,7 @@ inline_cte(PlannerInfo *root, CommonTableExpr *cte)
 	context.levelsup = -1;
 	context.ctequery = castNode(Query, cte->ctequery);
 
-	(void) inline_cte_walker((Node *) root->parse, &context);
+	(void) inline_cte_walker((Node *) parse, &context);
 }
 
 static bool
@@ -1641,21 +1623,22 @@ convert_EXISTS_sublink_to_join(PlannerInfo *root, SubLink *sublink,
 	Assert(sublink->subLinkType == EXISTS_SUBLINK);
 
 	/*
-	 * Can't flatten if it contains WITH.  (We could arrange to pull up the
-	 * WITH into the parent query's cteList, but that risks changing the
-	 * semantics, since a WITH ought to be executed once per associated query
-	 * call.)  Note that convert_ANY_sublink_to_join doesn't have to reject
-	 * this case, since it just produces a subquery RTE that doesn't have to
-	 * get flattened into the parent query.
-	 */
-	if (subselect->cteList)
-		return NULL;
-
-	/*
 	 * Copy the subquery so we can modify it safely (see comments in
 	 * make_subplan).
 	 */
 	subselect = copyObject(subselect);
+
+	/*
+	 * Can't flatten if a WITH query needs a plan of its own.  (We could
+	 * arrange to pull up the WITH into the parent query's cteList, but that
+	 * risks changing the semantics, since a WITH ought to be executed once
+	 * per associated query call.)  Note that convert_ANY_sublink_to_join
+	 * doesn't have to reject this case, since it just produces a subquery RTE
+	 * that doesn't have to get flattened into the parent query.
+	 */
+	SS_inline_ctes(subselect);
+	if (subselect->cteList)
+		return NULL;
 
 	/*
 	 * See if the subquery can be simplified based on the knowledge that it's
