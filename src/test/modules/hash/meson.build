@@ -11,6 +11,8 @@ tests += {
   'regress': {
     'sql': [
       'hash_incomplete_splits',
+      'hash_overflow_split',
+      'hash_overflow_pages',
     ],
   },
 }

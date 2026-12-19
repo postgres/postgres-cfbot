@@ -39,8 +39,6 @@
 #include "utils/injection_point.h"
 #include "utils/rel.h"
 
-static bool _hash_alloc_buckets(Relation rel, BlockNumber firstblock,
-								uint32 nblocks);
 static void _hash_splitbucket(Relation rel, Buffer metabuf,
 							  Bucket obucket, Bucket nbucket,
 							  Buffer obuf,
@@ -644,14 +642,14 @@ restart_expand:
 	metap = HashPageGetMeta(BufferGetPage(metabuf));
 
 	/*
-	 * Check to see if split is still needed; someone else might have already
-	 * done one while we waited for the lock.
-	 *
-	 * Make sure this stays in sync with _hash_doinsert()
+	 * The caller decided a split is wanted because an insert had to allocate
+	 * a new overflow page for a splittable bucket (see _hash_doinsert()).
+	 * There is no longer a tuple-count threshold to re-check here; proceed
+	 * unless maxbucket has reached its ceiling.  A concurrent split that
+	 * already relieved the pressure is harmless: this split just advances
+	 * maxbucket by one, which is self-limiting because each split raises the
+	 * bucket count and so lowers the average load that drives the signal.
 	 */
-	if (metap->hashm_ntuples <=
-		(double) metap->hashm_ffactor * (metap->hashm_maxbucket + 1))
-		goto fail;
 
 	/*
 	 * Can't split anymore if maxbucket has reached its maximum possible
@@ -974,6 +972,8 @@ fail:
  * EOF to the end of the splitpoint; this keeps smgr's idea of the EOF in
  * sync with ours, so that we don't get complaints from smgr.
  *
+ * _hash_addovflpage() uses this too, to add a batch of overflow pages.
+ *
  * We do this by writing a page of zeroes at the end of the splitpoint range.
  * We expect that the filesystem will ensure that the intervening pages read
  * as zeroes too.  On many filesystems this "hole" will not be allocated
@@ -990,7 +990,7 @@ fail:
  * Returns true if successful, or false if allocation failed due to
  * BlockNumber overflow.
  */
-static bool
+bool
 _hash_alloc_buckets(Relation rel, BlockNumber firstblock, uint32 nblocks)
 {
 	BlockNumber lastblock;
@@ -1094,6 +1094,7 @@ _hash_splitbucket(Relation rel,
 	Size		all_tups_size = 0;
 	int			i;
 	uint16		nitups = 0;
+	uint64		nmoved = 0;		/* tuples moved to the new bucket */
 	XLogRecPtr	recptr;
 
 	bucket_obuf = obuf;
@@ -1212,6 +1213,7 @@ _hash_splitbucket(Relation rel,
 
 				itups[nitups++] = new_itup;
 				all_tups_size += itemsz;
+				nmoved++;
 			}
 			else
 			{
@@ -1285,6 +1287,22 @@ _hash_splitbucket(Relation rel,
 
 	oopaque->hasho_flag &= ~LH_BUCKET_BEING_SPLIT;
 	nopaque->hasho_flag &= ~LH_BUCKET_BEING_POPULATED;
+
+	/*
+	 * Record whether this split could separate the old bucket's tuples.  If
+	 * it moved none, the bucket holds a run of equal hash codes that a split
+	 * cannot divide, so mark it so the overflow-page insert signal stops
+	 * asking to split on its account (see _hash_doinsert()).  If it did move
+	 * tuples, clear any stale mark.  The mark must be revisited like this at
+	 * each split, and at vacuum (see hashbucketcleanup()), because a hash
+	 * index never merges or drops buckets: nothing else would ever lift a
+	 * mark once set, and the bucket would stay frozen oversized even after
+	 * its duplicates were replaced by distinct keys.
+	 */
+	if (nmoved == 0)
+		oopaque->hasho_flag |= LH_BUCKET_UNSPLITTABLE;
+	else
+		oopaque->hasho_flag &= ~LH_BUCKET_UNSPLITTABLE;
 
 	/*
 	 * After the split is finished, mark the old bucket to indicate that it
