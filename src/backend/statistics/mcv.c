@@ -80,22 +80,59 @@ static int	count_distinct_groups(int numrows, SortItem *items,
 								  MultiSortSupport mss);
 
 /*
+ * Three-valued logic for MCV matching.
+ *
+ * Evaluating a clause against an MCV item may yield TRUE, FALSE or UNKNOWN
+ * (SQL NULL).  We must keep UNKNOWN distinct from FALSE: NOT maps UNKNOWN to
+ * UNKNOWN (not to TRUE), and combining UNKNOWN with FALSE/TRUE under AND/OR
+ * follows SQL's three-valued logic.  Collapsing UNKNOWN into FALSE is what
+ * made NOT over a nullable boolean column match NULL values.
+ */
+static inline MCVMatchedResult
+mcv_result_and(MCVMatchedResult a, MCVMatchedResult b)
+{
+	if (a == MCVMATCHED_FALSE || b == MCVMATCHED_FALSE)
+		return MCVMATCHED_FALSE;
+	if (a == MCVMATCHED_UNKNOWN || b == MCVMATCHED_UNKNOWN)
+		return MCVMATCHED_UNKNOWN;
+	return MCVMATCHED_TRUE;
+}
+
+static inline MCVMatchedResult
+mcv_result_or(MCVMatchedResult a, MCVMatchedResult b)
+{
+	if (a == MCVMATCHED_TRUE || b == MCVMATCHED_TRUE)
+		return MCVMATCHED_TRUE;
+	if (a == MCVMATCHED_UNKNOWN || b == MCVMATCHED_UNKNOWN)
+		return MCVMATCHED_UNKNOWN;
+	return MCVMATCHED_FALSE;
+}
+
+static inline MCVMatchedResult
+mcv_result_not(MCVMatchedResult a)
+{
+	if (a == MCVMATCHED_UNKNOWN)
+		return MCVMATCHED_UNKNOWN;
+	return (a == MCVMATCHED_TRUE) ? MCVMATCHED_FALSE : MCVMATCHED_TRUE;
+}
+
+/*
  * Compute new value for bitmap item, considering whether it's used for
  * clauses connected by AND/OR.
  */
 #define RESULT_MERGE(value, is_or, match) \
-	((is_or) ? ((value) || (match)) : ((value) && (match)))
+	((is_or) ? mcv_result_or((value), (match)) : mcv_result_and((value), (match)))
 
 /*
  * When processing a list of clauses, the bitmap item may get set to a value
  * such that additional clauses can't change it. For example, when processing
- * a list of clauses connected to AND, as soon as the item gets set to 'false'
- * then it'll remain like that. Similarly clauses connected by OR and 'true'.
- *
- * Returns true when the value in the bitmap can't change no matter how the
- * remaining clauses are evaluated.
+ * a list of clauses connected to AND, as soon as the item gets set to FALSE
+ * then it'll remain like that. Similarly clauses connected by OR and TRUE.
+ * Note that UNKNOWN is never final: UNKNOWN AND FALSE is FALSE, and
+ * UNKNOWN OR TRUE is TRUE.
  */
-#define RESULT_IS_FINAL(value, is_or)	((is_or) ? (value) : (!(value)))
+#define RESULT_IS_FINAL(value, is_or) \
+	((is_or) ? ((value) == MCVMATCHED_TRUE) : ((value) == MCVMATCHED_FALSE))
 
 /*
  * get_mincount_for_mcv_list
@@ -1577,28 +1614,27 @@ mcv_match_expression(Node *expr, Bitmapset *keys, List *exprs, Oid *collid)
  * mcv_get_match_bitmap
  *	Evaluate clauses using the MCV list, and update the match bitmap.
  *
- * A match bitmap keeps match/mismatch status for each MCV item, and we
- * update it based on additional clauses. We also use it to skip items
- * that can't possibly match (e.g. item marked as "mismatch" can't change
- * to "match" when evaluating AND clause list).
+ * A match bitmap keeps the three-valued result (TRUE, FALSE or UNKNOWN) for
+ * each MCV item, and we update it based on additional clauses.  We also use
+ * it to skip items that can't possibly change (e.g. an item marked FALSE
+ * can't change to TRUE when evaluating an AND clause list).
  *
  * The function also returns a flag indicating whether there was an
  * equality condition for all attributes, the minimum frequency in the MCV
  * list, and a total MCV frequency (sum of frequencies for all items).
  *
- * XXX Currently the match bitmap uses a bool for each MCV item, which is
- * somewhat wasteful as we could do with just a single bit, thus reducing
- * the size to ~1/8. It would also allow us to combine bitmaps simply using
- * & and |, which should be faster than min/max. The bitmaps are fairly
- * small, though (thanks to the cap on the MCV list size).
+ * Each item stores a three-valued result (TRUE, FALSE or UNKNOWN), so that
+ * NOT and AND/OR combinations follow SQL's three-valued logic.  We could use
+ * two bits per item, but the bitmaps are fairly small (thanks to the cap on
+ * the MCV list size), so this is not a concern in practice.
  */
-static bool *
+static MCVMatchedResult *
 mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 					 Bitmapset *keys, List *exprs,
 					 MCVList *mcvlist, bool is_or)
 {
 	ListCell   *l;
-	bool	   *matches;
+	MCVMatchedResult	   *matches;
 
 	/* The bitmap may be partially built. */
 	Assert(clauses != NIL);
@@ -1606,8 +1642,9 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 	Assert(mcvlist->nitems > 0);
 	Assert(mcvlist->nitems <= STATS_MCVLIST_MAX_ITEMS);
 
-	matches = palloc_array(bool, mcvlist->nitems);
-	memset(matches, !is_or, sizeof(bool) * mcvlist->nitems);
+	matches = palloc_array(MCVMatchedResult, mcvlist->nitems);
+	memset(matches, is_or ? MCVMATCHED_FALSE : MCVMATCHED_TRUE,
+		   sizeof(MCVMatchedResult) * mcvlist->nitems);
 
 	/*
 	 * Loop through the list of clauses, and for each of them evaluate all the
@@ -1652,6 +1689,7 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 
 			/* match the attribute/expression to a dimension of the statistic */
 			idx = mcv_match_expression(clause_expr, keys, exprs, &collid);
+			Assert(idx >= 0);
 
 			/*
 			 * Walk through the MCV items and evaluate the current clause. We
@@ -1663,16 +1701,15 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 				bool		match = true;
 				MCVItem    *item = &mcvlist->items[i];
 
-				Assert(idx >= 0);
-
 				/*
-				 * When the MCV item or the Const value is NULL we can treat
-				 * this as a mismatch. We must not call the operator because
-				 * of strictness.
+				 * When the MCV item or the Const value is NULL, the
+				 * comparison is UNKNOWN.  We must not call the operator
+				 * because of strictness.
 				 */
 				if (item->isnull[idx] || cst->constisnull)
 				{
-					matches[i] = RESULT_MERGE(matches[i], is_or, false);
+					matches[i] = RESULT_MERGE(matches[i], is_or,
+											  MCVMATCHED_UNKNOWN);
 					continue;
 				}
 
@@ -1708,7 +1745,9 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 														   item->values[idx]));
 
 				/* update the match bitmap with the result */
-				matches[i] = RESULT_MERGE(matches[i], is_or, match);
+				matches[i] = RESULT_MERGE(matches[i], is_or,
+										  match ? MCVMATCHED_TRUE :
+										  MCVMATCHED_FALSE);
 			}
 		}
 		else if (IsA(clause, ScalarArrayOpExpr))
@@ -1728,7 +1767,7 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			int16		elmlen;
 			bool		elmbyval;
 			char		elmalign;
-			int			num_elems;
+			int			num_elems = 0;
 			Datum	   *elem_values;
 			bool	   *elem_nulls;
 
@@ -1768,23 +1807,49 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			for (uint32 i = 0; i < mcvlist->nitems; i++)
 			{
 				int			j;
-				bool		match = !expr->useOr;
+				MCVMatchedResult match = expr->useOr ? MCVMATCHED_FALSE :
+					MCVMATCHED_TRUE;
+				bool		saw_null = false;
 				MCVItem    *item = &mcvlist->items[i];
 
 				/*
-				 * When the MCV item or the Const value is NULL we can treat
-				 * this as a mismatch. We must not call the operator because
-				 * of strictness.
+				 * A NULL array makes the whole comparison UNKNOWN, regardless of
+				 * the left operand.
 				 */
-				if (item->isnull[idx] || cst->constisnull)
+				if (cst->constisnull)
 				{
-					matches[i] = RESULT_MERGE(matches[i], is_or, false);
+					matches[i] = RESULT_MERGE(matches[i], is_or,
+											  MCVMATCHED_UNKNOWN);
+					continue;
+				}
+
+				/*
+				 * An empty (but not NULL) array is different: the quantifier alone
+				 * decides the result -- ANY is FALSE and ALL is TRUE, even when the
+				 * left operand is NULL.  The initial value of "match" already has
+				 * the right value, so we just merge it here.
+				 */
+				if (num_elems == 0)
+				{
+					matches[i] = RESULT_MERGE(matches[i], is_or, match);
+					continue;
+				}
+
+				/*
+				 * When the MCV item is NULL, the whole comparison is
+				 * UNKNOWN.  We must not call the operator because of
+				 * strictness.
+				 */
+				if (item->isnull[idx])
+				{
+					matches[i] = RESULT_MERGE(matches[i], is_or,
+											  MCVMATCHED_UNKNOWN);
 					continue;
 				}
 
 				/*
 				 * Skip MCV items that can't change result in the bitmap. Once
-				 * the value gets false for AND-lists, or true for OR-lists,
+				 * the value gets FALSE for AND-lists, or TRUE for OR-lists,
 				 * we don't need to look at more clauses.
 				 */
 				if (RESULT_IS_FINAL(matches[i], is_or))
@@ -1796,16 +1861,20 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 					bool		elem_isnull = elem_nulls[j];
 					bool		elem_match;
 
-					/* NULL values always evaluate as not matching. */
+					/*
+					 * A NULL element may make the result UNKNOWN, but only if
+					 * no other element already decided it (TRUE for ANY,
+					 * FALSE for ALL).
+					 */
 					if (elem_isnull)
 					{
-						match = RESULT_MERGE(match, expr->useOr, false);
+						saw_null = true;
 						continue;
 					}
 
 					/*
 					 * Stop evaluating the array elements once we reach a
-					 * matching value that can't change - ALL() is the same as
+					 * result that can't change - ALL() is the same as
 					 * AND-list, ANY() is the same as OR-list.
 					 */
 					if (RESULT_IS_FINAL(match, expr->useOr))
@@ -1816,8 +1885,20 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 																item->values[idx],
 																elem_value));
 
-					match = RESULT_MERGE(match, expr->useOr, elem_match);
+					match = RESULT_MERGE(match, expr->useOr,
+										  elem_match ? MCVMATCHED_TRUE :
+										  MCVMATCHED_FALSE);
 				}
+
+				/*
+				 * If the result is not already decisive, a NULL element makes
+				 * it UNKNOWN.  For example, "x IN (1, NULL)" with x not equal
+				 * to 1 is UNKNOWN, while "x IN (1, NULL)" with x = 1 is TRUE.
+				 */
+				if (saw_null &&
+					!(expr->useOr ? match == MCVMATCHED_TRUE :
+					  match == MCVMATCHED_FALSE))
+					match = MCVMATCHED_UNKNOWN;
 
 				/* update the match bitmap with the result */
 				matches[i] = RESULT_MERGE(matches[i], is_or, match);
@@ -1838,18 +1919,18 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			 */
 			for (uint32 i = 0; i < mcvlist->nitems; i++)
 			{
-				bool		match = false;	/* assume mismatch */
+				MCVMatchedResult match = MCVMATCHED_FALSE;	/* assume mismatch */
 				MCVItem    *item = &mcvlist->items[i];
 
-				/* if the clause mismatches the MCV item, update the bitmap */
+				/* NULL tests never return UNKNOWN, only TRUE or FALSE */
 				switch (expr->nulltesttype)
 				{
 					case IS_NULL:
-						match = (item->isnull[idx]) ? true : match;
+						match = (item->isnull[idx]) ? MCVMATCHED_TRUE : match;
 						break;
 
 					case IS_NOT_NULL:
-						match = (!item->isnull[idx]) ? true : match;
+						match = (!item->isnull[idx]) ? MCVMATCHED_TRUE : match;
 						break;
 				}
 
@@ -1864,8 +1945,8 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			BoolExpr   *bool_clause = ((BoolExpr *) clause);
 			List	   *bool_clauses = bool_clause->args;
 
-			/* match/mismatch bitmap for each MCV item */
-			bool	   *bool_matches = NULL;
+			/* match/mismatch/unknow bitmap for each MCV item */
+			MCVMatchedResult	   *bool_matches = NULL;
 
 			Assert(bool_clauses != NIL);
 			Assert(list_length(bool_clauses) >= 2);
@@ -1891,8 +1972,8 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			BoolExpr   *not_clause = ((BoolExpr *) clause);
 			List	   *not_args = not_clause->args;
 
-			/* match/mismatch bitmap for each MCV item */
-			bool	   *not_matches = NULL;
+			/* match/mismatch/unknow bitmap for each MCV item */
+			MCVMatchedResult	   *not_matches = NULL;
 
 			Assert(not_args != NIL);
 			Assert(list_length(not_args) == 1);
@@ -1903,49 +1984,32 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 
 			/*
 			 * Merge the bitmap produced by mcv_get_match_bitmap into the
-			 * current one. We're handling a NOT clause, so invert the result
-			 * before merging it into the global bitmap.
+			 * current one. We're handling a NOT clause, so apply the
+			 * three-valued NOT to the result before merging it into the
+			 * global bitmap.  In particular, NOT UNKNOWN stays UNKNOWN, so
+			 * MCV items with a NULL value are not turned into matches.
 			 */
 			for (uint32 i = 0; i < mcvlist->nitems; i++)
-				matches[i] = RESULT_MERGE(matches[i], is_or, !not_matches[i]);
+				matches[i] = RESULT_MERGE(matches[i], is_or,
+										  mcv_result_not(not_matches[i]));
 
 			pfree(not_matches);
 		}
-		else if (IsA(clause, Var))
-		{
-			/* Var (has to be a boolean Var, possibly from below NOT) */
-
-			Var		   *var = (Var *) (clause);
-
-			/* match the attribute to a dimension of the statistic */
-			int			idx = bms_member_index(keys, var->varattno);
-
-			Assert(getBaseType(var->vartype) == BOOLOID);
-
-			/*
-			 * Walk through the MCV items and evaluate the current clause. We
-			 * can skip items that were already ruled out, and terminate if
-			 * there are no remaining MCV items that might possibly match.
-			 */
-			for (uint32 i = 0; i < mcvlist->nitems; i++)
-			{
-				MCVItem    *item = &mcvlist->items[i];
-				bool		match = false;
-
-				/* if the item is NULL, it's a mismatch */
-				if (!item->isnull[idx] && DatumGetBool(item->values[idx]))
-					match = true;
-
-				/* update the result bitmap */
-				matches[i] = RESULT_MERGE(matches[i], is_or, match);
-			}
-		}
 		else
 		{
-			/* Otherwise, it must be a bare boolean-returning expression */
+			/*
+			 * Otherwise, it must be a boolean Var, or a bare
+			 * boolean-returning expression.  mcv_match_expression()
+			 * already handles both cases (a Var is matched by attnum,
+			 * anything else by expression), so there is no need for a
+			 * separate code path here.
+			 */
 			int			idx;
 
-			/* match the expression to a dimension of the statistic */
+			if (IsA(clause, Var))
+				Assert(getBaseType(((Var *) clause)->vartype) == BOOLOID);
+
+			/* match the attribute/expression to a statistic dimension */
 			idx = mcv_match_expression(clause, keys, exprs, NULL);
 
 			/*
@@ -1955,11 +2019,14 @@ mcv_get_match_bitmap(PlannerInfo *root, List *clauses,
 			 */
 			for (uint32 i = 0; i < mcvlist->nitems; i++)
 			{
-				bool		match;
+				MCVMatchedResult match = MCVMATCHED_FALSE;
 				MCVItem    *item = &mcvlist->items[i];
 
-				/* "match" just means it's bool TRUE */
-				match = !item->isnull[idx] && DatumGetBool(item->values[idx]);
+				/* NULL evaluates to UNKNOWN, not FALSE */
+				if (item->isnull[idx])
+					match = MCVMATCHED_UNKNOWN;
+				else if (DatumGetBool(item->values[idx]))
+					match = MCVMATCHED_TRUE;
 
 				/* now, update the match bitmap, depending on OR/AND type */
 				matches[i] = RESULT_MERGE(matches[i], is_or, match);
@@ -2057,8 +2124,8 @@ mcv_clauselist_selectivity(PlannerInfo *root, StatisticExtInfo *stat,
 	Selectivity s = 0.0;
 	RangeTblEntry *rte = root->simple_rte_array[rel->relid];
 
-	/* match/mismatch bitmap for each MCV item */
-	bool	   *matches = NULL;
+	/* match/mismatch/unknow bitmap for each MCV item */
+	MCVMatchedResult	   *matches = NULL;
 
 	/* load the MCV list stored in the statistics object */
 	mcv = statext_mcv_load(stat->statOid, rte->inh);
@@ -2074,7 +2141,7 @@ mcv_clauselist_selectivity(PlannerInfo *root, StatisticExtInfo *stat,
 	{
 		*totalsel += mcv->items[i].frequency;
 
-		if (matches[i] != false)
+		if (matches[i] == MCVMATCHED_TRUE)
 		{
 			*basesel += mcv->items[i].base_frequency;
 			s += mcv->items[i].frequency;
@@ -2125,16 +2192,20 @@ mcv_clauselist_selectivity(PlannerInfo *root, StatisticExtInfo *stat,
  */
 Selectivity
 mcv_clause_selectivity_or(PlannerInfo *root, StatisticExtInfo *stat,
-						  MCVList *mcv, Node *clause, bool **or_matches,
+						  MCVList *mcv, Node *clause, MCVMatchedResult **or_matches,
 						  Selectivity *basesel, Selectivity *overlap_mcvsel,
 						  Selectivity *overlap_basesel, Selectivity *totalsel)
 {
 	Selectivity s = 0.0;
-	bool	   *new_matches;
+	MCVMatchedResult	   *new_matches;
 
 	/* build the OR-matches bitmap, if not built already */
 	if (*or_matches == NULL)
-		*or_matches = palloc0_array(bool, mcv->nitems);
+	{
+		*or_matches = palloc_array(MCVMatchedResult, mcv->nitems);
+		memset(*or_matches, MCVMATCHED_FALSE,
+			   sizeof(MCVMatchedResult) * mcv->nitems);
+	}
 
 	/* build the match bitmap for the new clause */
 	new_matches = mcv_get_match_bitmap(root, list_make1(clause), stat->keys,
@@ -2153,12 +2224,12 @@ mcv_clause_selectivity_or(PlannerInfo *root, StatisticExtInfo *stat,
 	{
 		*totalsel += mcv->items[i].frequency;
 
-		if (new_matches[i])
+		if (new_matches[i] == MCVMATCHED_TRUE)
 		{
 			s += mcv->items[i].frequency;
 			*basesel += mcv->items[i].base_frequency;
 
-			if ((*or_matches)[i])
+			if ((*or_matches)[i] == MCVMATCHED_TRUE)
 			{
 				*overlap_mcvsel += mcv->items[i].frequency;
 				*overlap_basesel += mcv->items[i].base_frequency;
@@ -2166,7 +2237,7 @@ mcv_clause_selectivity_or(PlannerInfo *root, StatisticExtInfo *stat,
 		}
 
 		/* update the OR-matches bitmap for the next clause */
-		(*or_matches)[i] = (*or_matches)[i] || new_matches[i];
+		(*or_matches)[i] = mcv_result_or((*or_matches)[i], new_matches[i]);
 	}
 
 	pfree(new_matches);
