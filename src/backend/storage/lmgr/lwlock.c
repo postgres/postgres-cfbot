@@ -1272,6 +1272,8 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 			extraWaits++;
 		}
 
+		/* Done waiting; report it before others may be woken again. */
+		LWLockReportWaitEnd();
 		/* Retrying, allow LWLockRelease to release waiters again. */
 		pg_atomic_fetch_and_u32(&lock->state, ~LW_FLAG_WAKE_IN_PROGRESS);
 
@@ -1286,8 +1288,6 @@ LWLockAcquire(LWLock *lock, LWLockMode mode)
 
 		if (TRACE_POSTGRESQL_LWLOCK_WAIT_DONE_ENABLED())
 			TRACE_POSTGRESQL_LWLOCK_WAIT_DONE(T_NAME(lock), mode);
-		LWLockReportWaitEnd();
-
 		LOG_LWDEBUG("LWLockAcquire", lock, "awakened");
 
 		/* Now loop back and try to acquire lock again. */
