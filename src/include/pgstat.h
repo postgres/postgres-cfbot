@@ -26,6 +26,7 @@ typedef struct FullTransactionId FullTransactionId;
 
 /* avoid including utils/relcache.h */
 typedef struct RelationData *Relation;
+typedef struct SMgrRelationData *SMgrRelation;
 
 
 /* ----------
@@ -278,7 +279,7 @@ typedef struct PgStat_TableXactStatus
  * ------------------------------------------------------------
  */
 
-#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBD
+#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBF
 
 typedef struct PgStat_ArchiverStats
 {
@@ -547,6 +548,18 @@ typedef struct PgStat_StatTabEntry
 	TimestampTz stat_reset_time;
 } PgStat_StatTabEntry;
 
+typedef struct PgStat_StatTablespaceEntry
+{
+	/* block I/O, only IOOP_READ, IOOP_WRITE and IOOP_EXTEND are counted */
+	PgStat_Counter counts[IOOP_NUM_TYPES];
+	uint64		bytes[IOOP_NUM_TYPES];
+	PgStat_Counter times[IOOP_NUM_TYPES];	/* in microseconds */
+
+	PgStat_Counter temp_files;
+	PgStat_Counter temp_bytes;
+	TimestampTz stat_reset_timestamp;
+} PgStat_StatTablespaceEntry;
+
 typedef struct PgStat_StatIdxEntry
 {
 	PgStat_Counter numscans;
@@ -706,6 +719,10 @@ extern instr_time pgstat_prepare_io_time(bool track_io_guc);
 extern void pgstat_count_io_op_time(IOObject io_object, IOContext io_context,
 									IOOp io_op, instr_time start_time,
 									uint32 cnt, uint64 bytes);
+extern void pgstat_count_smgr_io_op_time(SMgrRelation reln,
+										 IOContext io_context, IOOp io_op,
+										 instr_time start_time,
+										 uint32 cnt, uint64 bytes);
 
 extern PgStat_IO *pgstat_fetch_stat_io(void);
 extern const char *pgstat_get_io_context_name(IOContext io_context);
@@ -928,6 +945,17 @@ extern void pgstat_report_subscription_conflict(Oid subid, ConflictType type);
 extern void pgstat_create_subscription(Oid subid);
 extern void pgstat_drop_subscription(Oid subid);
 extern PgStat_StatSubEntry *pgstat_fetch_stat_subscription(Oid subid);
+
+
+/*
+ * Functions in pgstat_tablespace.c
+ */
+
+extern void pgstat_create_tablespace(Oid spcoid);
+extern void pgstat_create_tablespace_redo(Oid spcoid);
+extern void pgstat_drop_tablespace(Oid spcoid);
+extern void pgstat_report_tablespace_tempfile(Oid spcoid, size_t filesize);
+extern PgStat_StatTablespaceEntry *pgstat_fetch_stat_tablespace(Oid spcoid);
 
 
 /*

@@ -68,6 +68,7 @@
 #include "commands/tablespace.h"
 #include "common/file_perm.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "postmaster/bgwriter.h"
 #include "storage/fd.h"
 #include "storage/lmgr.h"
@@ -363,6 +364,8 @@ CreateTableSpace(CreateTableSpaceStmt *stmt)
 	/* Post creation hook for new tablespace */
 	InvokeObjectPostCreateHook(TableSpaceRelationId, tablespaceoid, 0);
 
+	pgstat_create_tablespace(tablespaceoid);
+
 	create_tablespace_directories(location, tablespaceoid);
 
 	/* Record the filesystem change in XLOG */
@@ -550,6 +553,8 @@ DropTableSpace(DropTableSpaceStmt *stmt)
 
 		(void) XLogInsert(RM_TBLSPC_ID, XLOG_TBLSPC_DROP);
 	}
+
+	pgstat_drop_tablespace(tablespaceoid);
 
 	/*
 	 * Note: because we checked that the tablespace was empty, there should be
@@ -1547,6 +1552,7 @@ tblspc_redo(XLogReaderState *record)
 		char	   *location = xlrec->ts_path;
 
 		create_tablespace_directories(location, xlrec->ts_id);
+		pgstat_create_tablespace_redo(xlrec->ts_id);
 	}
 	else if (info == XLOG_TBLSPC_DROP)
 	{

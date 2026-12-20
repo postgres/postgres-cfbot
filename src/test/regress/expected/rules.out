@@ -2378,6 +2378,22 @@ pg_stat_sys_tables| SELECT relid,
     stats_reset
    FROM pg_stat_all_tables
   WHERE ((schemaname = ANY (ARRAY['pg_catalog'::name, 'information_schema'::name])) OR (schemaname ~ '^pg_toast'::text));
+pg_stat_tablespace| SELECT t.oid AS spcid,
+    t.spcname,
+    s.reads,
+    s.read_bytes,
+    s.read_time,
+    s.writes,
+    s.write_bytes,
+    s.write_time,
+    s.extends,
+    s.extend_bytes,
+    s.extend_time,
+    s.temp_files,
+    s.temp_bytes,
+    s.stats_reset
+   FROM pg_tablespace t,
+    LATERAL pg_stat_get_tablespace(t.oid) s(reads, read_bytes, read_time, writes, write_bytes, write_time, extends, extend_bytes, extend_time, temp_files, temp_bytes, stats_reset);
 pg_stat_user_functions| SELECT p.oid AS funcid,
     n.nspname AS schemaname,
     p.proname AS funcname,

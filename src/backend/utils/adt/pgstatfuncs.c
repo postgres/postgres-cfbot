@@ -2260,6 +2260,31 @@ pg_stat_reset_subscription_stats(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/* Reset tablespace stats (a specific one or all of them) */
+Datum
+pg_stat_reset_tablespace_stats(PG_FUNCTION_ARGS)
+{
+	Oid			spcoid;
+
+	if (PG_ARGISNULL(0))
+	{
+		/* Clear all tablespace stats */
+		pgstat_reset_of_kind(PGSTAT_KIND_TABLESPACE);
+	}
+	else
+	{
+		spcoid = PG_GETARG_OID(0);
+
+		if (!OidIsValid(spcoid))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid tablespace OID %u", spcoid)));
+		pgstat_reset(PGSTAT_KIND_TABLESPACE, InvalidOid, spcoid);
+	}
+
+	PG_RETURN_VOID();
+}
+
 Datum
 pg_stat_get_archiver(PG_FUNCTION_ARGS)
 {
@@ -2491,6 +2516,90 @@ pg_stat_get_subscription_stats(PG_FUNCTION_ARGS)
 
 	/* Returns the record as Datum */
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+/*
+ * Get the statistics for the given tablespace.  If the tablespace statistics
+ * are not available, return all-zero stats.
+ */
+Datum
+pg_stat_get_tablespace(PG_FUNCTION_ARGS)
+{
+#define PG_STAT_GET_TABLESPACE_COLS	12
+	Oid			spcoid = PG_GETARG_OID(0);
+	TupleDesc	tupdesc;
+	Datum		values[PG_STAT_GET_TABLESPACE_COLS] = {0};
+	bool		nulls[PG_STAT_GET_TABLESPACE_COLS] = {0};
+	PgStat_StatTablespaceEntry *tsentry;
+	PgStat_StatTablespaceEntry allzero;
+	static const IOOp io_ops[] = {IOOP_READ, IOOP_WRITE, IOOP_EXTEND};
+	int			i = 0;
+
+	tupdesc = CreateTemplateTupleDesc(PG_STAT_GET_TABLESPACE_COLS);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 1, "reads",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 2, "read_bytes",
+					   NUMERICOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 3, "read_time",
+					   FLOAT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 4, "writes",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 5, "write_bytes",
+					   NUMERICOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 6, "write_time",
+					   FLOAT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 7, "extends",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 8, "extend_bytes",
+					   NUMERICOID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 9, "extend_time",
+					   FLOAT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 10, "temp_files",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 11, "temp_bytes",
+					   INT8OID, -1, 0);
+	TupleDescInitEntry(tupdesc, (AttrNumber) 12, "stats_reset",
+					   TIMESTAMPTZOID, -1, 0);
+	TupleDescFinalize(tupdesc);
+	BlessTupleDesc(tupdesc);
+
+	/* Get tablespace stats */
+	tsentry = pgstat_fetch_stat_tablespace(spcoid);
+	if (!tsentry)
+	{
+		memset(&allzero, 0, sizeof(PgStat_StatTablespaceEntry));
+		tsentry = &allzero;
+	}
+
+	for (int j = 0; j < lengthof(io_ops); j++)
+	{
+		IOOp		io_op = io_ops[j];
+		char		buf[256];
+
+		values[i++] = Int64GetDatum(tsentry->counts[io_op]);
+
+		/* Convert to numeric */
+		snprintf(buf, sizeof buf, UINT64_FORMAT, tsentry->bytes[io_op]);
+		values[i++] = DirectFunctionCall3(numeric_in,
+										  CStringGetDatum(buf),
+										  ObjectIdGetDatum(0),
+										  Int32GetDatum(-1));
+
+		values[i++] = Float8GetDatum(pg_stat_us_to_ms(tsentry->times[io_op]));
+	}
+
+	values[i++] = Int64GetDatum(tsentry->temp_files);
+	values[i++] = Int64GetDatum(tsentry->temp_bytes);
+
+	if (tsentry->stat_reset_timestamp == 0)
+		nulls[i] = true;
+	else
+		values[i] = TimestampTzGetDatum(tsentry->stat_reset_timestamp);
+
+	Assert(i + 1 == PG_STAT_GET_TABLESPACE_COLS);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+#undef PG_STAT_GET_TABLESPACE_COLS
 }
 
 /*
