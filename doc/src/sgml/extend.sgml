@@ -1094,7 +1094,7 @@ SELECT pg_catalog.pg_extension_config_dump('my_config', 'WHERE NOT standard_entr
 
     <para>
      Note that foreign key relationships between these tables will dictate the
-     order in which the tables are dumped out by pg_dump.  Specifically, pg_dump
+     order in which the tables are dumped out by <application>pg_dump</application>.  Specifically, <application>pg_dump</application>
      will attempt to dump the referenced-by table before the referencing table.
      As the foreign key relationships are set up at CREATE EXTENSION time (prior
      to data being loaded into the tables) circular dependencies are not
