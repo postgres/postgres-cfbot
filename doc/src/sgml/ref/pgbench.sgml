@@ -226,10 +226,10 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
            </para>
            <para>
             With <literal>g</literal> (client-side data generation),
-            data is generated in <command>pgbench</command> client and then
+            data is generated in <application>pgbench</application> client and then
             sent to the server. This uses the client/server bandwidth
             extensively through a <command>COPY</command>.
-            <command>pgbench</command> uses the <option>FREEZE</option> option
+            <application>pgbench</application> uses the <option>FREEZE</option> option
             to load data into ordinary (non-partition) tables with version 14
             or later of <productname>PostgreSQL</productname> to speed up
             subsequent <command>VACUUM</command>.
@@ -239,7 +239,7 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
            </para>
            <para>
             With <literal>G</literal> (server-side data generation),
-            only small queries are sent from the <command>pgbench</command>
+            only small queries are sent from the <application>pgbench</application>
             client and then data is actually generated in the server.
             No significant bandwidth is required for this variant, but
             the server will do more work.
@@ -885,10 +885,10 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
         first or use the environment variable.
       </para>
       <para>
-        Setting the seed explicitly allows to reproduce a <command>pgbench</command>
+        Setting the seed explicitly allows to reproduce a <application>pgbench</application>
         run exactly, as far as random numbers are concerned.
         As the random state is managed per thread, this means the exact same
-        <command>pgbench</command> run for an identical invocation if there is one
+        <application>pgbench</application> run for an identical invocation if there is one
         client per thread and there are no external or data dependencies.
         From a statistical viewpoint reproducing runs exactly is a bad idea because
         it can hide the performance variability or improve performance unduly,

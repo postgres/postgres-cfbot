@@ -1158,7 +1158,7 @@ CREATE DATABASE foo WITH TEMPLATE template0;
   </para>
 
   <para>
-   By default, <command>pg_restore</command> will restore optimizer statistics
+   By default, <application>pg_restore</application> will restore optimizer statistics
    if included in the dump file.  If not all statistics were restored, it may
    be useful to run <command>ANALYZE</command> on each restored table so the
    optimizer has useful statistics; see <xref

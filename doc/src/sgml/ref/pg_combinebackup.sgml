@@ -97,7 +97,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         The <option>-n</option>/<option>--dry-run</option> option instructs
-        <command>pg_combinebackup</command> to figure out what would be done
+        <application>pg_combinebackup</application> to figure out what would be done
         without actually creating the target directory or any output files.
         It is particularly useful in combination with <option>--debug</option>.
        </para>
@@ -109,9 +109,9 @@ PostgreSQL documentation
       <term><option>--no-sync</option></term>
       <listitem>
        <para>
-        By default, <command>pg_combinebackup</command> will wait for all files
+        By default, <application>pg_combinebackup</application> will wait for all files
         to be written safely to disk.  This option causes
-        <command>pg_combinebackup</command> to return without waiting, which is
+        <application>pg_combinebackup</application> to return without waiting, which is
         faster, but means that a subsequent operating system crash can leave
         the output backup corrupt.  Generally, this option is useful for testing
         but should not be used when creating a production installation.
@@ -207,14 +207,14 @@ PostgreSQL documentation
       <listitem>
        <para>
         When set to <literal>fsync</literal>, which is the default,
-        <command>pg_combinebackup</command> will recursively open and synchronize
+        <application>pg_combinebackup</application> will recursively open and synchronize
         all files in the output directory.  The search for files will follow
         symbolic links for the WAL directory and each configured tablespace.
        </para>
        <para>
         On Linux, <literal>syncfs</literal> may be used instead to ask the
         operating system to synchronize the whole file system that contains the
-        output directory.  <command>pg_combinebackup</command> will also
+        output directory.  <application>pg_combinebackup</application> will also
         synchronize the file systems that contain the WAL files and each
         tablespace.  See
         <xref linkend="guc-recovery-init-sync-method"/> for information about

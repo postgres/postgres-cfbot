@@ -576,7 +576,7 @@ EXEC SQL COMMIT;
    <command>EXEC SQL COMMIT</command> is issued. The embedded SQL
    interface also supports autocommit of transactions (similar to
    <application>psql</application>'s default behavior) via the <option>-t</option>
-   command-line option to <command>ecpg</command> (see <xref
+   command-line option to <application>ecpg</application> (see <xref
    linkend="app-ecpg"/>) or via the <literal>EXEC SQL SET AUTOCOMMIT TO
    ON</literal> statement. In autocommit mode, each command is
    automatically committed unless it is inside an explicit transaction
@@ -1943,7 +1943,7 @@ EXEC SQL SELECT b INTO :val :val_ind FROM test1;
 
    <para>
     If the argument <literal>-r no_indicator</literal> is passed to
-    the preprocessor <command>ecpg</command>, it works in
+    the preprocessor <application>ecpg</application>, it works in
     <quote>no-indicator</quote> mode. In no-indicator mode, if no
     indicator variable is specified, null values are signaled (on
     input and output) for character string types as empty string and
@@ -5699,7 +5699,7 @@ while (1)
 
   <para>
    Several preprocessor directives are available that modify how
-   the <command>ecpg</command> preprocessor parses and processes a
+   the <application>ecpg</application> preprocessor parses and processes a
    file.
   </para>
 
@@ -5720,7 +5720,7 @@ EXEC SQL INCLUDE "<replaceable>filename</replaceable>";
    </para>
 
    <para>
-    The <command>ecpg</command> preprocessor will search a file at
+    The <application>ecpg</application> preprocessor will search a file at
     several directories in following order:
 
     <itemizedlist>
@@ -5790,14 +5790,14 @@ EXEC SQL UNDEF MYNUMBER;
     Of course you can continue to use the C versions <literal>#define</literal>
     and <literal>#undef</literal> in your embedded SQL program. The difference
     is where your defined values get evaluated. If you use <literal>EXEC SQL
-    DEFINE</literal> then the <command>ecpg</command> preprocessor evaluates the defines and substitutes
+    DEFINE</literal> then the <application>ecpg</application> preprocessor evaluates the defines and substitutes
     the values. For example if you write:
 <programlisting>
 EXEC SQL DEFINE MYNUMBER 12;
 ...
 EXEC SQL UPDATE Tbl SET col = MYNUMBER;
 </programlisting>
-    then <command>ecpg</command> will already do the substitution and your C compiler will never
+    then <application>ecpg</application> will already do the substitution and your C compiler will never
     see any name or identifier <literal>MYNUMBER</literal>. Note that you cannot use
     <literal>#define</literal> for a constant that you are going to use in an
     embedded SQL query because in this case the embedded SQL precompiler is not
@@ -5805,7 +5805,7 @@ EXEC SQL UPDATE Tbl SET col = MYNUMBER;
    </para>
 
    <para>
-    If multiple input files are named on the <command>ecpg</command>
+    If multiple input files are named on the <application>ecpg</application>
     preprocessor's command line, the effects of <literal>EXEC SQL
     DEFINE</literal> and <literal>EXEC SQL UNDEF</literal> do not carry
     across files: each file starts with only the symbols defined
@@ -5965,7 +5965,7 @@ cc -o myprog prog1.o prog2.o ... -lecpg
 
   <para>
    You can
-   use <command>pg_config</command><indexterm><primary>pg_config</primary><secondary sortas="ecpg">with
+   use <application>pg_config</application><indexterm><primary>pg_config</primary><secondary sortas="ecpg">with
    ecpg</secondary></indexterm>
    or <command>pkg-config</command><indexterm><primary>pkg-config</primary><secondary sortas="ecpg">with
    ecpg</secondary></indexterm> with package name <literal>libecpg</literal> to
@@ -5985,7 +5985,7 @@ ECPG = ecpg
   </para>
 
   <para>
-   The complete syntax of the <command>ecpg</command> command is
+   The complete syntax of the <application>ecpg</application> command is
    detailed in <xref linkend="app-ecpg"/>.
   </para>
 
@@ -6194,18 +6194,18 @@ main(void)
   </para>
 
   <para>
-   The <command>ecpg</command> preprocessor takes an input file
+   The <application>ecpg</application> preprocessor takes an input file
    written in C (or something like C) and embedded SQL commands,
    converts the embedded SQL commands into C language chunks, and
    finally generates a <filename>.c</filename> file.  The header file
    declarations of the library functions used by the C language chunks
-   that <command>ecpg</command> generates are wrapped
+   that <application>ecpg</application> generates are wrapped
    in <literal>extern "C" { ... }</literal> blocks when used under
    C++, so they should work seamlessly in C++.
   </para>
 
   <para>
-   In general, however, the <command>ecpg</command> preprocessor only
+   In general, however, the <application>ecpg</application> preprocessor only
    understands C; it does not handle the special syntax and reserved
    words of the C++ language.  So, some embedded SQL code written in
    C++ application code that uses complicated features specific to C++
@@ -6225,17 +6225,17 @@ main(void)
    <title>Scope for Host Variables</title>
 
    <para>
-    The <command>ecpg</command> preprocessor understands the scope of
+    The <application>ecpg</application> preprocessor understands the scope of
     variables in C.  In the C language, this is rather simple because
     the scopes of variables is based on their code blocks.  In C++,
     however, the class member variables are referenced in a different
     code block from the declared position, so
-    the <command>ecpg</command> preprocessor will not understand the
+    the <application>ecpg</application> preprocessor will not understand the
     scope of the class member variables.
    </para>
 
    <para>
-    For example, in the following case, the <command>ecpg</command>
+    For example, in the following case, the <application>ecpg</application>
     preprocessor cannot find any declaration for the
     variable <literal>dbname</literal> in the <literal>test</literal>
     method, so an error will occur.
@@ -6305,7 +6305,7 @@ void TestCpp::test()
 
    <para>
     If you understand these technical limitations of
-    the <command>ecpg</command> preprocessor in C++, you might come to
+    the <application>ecpg</application> preprocessor in C++, you might come to
     the conclusion that linking C objects and C++ objects at the link
     stage to enable C++ applications to use ECPG features could be
     better than writing some embedded SQL commands in C++ code
@@ -6440,7 +6440,7 @@ main(void)
    <para>
     To build the application, proceed as follows.  Convert
     <filename>test_mod.pgc</filename> into <filename>test_mod.c</filename> by
-    running <command>ecpg</command>, and generate
+    running <application>ecpg</application>, and generate
     <filename>test_mod.o</filename> by compiling
     <filename>test_mod.c</filename> with the C compiler:
 <programlisting>
@@ -7960,7 +7960,7 @@ TYPE <replaceable class="parameter">type_name</replaceable> IS <replaceable clas
     </para>
 
     <para>
-     This command is only recognized when <command>ecpg</command> is
+     This command is only recognized when <application>ecpg</application> is
      run with the <option>-c</option> option.
     </para>
    </refsect1>
@@ -8239,7 +8239,7 @@ main(void)
  <sect1 id="ecpg-informix-compat">
   <title><productname>Informix</productname> Compatibility Mode</title>
   <para>
-   <command>ecpg</command> can be run in a so-called <firstterm>Informix compatibility mode</firstterm>. If
+   <application>ecpg</application> can be run in a so-called <firstterm>Informix compatibility mode</firstterm>. If
    this mode is active, it tries to behave as if it were the <productname>Informix</productname>
    precompiler for <productname>Informix</productname> E/SQL. Generally spoken this will allow you to use
    the dollar sign instead of the <literal>EXEC SQL</literal> primitive to introduce
@@ -9854,13 +9854,13 @@ risnull(CINTTYPE, (char *) &i);
  <sect1 id="ecpg-oracle-compat">
   <title><productname>Oracle</productname> Compatibility Mode</title>
   <para>
-   <command>ecpg</command> can be run in a so-called <firstterm>Oracle
+   <application>ecpg</application> can be run in a so-called <firstterm>Oracle
    compatibility mode</firstterm>. If this mode is active, it tries to
    behave as if it were Oracle <productname>Pro*C</productname>.
   </para>
 
   <para>
-   Specifically, this mode changes <command>ecpg</command> in three ways:
+   Specifically, this mode changes <application>ecpg</application> in three ways:
 
    <itemizedlist>
     <listitem>
@@ -9897,7 +9897,7 @@ risnull(CINTTYPE, (char *) &i);
   </para>
 
    <para>
-    The first four lines written by <command>ecpg</command> to the
+    The first four lines written by <application>ecpg</application> to the
     output are fixed lines.  Two are comments and two are include
     lines necessary to interface to the library.  Then the
     preprocessor reads through the file and writes output.  Normally

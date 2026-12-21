@@ -1807,10 +1807,10 @@ include $(PGXS)
     install</literal> to install your module.  By default, the extension is
     compiled and installed for the
     <productname>PostgreSQL</productname> installation that
-    corresponds to the first <command>pg_config</command> program
+    corresponds to the first <application>pg_config</application> program
     found in your <varname>PATH</varname>.  You can use a different installation by
     setting <varname>PG_CONFIG</varname> to point to its
-    <command>pg_config</command> program, either within the makefile
+    <application>pg_config</application> program, either within the makefile
     or on the <literal>make</literal> command line.
    </para>
 
