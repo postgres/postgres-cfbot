@@ -168,42 +168,18 @@ get_bucket_index(uint64 ns)
  * pgBufferUsage is used for EXPLAIN.  pgBufferUsage has write and read stats
  * for shared, local and temporary blocks.  pg_stat_io does not track the
  * activity of temporary blocks, so these are ignored here.
- */
-void
-pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
-						instr_time start_time, uint32 cnt, uint64 bytes)
-{
-	pgstat_count_io_op_time_ext(io_object, io_context, io_op, start_time,
-								cnt, bytes, true);
-}
-
-/*
- * Add one latency histogram sample of the given duration (prototype).
- */
-void
-pgstat_count_io_hist_sample(IOObject io_object, IOContext io_context,
-							IOOp io_op, instr_time duration)
-{
-	int			offset;
-
-	if (PendingIOStats.pending_hist_time_buckets == NULL)
-		return;
-	offset = PendingIOStats.pending_hist_time_buckets_offsets[io_object][io_context][io_op];
-	if (offset >= 0)
-		PendingIOStats.pending_hist_time_buckets[offset][get_bucket_index(INSTR_TIME_GET_NANOSEC(duration))]++;
-}
-
-/*
- * Like pgstat_count_io_op_time(), but the caller can ask not to add a
- * latency histogram sample, e.g. because it adds the sample itself later.
  *
- * Returns the measured elapsed time (zero if timing is disabled), so that
- * callers needing it do not have to read the clock again.
+ * If add_hist_sample is false, no latency histogram sample is added, for
+ * callers that add it themselves later via pgstat_count_io_hist_sample().
+ * Returns the measured elapsed time (zero if timing is disabled).
+ *
+ * This is inlined into the exported entry points.
  */
-instr_time
-pgstat_count_io_op_time_ext(IOObject io_object, IOContext io_context,
-							IOOp io_op, instr_time start_time, uint32 cnt,
-							uint64 bytes, bool add_hist_sample)
+static pg_always_inline instr_time
+pgstat_count_io_op_time_internal(IOObject io_object, IOContext io_context,
+								 IOOp io_op, instr_time start_time,
+								 uint32 cnt, uint64 bytes,
+								 bool add_hist_sample)
 {
 	instr_time	io_time;
 
@@ -291,6 +267,52 @@ pgstat_count_io_op_time_ext(IOObject io_object, IOContext io_context,
 	pgstat_count_io_op(io_object, io_context, io_op, cnt, bytes);
 
 	return io_time;
+}
+
+/*
+ * Like pgstat_count_io_op() except it also accumulates time and adds a
+ * sample to the latency histogram.
+ */
+void
+pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
+						instr_time start_time, uint32 cnt, uint64 bytes)
+{
+	(void) pgstat_count_io_op_time_internal(io_object, io_context, io_op,
+											start_time, cnt, bytes, true);
+}
+
+/*
+ * Like pgstat_count_io_op_time() above, but it does not add a latency
+ * histogram sample. It exists for callers that add the sample themselves
+ * later, once the actual latency of the IO is known (see
+ * pgstat_count_io_hist_sample()).
+ *
+ * It returns the measured elapsed time (zero if timing is disabled), so that
+ * callers needing it do not have to read the clock again.
+ */
+instr_time
+pgstat_count_io_op_time_no_hist(IOObject io_object, IOContext io_context,
+								IOOp io_op, instr_time start_time, uint32 cnt,
+								uint64 bytes)
+{
+	return pgstat_count_io_op_time_internal(io_object, io_context, io_op,
+											start_time, cnt, bytes, false);
+}
+
+/*
+ * Add one latency histogram sample of the given duration (prototype).
+ */
+void
+pgstat_count_io_hist_sample(IOObject io_object, IOContext io_context,
+							IOOp io_op, instr_time duration)
+{
+	int			offset;
+
+	if (PendingIOStats.pending_hist_time_buckets == NULL)
+		return;
+	offset = PendingIOStats.pending_hist_time_buckets_offsets[io_object][io_context][io_op];
+	if (offset >= 0)
+		PendingIOStats.pending_hist_time_buckets[offset][get_bucket_index(INSTR_TIME_GET_NANOSEC(duration))]++;
 }
 
 PgStat_IO *

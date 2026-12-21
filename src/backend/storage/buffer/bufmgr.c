@@ -1843,9 +1843,9 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 				 * sample, added below.  If it is a foreign IO, the backend
 				 * that issued it adds the sample, as it also counts the read.
 				 */
-				waited = pgstat_count_io_op_time_ext(io_object, io_context,
-													 IOOP_READ, io_start,
-													 0, 0, false);
+				waited = pgstat_count_io_op_time_no_hist(io_object, io_context,
+														 IOOP_READ, io_start,
+														 0, 0);
 				if (operation->hist_pending)
 					INSTR_TIME_ADD(operation->hist_submit_time, waited);
 			}
@@ -2192,9 +2192,9 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	else
 	{
 		operation->hist_submit_time =
-			pgstat_count_io_op_time_ext(io_object, io_context, IOOP_READ,
-										io_start, 1, io_buffers_len * BLCKSZ,
-										false);
+			pgstat_count_io_op_time_no_hist(io_object, io_context, IOOP_READ,
+											io_start, 1,
+											io_buffers_len * BLCKSZ);
 		operation->hist_pending = true;
 	}
 
