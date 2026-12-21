@@ -95,9 +95,9 @@ PostgreSQL documentation
    <literal>backup_manifest</literal> contains information about which
    write-ahead log records will be needed, and
    <application>pg_verifybackup</application> will use that information to
-   invoke <literal>pg_waldump</literal> to parse those write-ahead log
+   invoke <application>pg_waldump</application> to parse those write-ahead log
    records. The <literal>--quiet</literal> flag will be used, so that
-   <literal>pg_waldump</literal> will only report errors, without producing
+   <application>pg_waldump</application> will only report errors, without producing
    any other output. While this level of verification is sufficient to
    detect obvious problems such as a missing file or one whose internal
    checksums do not match, they aren't extensive enough to detect every
@@ -110,10 +110,10 @@ PostgreSQL documentation
   <para>
    Note that if extra WAL files which are not required to recover the backup
    are present, they will not be checked by this tool, although
-   a separate invocation of <literal>pg_waldump</literal> could be used for
+   a separate invocation of <application>pg_waldump</application> could be used for
    that purpose. Also note that WAL verification is version-specific: you
    must use the version of <application>pg_verifybackup</application>, and thus of
-   <literal>pg_waldump</literal>, which pertains to the backup being checked.
+   <application>pg_waldump</application>, which pertains to the backup being checked.
    In contrast, the data file integrity checks should work with any version
    of the server that generates a <literal>backup_manifest</literal> file.
   </para>
