@@ -620,3 +620,80 @@ select description, inbytes, (test_conv(inbytes, 'big5', 'utf8')).* from big5_in
  invalid, NUL byte              | \x666f6fb64800 | \x666f6fe8b1a1 | \x00     | invalid byte sequence for encoding "BIG5": 0x00
 (5 rows)
 
+--
+-- UHC
+--
+CREATE TABLE uhc_inputs (inbytes bytea, description text);
+insert into uhc_inputs  values
+  ('\x666f6f',		'valid, pure ASCII'),
+  ('\x666f6fb0a1',	'valid'),
+  ('\x8141',		'valid, trail byte 0x41'),
+  ('\x815a',		'valid, trail byte 0x5a'),
+  ('\x8161',		'valid, trail byte 0x61'),
+  ('\x817a',		'valid, trail byte 0x7a'),
+  ('\x8181',		'valid, trail byte 0x81'),
+  ('\x81fe',		'valid, trail byte 0xfe'),
+  ('\xfea1',		'valid, lead byte 0xfe'),
+  ('\x8041',		'invalid, lead byte 0x80'),
+  ('\xff41',		'invalid, lead byte 0xff'),
+  ('\x8140',		'invalid, trail byte 0x40'),
+  ('\x815b',		'invalid, trail byte 0x5b'),
+  ('\x8160',		'invalid, trail byte 0x60'),
+  ('\x817b',		'invalid, trail byte 0x7b'),
+  ('\x8180',		'invalid, trail byte 0x80'),
+  ('\x81ff',		'invalid, trail byte 0xff'),
+  ('\x8d20',		'invalid, trail byte 0x20'),
+  ('\x666f6f8100',	'invalid, NUL byte'),
+  ('\x666f6f81',	'incomplete char at end');
+-- Test UHC verification
+select description, inbytes, (test_conv(inbytes, 'uhc', 'uhc')).* from uhc_inputs;
+       description        |   inbytes    |    result    | errorat |                        error                        
+--------------------------+--------------+--------------+---------+-----------------------------------------------------
+ valid, pure ASCII        | \x666f6f     | \x666f6f     |         | 
+ valid                    | \x666f6fb0a1 | \x666f6fb0a1 |         | 
+ valid, trail byte 0x41   | \x8141       | \x8141       |         | 
+ valid, trail byte 0x5a   | \x815a       | \x815a       |         | 
+ valid, trail byte 0x61   | \x8161       | \x8161       |         | 
+ valid, trail byte 0x7a   | \x817a       | \x817a       |         | 
+ valid, trail byte 0x81   | \x8181       | \x8181       |         | 
+ valid, trail byte 0xfe   | \x81fe       | \x81fe       |         | 
+ valid, lead byte 0xfe    | \xfea1       | \xfea1       |         | 
+ invalid, lead byte 0x80  | \x8041       | \x8041       |         | 
+ invalid, lead byte 0xff  | \xff41       | \xff41       |         | 
+ invalid, trail byte 0x40 | \x8140       | \x8140       |         | 
+ invalid, trail byte 0x5b | \x815b       | \x815b       |         | 
+ invalid, trail byte 0x60 | \x8160       | \x8160       |         | 
+ invalid, trail byte 0x7b | \x817b       | \x817b       |         | 
+ invalid, trail byte 0x80 | \x8180       | \x8180       |         | 
+ invalid, trail byte 0xff | \x81ff       | \x81ff       |         | 
+ invalid, trail byte 0x20 | \x8d20       | \x           | \x8d20  | invalid byte sequence for encoding "UHC": 0x8d 0x20
+ invalid, NUL byte        | \x666f6f8100 | \x666f6f     | \x8100  | invalid byte sequence for encoding "UHC": 0x81 0x00
+ incomplete char at end   | \x666f6f81   | \x666f6f     | \x81    | invalid byte sequence for encoding "UHC": 0x81
+(20 rows)
+
+-- Test conversions from UHC
+select description, inbytes, (test_conv(inbytes, 'uhc', 'utf8')).* from uhc_inputs;
+       description        |   inbytes    |     result     | errorat |                                             error                                             
+--------------------------+--------------+----------------+---------+-----------------------------------------------------------------------------------------------
+ valid, pure ASCII        | \x666f6f     | \x666f6f       |         | 
+ valid                    | \x666f6fb0a1 | \x666f6feab080 |         | 
+ valid, trail byte 0x41   | \x8141       | \xeab082       |         | 
+ valid, trail byte 0x5a   | \x815a       | \xeab0b4       |         | 
+ valid, trail byte 0x61   | \x8161       | \xeab0b5       |         | 
+ valid, trail byte 0x7a   | \x817a       | \xeab195       |         | 
+ valid, trail byte 0x81   | \x8181       | \xeab196       |         | 
+ valid, trail byte 0xfe   | \x81fe       | \xeab493       |         | 
+ valid, lead byte 0xfe    | \xfea1       | \xee819e       |         | 
+ invalid, lead byte 0x80  | \x8041       | \x             | \x8041  | character with byte sequence 0x80 0x41 in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, lead byte 0xff  | \xff41       | \x             | \xff41  | character with byte sequence 0xff 0x41 in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, trail byte 0x40 | \x8140       | \x             | \x8140  | character with byte sequence 0x81 0x40 in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, trail byte 0x5b | \x815b       | \x             | \x815b  | character with byte sequence 0x81 0x5b in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, trail byte 0x60 | \x8160       | \x             | \x8160  | character with byte sequence 0x81 0x60 in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, trail byte 0x7b | \x817b       | \x             | \x817b  | character with byte sequence 0x81 0x7b in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, trail byte 0x80 | \x8180       | \x             | \x8180  | character with byte sequence 0x81 0x80 in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, trail byte 0xff | \x81ff       | \x             | \x81ff  | character with byte sequence 0x81 0xff in encoding "UHC" has no equivalent in encoding "UTF8"
+ invalid, trail byte 0x20 | \x8d20       | \x             | \x8d20  | invalid byte sequence for encoding "UHC": 0x8d 0x20
+ invalid, NUL byte        | \x666f6f8100 | \x666f6f       | \x8100  | invalid byte sequence for encoding "UHC": 0x81 0x00
+ incomplete char at end   | \x666f6f81   | \x666f6f       | \x81    | invalid byte sequence for encoding "UHC": 0x81
+(20 rows)
+
