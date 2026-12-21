@@ -1828,6 +1828,7 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 				!pgaio_wref_check_done(&operation->io_wref))
 			{
 				instr_time	io_start = pgstat_prepare_io_time(track_io_timing);
+				instr_time	waited;
 
 				pgaio_wref_wait(&operation->io_wref);
 				needed_wait = true;
@@ -1836,9 +1837,17 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 				 * This just accounts for the wait time. The IO operation
 				 * itself was already counted earlier in AsyncReadBuffers() --
 				 * either by us or by another backend if this is a foreign IO.
+				 *
+				 * No histogram sample is added for the wait itself.  If this
+				 * is our own IO, the wait time becomes part of its one
+				 * sample, added below.  If it is a foreign IO, the backend
+				 * that issued it adds the sample, as it also counts the read.
 				 */
-				pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
-										io_start, 0, 0);
+				waited = pgstat_count_io_op_time_ext(io_object, io_context,
+													 IOOP_READ, io_start,
+													 0, 0, false);
+				if (operation->hist_pending)
+					INSTR_TIME_ADD(operation->hist_submit_time, waited);
 			}
 			else
 			{
@@ -1878,6 +1887,14 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 			}
 			else
 			{
+				/* Prototype: add the one histogram sample for our own IO */
+				if (operation->hist_pending)
+				{
+					pgstat_count_io_hist_sample(io_object, io_context, IOOP_READ,
+												operation->hist_submit_time);
+					operation->hist_pending = false;
+				}
+
 				/*
 				 * We now are sure the IO completed. Check the results. This
 				 * includes reporting on errors if there were any.
@@ -2034,6 +2051,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	}
 
 	operation->foreign_io = false;
+	operation->hist_pending = false;
 	pgaio_wref_clear(&operation->io_wref);
 
 	/*
@@ -2157,8 +2175,28 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	smgrstartreadv(ioh, operation->smgr, forknum,
 				   blocknum,
 				   io_pages, io_buffers_len);
-	pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
-							io_start, 1, io_buffers_len * BLCKSZ);
+
+	/*
+	 * Prototype: one latency histogram sample per IO.  If the IO was executed
+	 * while we were timing it (io_method=sync, or synchronous execution was
+	 * needed), that time is the sample.  Otherwise remember the submission
+	 * time, and WaitReadBuffers() adds one sample of submission + wait time.
+	 */
+	if (operation->io_return.result.status != PGAIO_RS_UNKNOWN ||
+		INSTR_TIME_IS_ZERO(io_start))
+	{
+		operation->hist_pending = false;
+		pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
+								io_start, 1, io_buffers_len * BLCKSZ);
+	}
+	else
+	{
+		operation->hist_submit_time =
+			pgstat_count_io_op_time_ext(io_object, io_context, IOOP_READ,
+										io_start, 1, io_buffers_len * BLCKSZ,
+										false);
+		operation->hist_pending = true;
+	}
 
 	if (persistence == RELPERSISTENCE_TEMP)
 		pgBufferUsage.local_blks_read += io_buffers_len;

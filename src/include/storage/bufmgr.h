@@ -15,6 +15,7 @@
 #define BUFMGR_H
 
 #include "port/pg_iovec.h"
+#include "portability/instr_time.h"
 #include "storage/aio_types.h"
 #include "storage/block.h"
 #include "storage/buf.h"
@@ -149,8 +150,13 @@ struct ReadBuffersOperation
 	int16		nblocks_done;
 	/* true if waiting on another backend's IO */
 	bool		foreign_io;
+	/* latency histogram sample still owed for our own IO (prototype) */
+	bool		hist_pending;
 	PgAioWaitRef io_wref;
 	PgAioReturn io_return;
+
+	/* latency histogram sample still owed for our own IO (prototype) */
+	instr_time	hist_submit_time;
 };
 
 typedef struct ReadBuffersOperation ReadBuffersOperation;
