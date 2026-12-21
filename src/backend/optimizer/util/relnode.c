@@ -17,6 +17,7 @@
 #include <limits.h>
 
 #include "access/nbtree.h"
+#include "access/tsmapi.h"
 #include "catalog/pg_constraint.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
@@ -100,6 +101,8 @@ static void build_child_join_reltarget(PlannerInfo *root,
 									   AppendRelInfo **appinfos);
 static bool eager_aggregation_possible_for_relation(PlannerInfo *root,
 													RelOptInfo *rel);
+static bool lateral_referencers_contain_volatile(PlannerInfo *root,
+												 RelOptInfo *rel);
 static bool init_grouping_targets(PlannerInfo *root, RelOptInfo *rel,
 								  PathTarget *target, PathTarget *agg_input,
 								  List **group_clauses, List **group_exprs);
@@ -3097,7 +3100,127 @@ eager_aggregation_possible_for_relation(PlannerInfo *root, RelOptInfo *rel)
 			return false;
 	}
 
+	/*
+	 * We cannot push a partial aggregation down to a relation that is
+	 * laterally referenced by a relation containing volatile functions, for
+	 * the same reason as for volatile join clauses above: the referencing
+	 * relation would then be evaluated once per group rather than once per
+	 * input row.
+	 */
+	if (lateral_referencers_contain_volatile(root, rel))
+		return false;
+
 	return true;
+}
+
+/*
+ * lateral_referencers_contain_volatile
+ *	  Check whether any relation outside the given relation that laterally
+ *	  references it, directly or indirectly, contains volatile functions.
+ *
+ * A laterally-referencing relation is evaluated once per row of the
+ * referenced relation.  If the referenced relation is partially aggregated,
+ * it is instead evaluated once per group, so any volatile functions it
+ * contains, including those in its restriction clauses and in join clauses
+ * that mention it, are evaluated a different number of times.
+ */
+static bool
+lateral_referencers_contain_volatile(PlannerInfo *root, RelOptInfo *rel)
+{
+	Relids		referencers = NULL;
+	int			relid;
+
+	if (!root->hasLateralRTEs)
+		return false;
+
+	/*
+	 * Collect the rels that laterally reference any baserel in the given rel.
+	 * The lateral_referencers sets already account for indirect references.
+	 */
+	relid = -1;
+	while ((relid = bms_next_member(rel->relids, relid)) >= 0)
+	{
+		RelOptInfo *baserel = find_base_rel_ignore_join(root, relid);
+
+		if (baserel == NULL)
+			continue;			/* ignore outer joins in rel->relids */
+
+		referencers = bms_add_members(referencers,
+									  baserel->lateral_referencers);
+	}
+
+	/* References from within the given rel are evaluated below the grouping */
+	referencers = bms_del_members(referencers, rel->relids);
+
+	if (bms_is_empty(referencers))
+		return false;
+
+	relid = -1;
+	while ((relid = bms_next_member(referencers, relid)) >= 0)
+	{
+		RelOptInfo *brel = find_base_rel(root, relid);
+		RangeTblEntry *rte = root->simple_rte_array[relid];
+		Node	   *rte_exprs = NULL;
+
+		switch (rte->rtekind)
+		{
+			case RTE_RELATION:
+
+				/*
+				 * A sampling method that is not repeatable across scans may
+				 * return different rows each time the rel is rescanned, so
+				 * treat it like a volatile function.
+				 */
+				if (rte->tablesample)
+				{
+					TsmRoutine *tsm;
+
+					tsm = GetTsmRoutine(rte->tablesample->tsmhandler);
+					if (!tsm->repeatable_across_scans)
+					{
+						bms_free(referencers);
+						return true;
+					}
+					rte_exprs = (Node *) rte->tablesample;
+				}
+				break;
+			case RTE_SUBQUERY:
+				rte_exprs = (Node *) rte->subquery;
+				break;
+			case RTE_FUNCTION:
+				rte_exprs = (Node *) rte->functions;
+				break;
+			case RTE_TABLEFUNC:
+				rte_exprs = (Node *) rte->tablefunc;
+				break;
+			case RTE_VALUES:
+				rte_exprs = (Node *) rte->values_lists;
+				break;
+			default:
+				break;
+		}
+
+		/*
+		 * Check the rel's restriction clauses as well as its join clauses: a
+		 * join clause mentioning the rel is evaluated at some join that
+		 * includes it, and so once per row of the rel, too.  We needn't check
+		 * the rel's reltarget, which contains only Vars and PlaceHolderVars
+		 * evaluated at the rel; the latter cannot contain volatile functions,
+		 * since we never pull up a subquery or VALUES list whose output
+		 * expressions contain them (see is_simple_subquery and
+		 * is_simple_values).
+		 */
+		if (contain_volatile_functions(rte_exprs) ||
+			contain_volatile_functions((Node *) brel->baserestrictinfo) ||
+			contain_volatile_functions((Node *) brel->joininfo))
+		{
+			bms_free(referencers);
+			return true;
+		}
+	}
+
+	bms_free(referencers);
+	return false;
 }
 
 /*
