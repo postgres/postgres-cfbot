@@ -1276,7 +1276,7 @@ SELECT 4 AS four \; SELECT 5 AS five \aset
     <listitem>
      <para>
       This group of commands implements nestable conditional blocks,
-      similarly to <literal>psql</literal>'s <xref linkend="psql-metacommand-if"/>.
+      similarly to <application>psql</application>'s <xref linkend="psql-metacommand-if"/>.
       Conditional expressions are identical to those with <literal>\set</literal>,
       with non-zero values interpreted as true.
      </para>

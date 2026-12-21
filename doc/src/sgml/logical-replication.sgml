@@ -1513,7 +1513,7 @@ Included in publications:
 </programlisting></para>
 
     <para>
-     <literal>psql</literal> can be used to show the column lists (if defined)
+     <application>psql</application> can be used to show the column lists (if defined)
      for each publication.
 <programlisting>
 /* pub # */ \dRp+
@@ -1526,7 +1526,7 @@ Tables:
 </programlisting></para>
 
     <para>
-     <literal>psql</literal> can be used to show the column lists (if defined)
+     <application>psql</application> can be used to show the column lists (if defined)
      for each table.
 <programlisting>
 /* pub # */ \d t1

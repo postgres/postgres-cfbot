@@ -52,16 +52,16 @@ PostgreSQL documentation
 
   <para>
    Backup verification proceeds in four stages. First,
-   <literal>pg_verifybackup</literal> reads the
+   <application>pg_verifybackup</application> reads the
    <literal>backup_manifest</literal> file. If that file
    does not exist, cannot be read, is malformed, fails to match the system
    identifier with <filename>pg_control</filename> of the backup directory or
    fails verification against its own internal checksum,
-   <literal>pg_verifybackup</literal> will terminate with a fatal error.
+   <application>pg_verifybackup</application> will terminate with a fatal error.
   </para>
 
   <para>
-   Second, <literal>pg_verifybackup</literal> will attempt to verify that
+   Second, <application>pg_verifybackup</application> will attempt to verify that
    the data files currently stored on disk are exactly the same as the data
    files which the server intended to send, with some exceptions that are
    described below. Extra and missing files will be detected, with a few
@@ -79,7 +79,7 @@ PostgreSQL documentation
   </para>
 
   <para>
-   Next, <literal>pg_verifybackup</literal> will checksum all the files,
+   Next, <application>pg_verifybackup</application> will checksum all the files,
    compare the checksums against the values in the manifest, and emit errors
    for any files for which the computed checksum does not match the
    checksum stored in the manifest. This step is not performed for any files
@@ -89,12 +89,12 @@ PostgreSQL documentation
   </para>
 
   <para>
-   Finally, <literal>pg_verifybackup</literal> will use the manifest to
+   Finally, <application>pg_verifybackup</application> will use the manifest to
    verify that the write-ahead log records which will be needed to recover
    the backup are present and that they can be read and parsed. The
    <literal>backup_manifest</literal> contains information about which
    write-ahead log records will be needed, and
-   <literal>pg_verifybackup</literal> will use that information to
+   <application>pg_verifybackup</application> will use that information to
    invoke <literal>pg_waldump</literal> to parse those write-ahead log
    records. The <literal>--quiet</literal> flag will be used, so that
    <literal>pg_waldump</literal> will only report errors, without producing
@@ -112,7 +112,7 @@ PostgreSQL documentation
    are present, they will not be checked by this tool, although
    a separate invocation of <literal>pg_waldump</literal> could be used for
    that purpose. Also note that WAL verification is version-specific: you
-   must use the version of <literal>pg_verifybackup</literal>, and thus of
+   must use the version of <application>pg_verifybackup</application>, and thus of
    <literal>pg_waldump</literal>, which pertains to the backup being checked.
    In contrast, the data file integrity checks should work with any version
    of the server that generates a <literal>backup_manifest</literal> file.
@@ -133,7 +133,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         Exit as soon as a problem with the backup is detected. If this option
-        is not specified, <literal>pg_verifybackup</literal> will continue
+        is not specified, <application>pg_verifybackup</application> will continue
         checking the backup even after a problem has been detected, and will
         report all problems detected as errors.
        </para>
