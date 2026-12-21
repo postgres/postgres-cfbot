@@ -766,11 +766,11 @@ extern instr_time pgstat_prepare_io_time(bool track_io_guc);
 extern void pgstat_count_io_op_time(IOObject io_object, IOContext io_context,
 									IOOp io_op, instr_time start_time,
 									uint32 cnt, uint64 bytes);
-extern instr_time pgstat_count_io_op_time_ext(IOObject io_object,
-											  IOContext io_context, IOOp io_op,
-											  instr_time start_time, uint32 cnt,
-											  uint64 bytes,
-											  bool add_hist_sample);
+extern instr_time pgstat_count_io_op_time_no_hist(IOObject io_object,
+												  IOContext io_context,
+												  IOOp io_op,
+												  instr_time start_time,
+												  uint32 cnt, uint64 bytes);
 extern void pgstat_count_io_hist_sample(IOObject io_object,
 										IOContext io_context, IOOp io_op,
 										instr_time duration);
