@@ -173,9 +173,44 @@ void
 pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
 						instr_time start_time, uint32 cnt, uint64 bytes)
 {
+	pgstat_count_io_op_time_ext(io_object, io_context, io_op, start_time,
+								cnt, bytes, true);
+}
+
+/*
+ * Add one latency histogram sample of the given duration (prototype).
+ */
+void
+pgstat_count_io_hist_sample(IOObject io_object, IOContext io_context,
+							IOOp io_op, instr_time duration)
+{
+	int			offset;
+
+	if (PendingIOStats.pending_hist_time_buckets == NULL)
+		return;
+	offset = PendingIOStats.pending_hist_time_buckets_offsets[io_object][io_context][io_op];
+	if (offset >= 0)
+		PendingIOStats.pending_hist_time_buckets[offset][get_bucket_index(INSTR_TIME_GET_NANOSEC(duration))]++;
+}
+
+/*
+ * Like pgstat_count_io_op_time(), but the caller can ask not to add a
+ * latency histogram sample, e.g. because it adds the sample itself later.
+ *
+ * Returns the measured elapsed time (zero if timing is disabled), so that
+ * callers needing it do not have to read the clock again.
+ */
+instr_time
+pgstat_count_io_op_time_ext(IOObject io_object, IOContext io_context,
+							IOOp io_op, instr_time start_time, uint32 cnt,
+							uint64 bytes, bool add_hist_sample)
+{
+	instr_time	io_time;
+
+	INSTR_TIME_SET_ZERO(io_time);
+
 	if (!INSTR_TIME_IS_ZERO(start_time))
 	{
-		instr_time	io_time;
 		int			bucket_index;
 
 		INSTR_TIME_SET_CURRENT(io_time);
@@ -204,7 +239,7 @@ pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
 		INSTR_TIME_ADD(PendingIOStats.pending_times[io_object][io_context][io_op],
 					   io_time);
 
-		if (PendingIOStats.pending_hist_time_buckets != NULL)
+		if (add_hist_sample && PendingIOStats.pending_hist_time_buckets != NULL)
 		{
 			int			offset;
 			uint64		latency_ns = INSTR_TIME_GET_NANOSEC(io_time);
@@ -254,6 +289,8 @@ pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
 	}
 
 	pgstat_count_io_op(io_object, io_context, io_op, cnt, bytes);
+
+	return io_time;
 }
 
 PgStat_IO *
