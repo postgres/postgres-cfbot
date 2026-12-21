@@ -578,15 +578,11 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 				list_length(node->resultRelations)));
 
 		/*
-		 * Use the WCO list of the first plan as a reference to calculate
-		 * attno's for the WCO list of this partition.  In the INSERT case,
-		 * that refers to the root partitioned table, whereas in the UPDATE
-		 * tuple routing case, that refers to the first partition in the
-		 * mtstate->resultRelInfo array.  In any case, both that relation and
-		 * this partition should have the same columns, so we should be able
-		 * to map attributes successfully.
+		 * Use the expressions for the first initialized result relation
+		 * throughout, so that their Vars match firstVarno.  Initial pruning
+		 * may have skipped the first result relation in the plan.
 		 */
-		wcoList = linitial(node->withCheckOptionLists);
+		wcoList = mtstate->resultRelInfo[0].ri_WithCheckOptions;
 
 		/*
 		 * Convert Vars in it to contain this partition's attribute numbers.
@@ -640,13 +636,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 				list_length(node->returningLists) ==
 				list_length(node->resultRelations)));
 
-		/*
-		 * Use the RETURNING list of the first plan as a reference to
-		 * calculate attno's for the RETURNING list of this partition.  See
-		 * the comment above for WCO lists for more details on why this is
-		 * okay.
-		 */
-		returningList = linitial(node->returningLists);
+		returningList = mtstate->resultRelInfo[0].ri_returningList;
 
 		/*
 		 * Convert Vars in it to contain this partition's attribute numbers.
@@ -997,7 +987,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 	 */
 	if (node && node->operation == CMD_MERGE)
 	{
-		List	   *firstMergeActionList = linitial(node->mergeActionLists);
+		List	   *firstMergeActionList = linitial(mtstate->mt_mergeActionLists);
 		ListCell   *lc;
 		ExprContext *econtext = mtstate->ps.ps_ExprContext;
 		Node	   *joinCondition;
@@ -1013,7 +1003,7 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 
 		/* Initialize state for join condition checking. */
 		joinCondition =
-			map_variable_attnos(linitial(node->mergeJoinConditions),
+			map_variable_attnos(linitial(mtstate->mt_mergeJoinConditions),
 								firstVarno, 0,
 								part_attmap,
 								RelationGetForm(partrel)->reltype,
