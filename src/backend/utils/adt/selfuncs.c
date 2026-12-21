@@ -302,6 +302,1091 @@ eqsel(PG_FUNCTION_ARGS)
 	PG_RETURN_FLOAT8((float8) eqsel_internal(fcinfo, false));
 }
 
+static Node *
+estimate_coalesce_operand(PlannerInfo *root, Node *node)
+{
+	if (node && !IsA(node, Const) && is_pseudo_constant_clause(node))
+		return estimate_expression_value(root, node);
+	return node;
+}
+
+static Node *
+strip_coalesce_relabels(Node *node)
+{
+	while (node && IsA(node, RelabelType))
+		node = (Node *) ((RelabelType *) node)->arg;
+	return node;
+}
+
+/*
+ * Extract the estimable branches of a CoalesceExpr.  Preserves RelabelType
+ * on branches, skips NULL constants, and stops at the first non-NULL Const
+ * (setting *terminates_with_const).  Nested COALESCEs of the same type and
+ * collation are flattened unless statistics are available for the expression.
+ * Returns false if the expression has statistics, is constant or no branches
+ * remain.
+ */
+static bool
+match_coalesce_join_side(PlannerInfo *root, Node *side,
+						 List **stripped_args,
+						 bool *terminates_with_const)
+{
+	CoalesceExpr *c;
+	Node	   *basenode = strip_coalesce_relabels(side);
+	VariableStatData vardata;
+	bool		hasstats;
+	ListCell   *lc;
+	Node	   *firstarg;
+	List	   *result = NIL;
+
+	*terminates_with_const = false;
+	*stripped_args = NIL;
+
+	if (basenode == NULL || !IsA(basenode, CoalesceExpr))
+		return false;
+
+	check_stack_depth();
+
+	examine_variable(root, side, 0, &vardata);
+	hasstats = HeapTupleIsValid(vardata.statsTuple);
+	ReleaseVariableStats(vardata);
+	if (hasstats)
+		return false;
+
+	c = (CoalesceExpr *) basenode;
+
+	firstarg = (Node *) linitial(c->args);
+
+	while (firstarg && IsA(firstarg, RelabelType))
+		firstarg = (Node *) ((RelabelType *) firstarg)->arg;
+	if (firstarg == NULL || IsA(firstarg, Const))
+		return false;
+
+	foreach(lc, c->args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+		Node	   *basearg = strip_coalesce_relabels(arg);
+
+		if (arg == NULL)
+		{
+			list_free(result);
+			return false;
+		}
+
+		if (IsA(basearg, CoalesceExpr) &&
+			exprType(basearg) == c->coalescetype &&
+			((CoalesceExpr *) basearg)->coalescecollid == c->coalescecollid)
+		{
+			List	   *nested_args;
+			bool		nested_term_const;
+
+			if (match_coalesce_join_side(root, arg, &nested_args,
+										 &nested_term_const))
+			{
+				result = list_concat(result, nested_args);
+				list_free(nested_args);
+				if (nested_term_const)
+				{
+					*terminates_with_const = true;
+					break;
+				}
+				continue;
+			}
+		}
+
+		if (IsA(arg, Const))
+		{
+			if (((Const *) arg)->consttype != c->coalescetype)
+			{
+				list_free(result);
+				return false;
+			}
+
+			/* NULL Const is skipped */
+			if (!((Const *) arg)->constisnull)
+			{
+				result = lappend(result, arg);
+				*terminates_with_const = true;
+				break;
+			}
+		}
+		else
+		{
+			if (exprType(arg) != c->coalescetype)
+			{
+				list_free(result);
+				return false;
+			}
+			result = lappend(result, arg);
+		}
+	}
+
+	if (result == NIL)
+		return false;
+
+	*stripped_args = result;
+	return true;
+}
+
+/*
+ * Fill prefix_probs[i] = Prod_{j<i} stanullfrac(args[j]) for a stripped
+ * COALESCE arg list, and set *side_nullfrac to the null fraction of the whole
+ * side: the expression is NULL only when every branch is NULL, so this is the
+ * product of all the branches' null fractions (a non-NULL Const branch is never
+ * NULL and makes the side never NULL).  Returns false if a non-Const arg lacks
+ * statistics.
+ *
+ * The COALESCE argument expressions are assumed to be independent.
+ */
+static bool
+get_coalesce_prefix_probs(PlannerInfo *root, List *args, double *prefix_probs,
+						  double *side_nullfrac)
+{
+	ListCell   *lc;
+	int			i = 0;
+	double		prefix = 1.0;
+
+	foreach(lc, args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		prefix_probs[i++] = prefix;
+
+		/* a Const terminates the list */
+		if (IsA(arg, Const))
+		{
+			/* a non-NULL Const is never NULL, so the side never is */
+			if (!((Const *) arg)->constisnull)
+				prefix = 0.0;
+			break;
+		}
+
+		{
+			VariableStatData vd;
+			double		p_i;
+
+			examine_variable(root, arg, 0, &vd);
+			if (!HeapTupleIsValid(vd.statsTuple))
+			{
+				ReleaseVariableStats(vd);
+				return false;
+			}
+			p_i = ((Form_pg_statistic) GETSTRUCT(vd.statsTuple))->stanullfrac;
+			ReleaseVariableStats(vd);
+
+			if (p_i < 0.0 || p_i > 1.0)
+				return false;
+
+			prefix *= p_i;
+		}
+	}
+
+	*side_nullfrac = prefix;
+	return true;
+}
+
+/* Compare two non-NULL values, allowing the operator to return NULL. */
+static bool
+coalesce_values_equal(FmgrInfo *eqproc, Oid collation, Datum left, Datum right,
+					  bool null_result)
+{
+	LOCAL_FCINFO(fcinfo, 2);
+	Datum		result;
+
+	InitFunctionCallInfoData(*fcinfo, eqproc, 2, collation, NULL, NULL);
+	fcinfo->args[0].value = left;
+	fcinfo->args[0].isnull = false;
+	fcinfo->args[1].value = right;
+	fcinfo->args[1].isnull = false;
+	result = FunctionCallInvoke(fcinfo);
+	return fcinfo->isnull ? null_result : DatumGetBool(result);
+}
+
+static double
+coalesce_const_contribution(Oid operator, Oid collation, Const *left,
+							Const *right, bool negate)
+{
+	FmgrInfo	eqproc;
+
+	/* NULL inputs are accounted for in the key null fractions. */
+	if (left->constisnull || right->constisnull)
+		return 0.0;
+
+	fmgr_info(get_opcode(operator), &eqproc);
+	/* For <>, the final complement must exclude NULL results as well. */
+	return coalesce_values_equal(&eqproc, collation, left->constvalue,
+								 right->constvalue, negate) ? 1.0 : 0.0;
+}
+
+/*
+ * Merge one value (frequency freq) into a key's MCV accumulator, combining
+ * equal values.  The value is copied so it survives the caller freeing the
+ * stats slot it came from.
+ */
+static void
+coalesce_merge_value(Datum **values, double **freqs, int *nvalues, int *maxv,
+					 Datum value, double freq, FmgrInfo *eqproc, Oid collation,
+					 int16 typlen, bool typbyval)
+{
+	int			i;
+
+	for (i = 0; i < *nvalues; i++)
+	{
+		if (coalesce_values_equal(eqproc, collation, value, (*values)[i], false))
+		{
+			(*freqs)[i] += freq;
+			return;
+		}
+	}
+	if (*nvalues >= *maxv)
+	{
+		*maxv *= 2;
+		*values = (Datum *) repalloc(*values, sizeof(Datum) * (*maxv));
+		*freqs = (double *) repalloc(*freqs, sizeof(double) * (*maxv));
+	}
+	(*values)[*nvalues] = datumCopy(value, typbyval, typlen);
+	(*freqs)[*nvalues] = freq;
+	(*nvalues)++;
+}
+
+/*
+ * Synthesize a COALESCE key's MCV list, NULL fraction and distinct-count from
+ * its branches, for one decomposed side.  Each branch is weighted by the
+ * probability of reaching it (product of earlier branches' nullfracs).  Returns
+ * false if a column branch lacks statistics.
+ */
+static bool
+build_coalesce_key_mcv(PlannerInfo *root, List *args, Oid keytype,
+					   FmgrInfo *eqproc, Oid collation,
+					   Datum **values_out, double **freqs_out, int *nvalues_out,
+					   double *nullfrac_out, double *ndistinct_out,
+					   bool *ndistinct_isdefault_out, bool *mcv_complete_out)
+{
+	int			nargs = list_length(args);
+	double	   *prefix = (double *) palloc(sizeof(double) * nargs);
+	double		nullfrac;
+	int			maxv = 8;
+	int			nvalues = 0;
+	Datum	   *values = (Datum *) palloc(sizeof(Datum) * maxv);
+	double	   *freqs = (double *) palloc(sizeof(double) * maxv);
+	double		ndistinct = 0.0;
+	bool		ndistinct_default = false;
+	bool		mcv_complete = true;
+	int16		typlen;
+	bool		typbyval;
+	ListCell   *lc;
+	int			i = 0;
+
+	/*
+	 * Reuse the shared branch walk: prefix[i] is the probability of reaching
+	 * branch i, nullfrac is the key's overall NULL fraction, and it also
+	 * verifies that every column branch has statistics.
+	 */
+	if (!get_coalesce_prefix_probs(root, args, prefix, &nullfrac))
+	{
+		pfree(prefix);
+		pfree(values);
+		pfree(freqs);
+		return false;
+	}
+
+	get_typlenbyval(keytype, &typlen, &typbyval);
+
+	foreach(lc, args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+		double		w = prefix[i++];
+
+		if (w < 1.0e-12)
+			break;
+
+		if (IsA(arg, Const))
+		{
+			Const	   *c = (Const *) arg;
+
+			if (c->constisnull)
+				continue;
+
+			coalesce_merge_value(&values, &freqs, &nvalues, &maxv,
+								 c->constvalue, w, eqproc, collation,
+								 typlen, typbyval);
+			ndistinct += 1.0;
+			break;
+		}
+		else
+		{
+			VariableStatData vd;
+			AttStatsSlot sslot;
+			double		ndistinct_b;
+			bool		isdef;
+			int			branch_nvalues = 0;
+
+			examine_variable(root, arg, 0, &vd);
+
+			if (((Form_pg_statistic) GETSTRUCT(vd.statsTuple))->stanullfrac == 1.0)
+			{
+				ReleaseVariableStats(vd);
+				continue;
+			}
+
+			if (!statistic_proc_security_check(&vd, eqproc->fn_oid))
+			{
+				ReleaseVariableStats(vd);
+				pfree(prefix);
+				pfree(values);
+				pfree(freqs);
+				return false;
+			}
+
+			if (get_attstatsslot(&sslot, vd.statsTuple,
+								 STATISTIC_KIND_MCV, InvalidOid,
+								 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+			{
+				int			k;
+
+				branch_nvalues = sslot.nvalues;
+				for (k = 0; k < sslot.nvalues; k++)
+					coalesce_merge_value(&values, &freqs, &nvalues, &maxv,
+										 sslot.values[k],
+										 w * sslot.numbers[k],
+										 eqproc, collation, typlen, typbyval);
+				free_attstatsslot(&sslot);
+			}
+
+			ndistinct_b = get_variable_numdistinct(&vd, &isdef);
+			if (ndistinct_b > 0.0)
+				ndistinct += ndistinct_b;
+			ndistinct_default |= isdef;
+			if (isdef || ndistinct_b > branch_nvalues)
+				mcv_complete = false;
+
+			ReleaseVariableStats(vd);
+		}
+	}
+
+	for (i = 1; i < nvalues; i++)
+	{
+		Datum		value = values[i];
+		double		freq = freqs[i];
+		int			j = i;
+
+		while (j > 0 && freqs[j - 1] < freq)
+		{
+			values[j] = values[j - 1];
+			freqs[j] = freqs[j - 1];
+			j--;
+		}
+		values[j] = value;
+		freqs[j] = freq;
+	}
+
+	pfree(prefix);
+
+	/* A complete merged MCV list gives the distinct count without overlap. */
+	if (mcv_complete)
+	{
+		ndistinct = nvalues;
+		ndistinct_default = false;
+	}
+
+	*nullfrac_out = nullfrac;
+	*values_out = values;
+	*freqs_out = freqs;
+	*nvalues_out = nvalues;
+	*ndistinct_out = ndistinct;
+	*ndistinct_isdefault_out = ndistinct_default;
+	*mcv_complete_out = mcv_complete;
+	return true;
+}
+
+static bool
+get_coalesce_key_range(PlannerInfo *root, List *args, Oid sortop, Oid collation,
+					   Datum *min, Datum *max)
+{
+	FmgrInfo	sortproc;
+	bool		have_data = false;
+	ListCell   *lc;
+
+	fmgr_info(get_opcode(sortop), &sortproc);
+
+	foreach(lc, args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+		Datum		argmin,
+					argmax;
+		bool		terminates = false;
+
+		if (IsA(arg, Const))
+		{
+			Const	   *c = (Const *) arg;
+
+			if (c->constisnull)
+				continue;
+			argmin = argmax = c->constvalue;
+			terminates = true;
+		}
+		else
+		{
+			VariableStatData vd;
+			bool		ok;
+
+			examine_variable(root, arg, 0, &vd);
+			if (HeapTupleIsValid(vd.statsTuple))
+			{
+				double		nullfrac = ((Form_pg_statistic) GETSTRUCT(vd.statsTuple))->stanullfrac;
+
+				if (nullfrac == 1.0)
+				{
+					ReleaseVariableStats(vd);
+					continue;
+				}
+				terminates = (nullfrac == 0.0);
+			}
+			ok = get_variable_range(root, &vd, sortop, collation,
+									&argmin, &argmax);
+			ReleaseVariableStats(vd);
+			if (!ok)
+				return false;
+		}
+
+		if (!have_data)
+		{
+			*min = argmin;
+			*max = argmax;
+			have_data = true;
+		}
+		else
+		{
+			if (DatumGetBool(FunctionCall2Coll(&sortproc, collation, argmin, *min)))
+				*min = argmin;
+			if (DatumGetBool(FunctionCall2Coll(&sortproc, collation, *max, argmax)))
+				*max = argmax;
+		}
+		if (terminates)
+			break;
+	}
+
+	return have_data;
+}
+
+static bool
+coalesce_semi_estimate_branches(PlannerInfo *root, Oid operator, Oid collation,
+								Oid keytype, bool left_inner, List *outer_args,
+								List *inner_args, RelOptInfo *inner_rel,
+								double *selec_out)
+{
+	FmgrInfo	eqproc;
+	Datum	   *outer_values,
+			   *inner_values;
+	double	   *outer_freqs,
+			   *inner_freqs;
+	int			outer_nvalues,
+				inner_nvalues;
+	double		outer_nullfrac,
+				inner_nullfrac,
+				outer_ndistinct,
+				inner_ndistinct;
+	bool		outer_nd_default,
+				inner_nd_default;
+	bool		outer_mcv_complete,
+				inner_mcv_complete;
+	double		inner_unfiltered_ndistinct;
+	double	   *outer_prefix;
+	double		acc_selec = 0.0;
+	int			clamped_nvalues;
+	int			branchno = 0;
+	ListCell   *lc;
+	Oid			sortop;
+	FmgrInfo	sortproc;
+	Datum		innermin,
+				innermax;
+	bool		inner_range_valid = false;
+
+	fmgr_info(get_opcode(operator), &eqproc);
+
+	outer_prefix = palloc(sizeof(double) * list_length(outer_args));
+	if (!get_coalesce_prefix_probs(root, outer_args, outer_prefix,
+								   &outer_nullfrac) ||
+		!build_coalesce_key_mcv(root, inner_args, keytype, &eqproc, collation,
+								&inner_values, &inner_freqs, &inner_nvalues,
+								&inner_nullfrac, &inner_ndistinct, &inner_nd_default,
+								&inner_mcv_complete))
+		return false;
+
+	/*
+	 * The distinct count describes the unfiltered key.  As in
+	 * eqjoinsel_semi(), restrict it to the estimated inner input size.
+	 */
+	inner_unfiltered_ndistinct = inner_ndistinct;
+	if (inner_ndistinct >= inner_rel->rows)
+	{
+		inner_ndistinct = inner_rel->rows;
+		inner_nd_default = false;
+	}
+
+	/*
+	 * A restriction can leave fewer distinct values than inner MCVs. Follow
+	 * eqjoinsel_semi() in assuming the most common survive.
+	 */
+	clamped_nvalues = (int) Min((double) inner_nvalues, inner_ndistinct);
+	inner_mcv_complete &= (clamped_nvalues == inner_nvalues);
+
+	sortop = get_ordering_op_for_equality_op(operator, true);
+	if (OidIsValid(sortop))
+	{
+		fmgr_info(get_opcode(sortop), &sortproc);
+		inner_range_valid = get_coalesce_key_range(root, inner_args, sortop,
+												   collation, &innermin, &innermax);
+	}
+
+	foreach(lc, outer_args)
+	{
+		List	   *branch_args;
+		double		weight = outer_prefix[branchno++];
+		double		matchfreq = 0.0;
+		double		outer_mcvfreq = 0.0;
+		double		uncertain;
+		double		uncertainfrac;
+		double		sel;
+		int			nmatches = 0;
+		int			i,
+					j;
+		Datum		outermin,
+					outermax;
+
+		if (weight < 1.0e-12)
+			break;
+
+		branch_args = list_make1(lfirst(lc));
+		if (!build_coalesce_key_mcv(root, branch_args, keytype, &eqproc, collation,
+									&outer_values, &outer_freqs, &outer_nvalues,
+									&outer_nullfrac, &outer_ndistinct, &outer_nd_default,
+									&outer_mcv_complete))
+		{
+			list_free(branch_args);
+			return false;
+		}
+
+		/* Assume no matches when the estimated ranges are disjoint. */
+		if (inner_range_valid &&
+			get_coalesce_key_range(root, branch_args, sortop, collation,
+								   &outermin, &outermax) &&
+			(DatumGetBool(FunctionCall2Coll(&sortproc, collation, outermax, innermin)) ||
+			 DatumGetBool(FunctionCall2Coll(&sortproc, collation, innermax, outermin))))
+		{
+			list_free(branch_args);
+			continue;
+		}
+		list_free(branch_args);
+
+		/*
+		 * Count an outer MCV as a match if it appears in the retained inner
+		 * MCVs.  If the inner list is incomplete, other outer values may
+		 * still match.
+		 */
+		for (i = 0; i < outer_nvalues; i++)
+		{
+			outer_mcvfreq += outer_freqs[i];
+			for (j = 0; j < clamped_nvalues; j++)
+			{
+				if (coalesce_values_equal(&eqproc, collation,
+										  left_inner ? inner_values[j] : outer_values[i],
+										  left_inner ? outer_values[i] : inner_values[j],
+										  false))
+				{
+					matchfreq += outer_freqs[i];
+					nmatches++;
+					break;
+				}
+			}
+		}
+
+		if (!outer_nd_default && !inner_nd_default)
+		{
+			double		nd1 = outer_ndistinct -
+				(inner_mcv_complete ? outer_nvalues : nmatches);
+			double		nd2 = inner_ndistinct - nmatches;
+
+			/*
+			 * With a complete outer MCV list, unmatched inner MCVs cannot
+			 * match any outer key.  Only unlisted inner keys can add matches.
+			 * Include MCVs discarded by the row-count clamp, since the
+			 * restriction might retain those instead.
+			 */
+			if (outer_mcv_complete)
+				nd2 = Min(nd2, inner_unfiltered_ndistinct - clamped_nvalues);
+
+			if (nd1 <= nd2 || nd2 < 0.0)
+				uncertainfrac = 1.0;
+			else
+				uncertainfrac = nd2 / nd1;
+		}
+		else
+			uncertainfrac = 0.5;
+
+		if (inner_mcv_complete)
+			uncertain = outer_mcv_complete ? 0.0 :
+				1.0 - outer_nullfrac - outer_mcvfreq;
+		else
+			uncertain = 1.0 - outer_nullfrac - matchfreq;
+		CLAMP_PROBABILITY(uncertain);
+		sel = matchfreq + uncertainfrac * uncertain;
+		CLAMP_PROBABILITY(sel);
+		acc_selec += weight * sel;
+	}
+
+	CLAMP_PROBABILITY(acc_selec);
+	*selec_out = acc_selec;
+	return true;
+}
+
+
+/*
+ * Estimate SEMI/ANTI selectivity for an equality join with a COALESCE key
+ * (either side may be a plain single-branch expression): the fraction of outer
+ * rows with a matching inner row, summed over outer branches with their reach
+ * probabilities.  Returns false (caller uses eqjoinsel_semi)
+ * when the sides can't be oriented or lack stats; size code inverts for ANTI.
+ */
+static bool
+coalesce_semi_estimate(PlannerInfo *root, Oid operator, Oid collation,
+					   Node *left, Node *right, List *left_args,
+					   List *right_args, SpecialJoinInfo *sjinfo,
+					   double *selec_out)
+{
+	bool		left_inner = bms_is_subset(pull_varnos(root, left),
+										   sjinfo->syn_righthand);
+	bool		right_inner = bms_is_subset(pull_varnos(root, right),
+											sjinfo->syn_righthand);
+	List	   *outer_args;
+	List	   *inner_args;
+	Oid			keytype = exprType(left);
+	RelOptInfo *inner_rel;
+	MemoryContext tmpctx;
+	MemoryContext oldctx;
+	bool		ok;
+
+	if (exprType(left) != exprType(right) ||
+		get_op_rettype(operator) != BOOLOID)
+		return false;
+
+	if (left_inner == right_inner)
+		return false;
+
+	if (!bms_is_subset(pull_varnos(root, left_inner ? right : left),
+					   sjinfo->syn_lefthand))
+		return false;
+
+	if (left_inner)
+	{
+		inner_args = left_args;
+		outer_args = right_args;
+	}
+	else
+	{
+		inner_args = right_args;
+		outer_args = left_args;
+	}
+
+	inner_rel = find_join_input_rel(root, sjinfo->min_righthand);
+
+	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
+								   "coalesce semijoin",
+								   ALLOCSET_SMALL_SIZES);
+	oldctx = MemoryContextSwitchTo(tmpctx);
+
+	ok = coalesce_semi_estimate_branches(root, operator, collation, keytype,
+										 left_inner, outer_args, inner_args,
+										 inner_rel, selec_out);
+	MemoryContextSwitchTo(oldctx);
+	MemoryContextDelete(tmpctx);
+	return ok;
+}
+
+
+/*
+ * Estimate equality join selectivity when one or both operands are
+ * CoalesceExpr.  For INNER/LEFT/FULL joins, compute:
+ *
+ *   sel(COALESCE(l_1,...,l_M) = COALESCE(r_1,...,r_N)) =
+ *       Sum_{i,j}  P_L(reach i) * P_R(reach j) * sel(l_i = r_j)
+ *
+ * where P(reach i) = Prod_{j<i} stanullfrac(arg_j).  A non-COALESCE operand
+ * is treated as a single-element list.  SEMI/ANTI joins are estimated
+ * separately, since they measure the probability of at least one match.
+ *
+ * The argument expressions in each COALESCE are assumed to be independent.
+ */
+static bool
+try_coalesce_eqjoinsel(PG_FUNCTION_ARGS, double *selec_out)
+{
+	PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+	Oid			operator = PG_GETARG_OID(1);
+	List	   *args = (List *) PG_GETARG_POINTER(2);
+	SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) PG_GETARG_POINTER(4);
+	Oid			collation = PG_GET_COLLATION();
+	Node	   *left;
+	Node	   *right;
+	List	   *left_args = NIL;
+	List	   *right_args = NIL;
+	bool		left_is_coalesce;
+	bool		right_is_coalesce;
+	bool		left_term_const = false;
+	bool		right_term_const = false;
+	double	   *left_prefix;
+	double	   *right_prefix;
+	double		left_nullfrac;
+	double		right_nullfrac;
+	double		acc_selec = 0.0;
+	ListCell   *llc;
+	int			li;
+
+	if (list_length(args) != 2)
+		return false;
+
+	left = (Node *) linitial(args);
+	right = (Node *) lsecond(args);
+
+	left_is_coalesce = match_coalesce_join_side(root, left, &left_args,
+												&left_term_const);
+	right_is_coalesce = match_coalesce_join_side(root, right, &right_args,
+												 &right_term_const);
+
+	if (!left_is_coalesce && !right_is_coalesce)
+		return false;
+
+	/*
+	 * If either COALESCE cannot be decomposed, fall back to eqjoinsel() so it
+	 * can use any statistics on the whole expression.
+	 */
+	if ((left_is_coalesce && !right_is_coalesce &&
+		 IsA(strip_coalesce_relabels(right), CoalesceExpr)) ||
+		(right_is_coalesce && !left_is_coalesce &&
+		 IsA(strip_coalesce_relabels(left), CoalesceExpr)))
+	{
+		list_free(left_args);
+		list_free(right_args);
+		return false;
+	}
+
+	if (!left_is_coalesce)
+	{
+		left = estimate_coalesce_operand(root, left);
+		left_args = list_make1(left);
+		left_term_const = IsA(left, Const);
+	}
+	if (!right_is_coalesce)
+	{
+		right = estimate_coalesce_operand(root, right);
+		right_args = list_make1(right);
+		right_term_const = IsA(right, Const);
+	}
+
+	/*
+	 * SEMI/ANTI selectivity is existence-based and cannot be written as the
+	 * inner-join sum below, so estimate it separately.  Any other
+	 * non-INNER/LEFT/FULL join type doesn't want the inner sum either, so
+	 * give up and let the standard estimator handle it.
+	 */
+	if (sjinfo)
+	{
+		JoinType	jointype = sjinfo->jointype;
+
+		if (jointype == JOIN_SEMI || jointype == JOIN_ANTI)
+		{
+			double		sel;
+			bool		ok;
+
+			ok = coalesce_semi_estimate(root, operator, collation,
+										left, right, left_args, right_args,
+										sjinfo, &sel);
+			list_free(left_args);
+			list_free(right_args);
+			if (ok)
+			{
+				SpecialJoinInfo inner_sjinfo = *sjinfo;
+				RelOptInfo *inner_rel;
+				double		selec_inner;
+
+				/* Apply the same upper bound as eqjoinsel(). */
+				inner_sjinfo.jointype = JOIN_INNER;
+				selec_inner = DatumGetFloat8(DirectFunctionCall5Coll(eqjoinsel,
+																	 collation,
+																	 PointerGetDatum(root),
+																	 ObjectIdGetDatum(operator),
+																	 PointerGetDatum(args),
+																	 Int16GetDatum(JOIN_INNER),
+																	 PointerGetDatum(&inner_sjinfo)));
+				inner_rel = find_join_input_rel(root, sjinfo->min_righthand);
+				*selec_out = Min(sel, inner_rel->rows * selec_inner);
+				return true;
+			}
+			return false;
+		}
+		else if (jointype != JOIN_INNER &&
+				 jointype != JOIN_LEFT &&
+				 jointype != JOIN_FULL)
+		{
+			list_free(left_args);
+			list_free(right_args);
+			return false;
+		}
+	}
+
+	left_prefix = (double *) palloc(sizeof(double) * list_length(left_args));
+	right_prefix = (double *) palloc(sizeof(double) * list_length(right_args));
+
+	if (!get_coalesce_prefix_probs(root, left_args, left_prefix, &left_nullfrac) ||
+		!get_coalesce_prefix_probs(root, right_args, right_prefix, &right_nullfrac))
+	{
+		pfree(left_prefix);
+		pfree(right_prefix);
+		list_free(left_args);
+		list_free(right_args);
+		return false;
+	}
+
+	li = 0;
+	foreach(llc, left_args)
+	{
+		Node	   *larg = (Node *) lfirst(llc);
+		bool		lconst = IsA(larg, Const);
+		ListCell   *rlc;
+		int			ri = 0;
+
+		if (left_prefix[li] < 1.0e-12)
+			break;
+
+		foreach(rlc, right_args)
+		{
+			Node	   *rarg = (Node *) lfirst(rlc);
+			bool		rconst = IsA(rarg, Const);
+			Selectivity contrib = 0.0;
+
+			if (left_prefix[li] * right_prefix[ri] < 1.0e-12)
+				break;
+
+			if (lconst && rconst)
+			{
+				contrib = coalesce_const_contribution(operator, collation,
+													  (Const *) larg, (Const *) rarg,
+													  false);
+			}
+			else
+			{
+				List	   *sub_args = list_make2(copyObject(larg),
+												  copyObject(rarg));
+
+				if (lconst || rconst)
+				{
+					contrib = DatumGetFloat8(DirectFunctionCall4Coll(eqsel,
+																	 collation,
+																	 PointerGetDatum(root),
+																	 ObjectIdGetDatum(operator),
+																	 PointerGetDatum(sub_args),
+																	 Int32GetDatum(0)));
+				}
+				else
+				{
+					contrib = DatumGetFloat8(DirectFunctionCall5Coll(eqjoinsel,
+																	 collation,
+																	 PointerGetDatum(root),
+																	 ObjectIdGetDatum(operator),
+																	 PointerGetDatum(sub_args),
+																	 Int16GetDatum(JOIN_INNER),
+																	 PointerGetDatum(sjinfo)));
+				}
+
+				list_free(sub_args);
+			}
+
+			CLAMP_PROBABILITY(contrib);
+			acc_selec += left_prefix[li] * right_prefix[ri] * contrib;
+
+			ri++;
+		}
+
+		li++;
+	}
+
+	pfree(left_prefix);
+	pfree(right_prefix);
+	list_free(left_args);
+	list_free(right_args);
+
+	CLAMP_PROBABILITY(acc_selec);
+	*selec_out = acc_selec;
+	return true;
+}
+
+/*
+ * Estimate equality restriction selectivity when one or both operands are
+ * CoalesceExpr, using the same weighted branch sum as for an inner join.
+ * The COALESCE argument expressions are likewise assumed to be independent.
+ * Pairs of constants are compared directly.  Other pairs are estimated
+ * with eqsel() using the caller's varRelid.
+ * For <> (negate), return "1 - eq - nullfrac", where nullfrac is the
+ * fraction of rows where the whole clause is NULL.
+ */
+static bool
+try_coalesce_eqsel(PG_FUNCTION_ARGS, bool negate, double *selec_out)
+{
+	PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+	Oid			operator = PG_GETARG_OID(1);
+	List	   *args = (List *) PG_GETARG_POINTER(2);
+	int			varRelid = PG_GETARG_INT32(3);
+	Oid			collation = PG_GET_COLLATION();
+	Node	   *left;
+	Node	   *right;
+	List	   *left_args = NIL;
+	List	   *right_args = NIL;
+	bool		left_is_coalesce;
+	bool		right_is_coalesce;
+	bool		left_term_const = false;
+	bool		right_term_const = false;
+	double	   *left_prefix;
+	double	   *right_prefix;
+	double		left_nullfrac;
+	double		right_nullfrac;
+	double		acc_selec = 0.0;
+	ListCell   *llc;
+	int			li;
+
+	/*
+	 * For <> we estimate with the corresponding = operator and negate the
+	 * result below.  Switch to that operator up front so the whole
+	 * decomposition works with equality.
+	 */
+	if (negate)
+	{
+		operator = get_negator(operator);
+		if (!OidIsValid(operator))
+			return false;
+	}
+
+	if (list_length(args) != 2)
+		return false;
+
+	left = (Node *) linitial(args);
+	right = (Node *) lsecond(args);
+
+	left_is_coalesce = match_coalesce_join_side(root, left, &left_args,
+												&left_term_const);
+	right_is_coalesce = match_coalesce_join_side(root, right, &right_args,
+												 &right_term_const);
+
+	if (!left_is_coalesce && !right_is_coalesce)
+		return false;
+
+	/* As in try_coalesce_eqjoinsel(), both COALESCEs must be decomposable. */
+	if ((left_is_coalesce && !right_is_coalesce &&
+		 IsA(strip_coalesce_relabels(right), CoalesceExpr)) ||
+		(right_is_coalesce && !left_is_coalesce &&
+		 IsA(strip_coalesce_relabels(left), CoalesceExpr)))
+	{
+		list_free(left_args);
+		list_free(right_args);
+		return false;
+	}
+
+	if (!left_is_coalesce)
+	{
+		left = estimate_coalesce_operand(root, left);
+		left_args = list_make1(left);
+		left_term_const = IsA(left, Const);
+	}
+	if (!right_is_coalesce)
+	{
+		right = estimate_coalesce_operand(root, right);
+		right_args = list_make1(right);
+		right_term_const = IsA(right, Const);
+	}
+
+	left_prefix = (double *) palloc(sizeof(double) * list_length(left_args));
+	right_prefix = (double *) palloc(sizeof(double) * list_length(right_args));
+
+	if (!get_coalesce_prefix_probs(root, left_args, left_prefix, &left_nullfrac) ||
+		!get_coalesce_prefix_probs(root, right_args, right_prefix, &right_nullfrac))
+	{
+		pfree(left_prefix);
+		pfree(right_prefix);
+		list_free(left_args);
+		list_free(right_args);
+		return false;
+	}
+
+	li = 0;
+	foreach(llc, left_args)
+	{
+		Node	   *larg = (Node *) lfirst(llc);
+		bool		lconst = IsA(larg, Const);
+		ListCell   *rlc;
+		int			ri = 0;
+
+		if (left_prefix[li] < 1.0e-12)
+			break;
+
+		foreach(rlc, right_args)
+		{
+			Node	   *rarg = (Node *) lfirst(rlc);
+			bool		rconst = IsA(rarg, Const);
+			Selectivity contrib = 0.0;
+
+			if (left_prefix[li] * right_prefix[ri] < 1.0e-12)
+				break;
+
+			if (lconst && rconst)
+			{
+				contrib = coalesce_const_contribution(operator, collation,
+													  (Const *) larg, (Const *) rarg,
+													  negate);
+			}
+			else
+			{
+				List	   *sub_args = list_make2(copyObject(larg),
+												  copyObject(rarg));
+
+				contrib = DatumGetFloat8(DirectFunctionCall4Coll(eqsel,
+																 collation,
+																 PointerGetDatum(root),
+																 ObjectIdGetDatum(operator),
+																 PointerGetDatum(sub_args),
+																 Int32GetDatum(varRelid)));
+
+				list_free(sub_args);
+			}
+
+			CLAMP_PROBABILITY(contrib);
+			acc_selec += left_prefix[li] * right_prefix[ri] * contrib;
+
+			ri++;
+		}
+
+		li++;
+	}
+
+	/*
+	 * For <>, acc_selec already includes NULL results from comparing non-NULL
+	 * constants.  Also exclude rows with a NULL input.
+	 */
+	if (negate)
+	{
+		double		clause_nullfrac;
+
+		clause_nullfrac = 1.0 - (1.0 - left_nullfrac) * (1.0 - right_nullfrac);
+		acc_selec = 1.0 - acc_selec - clause_nullfrac;
+	}
+
+	pfree(left_prefix);
+	pfree(right_prefix);
+	list_free(left_args);
+	list_free(right_args);
+
+	CLAMP_PROBABILITY(acc_selec);
+	*selec_out = acc_selec;
+	return true;
+}
+
 /*
  * Common code for eqsel() and neqsel()
  */
@@ -317,6 +1402,9 @@ eqsel_internal(PG_FUNCTION_ARGS, bool negate)
 	Node	   *other;
 	bool		varonleft;
 	double		selec;
+
+	if (try_coalesce_eqsel(fcinfo, negate, &selec))
+		return selec;
 
 	/*
 	 * When asked about <>, we do the estimation using the corresponding =
@@ -2419,6 +3507,9 @@ eqjoinsel(PG_FUNCTION_ARGS)
 	bool		join_is_reversed;
 	RelOptInfo *inner_rel;
 
+	if (try_coalesce_eqjoinsel(fcinfo, &selec))
+		PG_RETURN_FLOAT8((float8) selec);
+
 	get_join_variables(root, args, sjinfo,
 					   &vardata1, &vardata2, &join_is_reversed);
 
@@ -4376,6 +5467,199 @@ estimate_multivariate_bucketsize(PlannerInfo *root, RelOptInfo *inner,
 }
 
 /*
+ * Most-common-value frequency for vardata.  Falls back to 1/ntuples when
+ * only a histogram slot is present.  Returns 0.0 if no statistics are
+ * available.
+ */
+static void
+get_variable_mcv_freq(VariableStatData *vardata, Selectivity *mcv_freq)
+{
+	AttStatsSlot sslot;
+
+	*mcv_freq = 0.0;
+
+	if (!HeapTupleIsValid(vardata->statsTuple))
+		return;
+
+	if (get_attstatsslot(&sslot, vardata->statsTuple,
+						 STATISTIC_KIND_MCV, InvalidOid,
+						 ATTSTATSSLOT_NUMBERS))
+	{
+		if (sslot.nnumbers > 0)
+			*mcv_freq = sslot.numbers[0];
+		free_attstatsslot(&sslot);
+	}
+	else if (get_attstatsslot(&sslot, vardata->statsTuple,
+							  STATISTIC_KIND_HISTOGRAM, InvalidOid,
+							  0))
+	{
+		/* no MCVs but histogram present: column is likely unique */
+		if (vardata->rel && vardata->rel->tuples > 0)
+			*mcv_freq = 1.0 / vardata->rel->tuples;
+	}
+}
+
+static bool
+hash_bucket_stats_coalesce(PlannerInfo *root, Node *hashkey, List *stripped_args,
+						   double nbuckets, Selectivity *mcv_freq,
+						   Selectivity *bucketsize_frac)
+{
+	double	   *prefix;
+	double		side_nullfrac;
+	int			nargs;
+	int			i;
+	ListCell   *lc;
+	double		nd_mix = 0.0;
+	Selectivity mcv_mix = 0.0;
+	double		rel_rows_proxy = 0.0;
+	double		rel_tuples_proxy = 0.0;
+	double		estfract;
+	TypeCacheEntry *typentry;
+	Datum	   *values;
+	double	   *freqs;
+	int			nvalues;
+	double		merged_ndistinct;
+	bool		merged_nd_default;
+	bool		mcv_complete;
+
+	typentry = lookup_type_cache(exprType(hashkey), TYPECACHE_EQ_OPR_FINFO);
+	if (!OidIsValid(typentry->eq_opr_finfo.fn_oid))
+		return false;
+
+	nargs = list_length(stripped_args);
+	prefix = (double *) palloc(sizeof(double) * nargs);
+
+	if (!get_coalesce_prefix_probs(root, stripped_args, prefix, &side_nullfrac))
+		return false;
+
+	i = 0;
+	foreach(lc, stripped_args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		if (prefix[i] < 1.0e-12)
+			break;
+
+		if (IsA(arg, Const))
+		{
+			mcv_mix = Max(mcv_mix, prefix[i]);
+			if (prefix[i] > 0.0)
+				nd_mix += 1.0;
+		}
+		else
+		{
+			VariableStatData vd;
+			double		nd_i;
+			bool		isdefault;
+			Selectivity mcv_i;
+
+			examine_variable(root, arg, 0, &vd);
+			if (((Form_pg_statistic) GETSTRUCT(vd.statsTuple))->stanullfrac == 1.0)
+			{
+				ReleaseVariableStats(vd);
+				i++;
+				continue;
+			}
+			nd_i = get_variable_numdistinct(&vd, &isdefault);
+
+			if (isdefault)
+			{
+				ReleaseVariableStats(vd);
+				return false;
+			}
+
+			get_variable_mcv_freq(&vd, &mcv_i);
+
+			nd_mix = Max(nd_mix, nd_i);
+			mcv_mix = Max(mcv_mix, prefix[i] * mcv_i);
+
+			if (i == 0 && vd.rel && vd.rel->tuples > 0)
+			{
+				rel_rows_proxy = vd.rel->rows;
+				rel_tuples_proxy = vd.rel->tuples;
+			}
+
+			ReleaseVariableStats(vd);
+		}
+
+		i++;
+	}
+
+	if (!build_coalesce_key_mcv(root, stripped_args, exprType(hashkey),
+								&typentry->eq_opr_finfo, exprCollation(hashkey),
+								&values, &freqs, &nvalues, &side_nullfrac,
+								&merged_ndistinct, &merged_nd_default, &mcv_complete))
+		return false;
+
+	if (nvalues > 0)
+		mcv_mix = Max(mcv_mix, freqs[0]);
+	if (mcv_complete)
+		nd_mix = merged_ndistinct;
+
+	if (rel_tuples_proxy > 0.0)
+	{
+		nd_mix *= rel_rows_proxy / rel_tuples_proxy;
+		nd_mix = clamp_row_est(nd_mix);
+	}
+
+	if (nd_mix <= 0.0)
+		return false;
+
+	if (nd_mix > nbuckets)
+		estfract = 1.0 / nbuckets;
+	else
+		estfract = 1.0 / nd_mix;
+
+	CLAMP_PROBABILITY(mcv_mix);
+	*mcv_freq = Max(*mcv_freq, mcv_mix);
+	CLAMP_PROBABILITY(*mcv_freq);
+	estfract = Max(estfract, *mcv_freq);
+
+	if (estfract < 1.0e-6)
+		estfract = 1.0e-6;
+	else if (estfract > 1.0)
+		estfract = 1.0;
+
+	*bucketsize_frac = (Selectivity) estfract;
+	return true;
+}
+
+
+/*
+ * Estimate bucket stats for a COALESCE hash key with a default distinct
+ * count.  Weight each branch's MCV frequencies by the probability of
+ * reaching that branch.  A complete merged MCV list also gives the
+ * distinct count.
+ */
+static bool
+hash_bucket_stats_coalesce_dispatch(PlannerInfo *root,
+									Node *hashkey,
+									double nbuckets,
+									Selectivity *mcv_freq,
+									Selectivity *bucketsize_frac)
+{
+	List	   *stripped_args;
+	bool		terminates_with_const;
+	MemoryContext tmpctx;
+	MemoryContext oldctx;
+	bool		ok;
+
+	if (!match_coalesce_join_side(root, hashkey, &stripped_args, &terminates_with_const))
+		return false;
+
+	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
+								   "coalesce hash stats",
+								   ALLOCSET_SMALL_SIZES);
+	oldctx = MemoryContextSwitchTo(tmpctx);
+	ok = hash_bucket_stats_coalesce(root, hashkey, stripped_args, nbuckets,
+									mcv_freq, bucketsize_frac);
+	MemoryContextSwitchTo(oldctx);
+	MemoryContextDelete(tmpctx);
+	list_free(stripped_args);
+	return ok;
+}
+
+/*
  * Estimate hash bucket statistics when the specified expression is used
  * as a hash key for the given number of buckets.
  *
@@ -4428,42 +5712,20 @@ estimate_hash_bucket_stats(PlannerInfo *root, Node *hashkey, double nbuckets,
 	double		estfract,
 				ndistinct;
 	bool		isdefault;
-	AttStatsSlot sslot;
 
 	examine_variable(root, hashkey, 0, &vardata);
 
-	/* Initialize *mcv_freq to "unknown" */
-	*mcv_freq = 0.0;
-
-	/* Look up the frequency of the most common value, if available */
-	if (HeapTupleIsValid(vardata.statsTuple))
-	{
-		if (get_attstatsslot(&sslot, vardata.statsTuple,
-							 STATISTIC_KIND_MCV, InvalidOid,
-							 ATTSTATSSLOT_NUMBERS))
-		{
-			/*
-			 * The first MCV stat is for the most common value.
-			 */
-			if (sslot.nnumbers > 0)
-				*mcv_freq = sslot.numbers[0];
-			free_attstatsslot(&sslot);
-		}
-		else if (get_attstatsslot(&sslot, vardata.statsTuple,
-								  STATISTIC_KIND_HISTOGRAM, InvalidOid,
-								  0))
-		{
-			/*
-			 * If there are no recorded MCVs, but we do have a histogram, then
-			 * assume that ANALYZE determined that the column is unique.
-			 */
-			if (vardata.rel && vardata.rel->tuples > 0)
-				*mcv_freq = 1.0 / vardata.rel->tuples;
-		}
-	}
+	get_variable_mcv_freq(&vardata, mcv_freq);
 
 	/* Get number of distinct values */
 	ndistinct = get_variable_numdistinct(&vardata, &isdefault);
+
+	if (isdefault && hash_bucket_stats_coalesce_dispatch(root, hashkey, nbuckets,
+														 mcv_freq, bucketsize_frac))
+	{
+		ReleaseVariableStats(vardata);
+		return;
+	}
 
 	/*
 	 * If ndistinct isn't real, punt.  We normally return 0.1, but if the
