@@ -874,7 +874,7 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
         <literal>time</literal> (the default, the seed is based on the current time),
         <literal>rand</literal> (use a strong random source, failing if none
         is available), or an unsigned decimal integer value.
-        The random generator is invoked explicitly from a pgbench script
+        The random generator is invoked explicitly from a <application>pgbench</application> script
         (<literal>random...</literal> functions) or implicitly (for instance option
         <option>--rate</option> uses it to schedule transactions).
         When explicitly set, the value used for seeding is shown on the terminal.
@@ -1170,7 +1170,7 @@ pgbench <optional> <replaceable>options</replaceable> </optional> <replaceable>d
   </para>
 
    <table id="pgbench-automatic-variables">
-    <title>pgbench Automatic Variables</title>
+    <title><application>pgbench</application> Automatic Variables</title>
     <tgroup cols="2">
      <colspec colname="col1" colwidth="1*"/>
      <colspec colname="col2" colwidth="2*"/>
@@ -1447,7 +1447,7 @@ SELECT 4 AS four \; SELECT 5 AS five \aset
   </para>
 
    <table id="pgbench-operators">
-    <title>pgbench Operators</title>
+    <title><application>pgbench</application> Operators</title>
     <tgroup cols="1">
      <thead>
       <row>
@@ -1815,7 +1815,7 @@ SELECT 4 AS four \; SELECT 5 AS five \aset
 
    <!-- list pgbench functions in alphabetical order -->
    <table id="pgbench-functions">
-    <title>pgbench Functions</title>
+    <title><application>pgbench</application> Functions</title>
     <tgroup cols="1">
      <thead>
       <row>
@@ -2976,11 +2976,11 @@ statement latencies in milliseconds, failures and retries:
 
   <para>
    You may specify the <link linkend="tableam">Table Access Method</link>
-   for the pgbench tables.  The environment variable <envar>PGOPTIONS</envar>
+   for the <application>pgbench</application> tables.  The environment variable <envar>PGOPTIONS</envar>
    specifies database configuration options that are passed to PostgreSQL via
    the command line (See <xref linkend="config-setting-shell"/>).
    For example, a hypothetical default Table Access Method for the tables that
-   pgbench creates called <literal>wuzza</literal> can be specified with:
+   <application>pgbench</application> creates called <literal>wuzza</literal> can be specified with:
 <programlisting>
 PGOPTIONS='-c default_table_access_method=wuzza'
 </programlisting>

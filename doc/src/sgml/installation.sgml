@@ -3824,7 +3824,7 @@ configure ... LDFLAGS="-R /usr/sfw/lib:/opt/sfw/lib:/usr/local/lib"
    <para>
     Native builds of <application>psql</application> don't support command
     line editing. The <productname>Cygwin</productname> build does support
-    command line editing, so it should be used where psql is needed for
+    command line editing, so it should be used where <application>psql</application> is needed for
     interactive use on <productname>Windows</productname>.
    </para>
 

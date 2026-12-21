@@ -1325,7 +1325,7 @@ PostgreSQL documentation
 
        <para>
         This option will make no difference if there are no read-write
-        transactions active when pg_dump is started.  If read-write
+        transactions active when <application>pg_dump</application> is started.  If read-write
         transactions are active, the start of the dump may be delayed for an
         indeterminate length of time.  Once running, performance with or
         without the switch is the same.
