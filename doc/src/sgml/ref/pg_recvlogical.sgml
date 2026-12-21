@@ -29,7 +29,7 @@ PostgreSQL documentation
  <refsect1>
   <title>Description</title>
   <para>
-   <command>pg_recvlogical</command> controls logical decoding replication
+   <application>pg_recvlogical</application> controls logical decoding replication
    slots and streams data from such replication slots.
   </para>
 
@@ -40,7 +40,7 @@ PostgreSQL documentation
   </para>
 
   <para>
-   <command>pg_recvlogical</command> has no equivalent to the logical decoding
+   <application>pg_recvlogical</application> has no equivalent to the logical decoding
    SQL interface's peek and get modes. It sends replay confirmations for
    data lazily as it receives it and on clean exit. To examine pending data on
     a slot without consuming it, use

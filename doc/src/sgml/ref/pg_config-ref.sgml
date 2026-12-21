@@ -50,7 +50,7 @@ PostgreSQL documentation
      <listitem>
       <para>
        Print the location of user executables. Use this, for example, to find
-       the <command>psql</command> program. This is normally also the location
+       the <application>psql</application> program. This is normally also the location
        where the <filename>pg_config</filename> program resides.
       </para>
      </listitem>

@@ -1124,7 +1124,7 @@ primary_slot_name = 'node_a_slot'
     replication stream consumer that knows how to send the appropriate
     feedback messages.  Besides the built-in physical and logical replication
     systems, this includes special programs such
-    as <command>pg_receivewal</command> and <command>pg_recvlogical</command>
+    as <application>pg_receivewal</application> and <application>pg_recvlogical</application>
     as well as some third-party replication systems and custom programs.
     Check the respective documentation for details on synchronous replication
     support.

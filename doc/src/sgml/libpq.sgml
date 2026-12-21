@@ -10756,7 +10756,7 @@ CPPFLAGS += -I/usr/local/pgsql/include
       If there is any chance that your program might be compiled by
       other users then you should not hardcode the directory location
       like that.  Instead, you can run the utility
-      <command>pg_config</command><indexterm><primary>pg_config</primary><secondary
+      <application>pg_config</application><indexterm><primary>pg_config</primary><secondary
       sortas="libpq">with libpq</secondary></indexterm> to find out where the header
       files are on the local system:
 <screen>
@@ -10804,7 +10804,7 @@ cc -o testprog testprog1.o testprog2.o -L/usr/local/pgsql/lib -lpq
 
      <para>
       You can find out the library directory using
-      <command>pg_config</command> as well:
+      <application>pg_config</application> as well:
 <screen>
 <prompt>$</prompt> pg_config --libdir
 <computeroutput>/usr/local/pgsql/lib</computeroutput>

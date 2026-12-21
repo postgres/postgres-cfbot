@@ -157,17 +157,17 @@ CREATE DATABASE <replaceable>name</replaceable>;
   <para>
    As a convenience, there is a program you can
    execute from the shell to create new databases,
-   <command>createdb</command>.<indexterm><primary>createdb</primary></indexterm>
+   <application>createdb</application>.<indexterm><primary>createdb</primary></indexterm>
 
 <synopsis>
 createdb <replaceable class="parameter">dbname</replaceable>
 </synopsis>
 
-   <command>createdb</command> does no magic. It connects to the <literal>postgres</literal>
+   <application>createdb</application> does no magic. It connects to the <literal>postgres</literal>
    database and issues the <command>CREATE DATABASE</command> command,
    exactly as described above.
    The <xref linkend="app-createdb"/> reference page contains the invocation
-   details. Note that <command>createdb</command> without any arguments will create
+   details. Note that <application>createdb</application> without any arguments will create
    a database with the current user name.
   </para>
 
@@ -372,7 +372,7 @@ DROP DATABASE <replaceable>name</replaceable>;
 <synopsis>
 dropdb <replaceable class="parameter">dbname</replaceable>
 </synopsis>
-   (Unlike <command>createdb</command>, it is not the default action to drop
+   (Unlike <application>createdb</application>, it is not the default action to drop
    the database with the current user name.)
   </para>
  </sect1>

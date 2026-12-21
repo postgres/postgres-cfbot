@@ -118,11 +118,11 @@ SELECT rolname FROM pg_roles WHERE rolcanlogin;
    The role name to use for a particular database
    connection is indicated by the client that is initiating the
    connection request in an application-specific fashion. For example,
-   the <command>psql</command> program uses the
+   the <application>psql</application> program uses the
    <option>-U</option> command line option to indicate the role to
    connect as.  Many applications assume the name of the current
    operating system user by default (including
-   <command>createuser</command> and <command>psql</command>).  Therefore it
+   <application>createuser</application> and <application>psql</application>).  Therefore it
    is often convenient to maintain a naming correspondence between
    roles and operating system users.
   </para>
