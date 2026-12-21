@@ -390,7 +390,10 @@ BlockRefTableEntryGetBlocks(BlockRefTableEntry *entry,
 	if ((stop_blkno % BLOCKS_PER_CHUNK) != 0)
 		++stop_chunkno;
 	if (stop_chunkno > entry->nchunks)
+	{
 		stop_chunkno = entry->nchunks;
+		stop_blkno = stop_chunkno * BLOCKS_PER_CHUNK;
+	}
 
 	/*
 	 * Loop over chunks.
