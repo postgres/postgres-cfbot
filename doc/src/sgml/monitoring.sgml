@@ -118,10 +118,10 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
   use <command>/usr/ucb/ps</command>, rather than
   <command>/bin/ps</command>. You also must use two <option>w</option>
   flags, not just one. In addition, your original invocation of the
-  <command>postgres</command> command must have a shorter
+  <application>postgres</application> command must have a shorter
   <command>ps</command> status display than that provided by each
   server process.  If you fail to do all three things, the <command>ps</command>
-  output for each server process will be the original <command>postgres</command>
+  output for each server process will be the original <application>postgres</application>
   command line.
   </para>
   </tip>

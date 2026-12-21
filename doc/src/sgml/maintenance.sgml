@@ -1311,7 +1311,7 @@ analyze threshold = analyze base threshold + analyze scale factor * number of tu
 
   <para>
    If you simply direct the <systemitem>stderr</systemitem> of
-   <command>postgres</command> into a
+   <application>postgres</application> into a
    file, you will have log output, but
    the only way to truncate the log file is to stop and restart
    the server. This might be acceptable if you are using
@@ -1340,7 +1340,7 @@ analyze threshold = analyze base threshold + analyze scale factor * number of tu
    do this is to pipe the server's
    <systemitem>stderr</systemitem> output to the desired program.
    If you start the server with
-   <command>pg_ctl</command>, then <systemitem>stderr</systemitem>
+   <application>pg_ctl</application>, then <systemitem>stderr</systemitem>
    is already redirected to <systemitem>stdout</systemitem>, so you just need a
    pipe command, for example:
 
@@ -1359,7 +1359,7 @@ pg_ctl start | rotatelogs /var/log/pgsql_log 86400
    sends further output to the new file.  This is commonly done with a
    <literal>postrotate</literal> script that sends a <literal>SIGHUP</literal>
    signal to the application, which then reopens the log file.
-   In <productname>PostgreSQL</productname>, you can run <command>pg_ctl</command>
+   In <productname>PostgreSQL</productname>, you can run <application>pg_ctl</application>
    with the <literal>logrotate</literal> option instead.  When the server receives
    this command, the server either switches to a new log file or reopens the
    existing file, depending on the logging configuration

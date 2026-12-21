@@ -186,7 +186,7 @@ CREATE COLLATION [ IF NOT EXISTS ] <replaceable>name</replaceable> FROM <replace
        this should be omitted, which will cause the version to be computed
        from the actual version of the collation as provided by the operating
        system.  This option is intended to be used
-       by <command>pg_upgrade</command> for copying the version from an
+       by <application>pg_upgrade</application> for copying the version from an
        existing installation.
       </para>
 

@@ -3304,7 +3304,7 @@ acl      | {postgres=arwdDxtm/postgres,foo=r/postgres}
 
    <para>
     The functions shown in <xref linkend="functions-controldata"/>
-    print information initialized during <command>initdb</command>, such
+    print information initialized during <application>initdb</application>, such
     as the catalog version. They also show information about write-ahead
     logging and checkpoint processing. This information is cluster-wide,
     not specific to any one database. These functions provide most of the same

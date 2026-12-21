@@ -1495,7 +1495,7 @@ build-postgresql:
          It is recommended, though not absolutely required, that this value
          be a power of 2.
          Note that changing this value breaks on-disk database compatibility,
-         meaning you cannot use <command>pg_upgrade</command> to upgrade to
+         meaning you cannot use <application>pg_upgrade</application> to upgrade to
          a build with a different segment size.
         </para>
        </listitem>
@@ -1511,7 +1511,7 @@ build-postgresql:
          in special cases.
          The value must be a power of 2 between 1 and 32 (kilobytes).
          Note that changing this value breaks on-disk database compatibility,
-         meaning you cannot use <command>pg_upgrade</command> to upgrade to
+         meaning you cannot use <application>pg_upgrade</application> to upgrade to
          a build with a different block size.
         </para>
        </listitem>
@@ -1527,7 +1527,7 @@ build-postgresql:
          in special cases.
          The value must be a power of 2 between 1 and 64 (kilobytes).
          Note that changing this value breaks on-disk database compatibility,
-         meaning you cannot use <command>pg_upgrade</command> to upgrade to
+         meaning you cannot use <application>pg_upgrade</application> to upgrade to
          a build with a different WAL block size.
         </para>
        </listitem>
@@ -3589,7 +3589,7 @@ meson setup ...
        To do this, enter the command <literal>/usr/sbin/cygserver
        &amp;</literal>.  This program needs to be running anytime you
        start the PostgreSQL server or initialize a database cluster
-       (<command>initdb</command>).  The
+       (<application>initdb</application>).  The
        default <command>cygserver</command> configuration may need to
        be changed (e.g., increase <symbol>SEMMNS</symbol>) to prevent
        PostgreSQL from failing due to a lack of system resources.
