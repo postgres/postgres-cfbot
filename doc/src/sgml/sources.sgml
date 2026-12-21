@@ -909,7 +909,7 @@ BETTER: unrecognized node type: 42
     <para>
      Code in <productname>PostgreSQL</productname> should only rely on language
      features available in the C11 standard. That means a conforming
-     C11 compiler has to be able to compile postgres, at least aside
+     C11 compiler has to be able to compile <application>postgres</application>, at least aside
      from a few platform dependent pieces.
     </para>
     <para>

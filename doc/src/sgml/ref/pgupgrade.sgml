@@ -633,7 +633,7 @@ NET STOP postgresql-&majorversion;
     </para>
 
     <para>
-     Setting <option>--jobs</option> to 2 or higher allows pg_upgrade to
+     Setting <option>--jobs</option> to 2 or higher allows <application>pg_upgrade</application> to
      process multiple databases and tablespaces in parallel.  A good starting
      point is the number of CPU cores on the machine.  This option can
      substantially reduce the upgrade time for multi-database and
@@ -678,7 +678,7 @@ pg_upgrade.exe
      If an error occurs while restoring the database schema, <application>pg_upgrade</application> will
      exit and you will have to revert to the old cluster as outlined in <xref linkend="pgupgrade-step-revert"/>
      below. To try <application>pg_upgrade</application> again, you will need to modify the old
-     cluster so the pg_upgrade schema restore succeeds. If the problem is a
+     cluster so the <application>pg_upgrade</application> schema restore succeeds. If the problem is a
      <filename>contrib</filename> module, you might need to uninstall the <filename>contrib</filename> module from
      the old cluster and install it in the new cluster after the upgrade,
      assuming the module is not being used to store user data.
@@ -863,7 +863,7 @@ rsync --archive --delete --hard-links --size-only --no-inc-recursive /vol1/pg_tb
     <title>Post-upgrade processing</title>
 
     <para>
-     If any post-upgrade processing is required, pg_upgrade will issue
+     If any post-upgrade processing is required, <application>pg_upgrade</application> will issue
      warnings as it completes. It will also generate script files that must
      be run by the administrator. The script files will connect to each
      database that needs post-upgrade processing. Each script should be

@@ -218,7 +218,7 @@ postgres$ <userinput>initdb -D /usr/local/pgsql/data</userinput>
    that can be found in <xref linkend="locale"/>.  The default sort order used
    within the particular database cluster is set by
    <application>initdb</application>, and while you can create new databases using
-   different sort order, the order used in the template databases that initdb
+   different sort order, the order used in the template databases that <application>initdb</application>
    creates cannot be changed without dropping and recreating them.
    There is also a performance impact for using locales
    other than <literal>C</literal> or <literal>POSIX</literal>. Therefore, it is
