@@ -233,7 +233,7 @@ createdb -O <replaceable>rolename</replaceable> <replaceable>dbname</replaceable
    database (one where no user-defined objects exist and where the system
    objects have not been altered) that contains none of the site-local additions in
    <literal>template1</literal>.  This is particularly handy when restoring a
-   <literal>pg_dump</literal> dump: the dump script should be restored in a
+   <application>pg_dump</application> dump: the dump script should be restored in a
    pristine database to ensure that one recreates the correct contents
    of the dumped database, without conflicting with objects that
    might have been added to <literal>template1</literal> later on.

@@ -1792,7 +1792,7 @@ include $(PGXS)
        <para>
         path to <application>pg_config</application> program for the
         <productname>PostgreSQL</productname> installation to build against
-        (typically just <literal>pg_config</literal> to use the first one in your
+        (typically just <application>pg_config</application> to use the first one in your
         <varname>PATH</varname>)
        </para>
       </listitem>

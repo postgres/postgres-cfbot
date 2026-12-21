@@ -356,7 +356,7 @@ PostgreSQL documentation
   <title>Limitations</title>
 
   <para>
-   <literal>pg_combinebackup</literal> does not recompute page checksums when
+   <application>pg_combinebackup</application> does not recompute page checksums when
    writing the output directory.  It therefore refuses a chain in which some
    of the backups used for reconstruction were taken with checksums disabled
    but the final backup was taken with checksums enabled: the resulting
