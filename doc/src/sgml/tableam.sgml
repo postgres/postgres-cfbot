@@ -112,7 +112,7 @@ my_tableam_handler(PG_FUNCTION_ARGS)
 
  <para>
   Currently, the way an AM actually stores data is fairly unconstrained. For
-  example, it's possible, but not required, to use postgres' shared buffer
+  example, it's possible, but not required, to use <application>postgres</application>' shared buffer
   cache.  In case it is used, it likely makes sense to use
   <productname>PostgreSQL</productname>'s standard page layout as described in
   <xref linkend="storage-page-layout"/>.
@@ -137,7 +137,7 @@ my_tableam_handler(PG_FUNCTION_ARGS)
  </para>
 
  <para>
-  For crash safety, an AM can use postgres' <link
+  For crash safety, an AM can use <application>postgres</application>' <link
   linkend="wal"><acronym>WAL</acronym></link>, or a custom implementation.
   If <acronym>WAL</acronym> is chosen, either <link
   linkend="generic-wal">Generic WAL Records</link> can be used,

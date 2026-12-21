@@ -2141,7 +2141,7 @@ ninja
 
    <para>
     To run pg_regress and pg_isolation_regress tests against a running
-    postgres instance, specify <userinput>--setup running</userinput> as an
+    <application>postgres</application> instance, specify <userinput>--setup running</userinput> as an
     argument to <userinput>meson test</userinput>.
    </para>
   </step>

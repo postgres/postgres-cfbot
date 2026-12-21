@@ -182,7 +182,7 @@ ALTER USER MAPPING FOR some_non_superuser SERVER loopback_nopw
 OPTIONS (ADD password_required 'false');
 </programlisting>
     To prevent unprivileged users from exploiting the authentication rights
-    of the unix user the postgres server is running as to escalate to superuser
+    of the unix user the <application>postgres</application> server is running as to escalate to superuser
     rights, only the superuser may set this option on a user mapping.
     </para>
     <para>
@@ -194,7 +194,7 @@ OPTIONS (ADD password_required 'false');
     user can potentially use any client certificates,
     <filename>.pgpass</filename>,
     <filename>.pg_service.conf</filename> etc. in the unix home directory of the
-    system user the postgres server runs as.   (For details on how home
+    system user the <application>postgres</application> server runs as.   (For details on how home
     directories are found, see <xref linkend="libpq-pgpass"/>.)  They can
     also use any trust
     relationship granted by authentication modes like <literal>peer</literal>

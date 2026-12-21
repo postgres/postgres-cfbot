@@ -9510,7 +9510,7 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
         <para>
          Specifies the number of backend slots to reserve for autovacuum worker
          processes.  The default is typically 16 slots, but might be less if
-         your kernel settings will not support it (as determined during initdb).
+         your kernel settings will not support it (as determined during <application>initdb</application>).
          This parameter can only be set at server start.
         </para>
         <para>
