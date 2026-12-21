@@ -519,6 +519,8 @@ tarRead(void *buf, size_t len, TAR_MEMBER *th)
 		return 0;
 
 	res = _tarReadRaw(th->AH, buf, len, th, NULL);
+	if (res != len)
+		READ_ERROR_EXIT(th->nFH);
 
 	th->pos += res;
 
@@ -1067,7 +1069,10 @@ _tarPositionTo(ArchiveHandle *AH, const char *filename)
 					 (long long) ctx->tarFHpos, (long long) ctx->tarNextMember);
 
 		while (ctx->tarFHpos < ctx->tarNextMember)
-			_tarReadRaw(AH, &c, 1, NULL, ctx->tarFH);
+		{
+			if (_tarReadRaw(AH, &c, 1, NULL, ctx->tarFH) != 1)
+				READ_ERROR_EXIT(ctx->tarFH);
+		}
 	}
 
 	pg_log_debug("now at file position %lld", (long long) ctx->tarFHpos);
@@ -1117,7 +1122,10 @@ _tarPositionTo(ArchiveHandle *AH, const char *filename)
 		blks = len / TAR_BLOCK_SIZE;	/* # of tar blocks */
 
 		for (i = 0; i < blks; i++)
-			_tarReadRaw(AH, &header[0], TAR_BLOCK_SIZE, NULL, ctx->tarFH);
+		{
+			if (_tarReadRaw(AH, header, sizeof(header), NULL, ctx->tarFH) != sizeof(header))
+				READ_ERROR_EXIT(ctx->tarFH);
+		}
 
 		if (!_tarGetHeader(AH, th))
 			pg_fatal("could not find header for file \"%s\" in tar archive", filename);
