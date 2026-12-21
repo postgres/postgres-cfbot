@@ -293,7 +293,7 @@ CREATE DATABASE <replaceable class="parameter">name</replaceable>
         Normally, this should be omitted, which will cause the version to be
         computed from the actual version of the database collation as provided
         by the operating system.  This option is intended to be used by
-        <command>pg_upgrade</command> for copying the version from an existing
+        <application>pg_upgrade</application> for copying the version from an existing
         installation.
        </para>
 

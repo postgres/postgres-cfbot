@@ -245,9 +245,9 @@ PostgreSQL documentation
       <term><option>--no-sync</option></term>
       <listitem>
        <para>
-        By default, <command>pg_rewind</command> will wait for all files
+        By default, <application>pg_rewind</application> will wait for all files
         to be written safely to disk.  This option causes
-        <command>pg_rewind</command> to return without waiting, which is
+        <application>pg_rewind</application> to return without waiting, which is
         faster, but means that a subsequent operating system crash can leave
         the data directory corrupt.  Generally, this option is useful for
         testing but should not be used on a production
@@ -327,7 +327,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         When set to <literal>fsync</literal>, which is the default,
-        <command>pg_rewind</command> will recursively open and synchronize all
+        <application>pg_rewind</application> will recursively open and synchronize all
         files in the data directory.  The search for files will follow symbolic
         links for the WAL directory and each configured tablespace.
        </para>

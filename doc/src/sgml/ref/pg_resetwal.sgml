@@ -48,7 +48,7 @@ PostgreSQL documentation
  <refsect1 id="r1-app-pgresetwal-1">
   <title>Description</title>
   <para>
-   <command>pg_resetwal</command> clears the write-ahead log (WAL) and
+   <application>pg_resetwal</application> clears the write-ahead log (WAL) and
    optionally resets some other control information stored in the
    <filename>pg_control</filename> file.  This function is sometimes needed
    if these files have become corrupted.  It should be used only as a
@@ -58,17 +58,17 @@ PostgreSQL documentation
   <para>
    Some options, such as <option>--wal-segsize</option> (see below), can also
    be used to modify certain global settings of a database cluster without the
-   need to rerun <command>initdb</command>.  This can be done safely on an
+   need to rerun <application>initdb</application>.  This can be done safely on an
    otherwise sound database cluster, if none of the dangerous modes mentioned
    below are used.
   </para>
 
   <para>
-   If <command>pg_resetwal</command> is used on a data directory where the
+   If <application>pg_resetwal</application> is used on a data directory where the
    server has been cleanly shut down and the control file is sound, then it
    will have no effect on the contents of the database system, except that no
    longer used WAL files are cleared away.  Any other use is potentially
-   dangerous and must be done with great care.  <command>pg_resetwal</command>
+   dangerous and must be done with great care.  <application>pg_resetwal</application>
    will require the <option>-f</option> (force) option to be specified before
    working on a data directory in an unclean shutdown state or with a
    corrupted control file.
@@ -79,12 +79,12 @@ PostgreSQL documentation
    corrupted control file, it should be possible to start the server,
    but bear in mind that the database might contain inconsistent data due to
    partially-committed transactions.  You should immediately dump your data,
-   run <command>initdb</command>, and restore.  After restore, check for
+   run <application>initdb</application>, and restore.  After restore, check for
    inconsistencies and repair as needed.
   </para>
 
   <para>
-   If <command>pg_resetwal</command> complains that it cannot determine
+   If <application>pg_resetwal</application> complains that it cannot determine
    valid data for <filename>pg_control</filename>, you can force it to proceed anyway
    by specifying the <option>-f</option> (force) option.  In this case plausible
    values will be substituted for the missing data.  Most of the fields can be
@@ -117,7 +117,7 @@ PostgreSQL documentation
      <para>
       Specifies the location of the database directory.
       For safety reasons, you must specify the data directory on the command
-      line.  <command>pg_resetwal</command> does not use the environment
+      line.  <application>pg_resetwal</application> does not use the environment
       variable <envar>PGDATA</envar>.
      </para>
     </listitem>
@@ -128,10 +128,10 @@ PostgreSQL documentation
     <term><option>--force</option></term>
     <listitem>
      <para>
-      Force <command>pg_resetwal</command> to proceed even in situations where
+      Force <application>pg_resetwal</application> to proceed even in situations where
       it could be dangerous, as explained above.  Specifically, this option is
       required to proceed if the server had not been cleanly shut down or if
-      <command>pg_resetwal</command> cannot determine valid data for
+      <application>pg_resetwal</application> cannot determine valid data for
       <filename>pg_control</filename>.
      </para>
     </listitem>
@@ -143,10 +143,10 @@ PostgreSQL documentation
     <listitem>
      <para>
       The <option>-n</option>/<option>--dry-run</option> option instructs
-      <command>pg_resetwal</command> to print the values reconstructed from
+      <application>pg_resetwal</application> to print the values reconstructed from
       <filename>pg_control</filename> and values about to be changed, and then exit
       without modifying anything. This is mainly a debugging tool, but can be
-      useful as a sanity check before allowing <command>pg_resetwal</command>
+      useful as a sanity check before allowing <application>pg_resetwal</application>
       to proceed for real.
      </para>
     </listitem>
@@ -167,7 +167,7 @@ PostgreSQL documentation
 
   <para>
    The following options are only needed when
-   <command>pg_resetwal</command> is unable to determine appropriate values
+   <application>pg_resetwal</application> is unable to determine appropriate values
    by reading <filename>pg_control</filename>.  Safe values can be determined as
    described below.  For values that take numeric arguments, hexadecimal
    values can be specified by using the prefix <literal>0x</literal>.  Note
@@ -208,7 +208,7 @@ PostgreSQL documentation
 
      <para>
       The transaction ID epoch is not actually stored anywhere in the database
-      except in the field that is set by <command>pg_resetwal</command>,
+      except in the field that is set by <application>pg_resetwal</application>,
       so any value will work so far as the database itself is concerned.
       You might need to adjust this value to ensure that replication
       systems such as <application>Slony-I</application> and
@@ -247,7 +247,7 @@ PostgreSQL documentation
 
      <note>
       <para>
-       <command>pg_resetwal</command> itself looks at the files in
+       <application>pg_resetwal</application> itself looks at the files in
        <filename>pg_wal</filename> and chooses a default <option>-l</option> setting
        beyond the last existing file name.  Therefore, manual adjustment of
        <option>-l</option> should only be needed if you are aware of WAL segment
@@ -373,12 +373,12 @@ PostgreSQL documentation
       <literal>signed</literal> and <literal>unsigned</literal>.
      </para>
      <para>
-      For a database cluster that <command>pg_upgrade</command> upgraded from
+      For a database cluster that <application>pg_upgrade</application> upgraded from
       a <productname>PostgreSQL</productname> version before 18, the safe
       value would be the default <type>char</type> signedness of the platform
       that ran the cluster before that upgrade. For all other
       clusters, <literal>signed</literal> would be the safe value. However,
-      this option is exclusively for use with <command>pg_upgrade</command>
+      this option is exclusively for use with <application>pg_upgrade</application>
       and should not normally be used manually.
      </para>
     </listitem>
@@ -396,12 +396,12 @@ PostgreSQL documentation
      <para>
       This option can also be used to change the WAL segment size of an
       existing database cluster, avoiding the need to
-      re-<command>initdb</command>.
+      re-<application>initdb</application>.
      </para>
 
      <note>
       <para>
-       While <command>pg_resetwal</command> will set the WAL starting address
+       While <application>pg_resetwal</application> will set the WAL starting address
        beyond the latest existing WAL segment file, some segment size changes
        can cause previous WAL file names to be reused.  It is recommended to
        use <option>-l</option> together with this option to manually set the
@@ -436,16 +436,16 @@ PostgreSQL documentation
 
   <para>
    This command must not be used when the server is
-   running.  <command>pg_resetwal</command> will refuse to start up if
+   running.  <application>pg_resetwal</application> will refuse to start up if
    it finds a server lock file in the data directory.  If the
    server crashed then a lock file might have been left
    behind; in that case you can remove the lock file to allow
-   <command>pg_resetwal</command> to run.  But before you do
+   <application>pg_resetwal</application> to run.  But before you do
    so, make doubly certain that there is no server process still alive.
   </para>
 
   <para>
-   <command>pg_resetwal</command> works only with servers of the same
+   <application>pg_resetwal</application> works only with servers of the same
    major version.
   </para>
  </refsect1>

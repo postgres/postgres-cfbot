@@ -645,7 +645,7 @@ PostgreSQL documentation
      <para>
       Update the system identifier on the target server. The
       <xref linkend="app-pgresetwal"/> is run to modify the system identifier.
-      The target server is stopped as a <command>pg_resetwal</command> requirement.
+      The target server is stopped as a <application>pg_resetwal</application> requirement.
      </para>
     </step>
    </procedure>
