@@ -33,6 +33,7 @@ extern List *readTimeLineHistory(TimeLineID targetTLI);
 extern bool existsTimeLineHistory(TimeLineID probeTLI);
 extern TimeLineID findNewestTimeLine(TimeLineID startTLI);
 extern void prepareTimeLineHistory(TimeLineID newTLI, TimeLineID parentTLI,
+								   TimeLineID historyTLI,
 								   XLogRecPtr switchpoint, const char *reason);
 extern void installTimeLineHistory(TimeLineID newTLI);
 extern void writeTimeLineHistoryFile(TimeLineID tli, const char *content, size_t size);
