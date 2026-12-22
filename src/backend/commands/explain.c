@@ -3095,6 +3095,27 @@ show_tablesample(TableSampleClause *tsc, PlanState *planstate,
 	}
 }
 
+/* Report tuplesort statistics for the leader or a worker. */
+static void
+show_sort_stats(const TuplesortInstrumentation *stats, ExplainState *es)
+{
+	const char *sortMethod = tuplesort_method_name(stats->sortMethod);
+	const char *spaceType = tuplesort_space_type_name(stats->spaceType);
+
+	if (es->format == EXPLAIN_FORMAT_TEXT)
+	{
+		ExplainIndentText(es);
+		appendStringInfo(es->str, "Sort Method: %s  %s: " INT64_FORMAT "kB\n",
+						 sortMethod, spaceType, stats->spaceUsed);
+	}
+	else
+	{
+		ExplainPropertyText("Sort Method", sortMethod, es);
+		ExplainPropertyInteger("Sort Space Used", "kB", stats->spaceUsed, es);
+		ExplainPropertyText("Sort Space Type", spaceType, es);
+	}
+}
+
 /*
  * If it's EXPLAIN ANALYZE, show tuplesort stats for a sort node
  */
@@ -3108,27 +3129,9 @@ show_sort_info(SortState *sortstate, ExplainState *es)
 	{
 		Tuplesortstate *state = (Tuplesortstate *) sortstate->tuplesortstate;
 		TuplesortInstrumentation stats;
-		const char *sortMethod;
-		const char *spaceType;
-		int64		spaceUsed;
 
 		tuplesort_get_stats(state, &stats);
-		sortMethod = tuplesort_method_name(stats.sortMethod);
-		spaceType = tuplesort_space_type_name(stats.spaceType);
-		spaceUsed = stats.spaceUsed;
-
-		if (es->format == EXPLAIN_FORMAT_TEXT)
-		{
-			ExplainIndentText(es);
-			appendStringInfo(es->str, "Sort Method: %s  %s: " INT64_FORMAT "kB\n",
-							 sortMethod, spaceType, spaceUsed);
-		}
-		else
-		{
-			ExplainPropertyText("Sort Method", sortMethod, es);
-			ExplainPropertyInteger("Sort Space Used", "kB", spaceUsed, es);
-			ExplainPropertyText("Sort Space Type", spaceType, es);
-		}
+		show_sort_stats(&stats, es);
 	}
 
 	/*
@@ -3147,33 +3150,15 @@ show_sort_info(SortState *sortstate, ExplainState *es)
 		for (n = 0; n < sortstate->shared_info->num_workers; n++)
 		{
 			TuplesortInstrumentation *sinstrument;
-			const char *sortMethod;
-			const char *spaceType;
-			int64		spaceUsed;
 
 			sinstrument = &sortstate->shared_info->sinstrument[n];
 			if (sinstrument->sortMethod == SORT_TYPE_STILL_IN_PROGRESS)
 				continue;		/* ignore any unfilled slots */
-			sortMethod = tuplesort_method_name(sinstrument->sortMethod);
-			spaceType = tuplesort_space_type_name(sinstrument->spaceType);
-			spaceUsed = sinstrument->spaceUsed;
 
 			if (es->workers_state)
 				ExplainOpenWorker(n, es);
 
-			if (es->format == EXPLAIN_FORMAT_TEXT)
-			{
-				ExplainIndentText(es);
-				appendStringInfo(es->str,
-								 "Sort Method: %s  %s: " INT64_FORMAT "kB\n",
-								 sortMethod, spaceType, spaceUsed);
-			}
-			else
-			{
-				ExplainPropertyText("Sort Method", sortMethod, es);
-				ExplainPropertyInteger("Sort Space Used", "kB", spaceUsed, es);
-				ExplainPropertyText("Sort Space Type", spaceType, es);
-			}
+			show_sort_stats(sinstrument, es);
 
 			if (es->workers_state)
 				ExplainCloseWorker(n, es);
