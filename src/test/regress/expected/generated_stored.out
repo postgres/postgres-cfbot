@@ -1695,7 +1695,8 @@ CREATE TABLE gtest28b (LIKE gtest28a INCLUDING GENERATED);
 CREATE TABLE gtest_pk AS SELECT g::int as b FROM generate_series(1, 100) g;
 ALTER TABLE gtest_pk ADD PRIMARY KEY (b);
 CREATE TABLE gtest35(a int, b int GENERATED ALWAYS AS (a) STORED NOT NULL, CONSTRAINT cc check (b < 120)) PARTITION BY RANGE (a);
-CREATE TABLE gtest35_1 PARTITION OF gtest35 FOR VALUES FROM (1) TO (10);
+CREATE TABLE gtest35_1 PARTITION OF gtest35 FOR VALUES FROM (1) TO (10) PARTITION BY RANGE (a);
+CREATE TABLE gtest35_11 PARTITION OF gtest35_1 FOR VALUES FROM (1) TO (10);
 CREATE TABLE gtest35_2 PARTITION OF gtest35 FOR VALUES FROM (10) TO (20);
 CREATE INDEX gtest35_b_idx ON gtest35(b);
 INSERT INTO gtest35 SELECT g FROM generate_series(5, 14) g;
@@ -1703,19 +1704,64 @@ ALTER TABLE gtest35 ADD CONSTRAINT gtest35_fk FOREIGN KEY (b) REFERENCES gtest_p
 ALTER TABLE ONLY gtest35 ALTER COLUMN b SET EXPRESSION AS (a); -- error
 ERROR:  ALTER TABLE ONLY ... SET EXPRESSION is not supported for generated columns with dependent objects in an inheritance hierarchy
 DETAIL:  Dependent objects, such as constraints and indexes, would also need to be rebuilt on related parent or child tables.
-ALTER TABLE ONLY gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a); -- error
+ALTER TABLE ONLY gtest35_11 ALTER COLUMN b SET EXPRESSION AS (a+1); -- error
 ERROR:  ALTER TABLE ONLY ... SET EXPRESSION is not supported for generated columns with dependent objects in an inheritance hierarchy
 DETAIL:  Dependent objects, such as constraints and indexes, would also need to be rebuilt on related parent or child tables.
 ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a+1); -- error
-ERROR:  cannot use ALTER TABLE ... SET EXPRESSION on a child table with dependent objects
-DETAIL:  Dependent objects, such as constraints and indexes, cannot be rebuilt on a child table independently of its parent.
+ERROR:  cannot directly use ALTER TABLE ... SET EXPRESSION on a generated column with dependent objects
+DETAIL:  Dependent objects, such as indexes, cannot be rebuilt independently for a partition.
 DROP INDEX gtest35_b_idx;
+ALTER TABLE ONLY gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a+1); -- error
+ERROR:  ALTER TABLE ONLY ... SET EXPRESSION is not supported for generated columns with dependent objects in an inheritance hierarchy
+DETAIL:  Dependent objects, such as constraints and indexes, would also need to be rebuilt on related parent or child tables.
+ALTER TABLE ONLY gtest35_11 ALTER COLUMN b SET EXPRESSION AS (a+1); -- ok
+ALTER TABLE ONLY gtest35_11 ALTER COLUMN b SET EXPRESSION AS (case when a=7 then 200 else a + 112 end); -- error
+ERROR:  check constraint "cc" of relation "gtest35_11" is violated by some row
 ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (case when a=7 then 200 else a + 112 end); -- error
-ERROR:  cannot use ALTER TABLE ... SET EXPRESSION on a child table with dependent objects
-DETAIL:  Dependent objects, such as constraints and indexes, cannot be rebuilt on a child table independently of its parent.
+ERROR:  check constraint "cc" of relation "gtest35_11" is violated by some row
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a + 110); -- error
+ERROR:  insert or update on table "gtest35_11" violates foreign key constraint "gtest35_fk"
+DETAIL:  Key (b)=(115) is not present in table "gtest_pk".
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (nullif(a, 8)); -- error
+ERROR:  column "b" of relation "gtest35_11" contains null values
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (case when a=10 then 200 else a + 2 end); -- ok
 ALTER TABLE gtest35_2 ALTER COLUMN b SET EXPRESSION AS (case when a=10 then 200 else a + 2 end); -- error
-ERROR:  cannot use ALTER TABLE ... SET EXPRESSION on a child table with dependent objects
-DETAIL:  Dependent objects, such as constraints and indexes, cannot be rebuilt on a child table independently of its parent.
+ERROR:  check constraint "cc" of relation "gtest35_2" is violated by some row
+ALTER TABLE gtest35_2 ALTER COLUMN b SET EXPRESSION AS (case when a=10 then 111 else a + 2 end); -- error
+ERROR:  insert or update on table "gtest35_2" violates foreign key constraint "gtest35_fk"
+DETAIL:  Key (b)=(111) is not present in table "gtest_pk".
+SELECT array_agg(oid order by oid)::text AS gtest36conoids
+FROM pg_constraint
+WHERE conrelid::regclass in ('gtest35', 'gtest35_1', 'gtest35_11', 'gtest35_2') \gset
+\d+ gtest35_2
+                                    Table "generated_stored_tests.gtest35_2"
+ Column |  Type   | Collation | Nullable |            Default             | Storage | Stats target | Description 
+--------+---------+-----------+----------+--------------------------------+---------+--------------+-------------
+ a      | integer |           |          |                                | plain   |              | 
+ b      | integer |           | not null | generated always as (a) stored | plain   |              | 
+Partition of: gtest35 FOR VALUES FROM (10) TO (20)
+Partition constraint: ((a IS NOT NULL) AND (a >= 10) AND (a < 20))
+Check constraints:
+    "cc" CHECK (b < 120)
+Foreign-key constraints:
+    TABLE "gtest35" CONSTRAINT "gtest35_fk" FOREIGN KEY (b) REFERENCES gtest_pk(b)
+Not-null constraints:
+    "gtest35_b_not_null" NOT NULL "b" (inherited)
+
+ALTER TABLE gtest35_2 ALTER COLUMN b SET EXPRESSION AS (a+2); -- ok
+ALTER TABLE ONLY gtest35_2 ALTER COLUMN b SET EXPRESSION AS (a+3); -- ok
+SELECT array_agg(oid order by oid)::text = :'gtest36conoids' as nochange
+FROM pg_constraint
+WHERE conrelid::regclass in ('gtest35', 'gtest35_1', 'gtest35_11', 'gtest35_2');
+ nochange 
+----------
+ t
+(1 row)
+
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (case when a=7 then 200 else a + 112 end); -- error
+ERROR:  check constraint "cc" of relation "gtest35_11" is violated by some row
+ALTER TABLE gtest35_2 ALTER COLUMN b SET EXPRESSION AS (case when a=10 then 200 else a + 2 end); -- error
+ERROR:  check constraint "cc" of relation "gtest35_2" is violated by some row
 -- Test inheritance, change child table generation expression
 CREATE TABLE gtest36(a int, b int GENERATED ALWAYS AS (a) STORED NOT NULL, CONSTRAINT cc check (b < 120));
 CREATE TABLE gtest36_1 () INHERITS (gtest36);
