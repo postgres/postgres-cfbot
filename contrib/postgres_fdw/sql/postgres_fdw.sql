@@ -5272,3 +5272,31 @@ RESET client_min_messages;
 DROP FUNCTION wait_for_backend_termination(int);
 DROP FOREIGN TABLE remote_backend_pid;
 DROP VIEW my_backend_pid;
+
+-- ===================================================================
+-- test transmission modes for target lists and FROM functions
+-- ===================================================================
+CREATE TABLE datestyle_tbl (d date);
+INSERT INTO datestyle_tbl VALUES ('2026-04-03');
+
+CREATE FOREIGN TABLE datestyle_ftbl (d date)
+  SERVER loopback OPTIONS (table_name 'datestyle_tbl');
+
+SET DateStyle = 'SQL, DMY';
+
+-- Pushed-down aggregate target list with date constant
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT sum(d - DATE '2026-04-02') FROM datestyle_ftbl;
+SELECT sum(d - DATE '2026-04-02') FROM datestyle_ftbl;
+
+-- Pushed-down join with FROM function containing date constant
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT count(*) FROM datestyle_ftbl
+  JOIN unnest(ARRAY[DATE '2026-04-03']) AS u(d) USING (d);
+SELECT count(*) FROM datestyle_ftbl
+  JOIN unnest(ARRAY[DATE '2026-04-03']) AS u(d) USING (d);
+
+RESET DateStyle;
+
+DROP FOREIGN TABLE datestyle_ftbl;
+DROP TABLE datestyle_tbl;
