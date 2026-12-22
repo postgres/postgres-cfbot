@@ -1741,8 +1741,12 @@ deparseExplicitTargetList(List *tlist,
 	ListCell   *lc;
 	StringInfo	buf = context->buf;
 	int			i = 0;
+	int			nestlevel;
 
 	*retrieved_attrs = NIL;
+
+	/* Make sure any constants in the expressions are printed portably */
+	nestlevel = set_transmission_modes();
 
 	foreach(lc, tlist)
 	{
@@ -1758,6 +1762,8 @@ deparseExplicitTargetList(List *tlist,
 		*retrieved_attrs = lappend_int(*retrieved_attrs, i + 1);
 		i++;
 	}
+
+	reset_transmission_modes(nestlevel);
 
 	if (i == 0 && !is_returning)
 		appendStringInfoString(buf, "NULL");
@@ -2076,6 +2082,7 @@ deparseFunctionRangeTblRef(StringInfo buf, PlannerInfo *root,
 	bool		multi_func;
 	int			total_cols = 0;
 	int			i;
+	int			nestlevel;
 
 	Assert(rte->rtekind == RTE_FUNCTION);
 	Assert(!rte->funcordinality);
@@ -2088,6 +2095,9 @@ deparseFunctionRangeTblRef(StringInfo buf, PlannerInfo *root,
 	context.foreignrel = scanrel;
 	context.scanrel = scanrel;
 	context.params_list = params_list;
+
+	/* Make sure any constants in the expressions are printed portably */
+	nestlevel = set_transmission_modes();
 
 	if (multi_func)
 		appendStringInfoString(buf, "ROWS FROM (");
@@ -2104,6 +2114,8 @@ deparseFunctionRangeTblRef(StringInfo buf, PlannerInfo *root,
 
 	if (multi_func)
 		appendStringInfoChar(buf, ')');
+
+	reset_transmission_modes(nestlevel);
 
 	/* Alias + generated column-name list. */
 	appendStringInfo(buf, " %s%d", FUNCTION_REL_ALIAS_PREFIX, foreignrel->relid);

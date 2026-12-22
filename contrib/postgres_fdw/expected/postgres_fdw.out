@@ -14555,3 +14555,50 @@ RESET client_min_messages;
 DROP FUNCTION wait_for_backend_termination(int);
 DROP FOREIGN TABLE remote_backend_pid;
 DROP VIEW my_backend_pid;
+-- ===================================================================
+-- test transmission modes for target lists and FROM functions
+-- ===================================================================
+CREATE TABLE datestyle_tbl (d date);
+INSERT INTO datestyle_tbl VALUES ('2026-04-03');
+CREATE FOREIGN TABLE datestyle_ftbl (d date)
+  SERVER loopback OPTIONS (table_name 'datestyle_tbl');
+SET DateStyle = 'SQL, DMY';
+-- Pushed-down aggregate target list with date constant
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT sum(d - DATE '2026-04-02') FROM datestyle_ftbl;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Foreign Scan
+   Output: (sum((d - '02/04/2026'::date)))
+   Relations: Aggregate on (public.datestyle_ftbl)
+   Remote SQL: SELECT sum((d - '2026-04-02')) FROM public.datestyle_tbl
+(4 rows)
+
+SELECT sum(d - DATE '2026-04-02') FROM datestyle_ftbl;
+ sum 
+-----
+   1
+(1 row)
+
+-- Pushed-down join with FROM function containing date constant
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT count(*) FROM datestyle_ftbl
+  JOIN unnest(ARRAY[DATE '2026-04-03']) AS u(d) USING (d);
+                                                             QUERY PLAN                                                              
+-------------------------------------------------------------------------------------------------------------------------------------
+ Foreign Scan
+   Output: (count(*))
+   Relations: Aggregate on ((public.datestyle_ftbl) INNER JOIN (pg_catalog.unnest() u))
+   Remote SQL: SELECT count(*) FROM (public.datestyle_tbl r1 INNER JOIN unnest('{2026-04-03}'::date[]) f2(c1) ON (((r1.d = f2.c1))))
+(4 rows)
+
+SELECT count(*) FROM datestyle_ftbl
+  JOIN unnest(ARRAY[DATE '2026-04-03']) AS u(d) USING (d);
+ count 
+-------
+     1
+(1 row)
+
+RESET DateStyle;
+DROP FOREIGN TABLE datestyle_ftbl;
+DROP TABLE datestyle_tbl;
