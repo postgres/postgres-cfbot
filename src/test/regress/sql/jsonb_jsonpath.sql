@@ -151,6 +151,12 @@ select jsonb '{"a": {"c": {"b": 1}}}' @? '$.**{1 to last}.b ? ( @ > 0)';
 select jsonb '{"a": {"c": {"b": 1}}}' @? '$.**{1 to 2}.b ? ( @ > 0)';
 select jsonb '{"a": {"c": {"b": 1}}}' @? '$.**{2 to 3}.b ? ( @ > 0)';
 
+-- an error at the top level must not be lost when descending further
+select jsonb_path_query('{"a": 1}', '$.**{0}.abs()');
+select jsonb '{"a": 1}' @? '$.**{0}.abs()';
+select jsonb '{"a": 1}' @? '$.**.abs()';
+select jsonb_path_query('{"a": 1}', '!(exists ($.**{0}.abs()))');
+
 select jsonb_path_query('{"g": {"x": 2}}', '$.g ? (exists (@.x))');
 select jsonb_path_query('{"g": {"x": 2}}', '$.g ? (exists (@.y))');
 select jsonb_path_query('{"g": {"x": 2}}', '$.g ? (exists (@.x ? (@ >= 2) ))');
