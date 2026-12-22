@@ -1023,6 +1023,118 @@ COMMIT;
 
 DROP TABLE fktable, pktable;
 
+-- Combining enforceability and deferrability in a single ALTER CONSTRAINT
+CREATE TEMP VIEW fk_state AS
+SELECT c.conrelid::regclass::text AS conrel,
+       c.confrelid::regclass::text AS confrel,
+       c.conenforced, c.convalidated, c.condeferrable, c.condeferred,
+       t.tgrelid::regclass::text AS tgrel,
+       t.tgtype, t.tgdeferrable, t.tginitdeferred
+FROM pg_constraint c
+LEFT JOIN pg_trigger t ON (t.tgconstraint = c.oid)
+WHERE c.contype = 'f';
+
+CREATE TABLE pktable (id int PRIMARY KEY);
+CREATE TABLE fktable (
+	id int PRIMARY KEY,
+	fk int,
+	CONSTRAINT fktable_fk_fkey FOREIGN KEY (fk) REFERENCES pktable(id) NOT ENFORCED
+);
+INSERT INTO pktable VALUES (1);
+INSERT INTO fktable VALUES (1, 1);
+
+-- NOT ENFORCED -> ENFORCED DEFERRABLE INITIALLY DEFERRED
+ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey ENFORCED DEFERRABLE INITIALLY DEFERRED;
+SELECT * FROM fk_state WHERE conrel = 'fktable' ORDER BY tgrel COLLATE "C", tgtype;
+BEGIN;
+INSERT INTO fktable VALUES (2, 999);	-- deferred until COMMIT
+COMMIT;
+
+-- Already ENFORCED -> ENFORCED NOT DEFERRABLE
+ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey ENFORCED NOT DEFERRABLE;
+SELECT * FROM fk_state WHERE conrel = 'fktable' ORDER BY tgrel COLLATE "C", tgtype;
+BEGIN;
+INSERT INTO fktable VALUES (2, 999);	-- fails immediately
+ROLLBACK;
+
+-- Already ENFORCED -> ENFORCED DEFERRABLE INITIALLY DEFERRED
+ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey ENFORCED DEFERRABLE INITIALLY DEFERRED;
+SELECT * FROM fk_state WHERE conrel = 'fktable' ORDER BY tgrel COLLATE "C", tgtype;
+BEGIN;
+INSERT INTO fktable VALUES (2, 999);	-- deferred until COMMIT
+COMMIT;
+BEGIN;
+DELETE FROM pktable WHERE id = 1;		-- referenced side also deferred
+COMMIT;
+
+-- ENFORCED -> NOT ENFORCED NOT DEFERRABLE
+ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey NOT ENFORCED NOT DEFERRABLE;
+SELECT * FROM fk_state WHERE conrel = 'fktable' ORDER BY tgrel COLLATE "C", tgtype;
+
+-- Already NOT ENFORCED -> NOT ENFORCED DEFERRABLE INITIALLY DEFERRED
+ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey NOT ENFORCED DEFERRABLE INITIALLY DEFERRED;
+SELECT * FROM fk_state WHERE conrel = 'fktable' ORDER BY tgrel COLLATE "C", tgtype;
+
+-- NOT ENFORCED (DEFERRABLE INITIALLY DEFERRED) -> ENFORCED NOT DEFERRABLE
+ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey ENFORCED NOT DEFERRABLE;
+SELECT * FROM fk_state WHERE conrel = 'fktable' ORDER BY tgrel COLLATE "C", tgtype;
+BEGIN;
+INSERT INTO fktable VALUES (2, 999);	-- fails immediately
+ROLLBACK;
+
+-- Already ENFORCED NOT VALID -> ENFORCED DEFERRABLE INITIALLY DEFERRED
+-- must keep convalidated = false while updating deferrability
+ALTER TABLE fktable DROP CONSTRAINT fktable_fk_fkey;
+INSERT INTO fktable VALUES (2, 999);
+ALTER TABLE fktable ADD CONSTRAINT fktable_fk_fkey
+	FOREIGN KEY (fk) REFERENCES pktable(id) NOT VALID;
+ALTER TABLE fktable ALTER CONSTRAINT fktable_fk_fkey ENFORCED DEFERRABLE INITIALLY DEFERRED;
+SELECT * FROM fk_state WHERE conrel = 'fktable' ORDER BY tgrel COLLATE "C", tgtype;
+BEGIN;
+INSERT INTO fktable VALUES (3, 888);	-- deferred until COMMIT
+COMMIT;
+
+DROP TABLE fktable, pktable;
+
+-- Combining enforceability and deferrability on partitioned tables
+CREATE TABLE pktable_p (id int PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE pktable_p1 PARTITION OF pktable_p FOR VALUES FROM (1) TO (100);
+CREATE TABLE fktable_p (
+	id int PRIMARY KEY,
+	fk int,
+	CONSTRAINT fktable_p_fk_fkey FOREIGN KEY (fk) REFERENCES pktable_p(id) NOT ENFORCED
+) PARTITION BY RANGE (id);
+CREATE TABLE fktable_p1 PARTITION OF fktable_p FOR VALUES FROM (1) TO (100);
+
+-- NOT ENFORCED -> ENFORCED DEFERRABLE INITIALLY DEFERRED
+ALTER TABLE fktable_p ALTER CONSTRAINT fktable_p_fk_fkey ENFORCED DEFERRABLE INITIALLY DEFERRED;
+SELECT * FROM fk_state WHERE conrel IN ('fktable_p', 'fktable_p1')
+ORDER BY conrel COLLATE "C", confrel COLLATE "C", tgrel COLLATE "C", tgtype;
+BEGIN;
+INSERT INTO fktable_p VALUES (1, 10);	-- deferred until COMMIT
+COMMIT;
+
+-- Already ENFORCED -> ENFORCED NOT DEFERRABLE
+ALTER TABLE fktable_p ALTER CONSTRAINT fktable_p_fk_fkey ENFORCED NOT DEFERRABLE;
+SELECT * FROM fk_state WHERE conrel IN ('fktable_p', 'fktable_p1')
+ORDER BY conrel COLLATE "C", confrel COLLATE "C", tgrel COLLATE "C", tgtype;
+BEGIN;
+INSERT INTO fktable_p VALUES (1, 10);	-- fails immediately
+ROLLBACK;
+
+-- ENFORCED -> NOT ENFORCED DEFERRABLE INITIALLY DEFERRED
+ALTER TABLE fktable_p ALTER CONSTRAINT fktable_p_fk_fkey NOT ENFORCED DEFERRABLE INITIALLY DEFERRED;
+SELECT * FROM fk_state WHERE conrel IN ('fktable_p', 'fktable_p1')
+ORDER BY conrel COLLATE "C", confrel COLLATE "C", tgrel COLLATE "C", tgtype;
+
+-- Already NOT ENFORCED -> NOT ENFORCED NOT DEFERRABLE
+ALTER TABLE fktable_p ALTER CONSTRAINT fktable_p_fk_fkey NOT ENFORCED NOT DEFERRABLE;
+SELECT * FROM fk_state WHERE conrel IN ('fktable_p', 'fktable_p1')
+ORDER BY conrel COLLATE "C", confrel COLLATE "C", tgrel COLLATE "C", tgtype;
+
+DROP TABLE fktable_p, pktable_p;
+DROP VIEW fk_state;
+
 -- tricky behavior: according to SQL99, if a deferred constraint is set
 -- to 'immediate' mode, it should be checked for validity *immediately*,
 -- not when the current transaction commits (i.e. the mode change applies
