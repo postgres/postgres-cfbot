@@ -5943,8 +5943,9 @@ array_smaller(PG_FUNCTION_ARGS)
 
 typedef struct generate_subscripts_fctx
 {
-	int32		lower;
-	int32		upper;
+	/* int64, so that stepping past INT_MIN or INT_MAX can't overflow */
+	int64		lower;
+	int64		upper;
 	bool		reverse;
 } generate_subscripts_fctx;
 
@@ -6003,9 +6004,9 @@ generate_subscripts(PG_FUNCTION_ARGS)
 	if (fctx->lower <= fctx->upper)
 	{
 		if (!fctx->reverse)
-			SRF_RETURN_NEXT(funcctx, Int32GetDatum(fctx->lower++));
+			SRF_RETURN_NEXT(funcctx, Int32GetDatum((int32) fctx->lower++));
 		else
-			SRF_RETURN_NEXT(funcctx, Int32GetDatum(fctx->upper--));
+			SRF_RETURN_NEXT(funcctx, Int32GetDatum((int32) fctx->upper--));
 	}
 	else
 		/* done when there are no more elements left */

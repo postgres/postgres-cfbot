@@ -846,6 +846,12 @@ SELECT trim_array(ARRAY[1, 2, 3], -1); -- fail
 SELECT trim_array(ARRAY[1, 2, 3], 10); -- fail
 SELECT trim_array(ARRAY[]::int[], 1); -- fail
 
+-- generate_subscripts() at the int32 limits of the lower/upper bounds
+SELECT generate_subscripts('[-2147483648:-2147483647]={1,2}'::int[], 1, true) LIMIT 3;
+SELECT generate_subscripts('[-2147483648:-2147483647]={1,2}'::int[], 1) LIMIT 3;
+SELECT generate_subscripts('[2147483645:2147483646]={1,2}'::int[], 1) LIMIT 3;
+SELECT generate_subscripts('[2147483645:2147483646]={1,2}'::int[], 1, true) LIMIT 3;
+
 -- array_shuffle
 SELECT array_shuffle('{1,2,3,4,5,6}'::int[]) <@ '{1,2,3,4,5,6}';
 SELECT array_shuffle('{1,2,3,4,5,6}'::int[]) @> '{1,2,3,4,5,6}';
