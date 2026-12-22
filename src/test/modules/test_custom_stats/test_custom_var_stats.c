@@ -17,6 +17,7 @@
 #include "funcapi.h"
 #include "storage/dsm_registry.h"
 #include "storage/fd.h"
+#include "storage/ipc.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/pgstat_internal.h"
@@ -61,6 +62,8 @@ PG_MODULE_MAGIC_EXT(
 typedef struct PgStat_StatCustomVarEntry
 {
 	PgStat_Counter numcalls;	/* times statistic was incremented */
+	PgStat_Counter numcalls_txn;	/* flushed only at a transaction boundary,
+									 * and not discarded on abort */
 } PgStat_StatCustomVarEntry;
 
 /* Shared memory statistics entry visible to all backends */
@@ -85,14 +88,22 @@ static pgoff_t fd_description_offset = 0;
 /* DSA area for storing variable-length description strings */
 static dsa_area *custom_stats_description_dsa = NULL;
 
+/*
+ * Set by test_custom_stats_var_fatal_in_flush() to raise a FATAL error in the
+ * next call of the flush callback; fatal_raised records it.
+ */
+static bool fatal_in_flush = false;
+static bool fatal_raised = false;
+
 /*--------------------------------------------------------------------------
  * Function prototypes
  *--------------------------------------------------------------------------
  */
 
 /* Flush callback: merge pending stats into shared memory */
-static bool test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref,
-												   bool nowait);
+static PgStat_FlushResult test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref,
+																 bool nowait,
+																 bool xact_boundary);
 
 /* Serialization callback: write auxiliary entry data */
 static bool test_custom_stats_var_to_serialized_data(const PgStat_HashKey *key,
@@ -122,6 +133,7 @@ static const PgStat_KindInfo custom_stats_own_hash = {
 	.track_entry_count = true,	/* count active entries */
 	.accessed_across_databases = true,	/* global statistics */
 	.own_hash = true,			/* use dedicated dshash */
+	.flush_in_transaction = true,	/* flush_pending_cb handles xact_boundary */
 	.shared_size = sizeof(PgStatShared_CustomVarEntry),
 	.shared_data_off = offsetof(PgStatShared_CustomVarEntry, stats),
 	.shared_data_len = sizeof(((PgStatShared_CustomVarEntry *) 0)->stats),
@@ -134,6 +146,27 @@ static const PgStat_KindInfo custom_stats_own_hash = {
 
 static const PgStat_KindInfo custom_stats_shared_hash = {
 	.name = "test_custom_var_stats",
+	.fixed_amount = false,		/* variable number of entries */
+	.write_to_file = true,		/* persist across restarts */
+	.track_entry_count = true,	/* count active entries */
+	.accessed_across_databases = true,	/* global statistics */
+	.flush_in_transaction = true,	/* flush_pending_cb handles xact_boundary */
+	.shared_size = sizeof(PgStatShared_CustomVarEntry),
+	.shared_data_off = offsetof(PgStatShared_CustomVarEntry, stats),
+	.shared_data_len = sizeof(((PgStatShared_CustomVarEntry *) 0)->stats),
+	.pending_size = sizeof(PgStat_StatCustomVarEntry),
+	.flush_pending_cb = test_custom_stats_var_flush_pending_cb,
+	.to_serialized_data = test_custom_stats_var_to_serialized_data,
+	.from_serialized_data = test_custom_stats_var_from_serialized_data,
+	.finish = test_custom_stats_var_finish,
+};
+
+/*
+ * Same as custom_stats_shared_hash, but without flush_in_transaction, so
+ * its pending stats are only flushed at a transaction boundary.
+ */
+static const PgStat_KindInfo custom_stats_xact_boundary = {
+	.name = "test_custom_var_stats_xact_boundary",
 	.fixed_amount = false,		/* variable number of entries */
 	.write_to_file = true,		/* persist across restarts */
 	.track_entry_count = true,	/* count active entries */
@@ -171,6 +204,9 @@ _PG_init(void)
 	else if (strcmp(test_custom_stats_kind, custom_stats_own_hash.name) == 0)
 		pgstat_register_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS,
 							 &custom_stats_own_hash);
+	else if (strcmp(test_custom_stats_kind, custom_stats_xact_boundary.name) == 0)
+		pgstat_register_kind(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS,
+							 &custom_stats_xact_boundary);
 	else
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -191,10 +227,12 @@ _PG_init(void)
  * Called by pgstat collector to flush accumulated local statistics
  * to shared memory where other backends can read them.
  *
- * Returns false only if nowait=true and lock acquisition fails.
+ * Returns PGSTAT_FLUSH_LOCK_CONFLICT only if nowait=true and lock acquisition
+ * fails.
  */
-static bool
-test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref, bool nowait)
+static PgStat_FlushResult
+test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref, bool nowait,
+									   bool xact_boundary)
 {
 	PgStat_StatCustomVarEntry *pending_entry;
 	PgStatShared_CustomVarEntry *shared_entry;
@@ -202,15 +240,50 @@ test_custom_stats_var_flush_pending_cb(PgStat_EntryRef *entry_ref, bool nowait)
 	pending_entry = (PgStat_StatCustomVarEntry *) entry_ref->pending;
 	shared_entry = (PgStatShared_CustomVarEntry *) entry_ref->shared_stats;
 
+	if (fatal_raised)
+		elog(LOG, "flush_pending_cb called again after FATAL");
+
+	if (fatal_in_flush)
+	{
+		fatal_in_flush = false;
+		fatal_raised = true;
+		ereport(FATAL,
+				errmsg("simulated FATAL inside flush_pending_cb"));
+	}
+
+	/* If nothing can be flushed now, avoid taking the lock. */
+	if (pending_entry->numcalls == 0 &&
+		(pending_entry->numcalls_txn == 0 || !xact_boundary))
+		return pending_entry->numcalls_txn != 0 ?
+			PGSTAT_FLUSH_PARTIAL : PGSTAT_FLUSH_DONE;
+
 	if (!pgstat_lock_entry(entry_ref, nowait))
-		return false;
+		return PGSTAT_FLUSH_LOCK_CONFLICT;
 
 	/* Add pending counts to shared totals */
 	shared_entry->stats.numcalls += pending_entry->numcalls;
 
+	/*
+	 * Flush the transactional counter only at a transaction boundary.  For
+	 * simplicity, counts left pending at commit, e.g. after a lock conflict,
+	 * wait for the end of the next transaction.
+	 */
+	if (xact_boundary)
+		shared_entry->stats.numcalls_txn += pending_entry->numcalls_txn;
+
 	pgstat_unlock_entry(entry_ref);
 
-	return true;
+	/*
+	 * The pending entry is kept across in-transaction flushes, so clear what
+	 * was flushed to avoid counting it again.  Nothing reads the pending
+	 * counts, so zeroing them is fine.
+	 */
+	pending_entry->numcalls = 0;
+	if (xact_boundary)
+		pending_entry->numcalls_txn = 0;
+
+	return pending_entry->numcalls_txn != 0 ?
+		PGSTAT_FLUSH_PARTIAL : PGSTAT_FLUSH_DONE;
 }
 
 /*
@@ -636,6 +709,88 @@ test_custom_stats_var_update(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Exit callback updating the entry whose flush raised a FATAL error, like
+ * an extension reporting stats from its own exit callback.  arg is the
+ * object ID of the entry.
+ */
+static void
+test_custom_stats_var_exit_update(int code, Datum arg)
+{
+	PgStat_EntryRef *entry_ref;
+
+	entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, InvalidOid,
+										  DatumGetUInt64(arg), NULL);
+	((PgStat_StatCustomVarEntry *) entry_ref->pending)->numcalls++;
+}
+
+/*
+ * Exit callback starting a flush that raises a FATAL error.  It is registered
+ * after test_custom_stats_var_exit_update(), so it runs before it.
+ */
+static void
+test_custom_stats_var_exit_flush(int code, Datum arg)
+{
+	test_custom_stats_var_exit_update(code, arg);
+	fatal_in_flush = true;
+	pgstat_report_stat(true);
+}
+
+/*
+ * test_custom_stats_var_fatal_in_flush
+ *		Make the next flush of pending stats raise a FATAL error
+ *
+ * The named entry is updated, so that it is pending for that flush, and an
+ * exit callback updates it again after the error.  If at_exit is true, the
+ * flush raising the error is started by another exit callback.
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_var_fatal_in_flush);
+Datum
+test_custom_stats_var_fatal_in_flush(PG_FUNCTION_ARGS)
+{
+	char	   *stat_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		at_exit = PG_GETARG_BOOL(1);
+	uint64		objid = PGSTAT_CUSTOM_VAR_STATS_IDX(stat_name);
+	PgStat_EntryRef *entry_ref;
+
+	entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, InvalidOid,
+										  objid, NULL);
+	((PgStat_StatCustomVarEntry *) entry_ref->pending)->numcalls++;
+
+	before_shmem_exit(test_custom_stats_var_exit_update, UInt64GetDatum(objid));
+	if (at_exit)
+		before_shmem_exit(test_custom_stats_var_exit_flush, UInt64GetDatum(objid));
+	else
+		fatal_in_flush = true;
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * test_custom_stats_var_update_txn
+ *		Increment the transactional custom statistic counter
+ *
+ * Like test_custom_stats_var_update(), but increments the transactional
+ * counter, flushed only at a transaction boundary.
+ */
+PG_FUNCTION_INFO_V1(test_custom_stats_var_update_txn);
+Datum
+test_custom_stats_var_update_txn(PG_FUNCTION_ARGS)
+{
+	char	   *stat_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	PgStat_EntryRef *entry_ref;
+	PgStat_StatCustomVarEntry *pending_entry;
+
+	/* Get pending entry in local memory */
+	entry_ref = pgstat_prep_pending_entry(PGSTAT_KIND_TEST_CUSTOM_VAR_STATS, InvalidOid,
+										  PGSTAT_CUSTOM_VAR_STATS_IDX(stat_name), NULL);
+
+	pending_entry = (PgStat_StatCustomVarEntry *) entry_ref->pending;
+	pending_entry->numcalls_txn++;
+
+	PG_RETURN_VOID();
+}
+
+/*
  * test_custom_stats_var_match_entry
  *		Match custom variable stats entries by objid
  *
@@ -738,8 +893,8 @@ test_custom_stats_var_reset(PG_FUNCTION_ARGS)
  * test_custom_stats_var_report
  *		Retrieve custom statistic values
  *
- * Returns single row with statistic name, call count, and description if the
- * statistic exists, otherwise returns no rows.
+ * Returns single row with statistic name, call count, transactional call
+ * count, and description if the statistic exists, otherwise returns no rows.
  */
 PG_FUNCTION_INFO_V1(test_custom_stats_var_report);
 Datum
@@ -772,8 +927,8 @@ test_custom_stats_var_report(PG_FUNCTION_ARGS)
 
 	if (funcctx->call_cntr < funcctx->max_calls)
 	{
-		Datum		values[3];
-		bool		nulls[3] = {false, false, false};
+		Datum		values[4];
+		bool		nulls[4] = {false, false, false, false};
 		HeapTuple	tuple;
 		PgStat_EntryRef *entry_ref;
 		PgStatShared_CustomVarEntry *shared_entry;
@@ -807,11 +962,12 @@ test_custom_stats_var_report(PG_FUNCTION_ARGS)
 
 			values[0] = PointerGetDatum(cstring_to_text(stat_name));
 			values[1] = Int64GetDatum(stat_entry->numcalls);
+			values[2] = Int64GetDatum(stat_entry->numcalls_txn);
 
 			if (description)
-				values[2] = PointerGetDatum(cstring_to_text(description));
+				values[3] = PointerGetDatum(cstring_to_text(description));
 			else
-				nulls[2] = true;
+				nulls[3] = true;
 
 			tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
 			SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
