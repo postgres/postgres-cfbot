@@ -6680,9 +6680,13 @@ StartupXLOG(void)
 		 * that a restart after a failure here resumes archive recovery.
 		 * Do this before initializing the new timeline so a history
 		 * preparation failure cannot leave a WAL segment on that timeline.
+		 *
+		 * The parent is the last replayed timeline, which can be an ancestor
+		 * of the target.
 		 */
-		prepareTimeLineHistory(newTLI, recoveryTargetTLI,
-							   EndOfLog, endOfRecoveryInfo->recoveryStopReason);
+		prepareTimeLineHistory(newTLI, endOfRecoveryInfo->lastRecTLI,
+							   recoveryTargetTLI, EndOfLog,
+							   endOfRecoveryInfo->recoveryStopReason);
 
 		/*
 		 * Make a writable copy of the last WAL segment.  (Note that we also
