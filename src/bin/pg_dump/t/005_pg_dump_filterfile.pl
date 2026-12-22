@@ -479,6 +479,26 @@ command_fails_like(
 	qr/missing object name/,
 	"invalid syntax: missing object identifier pattern");
 
+# End the file with a backslash inside a quoted name, without a newline.
+# The comment leaves a closing quote just past the second line's NUL
+# terminator in the reused line buffer.
+open $inputfile, '>', "$tempdir/inputfile.txt"
+  or die "unable to open filterfile for writing";
+print $inputfile "#xxxxxxxxxxxxxxxxxxxxxxxxx\"\n";
+print $inputfile "include table \"table_one\\";
+close $inputfile;
+
+command_fails_like(
+	[
+		'pg_dump',
+		'--port' => $port,
+		'--file' => $plainfile,
+		'--filter' => "$tempdir/inputfile.txt",
+		'postgres'
+	],
+	qr/on line 2: unexpected end of file/,
+	"invalid syntax: trailing backslash in quoted table name");
+
 # Test adding extra content after the object identifier pattern
 open $inputfile, '>', "$tempdir/inputfile.txt"
   or die "unable to open filterfile for writing";

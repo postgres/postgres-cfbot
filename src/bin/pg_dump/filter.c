@@ -275,7 +275,8 @@ read_quoted_string(FilterStateData *fstate,
 			else if (*str == '\\')
 				appendPQExpBufferChar(pattern, '\\');
 
-			str++;
+			if (*str != '\0')
+				str++;
 		}
 		else
 			appendPQExpBufferChar(pattern, *str++);
