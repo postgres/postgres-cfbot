@@ -3846,6 +3846,24 @@ show_memoize_info(MemoizeState *mstate, List *ancestors, ExplainState *es)
 	}
 }
 
+/* Show the combined capacity of all hash tables for this participant. */
+static void
+show_hashagg_buckets(uint64 buckets, uint64 original, ExplainState *es)
+{
+	if (es->format == EXPLAIN_FORMAT_TEXT)
+	{
+		appendStringInfo(es->str, "Buckets: " UINT64_FORMAT, buckets);
+		if (buckets != original)
+			appendStringInfo(es->str, " (originally " UINT64_FORMAT ")", original);
+		appendStringInfoSpaces(es->str, 2);
+	}
+	else
+	{
+		ExplainPropertyUInteger("HashAgg Buckets", NULL, buckets, es);
+		ExplainPropertyUInteger("Original HashAgg Buckets", NULL, original, es);
+	}
+}
+
 /*
  * Show information on hash aggregate memory usage and batches.
  */
@@ -3872,6 +3890,8 @@ show_hashagg_info(AggState *aggstate, ExplainState *es)
 		 */
 		if (es->analyze && aggstate->hash_mem_peak > 0)
 		{
+			show_hashagg_buckets(aggstate->hash_buckets,
+								 aggstate->hash_buckets_original, es);
 			ExplainPropertyInteger("HashAgg Batches", NULL,
 								   aggstate->hash_batches_used, es);
 			ExplainPropertyInteger("Peak Memory Usage", "kB", memPeakKb, es);
@@ -3903,6 +3923,8 @@ show_hashagg_info(AggState *aggstate, ExplainState *es)
 			else
 				appendStringInfoSpaces(es->str, 2);
 
+			show_hashagg_buckets(aggstate->hash_buckets,
+								 aggstate->hash_buckets_original, es);
 			appendStringInfo(es->str, "Batches: %d  Memory Usage: " INT64_FORMAT "kB",
 							 aggstate->hash_batches_used, memPeakKb);
 			gotone = true;
@@ -3943,6 +3965,8 @@ show_hashagg_info(AggState *aggstate, ExplainState *es)
 			{
 				ExplainIndentText(es);
 
+				show_hashagg_buckets(sinstrument->hash_buckets,
+									 sinstrument->hash_buckets_original, es);
 				appendStringInfo(es->str, "Batches: %d  Memory Usage: " INT64_FORMAT "kB",
 								 hash_batches_used, memPeakKb);
 
@@ -3954,6 +3978,8 @@ show_hashagg_info(AggState *aggstate, ExplainState *es)
 			}
 			else
 			{
+				show_hashagg_buckets(sinstrument->hash_buckets,
+									 sinstrument->hash_buckets_original, es);
 				ExplainPropertyInteger("HashAgg Batches", NULL,
 									   hash_batches_used, es);
 				ExplainPropertyInteger("Peak Memory Usage", "kB", memPeakKb,
