@@ -6676,6 +6676,15 @@ StartupXLOG(void)
 				(errmsg("selected new timeline ID: %u", newTLI)));
 
 		/*
+		 * Build the timeline history file before removing the signal files, so
+		 * that a restart after a failure here resumes archive recovery.
+		 * Do this before initializing the new timeline so a history
+		 * preparation failure cannot leave a WAL segment on that timeline.
+		 */
+		prepareTimeLineHistory(newTLI, recoveryTargetTLI,
+							   EndOfLog, endOfRecoveryInfo->recoveryStopReason);
+
+		/*
 		 * Make a writable copy of the last WAL segment.  (Note that we also
 		 * have a copy of the last block of the old WAL in
 		 * endOfRecovery->lastPage; we will use that below.)
@@ -6693,7 +6702,7 @@ StartupXLOG(void)
 			durable_unlink(RECOVERY_SIGNAL_FILE, FATAL);
 
 		/*
-		 * Write the timeline history file, and have it archived. After this
+		 * Install the timeline history file, and have it archived. After this
 		 * point (or rather, as soon as the file is archived), the timeline
 		 * will appear as "taken" in the WAL archive and to any standby
 		 * servers.  If we crash before actually switching to the new
@@ -6702,8 +6711,7 @@ StartupXLOG(void)
 		 * To minimize the window for that, try to do as little as possible
 		 * between here and writing the end-of-recovery record.
 		 */
-		writeTimeLineHistory(newTLI, recoveryTargetTLI,
-							 EndOfLog, endOfRecoveryInfo->recoveryStopReason);
+		installTimeLineHistory(newTLI);
 
 		ereport(LOG,
 				(errmsg("archive recovery complete")));

@@ -311,20 +311,22 @@ findNewestTimeLine(TimeLineID startTLI)
 }
 
 /*
- * Create a new timeline history file.
+ * Build a new timeline history file under a temporary name.
  *
  *	newTLI: ID of the new timeline
  *	parentTLI: ID of its immediate parent
  *	switchpoint: WAL location where the system switched to the new timeline
  *	reason: human-readable explanation of why the timeline was switched
  *
+ * Call installTimeLineHistory() to move the file into place.
+ *
  * Currently this is only used at the end recovery, and so there are no locking
  * considerations.  But we should be just as tense as XLogFileInit to avoid
  * emplacing a bogus file.
  */
 void
-writeTimeLineHistory(TimeLineID newTLI, TimeLineID parentTLI,
-					 XLogRecPtr switchpoint, const char *reason)
+prepareTimeLineHistory(TimeLineID newTLI, TimeLineID parentTLI,
+					   XLogRecPtr switchpoint, const char *reason)
 {
 	char		path[MAXPGPATH];
 	char		tmppath[MAXPGPATH];
@@ -339,7 +341,7 @@ writeTimeLineHistory(TimeLineID newTLI, TimeLineID parentTLI,
 	/*
 	 * Write into a temp file name.
 	 */
-	snprintf(tmppath, MAXPGPATH, XLOGDIR "/xlogtemp.%d", (int) getpid());
+	snprintf(tmppath, MAXPGPATH, XLOGDIR "/xlogtemp.history.%d", (int) getpid());
 
 	unlink(tmppath);
 
@@ -458,10 +460,21 @@ writeTimeLineHistory(TimeLineID newTLI, TimeLineID parentTLI,
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not close file \"%s\": %m", tmppath)));
+}
 
-	/*
-	 * Now move the completed history file into place with its final name.
-	 */
+/*
+ * Move the file built by prepareTimeLineHistory() into place, and have it
+ * archived.
+ */
+void
+installTimeLineHistory(TimeLineID newTLI)
+{
+	char		path[MAXPGPATH];
+	char		tmppath[MAXPGPATH];
+	char		histfname[MAXFNAMELEN];
+
+	snprintf(tmppath, MAXPGPATH, XLOGDIR "/xlogtemp.history.%d", (int) getpid());
+
 	TLHistoryFilePath(path, newTLI);
 	Assert(access(path, F_OK) != 0 && errno == ENOENT);
 	durable_rename(tmppath, path, ERROR);
