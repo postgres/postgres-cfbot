@@ -2118,7 +2118,11 @@ Included in publications:
         <link linkend="sql-createsubscription-params-with-retain-dead-tuples"><literal>retain_dead_tuples</literal></link>
         is enabled for the subscription. If the row cannot be found because
         the table was truncated, or if the row was deleted by the same origin,
-        an <literal>update_missing</literal> conflict arises instead.
+        an <literal>update_missing</literal> conflict arises instead. The
+        deleted row is looked for only in tables that use the
+        <literal>heap</literal> access method; for a table of any other access
+        method, a row that cannot be found always causes an
+        <literal>update_missing</literal> conflict.
        </para>
       </listitem>
      </varlistentry>
