@@ -1053,6 +1053,9 @@ executeItemOptUnwrapTarget(JsonPathExecContext *cxt, JsonPathItem *jsp,
 										  jb, found);
 					cxt->ignoreStructuralErrors = savedIgnoreStructuralErrors;
 
+					if (jperIsError(res))
+						break;
+
 					if (res == jperOk && !found)
 						break;
 				}

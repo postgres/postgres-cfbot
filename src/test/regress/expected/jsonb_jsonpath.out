@@ -785,6 +785,27 @@ select jsonb '{"a": {"c": {"b": 1}}}' @? '$.**{2 to 3}.b ? ( @ > 0)';
  t
 (1 row)
 
+-- an error at the top level must not be lost when descending further
+select jsonb_path_query('{"a": 1}', '$.**{0}.abs()');
+ERROR:  jsonpath item method .abs() can only be applied to a numeric value
+select jsonb '{"a": 1}' @? '$.**{0}.abs()';
+ ?column? 
+----------
+ 
+(1 row)
+
+select jsonb '{"a": 1}' @? '$.**.abs()';
+ ?column? 
+----------
+ 
+(1 row)
+
+select jsonb_path_query('{"a": 1}', '!(exists ($.**{0}.abs()))');
+ jsonb_path_query 
+------------------
+ null
+(1 row)
+
 select jsonb_path_query('{"g": {"x": 2}}', '$.g ? (exists (@.x))');
  jsonb_path_query 
 ------------------
