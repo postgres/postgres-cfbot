@@ -476,6 +476,18 @@ InitWalRecovery(ControlFileData *ControlFile, bool *wasShutdown_ptr,
 	 * Check for signal files, and if so set up state for offline recovery
 	 */
 	readRecoverySignalFile();
+
+	/*
+	 * Publish whether standby mode was requested, so that other processes can
+	 * tell a standby from an instance doing crash or archive recovery. The
+	 * bit is never cleared during the server lifetime, so it keeps reporting
+	 * true after the standby has been promoted.
+	 */
+	SpinLockAcquire(&XLogRecoveryCtl->info_lck);
+	XLogRecoveryCtl->sharedRecoveryFlags |=
+		(localRecoveryFlags & RCV_STANDBY_MODE_REQUESTED);
+	SpinLockRelease(&XLogRecoveryCtl->info_lck);
+
 	validateRecoveryParameters();
 
 	/*
@@ -5129,6 +5141,44 @@ static bool
 StandbyModeRequested(void)
 {
 	return localRecoveryFlags & RCV_STANDBY_MODE_REQUESTED;
+}
+
+/*
+ * Is the server a standby?  Returns true if standby mode was requested at
+ * startup, i.e. a standby signal file (standby.signal) was found.  The
+ * state is kept in shared memory, so this works in any process connected
+ * to shared memory, unlike the startup-process-only local flag.  The bit
+ * is not cleared when the standby is promoted.
+ */
+bool
+GetStandbyModeRequested(void)
+{
+	bool		retval;
+
+	SpinLockAcquire(&XLogRecoveryCtl->info_lck);
+	retval = (XLogRecoveryCtl->sharedRecoveryFlags &
+			  RCV_STANDBY_MODE_REQUESTED) != 0;
+	SpinLockRelease(&XLogRecoveryCtl->info_lck);
+
+	return retval;
+}
+
+/*
+ * Returns the whole set of recovery flags visible in shared memory:
+ * RCV_PROMOTE_IS_TRIGGERED, RCV_STANDBY_MODE_REQUESTED, and any other
+ * flags stored in sharedRecoveryFlags.  This works in any process
+ * connected to shared memory.
+ */
+uint32
+GetXLogRecoveryFlags(void)
+{
+	uint32		flags;
+
+	SpinLockAcquire(&XLogRecoveryCtl->info_lck);
+	flags = XLogRecoveryCtl->sharedRecoveryFlags;
+	SpinLockRelease(&XLogRecoveryCtl->info_lck);
+
+	return flags;
 }
 
 bool

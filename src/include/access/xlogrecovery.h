@@ -99,8 +99,9 @@ typedef enum RecoveryPauseState
 typedef struct XLogRecoveryCtlData
 {
 	/*
-	 * The bit array stores the states RCV_HOT_STANDBY_ACTIVE and
-	 * RCV_PROMOTE_IS_TRIGGERED.  Protected by info_lck.
+	 * The bit array stores the states RCV_HOT_STANDBY_ACTIVE,
+	 * RCV_PROMOTE_IS_TRIGGERED and RCV_STANDBY_MODE_REQUESTED. Protected by
+	 * info_lck.
 	 */
 	uint32		sharedRecoveryFlags;
 
@@ -242,6 +243,8 @@ extern void RemovePromoteSignalFiles(void);
 extern bool HotStandbyActive(void);
 extern bool HotStandbyActiveInReplay(void);
 extern XLogRecPtr GetXLogReplayRecPtr(TimeLineID *replayTLI);
+extern bool GetStandbyModeRequested(void);
+extern uint32 GetXLogRecoveryFlags(void);
 extern RecoveryPauseState GetRecoveryPauseState(void);
 extern void SetRecoveryPause(bool recoveryPause);
 extern void GetXLogReceiptTime(TimestampTz *rtime, bool *fromStream);
