@@ -1154,6 +1154,36 @@ SELECT product_id, p.name, (sum(s.units) * p.price) AS sales
     expressions cannot contain aggregate functions or window functions).
    </para>
 
+   <para>
+    <productname>PostgreSQL</productname> also supports the syntax
+    <literal>GROUP BY ALL</literal>, which is equivalent to explicitly
+    writing all select-list entries that do not contain either an aggregate
+    function referring to the same query level or a window function.  This
+    can greatly simplify ad-hoc exploration of data.  If every select-list
+    entry contains an aggregate or window function (or the select list is
+    empty), <literal>GROUP BY ALL</literal> behaves like
+    <literal>GROUP BY ()</literal>: the whole input forms a single group,
+    even if the input is empty.  As an example, using the
+    table <literal>test1</literal> from above, these queries are equivalent:
+<screen>
+<prompt>=&gt;</prompt> <userinput>SELECT x, upper(x), sum(y) FROM test1 GROUP BY ALL;</userinput>
+ x | upper | sum
+---+-------+-----
+ a | A     |   4
+ b | B     |   5
+ c | C     |   2
+(3 rows)
+
+<prompt>=&gt;</prompt> <userinput>SELECT x, upper(x), sum(y) FROM test1 GROUP BY x, upper(x);</userinput>
+ x | upper | sum
+---+-------+-----
+ a | A     |   4
+ b | B     |   5
+ c | C     |   2
+(3 rows)
+</screen>
+   </para>
+
    <indexterm>
     <primary>HAVING</primary>
    </indexterm>

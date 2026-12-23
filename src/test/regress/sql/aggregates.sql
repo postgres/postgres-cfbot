@@ -644,6 +644,85 @@ drop table t2;
 drop table t3;
 drop table p_t1;
 
+--
+-- Test GROUP BY ALL
+--
+-- We don't care about the data here, just the proper transformation of the
+-- GROUP BY clause, so test some queries and verify the EXPLAIN plans.
+--
+
+CREATE TEMP TABLE t1 (
+  a int,
+  b int,
+  c int
+);
+
+-- basic example
+EXPLAIN (COSTS OFF) SELECT b, COUNT(*) FROM t1 GROUP BY ALL;
+
+-- multiple columns, non-consecutive order
+EXPLAIN (COSTS OFF) SELECT a, SUM(b), b FROM t1 GROUP BY ALL;
+
+-- single expression over multiple columns, no aggregate
+EXPLAIN (COSTS OFF) SELECT a + b FROM t1 GROUP BY ALL;
+
+-- check we detect a non-top-level aggregate
+EXPLAIN (COSTS OFF) SELECT a, SUM(b) + 4 FROM t1 GROUP BY ALL;
+
+-- including grouped column is okay
+EXPLAIN (COSTS OFF) SELECT a, SUM(b) + a FROM t1 GROUP BY ALL;
+
+-- including non-grouped column, not so much
+EXPLAIN (COSTS OFF) SELECT a, SUM(b) + c FROM t1 GROUP BY ALL;
+
+-- all aggregates, should reduce to GROUP BY ()
+EXPLAIN (COSTS OFF) SELECT COUNT(a), SUM(b) FROM t1 GROUP BY ALL;
+
+-- likewise with empty target list
+EXPLAIN (COSTS OFF) SELECT FROM t1 GROUP BY ALL;
+
+-- like GROUP BY (), these return one row even though t1 is empty
+SELECT COUNT(a), SUM(b) FROM t1 GROUP BY ALL;
+SELECT FROM t1 GROUP BY ALL;
+
+-- window functions are not to be included in GROUP BY, either
+EXPLAIN (COSTS OFF) SELECT a, COUNT(a) OVER (PARTITION BY a) FROM t1 GROUP BY ALL;
+
+-- all cols
+EXPLAIN (COSTS OFF) SELECT *, count(*) FROM t1 GROUP BY ALL;
+
+-- group by all with grouping element(s) (equivalent to GROUP BY's
+-- default behavior, explicit antithesis to GROUP BY DISTINCT)
+EXPLAIN (COSTS OFF) SELECT a, count(*) FROM t1 GROUP BY ALL a;
+
+-- only aggregates and window functions of the current query level keep an
+-- entry out of GROUP BY ALL
+CREATE TEMP TABLE t2 (x int);
+
+-- an aggregate of the outer query inside a sublink is skipped
+SELECT (SELECT sum(b) FROM t2) FROM t1 GROUP BY ALL;
+
+-- but an aggregate of the sublink's own level is not (count(*) is there so
+-- that the query has aggregates and the entry is actually checked)
+SELECT (SELECT sum(x) FROM t2), count(*) FROM t1 GROUP BY ALL;
+
+-- GROUPING() is skipped like an aggregate
+EXPLAIN (COSTS OFF) SELECT a, GROUPING(a) FROM t1 GROUP BY ALL;
+
+-- a window function of a sublink's own level is not skipped (likewise, the
+-- outer window function makes sure the entry is checked)
+SELECT (SELECT row_number() OVER () FROM t2), count(*) OVER () FROM t1
+GROUP BY ALL;
+
+DROP TABLE t2;
+
+-- verify deparsing of GROUP BY ALL
+CREATE TEMP VIEW v1 AS SELECT b, COUNT(*) FROM t1 GROUP BY ALL;
+SELECT pg_get_viewdef('v1'::regclass);
+
+DROP VIEW v1;
+DROP TABLE t1;
+
 -- A composite type used by the tests below to exercise the asymmetry
 -- between record_ops (per-field equality, the default) and record_image_ops
 -- (bytewise equality): values like row(1.0) and row(1.00) are field-equal
@@ -689,6 +768,65 @@ select a, count(*) from t_having group by a having a = row(1.0)::avg_rec;
 select a, count(*) from t_having group by a having a = row(1.0)::avg_rec;
 
 drop table t_having;
+
+-- GROUP BY ALL must inherit equality semantics from a matching ORDER BY item,
+-- exactly as an explicitly-spelled-out GROUP BY does.  Using record_image_ops
+-- (bytewise equality) via ORDER BY ... USING, the byte-distinct values
+-- row(1.0) and row(1.00) must form two groups, not one.  record_image_ops has
+-- no hash support, so this is always a sorted aggregate.
+create temp table t_gba (a avg_rec);
+insert into t_gba values (row(1.0)::avg_rec), (row(1.00)::avg_rec);
+
+set enable_hashagg = off;
+-- explicit GROUP BY: two groups (record_image inequality from ORDER BY).
+-- The groups are listed in text order, since the record_image order of
+-- these values depends on the platform's byte order.
+select * from (select a, count(*) from t_gba
+  group by a order by a using operator(pg_catalog.*<)) ss order by a::text;
+-- GROUP BY ALL: must match the explicit form (two groups)
+explain (costs off)
+select a, count(*) from t_gba
+  group by all order by a using operator(pg_catalog.*<);
+select * from (select a, count(*) from t_gba
+  group by all order by a using operator(pg_catalog.*<)) ss order by a::text;
+
+reset enable_hashagg;
+
+-- with hashed aggregation enabled and preferred, the planner must still
+-- sort, since the inherited record_image equality is not hashable; the
+-- result must again match the explicit GROUP BY
+set enable_sort = off;
+explain (costs off)
+select a, count(*) from t_gba
+  group by all order by a using operator(pg_catalog.*<);
+select * from (select a, count(*) from t_gba
+  group by all order by a using operator(pg_catalog.*<)) ss order by a::text;
+reset enable_sort;
+
+-- for default (hashable) equality, hashed and sorted GROUP BY ALL agree
+set enable_hashagg = off;
+explain (costs off)
+select a, count(*) from t_gba group by all;
+select a, count(*) from t_gba group by all;
+reset enable_hashagg;
+set enable_sort = off;
+explain (costs off)
+select a, count(*) from t_gba group by all;
+select a, count(*) from t_gba group by all;
+reset enable_sort;
+
+-- the ORDER BY ... USING semantics must survive view deparse and reload
+create temp view v_gba as
+  select a, count(*) from t_gba group by all order by a using operator(pg_catalog.*<);
+select pg_get_viewdef('v_gba'::regclass);
+-- recreate the view from its deparsed definition, and check that it still
+-- gives two groups
+select 'create temp view v_gba2 as ' || pg_get_viewdef('v_gba'::regclass) \gexec
+select * from v_gba2 order by a::text;
+drop view v_gba2;
+drop view v_gba;
+drop table t_gba;
+
 drop type avg_rec;
 
 --
