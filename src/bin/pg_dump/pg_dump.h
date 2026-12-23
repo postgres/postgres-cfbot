@@ -757,6 +757,7 @@ typedef struct _SubRelInfo
  */
 
 extern TableInfo *getSchemaData(Archive *fout, int *numTablesPtr);
+extern void flagInhGenerationExprs(DumpableObject **dobjs, int numObjs);
 
 extern void AssignDumpId(DumpableObject *dobj);
 extern void recordAdditionalCatalogID(CatalogId catId, DumpableObject *dobj);
