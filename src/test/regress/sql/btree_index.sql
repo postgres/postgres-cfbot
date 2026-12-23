@@ -477,6 +477,46 @@ reset enable_seqscan;
 reset enable_bitmapscan;
 
 --
+-- Test skip scans whose quals are found to be unsatisfiable by preprocessing,
+-- before the skip array on "b" (a pass-by-reference type) has been set up
+--
+CREATE TABLE btree_skip_unsat (a int, b text, c int);
+CREATE INDEX btree_skip_unsat_idx ON btree_skip_unsat (a, b, c);
+INSERT INTO btree_skip_unsat
+  SELECT 1, 'val' || (i % 5), i FROM generate_series(1, 500) i;
+VACUUM ANALYZE btree_skip_unsat;
+
+set enable_seqscan to false;
+set enable_bitmapscan to false;
+
+-- Scalar subquery that returns no row.  Run each query twice, so that the
+-- second execution is likely to reuse memory freed by the first one.
+explain (costs off)
+SELECT c FROM btree_skip_unsat
+  WHERE a = 1 AND c = (SELECT c FROM btree_skip_unsat WHERE a = 2);
+SELECT c FROM btree_skip_unsat
+  WHERE a = 1 AND c = (SELECT c FROM btree_skip_unsat WHERE a = 2);
+SELECT c FROM btree_skip_unsat
+  WHERE a = 1 AND c = (SELECT c FROM btree_skip_unsat WHERE a = 2);
+
+-- Contradictory quals
+explain (costs off)
+SELECT c FROM btree_skip_unsat WHERE a = 1 AND a > 2 AND c = 3;
+SELECT c FROM btree_skip_unsat WHERE a = 1 AND a > 2 AND c = 3;
+SELECT c FROM btree_skip_unsat WHERE a = 1 AND a > 2 AND c = 3;
+
+-- Satisfiable and unsatisfiable rescans of the same scan
+SELECT v.x, s.c
+  FROM (VALUES (1, 3), (2, NULL), (3, 7), (4, NULL)) v(x, y),
+       LATERAL (SELECT c FROM btree_skip_unsat
+                  WHERE a = 1 AND c = v.y OFFSET 0) s
+  ORDER BY v.x;
+
+reset enable_seqscan;
+reset enable_bitmapscan;
+DROP TABLE btree_skip_unsat;
+
+--
 -- Test for multilevel page deletion
 --
 CREATE TABLE delete_test_table (a bigint, b bigint, c bigint, d bigint);
