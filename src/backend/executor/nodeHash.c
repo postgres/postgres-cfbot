@@ -438,6 +438,7 @@ ExecInitHash(Hash *node, EState *estate, int eflags)
 	hashstate->hash_expr = NULL;
 	hashstate->null_tuple_store = NULL;
 	hashstate->keep_null_tuples = false;
+	hashstate->retain_batches = false;
 
 	return hashstate;
 }
@@ -537,6 +538,9 @@ ExecHashTableCreate(HashState *state)
 	hashtable->skewTuples = 0;
 	hashtable->innerBatchFile = NULL;
 	hashtable->outerBatchFile = NULL;
+	hashtable->innerBatchNbatch = NULL;
+	hashtable->retainBatches = state->retain_batches;
+	hashtable->batch0Loaded = false;
 	hashtable->spaceUsed = 0;
 	hashtable->spacePeak = 0;
 	hashtable->spaceAllowed = space_allowed;
@@ -586,6 +590,8 @@ ExecHashTableCreate(HashState *state)
 
 		hashtable->innerBatchFile = palloc0_array(BufFile *, nbatch);
 		hashtable->outerBatchFile = palloc0_array(BufFile *, nbatch);
+		if (hashtable->retainBatches)
+			hashtable->innerBatchNbatch = palloc0_array(int, nbatch);
 
 		MemoryContextSwitchTo(oldctx);
 
@@ -983,13 +989,13 @@ ExecHashTableDestroy(HashJoinTable hashtable)
 	int			i;
 
 	/*
-	 * Make sure all the temp files are closed.  We skip batch 0, since it
-	 * can't have any temp files (and the arrays might not even exist if
-	 * nbatch is only 1).  Parallel hash joins don't use these files.
+	 * Make sure all the temp files are closed.  Note that innerBatchFile[0]
+	 * can exist when retainBatches is active.  Parallel hash joins don't use
+	 * these files.
 	 */
 	if (hashtable->innerBatchFile != NULL)
 	{
-		for (i = 1; i < hashtable->nbatch; i++)
+		for (i = 0; i < hashtable->nbatch; i++)
 		{
 			if (hashtable->innerBatchFile[i])
 				BufFileClose(hashtable->innerBatchFile[i]);
@@ -1047,6 +1053,25 @@ ExecHashIncreaseBatchSize(HashJoinTable hashtable)
 }
 
 /*
+ * ExecHashSaveInnerTuple
+ *		Save an inner tuple to innerBatchFile[batchno], recording nbatch on
+ *		first open so innerBatchNbatch[batchno] tracks the minimum nbatch
+ *		written to it (valid stride for ExecHashBatchHasOuterWork).
+ */
+static inline void
+ExecHashSaveInnerTuple(HashJoinTable hashtable, MinimalTuple tuple,
+					   uint32 hashvalue, int batchno)
+{
+	bool		is_new = (hashtable->innerBatchFile[batchno] == NULL);
+
+	ExecHashJoinSaveTuple(tuple, hashvalue,
+						  &hashtable->innerBatchFile[batchno],
+						  hashtable);
+	if (is_new && hashtable->innerBatchNbatch != NULL)
+		hashtable->innerBatchNbatch[batchno] = hashtable->nbatch;
+}
+
+/*
  * ExecHashIncreaseNumBatches
  *		increase the original number of batches in order to reduce
  *		current memory consumption
@@ -1088,6 +1113,8 @@ ExecHashIncreaseNumBatches(HashJoinTable hashtable)
 		/* we had no file arrays before */
 		hashtable->innerBatchFile = palloc0_array(BufFile *, nbatch);
 		hashtable->outerBatchFile = palloc0_array(BufFile *, nbatch);
+		if (hashtable->retainBatches)
+			hashtable->innerBatchNbatch = palloc0_array(int, nbatch);
 
 		MemoryContextSwitchTo(oldcxt);
 
@@ -1099,6 +1126,8 @@ ExecHashIncreaseNumBatches(HashJoinTable hashtable)
 		/* enlarge arrays and zero out added entries */
 		hashtable->innerBatchFile = repalloc0_array(hashtable->innerBatchFile, BufFile *, oldnbatch, nbatch);
 		hashtable->outerBatchFile = repalloc0_array(hashtable->outerBatchFile, BufFile *, oldnbatch, nbatch);
+		if (hashtable->innerBatchNbatch != NULL)
+			hashtable->innerBatchNbatch = repalloc0_array(hashtable->innerBatchNbatch, int, oldnbatch, nbatch);
 	}
 
 	hashtable->nbatch = nbatch;
@@ -1170,10 +1199,10 @@ ExecHashIncreaseNumBatches(HashJoinTable hashtable)
 			{
 				/* dump it out */
 				Assert(batchno > curbatch);
-				ExecHashJoinSaveTuple(HJTUPLE_MINTUPLE(hashTuple),
-									  hashTuple->hashvalue,
-									  &hashtable->innerBatchFile[batchno],
-									  hashtable);
+				ExecHashSaveInnerTuple(hashtable,
+									   HJTUPLE_MINTUPLE(hashTuple),
+									   hashTuple->hashvalue,
+									   batchno);
 
 				hashtable->spaceUsed -= hashTupleSize;
 				nfreed++;
@@ -1802,10 +1831,11 @@ ExecHashTableInsert(HashJoinTable hashtable,
 		memcpy(HJTUPLE_MINTUPLE(hashTuple), tuple, tuple->t_len);
 
 		/*
-		 * We always reset the tuple-matched flag on insertion.  This is okay
-		 * even when reloading a tuple from a batch file, since the tuple
-		 * could not possibly have been matched to an outer tuple before it
-		 * went into the batch file.
+		 * We always reset the tuple-matched flag on insertion.  For
+		 * non-retained batch files a tuple could not have been matched before
+		 * it was written out; for retained batch files saved after an earlier
+		 * pass, tuples may carry match flags from that pass, so clearing here
+		 * ensures reloaded tuples start unmatched on the new pass.
 		 */
 		HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(hashTuple));
 
@@ -1847,10 +1877,7 @@ ExecHashTableInsert(HashJoinTable hashtable,
 		 * put the tuple into a temp file for later batches
 		 */
 		Assert(batchno > hashtable->curbatch);
-		ExecHashJoinSaveTuple(tuple,
-							  hashvalue,
-							  &hashtable->innerBatchFile[batchno],
-							  hashtable);
+		ExecHashSaveInnerTuple(hashtable, tuple, hashvalue, batchno);
 	}
 
 	if (shouldFree)
@@ -2232,7 +2259,8 @@ ExecScanHashTableForUnmatched(HashJoinState *hjstate, ExprContext *econtext)
 			hashTuple = hashtable->buckets.unshared[hjstate->hj_CurBucketNo];
 			hjstate->hj_CurBucketNo++;
 		}
-		else if (hjstate->hj_CurSkewBucketNo < hashtable->nSkewBuckets)
+		else if (hashtable->skewEnabled &&
+				 hjstate->hj_CurSkewBucketNo < hashtable->nSkewBuckets)
 		{
 			int			j = hashtable->skewBucketNums[hjstate->hj_CurSkewBucketNo];
 
@@ -2365,7 +2393,11 @@ ExecHashTableReset(HashJoinTable hashtable)
 	/* Reallocate and reinitialize the hash bucket headers. */
 	hashtable->buckets.unshared = palloc0_array(HashJoinTuple, nbuckets);
 
-	hashtable->spaceUsed = 0;
+	/*
+	 * When retaining batches, skew buckets live in hashCxt and survive across
+	 * batch resets, so keep accounting for their memory usage.
+	 */
+	hashtable->spaceUsed = hashtable->retainBatches ? hashtable->spaceUsedSkew : 0;
 
 	MemoryContextSwitchTo(oldcxt);
 
@@ -2383,12 +2415,15 @@ ExecHashTableResetMatchFlags(HashJoinTable hashtable)
 	HashJoinTuple tuple;
 	int			i;
 
-	/* Reset all flags in the main table ... */
-	for (i = 0; i < hashtable->nbuckets; i++)
+	/* Reset all flags in the main table (if populated) ... */
+	if (hashtable->chunks != NULL)
 	{
-		for (tuple = hashtable->buckets.unshared[i]; tuple != NULL;
-			 tuple = tuple->next.unshared)
-			HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(tuple));
+		for (i = 0; i < hashtable->nbuckets; i++)
+		{
+			for (tuple = hashtable->buckets.unshared[i]; tuple != NULL;
+				 tuple = tuple->next.unshared)
+				HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(tuple));
+		}
 	}
 
 	/* ... and the same for the skew buckets, if any */
@@ -2399,6 +2434,45 @@ ExecHashTableResetMatchFlags(HashJoinTable hashtable)
 
 		for (tuple = skewBucket->tuples; tuple != NULL; tuple = tuple->next.unshared)
 			HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(tuple));
+	}
+}
+
+/*
+ * ExecHashSaveBatch
+ *		Save all in-memory inner tuples for 'batchno' to innerBatchFile[batchno]
+ *		for future rescans.  Skew tuples live in hashCxt (skewBucket) and are
+ *		not written here; callers invoke this only after batch 0's skew phase.
+ */
+void
+ExecHashSaveBatch(HashJoinTable hashtable, int batchno)
+{
+	HashMemoryChunk chunk = hashtable->chunks;
+
+	Assert(hashtable->retainBatches);
+	Assert(hashtable->parallel_state == NULL);
+	Assert(hashtable->curbatch == batchno);
+	Assert(hashtable->innerBatchFile[batchno] == NULL);
+	Assert(hashtable->innerBatchNbatch[batchno] == 0);
+	Assert(!hashtable->skewEnabled);
+
+	while (chunk != NULL)
+	{
+		size_t		idx = 0;
+
+		while (idx < chunk->used)
+		{
+			HashJoinTuple hashTuple = (HashJoinTuple) (HASH_CHUNK_DATA(chunk) + idx);
+			MinimalTuple tuple = HJTUPLE_MINTUPLE(hashTuple);
+			int			hashTupleSize = (HJTUPLE_OVERHEAD + tuple->t_len);
+
+			ExecHashSaveInnerTuple(hashtable, tuple,
+								   hashTuple->hashvalue, batchno);
+
+			idx += MAXALIGN(hashTupleSize);
+			CHECK_FOR_INTERRUPTS();
+		}
+
+		chunk = chunk->next.unshared;
 	}
 }
 
@@ -2456,6 +2530,8 @@ ExecHashBuildSkewHash(HashState *hashstate, HashJoinTable hashtable,
 		double		frac;
 		int			nbuckets;
 		int			i;
+		MemoryContext skewcxt =
+			hashtable->retainBatches ? hashtable->hashCxt : hashtable->batchCxt;
 
 		if (mcvsToUse > sslot.nvalues)
 			mcvsToUse = sslot.nvalues;
@@ -2495,15 +2571,16 @@ ExecHashBuildSkewHash(HashState *hashstate, HashJoinTable hashtable,
 		hashtable->skewBucketLen = nbuckets;
 
 		/*
-		 * We allocate the bucket memory in the hashtable's batch context. It
-		 * is only needed during the first batch, and this ensures it will be
-		 * automatically removed once the first batch is done.
+		 * Normally we allocate the skew bucket memory in batchCxt so it is
+		 * automatically released once the first batch is done.  When
+		 * retainBatches is active, allocate it in hashCxt instead so the skew
+		 * hash table survives across rescans.
 		 */
 		hashtable->skewBucket = (HashSkewBucket **)
-			MemoryContextAllocZero(hashtable->batchCxt,
+			MemoryContextAllocZero(skewcxt,
 								   nbuckets * sizeof(HashSkewBucket *));
 		hashtable->skewBucketNums = (int *)
-			MemoryContextAllocZero(hashtable->batchCxt,
+			MemoryContextAllocZero(skewcxt,
 								   mcvsToUse * sizeof(int));
 
 		hashtable->spaceUsed += nbuckets * sizeof(HashSkewBucket *)
@@ -2552,7 +2629,7 @@ ExecHashBuildSkewHash(HashState *hashstate, HashJoinTable hashtable,
 
 			/* Okay, create a new skew bucket for this hashvalue. */
 			hashtable->skewBucket[bucket] = (HashSkewBucket *)
-				MemoryContextAlloc(hashtable->batchCxt,
+				MemoryContextAlloc(skewcxt,
 								   sizeof(HashSkewBucket));
 			hashtable->skewBucket[bucket]->hashvalue = hashvalue;
 			hashtable->skewBucket[bucket]->tuples = NULL;
@@ -2636,8 +2713,10 @@ ExecHashSkewTableInsert(HashJoinTable hashtable,
 
 	/* Create the HashJoinTuple */
 	hashTupleSize = HJTUPLE_OVERHEAD + tuple->t_len;
-	hashTuple = (HashJoinTuple) MemoryContextAlloc(hashtable->batchCxt,
-												   hashTupleSize);
+	hashTuple = (HashJoinTuple)
+		MemoryContextAlloc(hashtable->retainBatches ?
+						   hashtable->hashCxt : hashtable->batchCxt,
+						   hashTupleSize);
 	hashTuple->hashvalue = hashvalue;
 	memcpy(HJTUPLE_MINTUPLE(hashTuple), tuple, tuple->t_len);
 	HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(hashTuple));
@@ -2731,11 +2810,14 @@ ExecHashRemoveNextSkewBucket(HashJoinTable hashtable)
 		}
 		else
 		{
-			/* Put the tuple into a temp file for later batches */
+			/*
+			 * Put the tuple into a temp file for later batches.  Using
+			 * ExecHashSaveInnerTuple records innerBatchNbatch[] so that if
+			 * nbatch grows later under retainBatches, rule-2 repartitioning
+			 * will revisit this file before any higher batch that needs it.
+			 */
 			Assert(batchno > hashtable->curbatch);
-			ExecHashJoinSaveTuple(tuple, hashvalue,
-								  &hashtable->innerBatchFile[batchno],
-								  hashtable);
+			ExecHashSaveInnerTuple(hashtable, tuple, hashvalue, batchno);
 			pfree(hashTuple);
 			hashtable->spaceUsed -= tupleSize;
 			hashtable->spaceUsedSkew -= tupleSize;

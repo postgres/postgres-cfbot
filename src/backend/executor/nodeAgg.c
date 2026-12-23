@@ -3415,11 +3415,19 @@ ExecInitAgg(Agg *node, EState *estate, int eflags)
 	 * Initialize child nodes.
 	 *
 	 * If we are doing a hashed aggregation then the child plan does not need
-	 * to handle REWIND efficiently; see ExecReScanAgg.
+	 * to handle REWIND efficiently; see ExecReScanAgg.  When neither the
+	 * child nor aggParams has external parameters, ExecReScanAgg replays the
+	 * hash table without rescanning the child (unless it spills), so clear
+	 * RESCAN as well.
 	 */
-	if (node->aggstrategy == AGG_HASHED)
-		eflags &= ~EXEC_FLAG_REWIND;
 	outerPlan = outerPlan(node);
+	if (node->aggstrategy == AGG_HASHED)
+	{
+		eflags &= ~EXEC_FLAG_REWIND;
+		if (bms_is_empty(outerPlan->extParam) &&
+			bms_is_empty(node->aggParams))
+			eflags &= ~EXEC_FLAG_RESCAN;
+	}
 	outerPlanState(aggstate) = ExecInitNode(outerPlan, estate, eflags);
 
 	/*

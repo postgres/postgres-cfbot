@@ -995,6 +995,694 @@ SELECT * FROM hjtest_matchbits_t1 t1 FULL JOIN hjtest_matchbits_t2 t2 ON t1.id =
 (2 rows)
 
 ROLLBACK TO settings;
+--
+-- Retain spilled multi-batch serial hash tables across rescans.
+--
+SAVEPOINT settings;
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL work_mem = '128kB';
+SET LOCAL hash_mem_multiplier = 1.0;
+SET LOCAL enable_material = off;
+SET LOCAL enable_mergejoin = off;
+SET LOCAL enable_nestloop = on;
+SET LOCAL join_collapse_limit = 1;
+CREATE OR REPLACE FUNCTION find_hashjoin(node json)
+RETURNS json LANGUAGE plpgsql AS
+$$
+DECLARE
+  x json;
+  child json;
+BEGIN
+  IF node->>'Node Type' = 'Hash Join' THEN
+    RETURN node;
+  END IF;
+  FOR child IN SELECT json_array_elements(node->'Plans') LOOP
+    x := find_hashjoin(child);
+    IF x IS NOT NULL THEN
+      RETURN x;
+    END IF;
+  END LOOP;
+  RETURN NULL;
+END;
+$$;
+CREATE OR REPLACE FUNCTION hash_join_rescan_stats(query text)
+RETURNS TABLE (original int, final int, loops int, hj_loops int, temp_written bigint)
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  whole_plan json;
+  hj_node json;
+  hash_node json;
+BEGIN
+  FOR whole_plan IN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, FORMAT ''json'') ' || query
+  LOOP
+    hj_node := find_hashjoin(json_extract_path(whole_plan, '0', 'Plan'));
+    hash_node := find_hash(hj_node);
+    original := hash_node->>'Original Hash Batches';
+    final := hash_node->>'Hash Batches';
+    loops := (hash_node->>'Actual Loops')::int;
+    hj_loops := (hj_node->>'Actual Loops')::int;
+    temp_written := coalesce((hj_node->>'Temp Written Blocks')::bigint, 0);
+    RETURN NEXT;
+  END LOOP;
+END;
+$$;
+-- Basic NestLoop rescan over a multi-batch HashJoin
+EXPLAIN (COSTS OFF)
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Sort
+   Sort Key: "*VALUES*".column1
+   ->  HashAggregate
+         Group Key: "*VALUES*".column1
+         ->  Nested Loop Left Join
+               ->  Values Scan on "*VALUES*"
+               ->  Hash Join
+                     Hash Cond: (r.id = s.id)
+                     ->  Seq Scan on simple r
+                     ->  Hash
+                           ->  Seq Scan on simple s
+(11 rows)
+
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 | 20000
+    2 | 20000
+    3 | 20000
+(3 rows)
+
+SELECT original > 1 AS multibatch, final >= original AS sane, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | sane | hj_loops | loops 
+------------+------+----------+-------
+ t          | t    |        3 |     1
+(1 row)
+
+-- Dynamic batch growth (1 -> N) on rescan
+SAVEPOINT grow_settings;
+SET LOCAL work_mem = '256kB';
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT r.id FROM simple r JOIN bigger_than_it_looks b ON r.id = b.id OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 | 20000
+    2 | 20000
+    3 | 20000
+(3 rows)
+
+SELECT original = 1 AS started_one, final > 1 AS grew, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT r.id FROM simple r JOIN bigger_than_it_looks b ON r.id = b.id OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ started_one | grew | hj_loops | loops 
+-------------+------+----------+-------
+ t           | t    |        3 |     1
+(1 row)
+
+ROLLBACK TO grow_settings;
+-- Skewed outer relation with NULLs for skew retention and join-type tests
+CREATE TEMP TABLE hj_skew_outer AS
+  SELECT CASE WHEN i <= 3000 THEN ((i - 1) / 600) + 1 ELSE i END AS id,
+         lpad(i::text, 32, 'x') AS pad
+  FROM generate_series(1, 6000) i
+  UNION ALL SELECT NULL::int, 'null_o1'
+  UNION ALL SELECT NULL::int, 'null_o2';
+CREATE TEMP TABLE hj_skew_inner AS
+  SELECT i AS id, lpad(i::text, 32, 'y') AS pad
+  FROM generate_series(1, 7000) i
+  WHERE i % 2 = 0 OR i IN (1, 3, 5)
+  UNION ALL SELECT 1, 'dup_1'
+  UNION ALL SELECT 3, 'dup_3'
+  UNION ALL SELECT NULL::int, 'null_i1';
+ANALYZE hj_skew_outer, hj_skew_inner;
+SAVEPOINT skew_settings;
+SET LOCAL work_mem = '64kB';
+-- Pass 1 probes only skew MCVs (skipping later batches); Pass 2 probes all
+SELECT v.pass, count(ss.iid)
+FROM (VALUES (1, 5), (2, 10000), (3, 5)) v(pass, max_id)
+LEFT JOIN LATERAL (
+  SELECT i.id AS iid FROM hj_skew_outer o JOIN hj_skew_inner i ON o.id = i.id
+  WHERE o.id <= v.max_id OFFSET 0
+) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 |  4200
+    2 |  5700
+    3 |  4200
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.iid)
+  FROM (VALUES (1, 5), (2, 10000), (3, 5)) v(pass, max_id)
+  LEFT JOIN LATERAL (
+    SELECT i.id AS iid FROM hj_skew_outer o JOIN hj_skew_inner i ON o.id = i.id
+    WHERE o.id <= v.max_id OFFSET 0
+  ) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+-- RIGHT JOIN with varying outer filters (skew match reset, null_tuple_store, empty outer)
+SELECT v.pass,
+       count(*) FILTER (WHERE ss.iid = 1) AS id1_rows,
+       count(*) FILTER (WHERE ss.iid = 1 AND ss.oid IS NULL) AS id1_unmatched,
+       count(*) FILTER (WHERE ss.iid IS NULL) AS null_inner,
+       count(*) AS total_rows
+FROM (VALUES (1, 0), (2, 1), (3, 100000), (4, 0)) v(pass, min_id)
+LEFT JOIN LATERAL (
+  SELECT o.id AS oid, i.id AS iid
+  FROM hj_skew_outer o RIGHT JOIN hj_skew_inner i ON o.id = i.id AND o.id > v.min_id
+  OFFSET 0
+) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | id1_rows | id1_unmatched | null_inner | total_rows 
+------+----------+---------------+------------+------------
+    1 |     1200 |             0 |          1 |       7699
+    2 |        2 |             2 |          1 |       6501
+    3 |        2 |             2 |          1 |       3506
+    4 |     1200 |             0 |          1 |       7699
+(4 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.iid)
+  FROM (VALUES (1, 0), (2, 1), (3, 100000), (4, 0)) v(pass, min_id)
+  LEFT JOIN LATERAL (
+    SELECT o.id AS oid, i.id AS iid
+    FROM hj_skew_outer o RIGHT JOIN hj_skew_inner i ON o.id = i.id AND o.id > v.min_id
+    OFFSET 0
+  ) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        4 |     1
+(1 row)
+
+-- FULL, RIGHT ANTI, and RIGHT SEMI joins across rescans
+SELECT v.pass, count(ss.*) AS cnt, count(ss.oid) AS o_cnt, count(ss.iid) AS i_cnt
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT o.id AS oid, i.id AS iid
+           FROM hj_skew_outer o FULL JOIN hj_skew_inner i ON o.id = i.id OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | cnt  | o_cnt | i_cnt 
+------+------+-------+-------
+    1 | 9201 |  7200 |  7698
+    2 | 9201 |  7200 |  7698
+    3 | 9201 |  7200 |  7698
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.*)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT o.id AS oid, i.id AS iid
+             FROM hj_skew_outer o FULL JOIN hj_skew_inner i ON o.id = i.id OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT coalesce(i.id, -1) AS id FROM hj_skew_inner i
+           WHERE NOT EXISTS (SELECT 1 FROM hj_skew_outer o WHERE o.id = i.id) OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 |  1999
+    2 |  1999
+    3 |  1999
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT coalesce(i.id, -1) AS id FROM hj_skew_inner i
+             WHERE NOT EXISTS (SELECT 1 FROM hj_skew_outer o WHERE o.id = i.id) OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT i.id FROM hj_skew_inner i
+           WHERE EXISTS (SELECT 1 FROM hj_skew_outer o WHERE o.id = i.id) OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 |  1507
+    2 |  1507
+    3 |  1507
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT i.id FROM hj_skew_inner i
+             WHERE EXISTS (SELECT 1 FROM hj_skew_outer o WHERE o.id = i.id) OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+-- Regular Hash Semi and Hash Anti joins across rescans
+SAVEPOINT semi_anti_settings;
+SET LOCAL enable_hashagg = off;
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT o.id FROM hj_skew_outer o
+           WHERE EXISTS (SELECT 1 FROM hj_skew_inner i WHERE i.id = o.id) OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 |  4500
+    2 |  4500
+    3 |  4500
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT o.id FROM hj_skew_outer o
+             WHERE EXISTS (SELECT 1 FROM hj_skew_inner i WHERE i.id = o.id) OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT o.id FROM hj_skew_outer o
+           WHERE NOT EXISTS (SELECT 1 FROM hj_skew_inner i WHERE i.id = o.id) OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 |  1500
+    2 |  1500
+    3 |  1500
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT o.id FROM hj_skew_outer o
+             WHERE NOT EXISTS (SELECT 1 FROM hj_skew_inner i WHERE i.id = o.id) OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+ROLLBACK TO semi_anti_settings;
+-- Skew bucket eviction during Pass 1 build
+CREATE TEMP TABLE hj_skew_evict_inner AS
+  SELECT (i % 5) + 1 AS id, lpad(i::text, 64, 'y') AS pad FROM generate_series(1, 400) i
+  UNION ALL
+  SELECT i AS id, lpad(i::text, 64, 'z') AS pad FROM generate_series(6, 3000) i;
+ANALYZE hj_skew_evict_inner;
+SELECT v.pass, count(ss.iid)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT i.id AS iid FROM hj_skew_outer o JOIN hj_skew_evict_inner i ON o.id = i.id OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count  
+------+--------
+    1 | 240000
+    2 | 240000
+    3 | 240000
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.iid)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT i.id AS iid FROM hj_skew_outer o JOIN hj_skew_evict_inner i ON o.id = i.id OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+-- Interrupted Pass 1 (leftover outer batch cleanup and warm batch-0 match-flag reset)
+SELECT v.x
+FROM (VALUES (600), (-1), (10000), (-1), (20001)) AS v(x)
+WHERE EXISTS (SELECT 1
+              FROM (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id OFFSET 0) ss
+              WHERE ss.id > 500 AND ss.id < v.x)
+ORDER BY v.x;
+   x   
+-------
+   600
+ 10000
+ 20001
+(3 rows)
+
+SELECT final > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.x
+  FROM (VALUES (600), (-1), (10000), (-1)) AS v(x)
+  WHERE EXISTS (SELECT 1
+                FROM (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id OFFSET 0) ss
+                WHERE ss.id > 500 AND ss.id < v.x)
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        4 |     1
+(1 row)
+
+SELECT v.x
+FROM (VALUES (2), (3), (2)) AS v(x)
+WHERE EXISTS (SELECT 1
+              FROM (SELECT i.id FROM hj_skew_outer o RIGHT JOIN hj_skew_inner i ON o.id = i.id OFFSET 0) ss
+              WHERE ss.id < v.x)
+ORDER BY v.x;
+ x 
+---
+ 2
+ 2
+ 3
+(3 rows)
+
+-- Parameterless and correlated SubPlans
+SELECT v.x
+FROM (VALUES (-1), (5), (20001)) AS v(x)
+WHERE v.x < ALL (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id)
+ORDER BY v.x;
+ x  
+----
+ -1
+(1 row)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.x
+  FROM (VALUES (-1), (5), (20001)) AS v(x)
+  WHERE v.x < ALL (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id)
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+SELECT v.x,
+       (SELECT count(i.pad) FROM simple r JOIN hj_skew_inner i ON r.id = i.id WHERE r.id > v.x * 0) AS cnt
+FROM (VALUES (1), (2), (3)) v(x) ORDER BY v.x;
+ x | cnt  
+---+------
+ 1 | 3505
+ 2 | 3505
+ 3 | 3505
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.x,
+         (SELECT count(i.pad) FROM simple r JOIN hj_skew_inner i ON r.id = i.id WHERE r.id > v.x * 0) AS cnt
+  FROM (VALUES (1), (2), (3)) v(x)
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+-- Empty inner table planned as multi-batch (INNER vs LEFT join)
+CREATE TEMP TABLE hj_empty_inner (id int, pad text);
+ALTER TABLE hj_empty_inner SET (autovacuum_enabled = 'false');
+INSERT INTO hj_empty_inner SELECT i, lpad(i::text, 64, 'z') FROM generate_series(1, 5000) i;
+ANALYZE hj_empty_inner;
+DELETE FROM hj_empty_inner;
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT r.id FROM simple r JOIN hj_empty_inner e ON r.id = e.id OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 |     0
+    2 |     0
+    3 |     0
+(3 rows)
+
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (SELECT r.id FROM simple r LEFT JOIN hj_empty_inner e ON r.id = e.id OFFSET 0) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 | 20000
+    2 | 20000
+    3 | 20000
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (SELECT r.id FROM simple r JOIN hj_empty_inner e ON r.id = e.id OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+-- Join and partitioned Append underneath Hash
+CREATE TEMP TABLE hj_part_inner (p int NOT NULL, id int NOT NULL, pad text NOT NULL)
+  PARTITION BY LIST (p);
+CREATE TEMP TABLE hj_part_inner_1 PARTITION OF hj_part_inner FOR VALUES IN (1);
+CREATE TEMP TABLE hj_part_inner_2 PARTITION OF hj_part_inner FOR VALUES IN (2);
+INSERT INTO hj_part_inner SELECT 1, i, repeat('p', 64) FROM generate_series(1, 3000) i;
+ANALYZE hj_part_inner;
+SELECT v.pass, count(ss.id)
+FROM (VALUES (1), (2), (3)) v(pass)
+LEFT JOIN (
+  SELECT r.id FROM simple r
+  JOIN (SELECT p.id, p.pad FROM hj_part_inner p JOIN simple s2 ON p.id = s2.id
+        WHERE p.p = current_setting('server_version_num')::int * 0 + 1) h ON r.id = h.id
+  OFFSET 0
+) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count 
+------+-------
+    1 |  3000
+    2 |  3000
+    3 |  3000
+(3 rows)
+
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.id)
+  FROM (VALUES (1), (2), (3)) v(pass)
+  LEFT JOIN (
+    SELECT r.id FROM simple r
+    JOIN (SELECT p.id, p.pad FROM hj_part_inner p JOIN simple s2 ON p.id = s2.id
+          WHERE p.p = current_setting('server_version_num')::int * 0 + 1) h ON r.id = h.id
+    OFFSET 0
+  ) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        3 |     1
+(1 row)
+
+-- Late batch growth during curbatch >= 1 across passes (repartitioning stale files)
+CREATE TEMP TABLE hj_grow_inner (id int, pad text);
+ALTER TABLE hj_grow_inner SET (autovacuum_enabled = 'false');
+INSERT INTO hj_grow_inner SELECT i, repeat('d', 160) FROM generate_series(1, 300) i;
+ANALYZE hj_grow_inner;
+INSERT INTO hj_grow_inner
+SELECT k, repeat('d', 160)
+FROM (VALUES (6, 100), (7, 100), (1, 400), (3, 400)) v(k, n),
+     LATERAL generate_series(1, v.n);
+UPDATE pg_class
+  SET reltuples = 400, relpages = pg_relation_size('hj_grow_inner') / 8192
+  WHERE oid = 'hj_grow_inner'::regclass;
+CREATE TEMP TABLE hj_grow_outer AS
+  SELECT v.pass, v.k AS id, repeat('o', 160) AS opad
+  FROM (VALUES (1, 15), (2, 6), (3, 5), (3, 1), (4, 2)) v(pass, k),
+       generate_series(1, 500);
+ANALYZE hj_grow_outer;
+SELECT v.pass, count(ss.pad)
+FROM (VALUES (1), (2), (3), (4)) v(pass)
+LEFT JOIN LATERAL (
+  SELECT i.pad, o.opad FROM hj_grow_outer o JOIN hj_grow_inner i ON o.id = i.id
+  WHERE o.pass = v.pass OFFSET 0
+) ss ON true
+GROUP BY v.pass ORDER BY v.pass;
+ pass | count  
+------+--------
+    1 |    500
+    2 |  50500
+    3 | 201000
+    4 |    500
+(4 rows)
+
+SELECT original > 1 AS started_mb, final > original AS grew_later, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.pad), count(ss.opad)
+  FROM (VALUES (1), (2), (3), (4)) v(pass)
+  LEFT JOIN LATERAL (
+    SELECT i.pad, o.opad FROM hj_grow_outer o JOIN hj_grow_inner i ON o.id = i.id
+    WHERE o.pass = v.pass OFFSET 0
+  ) ss ON true
+  GROUP BY v.pass
+$$);
+ started_mb | grew_later | hj_loops | loops 
+------------+------------+----------+-------
+ t          | t          |        4 |     1
+(1 row)
+
+-- Pass-2 adaptive fallback: outer-loop-parameterized Hash, spilling HashAgg, plan_rows = 1
+SELECT a.id,
+       (SELECT count(*)
+        FROM (VALUES (1), (2), (3)) b(bid)
+        JOIN LATERAL (
+          SELECT r.id FROM simple r
+          JOIN (SELECT id, pad FROM hj_skew_inner WHERE id > a.id * 0 OFFSET 0) d ON d.id = r.id
+          WHERE r.id > b.bid * 0 OFFSET 0
+        ) hj ON true) AS cnt
+FROM (VALUES (1), (2)) a(id) ORDER BY a.id;
+ id |  cnt  
+----+-------
+  1 | 10515
+  2 | 10515
+(2 rows)
+
+SELECT final > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT a.id,
+         (SELECT count(*)
+          FROM (VALUES (1), (2), (3)) b(bid)
+          JOIN LATERAL (
+            SELECT r.id FROM simple r
+            JOIN (SELECT id, pad FROM hj_skew_inner WHERE id > a.id * 0 OFFSET 0) d ON d.id = r.id
+            WHERE r.id > b.bid * 0 OFFSET 0
+          ) hj ON true) AS cnt
+  FROM (VALUES (1), (2)) a(id)
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        6 |     3
+(1 row)
+
+SAVEPOINT spill_agg_settings;
+SET LOCAL enable_sort = off;
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT v.pass, count(ss.g)
+  FROM (VALUES (1), (2), (3), (4)) v(pass)
+  LEFT JOIN (SELECT r.id % 3000 AS g, count(*) FROM simple r JOIN hj_skew_inner i ON r.id = i.id
+             GROUP BY r.id % 3000 OFFSET 0) ss ON true
+  GROUP BY v.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        4 |     2
+(1 row)
+
+ROLLBACK TO spill_agg_settings;
+CREATE TEMP TABLE hj_est1_outer (pass int);
+ALTER TABLE hj_est1_outer SET (autovacuum_enabled = 'false');
+INSERT INTO hj_est1_outer SELECT g FROM generate_series(1, 4) g;
+ANALYZE hj_est1_outer;
+UPDATE pg_class SET reltuples = 1 WHERE oid = 'hj_est1_outer'::regclass;
+SELECT original > 1 AS multibatch, hj_loops, loops
+FROM hash_join_rescan_stats($$
+  SELECT o.pass, count(ss.id)
+  FROM hj_est1_outer o
+  LEFT JOIN (SELECT r.id FROM simple r JOIN hj_skew_inner i ON r.id = i.id OFFSET 0) ss ON true
+  GROUP BY o.pass
+$$);
+ multibatch | hj_loops | loops 
+------------+----------+-------
+ t          |        4 |     2
+(1 row)
+
+-- Buffering Sort, HashAggregate, Materialize, and HashSetOp strip EXEC_FLAG_RESCAN
+WITH base AS (
+  SELECT temp_written AS tw FROM hash_join_rescan_stats(
+    $$ SELECT count(*) FROM simple r JOIN simple s ON r.id = s.id $$)
+),
+checks(node, q) AS (VALUES
+  ('sort', $$ SELECT v.pass, count(ss.id) FROM (VALUES (1),(2)) v(pass)
+              LEFT JOIN (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id ORDER BY r.id OFFSET 0) ss ON true
+              GROUP BY v.pass $$),
+  ('hashagg', $$ SELECT v.pass, count(ss.g) FROM (VALUES (1),(2)) v(pass)
+                 LEFT JOIN (SELECT (r.id < 100) AS g, count(*) FROM simple r JOIN simple s ON r.id = s.id
+                            GROUP BY (r.id < 100) OFFSET 0) ss ON true
+                 GROUP BY v.pass $$),
+  ('hashsetop', $$ SELECT v.pass, count(ss.g) FROM (VALUES (1),(2)) v(pass)
+                   LEFT JOIN (SELECT r.id % 5 AS g FROM simple r JOIN simple s ON r.id = s.id
+                              INTERSECT SELECT i FROM generate_series(0, 4) i) ss ON true
+                   GROUP BY v.pass $$)
+)
+SELECT c.node, s.original > 1 AS mb, s.hj_loops, s.loops, s.temp_written = b.tw AS no_batch0_spill
+FROM checks c, base b, LATERAL hash_join_rescan_stats(c.q) s;
+   node    | mb | hj_loops | loops | no_batch0_spill 
+-----------+----+----------+-------+-----------------
+ sort      | t  |        1 |     1 | t
+ hashagg   | t  |        1 |     1 | t
+ hashsetop | t  |        1 |     1 | t
+(3 rows)
+
+SAVEPOINT mat_strip_settings;
+SET LOCAL enable_material = on;
+WITH base AS (
+  SELECT temp_written AS tw FROM hash_join_rescan_stats(
+    $$ SELECT count(*) FROM simple r JOIN simple s ON r.id = s.id $$)
+)
+SELECT 'material' AS node, s.original > 1 AS mb, s.hj_loops, s.loops, s.temp_written = b.tw AS no_batch0_spill
+FROM base b, hash_join_rescan_stats(
+  $$ SELECT v.pass, count(ss.id) FROM (VALUES (1),(2)) v(pass)
+     LEFT JOIN (SELECT r.id FROM simple r JOIN simple s ON r.id = s.id OFFSET 0) ss ON true
+     GROUP BY v.pass $$) s;
+   node   | mb | hj_loops | loops | no_batch0_spill 
+----------+----+----------+-------+-----------------
+ material | t  |        1 |     1 | t
+(1 row)
+
+ROLLBACK TO mat_strip_settings;
+ROLLBACK TO skew_settings;
+ROLLBACK TO settings;
 rollback;
 -- Verify that hash key expressions reference the correct
 -- nodes. Hashjoin's hashkeys need to reference its outer plan, Hash's

@@ -187,6 +187,7 @@
 #define HJ_FILL_OUTER_NULL_TUPLES	6
 #define HJ_FILL_INNER_NULL_TUPLES	7
 #define HJ_NEED_NEW_BATCH		8
+#define HJ_DONE					9
 
 /* Returns true if doing null-fill on outer relation */
 #define HJ_FILL_OUTER(hjstate)	((hjstate)->hj_NullInnerTupleSlot != NULL)
@@ -205,6 +206,8 @@ static TupleTableSlot *ExecHashJoinGetSavedTuple(HashJoinState *hjstate,
 												 BufFile *file,
 												 uint32 *hashvalue,
 												 TupleTableSlot *tupleSlot);
+static void ExecHashJoinLoadBatch(HashJoinState *hjstate, int batchno);
+static bool ExecHashBatchHasOuterWork(HashJoinTable hashtable, int batchno);
 static bool ExecHashJoinNewBatch(HashJoinState *hjstate);
 static bool ExecParallelHashJoinNewBatch(HashJoinState *hjstate);
 static void ExecParallelHashJoinPartitionOuter(HashJoinState *hjstate);
@@ -375,6 +378,7 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 						while (BarrierPhase(build_barrier) < PHJ_BUILD_RUN)
 							BarrierArriveAndWait(build_barrier, 0);
 					}
+					node->hj_JoinState = HJ_DONE;
 					return NULL;
 				}
 
@@ -431,7 +435,10 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 					continue;
 				}
 				else
+				{
+					hashtable->batch0Loaded = true;
 					node->hj_JoinState = HJ_NEED_NEW_OUTER;
+				}
 
 				pg_fallthrough;
 
@@ -476,6 +483,9 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 						}
 						else
 						{
+							if (hashtable->curbatch == 0 &&
+								!hashtable->batch0Loaded)
+								ExecHashJoinLoadBatch(node, 0);
 							ExecPrepHashTableForUnmatched(node);
 							node->hj_JoinState = HJ_FILL_INNER_TUPLES;
 						}
@@ -515,6 +525,22 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				node->hj_CurSkewBucketNo = ExecHashGetSkewBucket(hashtable,
 																 hashvalue);
 				node->hj_CurTuple = NULL;
+
+				/*
+				 * When batch retention is active on a rescan pass, batch 0 is
+				 * kept on disk until a non-skew outer tuple actually maps to
+				 * batch 0.  Loading batch 0 may increase nbatch/nbuckets if
+				 * it was saved at an earlier nbatch, so recompute bucket and
+				 * batch afterward.
+				 */
+				if (!parallel && batchno == 0 && !hashtable->batch0Loaded &&
+					node->hj_CurSkewBucketNo == INVALID_SKEW_BUCKET_NO)
+				{
+					Assert(hashtable->curbatch == 0);
+					ExecHashJoinLoadBatch(node, 0);
+					ExecHashGetBucketAndBatch(hashtable, hashvalue,
+											  &node->hj_CurBucketNo, &batchno);
+				}
 
 				/*
 				 * The tuple might not belong to the current batch (where
@@ -801,6 +827,9 @@ ExecHashJoinImpl(PlanState *pstate, bool parallel)
 				node->hj_JoinState = HJ_NEED_NEW_OUTER;
 				break;
 
+			case HJ_DONE:
+				return NULL;
+
 			default:
 				elog(ERROR, "unrecognized hashjoin state: %d",
 					 (int) node->hj_JoinState);
@@ -855,6 +884,7 @@ ExecInitHashJoin(HashJoin *node, EState *estate, int eflags)
 	TupleDesc	outerDesc,
 				innerDesc;
 	const TupleTableSlotOps *ops;
+	bool		retain_batches;
 
 	/* check for unsupported flags */
 	Assert(!(eflags & (EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK)));
@@ -884,16 +914,26 @@ ExecInitHashJoin(HashJoin *node, EState *estate, int eflags)
 	/*
 	 * initialize child nodes
 	 *
-	 * Note: we could suppress the REWIND flag for the inner input, which
-	 * would amount to betting that the hash will be a single batch.  Not
-	 * clear if this would be a win or not.
+	 * A serial hash join inside a rescan loop retains its inner batch files
+	 * and skew buckets across rescans when the Hash subtree has no external
+	 * parameters.  In that case the inner subtree will not be rescanned, so
+	 * clear REWIND and RESCAN when initializing it.
 	 */
 	outerNode = outerPlan(node);
 	hashNode = (Hash *) innerPlan(node);
 
+	retain_batches =
+		(!node->join.plan.parallel_aware &&
+		 (eflags & EXEC_FLAG_RESCAN) != 0 &&
+		 bms_is_empty(((Plan *) hashNode)->extParam));
+
 	outerPlanState(hjstate) = ExecInitNode(outerNode, estate, eflags);
 	outerDesc = ExecGetResultType(outerPlanState(hjstate));
-	innerPlanState(hjstate) = ExecInitNode((Plan *) hashNode, estate, eflags);
+	innerPlanState(hjstate) =
+		ExecInitNode((Plan *) hashNode, estate,
+					 retain_batches ?
+					 (eflags & ~(EXEC_FLAG_REWIND | EXEC_FLAG_RESCAN)) :
+					 eflags);
 	innerDesc = ExecGetResultType(innerPlanState(hjstate));
 
 	/*
@@ -1021,6 +1061,7 @@ ExecInitHashJoin(HashJoin *node, EState *estate, int eflags)
 		/* Remember whether we need to save tuples with null join keys */
 		hjstate->hj_KeepNullTuples = HJ_FILL_OUTER(hjstate);
 		hashstate->keep_null_tuples = HJ_FILL_INNER(hjstate);
+		hashstate->retain_batches = retain_batches;
 
 		/*
 		 * Set up the skew table hash function while we have a record of the
@@ -1133,6 +1174,8 @@ ExecHashJoinOuterGetTuple(PlanState *outerNode,
 	HashJoinTable hashtable = hjstate->hj_HashTable;
 	int			curbatch = hashtable->curbatch;
 	TupleTableSlot *slot;
+
+	Assert(curbatch >= 0);
 
 	if (curbatch == 0)			/* if it is the first pass */
 	{
@@ -1286,6 +1329,101 @@ ExecParallelHashJoinOuterGetTuple(PlanState *outerNode,
 }
 
 /*
+ * ExecHashJoinLoadBatch
+ *		Load inner tuples for 'batchno' from its batch file into 'hashtable'.
+ *
+ * Under retainBatches, if innerBatchNbatch[batchno] still equals nbatch after
+ * the load, every tuple in the file belongs to 'batchno' at the final nbatch,
+ * so keep the file for rescans; otherwise close it so ExecHashSaveBatch() can
+ * write a clean replacement if needed.
+ */
+static void
+ExecHashJoinLoadBatch(HashJoinState *hjstate, int batchno)
+{
+	HashJoinTable hashtable = hjstate->hj_HashTable;
+	BufFile    *innerFile = hashtable->innerBatchFile[batchno];
+	int			file_nbatch = 0;
+	TupleTableSlot *slot;
+	uint32		hashvalue;
+
+	Assert(hashtable->parallel_state == NULL);
+
+	if (innerFile != NULL)
+	{
+		if (hashtable->innerBatchNbatch != NULL)
+		{
+			file_nbatch = hashtable->innerBatchNbatch[batchno];
+			hashtable->innerBatchNbatch[batchno] = 0;
+		}
+		hashtable->innerBatchFile[batchno] = NULL;
+
+		if (BufFileSeek(innerFile, 0, 0, SEEK_SET))
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not rewind hash-join temporary file")));
+
+		while ((slot = ExecHashJoinGetSavedTuple(hjstate,
+												 innerFile,
+												 &hashvalue,
+												 hjstate->hj_HashTupleSlot)))
+		{
+			/*
+			 * NOTE: some tuples may be sent to future batches.  Also, it is
+			 * possible for hashtable->nbatch to grow here!
+			 */
+			ExecHashTableInsert(hashtable, slot, hashvalue);
+		}
+
+		if (hashtable->retainBatches && file_nbatch == hashtable->nbatch)
+		{
+			Assert(hashtable->innerBatchFile[batchno] == NULL);
+			hashtable->innerBatchFile[batchno] = innerFile;
+			hashtable->innerBatchNbatch[batchno] = file_nbatch;
+		}
+		else
+		{
+			BufFileClose(innerFile);
+		}
+	}
+
+	if (batchno == 0)
+		hashtable->batch0Loaded = true;
+}
+
+/*
+ * ExecHashBatchHasOuterWork
+ *		Return true if any higher batch that could receive tuples from stale
+ *		innerBatchFile[batchno] has outer tuples to probe in this pass.
+ *
+ * Once nbatch > 1, log2_nbuckets is fixed and nbatch only doubles.  Because
+ * innerBatchNbatch[batchno] ('step') is the smallest nbatch at which any
+ * tuple in this file was written, all tuples in it share the same low batch
+ * bits modulo 'step' and can only move to batches batchno + k * step (k >= 1);
+ * for example, tuples saved to batch 1 at nbatch = 2 can only move to batches
+ * 3, 5, or 7 after nbatch grows to 8.
+ *
+ * Checking outerBatchFile[] along that stride is still safe if nbatch grew
+ * earlier in this pass: any outer tuple still waiting in an earlier batch
+ * before 'batchno' was already repartitioned by rule 3 before we got here,
+ * and any waiting in a later batch before its final destination shares the
+ * same low batch bits modulo 'step' and is therefore checked by the loop.
+ */
+static bool
+ExecHashBatchHasOuterWork(HashJoinTable hashtable, int batchno)
+{
+	int			step = hashtable->innerBatchNbatch[batchno];
+
+	Assert(step > 0 && step < hashtable->nbatch);
+
+	for (int i = batchno + step; i < hashtable->nbatch; i += step)
+	{
+		if (hashtable->outerBatchFile[i] != NULL)
+			return true;
+	}
+	return false;
+}
+
+/*
  * ExecHashJoinNewBatch
  *		switch to a new hashjoin batch
  *
@@ -1297,12 +1435,13 @@ ExecHashJoinNewBatch(HashJoinState *hjstate)
 	HashJoinTable hashtable = hjstate->hj_HashTable;
 	int			nbatch;
 	int			curbatch;
-	BufFile    *innerFile;
-	TupleTableSlot *slot;
-	uint32		hashvalue;
+	int			oldbatch;
 
 	nbatch = hashtable->nbatch;
-	curbatch = hashtable->curbatch;
+	oldbatch = curbatch = hashtable->curbatch;
+
+	Assert(!hashtable->retainBatches || nbatch == 1 ||
+		   hashtable->innerBatchNbatch != NULL);
 
 	if (curbatch > 0)
 	{
@@ -1317,16 +1456,39 @@ ExecHashJoinNewBatch(HashJoinState *hjstate)
 	else						/* we just finished the first batch */
 	{
 		/*
-		 * Reset some of the skew optimization state variables, since we no
-		 * longer need to consider skew tuples after the first batch. The
-		 * memory context reset we are about to do will release the skew
-		 * hashtable itself.
+		 * Disable skew probes after the first batch.  When not retaining
+		 * batches, the upcoming batchCxt reset will release the skew
+		 * hashtable, so drop our pointers to it.  When retainBatches is
+		 * active, skew buckets live in hashCxt and will be re-enabled on
+		 * rescan.
 		 */
 		hashtable->skewEnabled = false;
-		hashtable->skewBucket = NULL;
-		hashtable->skewBucketNums = NULL;
-		hashtable->nSkewBuckets = 0;
-		hashtable->spaceUsedSkew = 0;
+		if (!hashtable->retainBatches)
+		{
+			hashtable->skewBucket = NULL;
+			hashtable->skewBucketNums = NULL;
+			hashtable->nSkewBuckets = 0;
+			hashtable->spaceUsedSkew = 0;
+		}
+	}
+
+	/*
+	 * If batch 0 was kept on disk from an earlier nbatch and a higher batch
+	 * that could receive tuples from it has outer tuples to probe, load it
+	 * now so those tuples reach innerBatchFile[] before we advance.
+	 * (HJ_FILL_INNER joins already loaded batch 0 at outer EOF.)
+	 */
+	if (hashtable->retainBatches &&
+		nbatch > 1 &&
+		curbatch == 0 &&
+		!hashtable->batch0Loaded &&
+		hashtable->innerBatchFile[0] != NULL &&
+		hashtable->innerBatchNbatch[0] < nbatch &&
+		ExecHashBatchHasOuterWork(hashtable, 0))
+	{
+		Assert(!HJ_FILL_INNER(hjstate));
+		ExecHashJoinLoadBatch(hjstate, 0);
+		nbatch = hashtable->nbatch;
 	}
 
 	/*
@@ -1339,44 +1501,71 @@ ExecHashJoinNewBatch(HashJoinState *hjstate)
 	 * join, we have to process inner batches even if the outer batch is
 	 * empty.
 	 *
-	 * 2. If we have increased nbatch since the initial estimate, we have to
-	 * scan inner batches since they might contain tuples that need to be
-	 * reassigned to later inner batches.
+	 * 2. If we have increased nbatch since an inner batch file was created,
+	 * we have to scan it in case it contains tuples that need to be
+	 * reassigned to later inner batches (unless retaining batches and no
+	 * later batch has work in this pass).
 	 *
 	 * 3. Similarly, if we have increased nbatch since starting the outer
 	 * scan, we have to rescan outer batches in case they contain tuples that
 	 * need to be reassigned.
 	 */
 	curbatch++;
-	while (curbatch < nbatch &&
-		   (hashtable->outerBatchFile[curbatch] == NULL ||
-			hashtable->innerBatchFile[curbatch] == NULL))
+	while (curbatch < nbatch)
 	{
-		if (hashtable->outerBatchFile[curbatch] &&
-			HJ_FILL_OUTER(hjstate))
+		bool		has_outer = (hashtable->outerBatchFile[curbatch] != NULL);
+		bool		has_inner = (hashtable->innerBatchFile[curbatch] != NULL);
+
+		if (has_outer && has_inner)
+			break;
+		if (has_outer && HJ_FILL_OUTER(hjstate))
 			break;				/* must process due to rule 1 */
-		if (hashtable->innerBatchFile[curbatch] &&
-			HJ_FILL_INNER(hjstate))
+		if (has_inner && HJ_FILL_INNER(hjstate))
 			break;				/* must process due to rule 1 */
-		if (hashtable->innerBatchFile[curbatch] &&
-			nbatch != hashtable->nbatch_original)
+		if (has_inner &&
+			(hashtable->retainBatches ?
+			 (hashtable->innerBatchNbatch[curbatch] < nbatch &&
+			  ExecHashBatchHasOuterWork(hashtable, curbatch)) :
+			 (nbatch != hashtable->nbatch_original)))
 			break;				/* must process due to rule 2 */
-		if (hashtable->outerBatchFile[curbatch] &&
-			nbatch != hashtable->nbatch_outstart)
+		if (has_outer && nbatch != hashtable->nbatch_outstart)
 			break;				/* must process due to rule 3 */
+
 		/* We can ignore this batch. */
-		/* Release associated temp files right away. */
-		if (hashtable->innerBatchFile[curbatch])
+		/* Release associated temp files right away (unless retaining inner). */
+		if (has_inner && !hashtable->retainBatches)
+		{
 			BufFileClose(hashtable->innerBatchFile[curbatch]);
-		hashtable->innerBatchFile[curbatch] = NULL;
-		if (hashtable->outerBatchFile[curbatch])
+			hashtable->innerBatchFile[curbatch] = NULL;
+		}
+		if (has_outer)
+		{
 			BufFileClose(hashtable->outerBatchFile[curbatch]);
-		hashtable->outerBatchFile[curbatch] = NULL;
+			hashtable->outerBatchFile[curbatch] = NULL;
+		}
 		curbatch++;
 	}
 
+	/*
+	 * If no more batches remain for this pass, return without saving oldbatch
+	 * yet; this avoids saving the final batch (or batch 0 when all later
+	 * batches are skipped) unless another pass actually begins, in which case
+	 * ExecReScanHashJoin will save oldbatch if needed.
+	 */
 	if (curbatch >= nbatch)
 		return false;			/* no more batches */
+
+	/*
+	 * Save the batch we are leaving before resetting the in-memory hash table
+	 * if retention is active and it does not yet have a current batch file.
+	 */
+	if (hashtable->retainBatches &&
+		(oldbatch > 0 || hashtable->batch0Loaded) &&
+		hashtable->innerBatchFile[oldbatch] == NULL)
+		ExecHashSaveBatch(hashtable, oldbatch);
+
+	if (oldbatch == 0)
+		hashtable->batch0Loaded = false;
 
 	hashtable->curbatch = curbatch;
 
@@ -1385,34 +1574,7 @@ ExecHashJoinNewBatch(HashJoinState *hjstate)
 	 */
 	ExecHashTableReset(hashtable);
 
-	innerFile = hashtable->innerBatchFile[curbatch];
-
-	if (innerFile != NULL)
-	{
-		if (BufFileSeek(innerFile, 0, 0, SEEK_SET))
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("could not rewind hash-join temporary file")));
-
-		while ((slot = ExecHashJoinGetSavedTuple(hjstate,
-												 innerFile,
-												 &hashvalue,
-												 hjstate->hj_HashTupleSlot)))
-		{
-			/*
-			 * NOTE: some tuples may be sent to future batches.  Also, it is
-			 * possible for hashtable->nbatch to be increased here!
-			 */
-			ExecHashTableInsert(hashtable, slot, hashvalue);
-		}
-
-		/*
-		 * after we build the hash table, the inner batch file is no longer
-		 * needed
-		 */
-		BufFileClose(innerFile);
-		hashtable->innerBatchFile[curbatch] = NULL;
-	}
+	ExecHashJoinLoadBatch(hjstate, curbatch);
 
 	/*
 	 * Rewind outer batch file (if present), so that we can start reading it.
@@ -1595,8 +1757,9 @@ ExecHashJoinSaveTuple(MinimalTuple tuple, uint32 hashvalue,
 	 * the spillCxt context, NOT in the batchCxt.
 	 *
 	 * During the build phase, buffered files are created for inner batches.
-	 * Each batch's buffered file is closed (and its buffer freed) after the
-	 * batch is loaded into memory during the outer side scan. Therefore, it
+	 * Normally each batch's buffered file is closed (and its buffer freed)
+	 * after the batch is loaded into memory during the outer side scan, or
+	 * kept open across rescans when retainBatches is active.  Therefore, it
 	 * is necessary to allocate the batch file buffer in a memory context
 	 * which outlives the batch itself.
 	 *
@@ -1681,30 +1844,67 @@ ExecReScanHashJoin(HashJoinState *node)
 	}
 
 	/*
-	 * In a multi-batch join, we currently have to do rescans the hard way,
-	 * primarily because batch temp files may have already been released. But
-	 * if it's a single-batch join, and there is no parameter change for the
-	 * inner subnode, then we can just re-use the existing hash table without
-	 * rebuilding it.
+	 * If there is no parameter change for the inner subnode, we can reuse an
+	 * existing single-batch hash table directly, or reuse retained batch
+	 * files for a multi-batch serial hash join.
 	 */
 	if (node->hj_HashTable != NULL)
 	{
 		HashState  *hashNode = castNode(HashState, innerPlan);
+		HashJoinTable hashtable = node->hj_HashTable;
 
-		Assert(hashNode->hashtable == node->hj_HashTable);
+		Assert(hashNode->hashtable == hashtable);
 
-		if (node->hj_HashTable->nbatch == 1 &&
-			innerPlan->chgParam == NULL)
+		if (innerPlan->chgParam == NULL &&
+			(hashtable->nbatch == 1 || hashtable->retainBatches))
 		{
+			if (hashtable->nbatch > 1)
+			{
+				/*
+				 * Multi-batch retention: close any leftover outer batch files
+				 * from an interrupted pass.
+				 */
+				for (int i = 1; i < hashtable->nbatch; i++)
+				{
+					if (hashtable->outerBatchFile[i])
+					{
+						BufFileClose(hashtable->outerBatchFile[i]);
+						hashtable->outerBatchFile[i] = NULL;
+					}
+				}
+
+				if (hashtable->curbatch > 0)
+				{
+					/*
+					 * If the final batch was left without a current file
+					 * (either because ExecHashJoinNewBatch returned early at
+					 * end of pass or because nbatch grew during it), save it
+					 * now before resetting batchCxt.
+					 */
+					if (hashtable->innerBatchFile[hashtable->curbatch] == NULL)
+						ExecHashSaveBatch(hashtable, hashtable->curbatch);
+
+					ExecHashTableReset(hashtable);
+					hashtable->curbatch = 0;
+					hashtable->batch0Loaded = false;
+				}
+				else
+					Assert(hashtable->batch0Loaded || hashtable->chunks == NULL);
+
+				/* Re-enable any retained skew buckets for batch 0. */
+				hashtable->skewEnabled = (hashtable->nSkewBuckets > 0);
+			}
+
 			/*
-			 * Okay to reuse the hash table; needn't rescan inner, either.
-			 *
-			 * However, if it's a right/right-anti/right-semi/full join, we'd
-			 * better reset the inner-tuple match flags contained in the
-			 * table.
+			 * If it's a right/right-anti/right-semi/full join, reset the
+			 * inner-tuple match flags for any tuples resident in memory
+			 * (single-batch table, warm batch 0, and/or retained skew
+			 * buckets).
 			 */
 			if (HJ_FILL_INNER(node) || node->js.jointype == JOIN_RIGHT_SEMI)
-				ExecHashTableResetMatchFlags(node->hj_HashTable);
+				ExecHashTableResetMatchFlags(hashtable);
+
+			hashtable->nbatch_outstart = hashtable->nbatch;
 
 			/*
 			 * Also, we need to reset our state about the emptiness of the
@@ -1724,8 +1924,17 @@ ExecReScanHashJoin(HashJoinState *node)
 			if (hashNode->null_tuple_store)
 				tuplestore_rescan(hashNode->null_tuple_store);
 
-			/* ExecHashJoin can skip the BUILD_HASHTABLE step */
-			node->hj_JoinState = HJ_NEED_NEW_OUTER;
+			/*
+			 * ExecHashJoin can skip the BUILD_HASHTABLE step; if the inner
+			 * relation is completely empty and we don't null-fill outer
+			 * tuples, we can immediately finish just as BUILD_HASHTABLE did.
+			 */
+			if (hashtable->totalTuples == 0 &&
+				hashNode->null_tuple_store == NULL &&
+				!HJ_FILL_OUTER(node))
+				node->hj_JoinState = HJ_DONE;
+			else
+				node->hj_JoinState = HJ_NEED_NEW_OUTER;
 		}
 		else
 		{
@@ -1754,11 +1963,21 @@ ExecReScanHashJoin(HashJoinState *node)
 			node->hj_JoinState = HJ_BUILD_HASHTABLE;
 
 			/*
-			 * if chgParam of subnode is not null then plan will be re-scanned
-			 * by first ExecProcNode.
+			 * If chgParam of subnode is not null then plan will be re-scanned
+			 * by first ExecProcNode.  Otherwise, if this is a serial hash
+			 * join that did not retain batches on the previous pass (e.g.,
+			 * under an underestimated 1-row NestLoop, a spilling
+			 * HashAggregate, a bounded Sort whose limit varied, LockRows, or
+			 * a nested loop where only an outer loop varies the hash side),
+			 * enable retention for the rebuild so subsequent parameter-free
+			 * rescans can reuse it.
 			 */
 			if (innerPlan->chgParam == NULL)
+			{
+				if (!node->js.ps.plan->parallel_aware)
+					hashNode->retain_batches = true;
 				ExecReScan(innerPlan);
+			}
 		}
 	}
 

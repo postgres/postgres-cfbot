@@ -256,9 +256,15 @@ ExecInitRecursiveUnion(RecursiveUnion *node, EState *estate, int eflags)
 
 	/*
 	 * initialize child nodes
+	 *
+	 * The recursive term is executed once per iteration with a new working
+	 * table (signaled via wtParam).  Mark it with EXEC_FLAG_RESCAN so nodes
+	 * with parameter-free inputs (such as hash joins against base relations)
+	 * can retain state across iterations.
 	 */
 	outerPlanState(rustate) = ExecInitNode(outerPlan(node), estate, eflags);
-	innerPlanState(rustate) = ExecInitNode(innerPlan(node), estate, eflags);
+	innerPlanState(rustate) = ExecInitNode(innerPlan(node), estate,
+										   eflags | EXEC_FLAG_RESCAN);
 
 	/*
 	 * If hashing, precompute fmgr lookup data for inner loop, and create the
