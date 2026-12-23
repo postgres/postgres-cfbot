@@ -242,7 +242,7 @@ PostgreSQL documentation
       <term><option>--extension=<replaceable class="parameter">pattern</replaceable></option></term>
       <listitem>
        <para>
-        Dump only extensions matching <replaceable
+        Select extensions to dump using <replaceable
         class="parameter">pattern</replaceable>.  When this option is not
         specified, all non-system extensions in the target database will be
         dumped.  Multiple extensions can be selected by writing multiple
