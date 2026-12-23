@@ -800,7 +800,9 @@ pg_stat_get_recovery(PG_FUNCTION_ARGS)
 
 	/* Take a lock to ensure value consistency */
 	SpinLockAcquire(&XLogRecoveryCtl->info_lck);
-	promote_triggered = XLogRecoveryCtl->SharedPromoteIsTriggered;
+	promote_triggered =
+		(XLogRecoveryCtl->sharedRecoveryFlags &
+		 RCV_PROMOTE_IS_TRIGGERED) != 0;
 	last_replayed_read_lsn = XLogRecoveryCtl->lastReplayedReadRecPtr;
 	last_replayed_end_lsn = XLogRecoveryCtl->lastReplayedEndRecPtr;
 	last_replayed_tli = XLogRecoveryCtl->lastReplayedTLI;
