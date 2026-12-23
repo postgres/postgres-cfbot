@@ -95,5 +95,36 @@ SELECT crypt('a short string', '$6$rounds=123456$asaltof16chars..')
 SELECT crypt('the minimum number is still observed', '$6$rounds=10$roundstoolow')
            = '$6$rounds=1000$roundstoolow$kUMsbe306n21p9R.FRkW3IGn.S9NPN0x50YhH1xhLsPuWGsUSklZt58jaTfF4ZEQpyUNGc0dqbpBYYBaHHrsX.' AS result;
 
+-- Out-of-range rounds values must not wrap; they clamp with a NOTICE.
+
+-- Negative overflow clamps to the minimum.
+SELECT crypt('password', '$5$rounds=-4294968296$saltsalt$')
+           = '$5$rounds=1000$saltsalt$azOwbpkvuuBKkE82dQPwTsQE8JyT9Fflpr9aKid3aT9' AS result;
+SELECT crypt('password', '$6$rounds=-4294968296$saltsalt$')
+           = '$6$rounds=1000$saltsalt$Z/J9iYO1iE9xnr8JPQL57ZWsVRtVjrUv3CiWc/wKWseqXgSqn3HFYJ/Ng7YXa8XlLj.wpdAwHOJJzuGFqBBRa0' AS result;
+
+-- Beyond long range: same clamp (strtol ERANGE case).
+SELECT crypt('password', '$5$rounds=-99999999999999999999$saltsalt$')
+           = '$5$rounds=1000$saltsalt$azOwbpkvuuBKkE82dQPwTsQE8JyT9Fflpr9aKid3aT9' AS result;
+
+-- Wrapped to in-range 5000 rounds before the fix; now clamps.
+SELECT crypt('password', '$5$rounds=-4294962296$saltsalt$')
+           = '$5$rounds=1000$saltsalt$azOwbpkvuuBKkE82dQPwTsQE8JyT9Fflpr9aKid3aT9' AS result;
+
+-- Positive overflow clamps to the maximum (interrupted by timeout).
+SET statement_timeout = '1s';
+SELECT crypt('password', '$5$rounds=4294967295$saltsalt$');
+SELECT crypt('password', '$5$rounds=4294968296$saltsalt$');
+SELECT crypt('password', '$5$rounds=99999999999999999999$saltsalt$');
+RESET statement_timeout;
+
+-- Overlong token is echoed truncated, with an ellipsis.
+SELECT crypt('password', '$5$rounds=' || repeat('0', 9999) || '5$saltsalt$')
+           = '$5$rounds=1000$saltsalt$azOwbpkvuuBKkE82dQPwTsQE8JyT9Fflpr9aKid3aT9' AS result;
+
+-- Leading whitespace is skipped in the echoed value, as when parsing.
+SELECT crypt('password', '$5$rounds=' || repeat(' ', 10) || '5$saltsalt$')
+           = '$5$rounds=1000$saltsalt$azOwbpkvuuBKkE82dQPwTsQE8JyT9Fflpr9aKid3aT9' AS result;
+
 -- cleanup
 DROP TABLE ctest;
