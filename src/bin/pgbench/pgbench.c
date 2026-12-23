@@ -364,6 +364,14 @@ typedef struct SimpleStats
 	double		sum2;			/* sum of squared values */
 } SimpleStats;
 
+/* Per-command statistics collected by each thread for -r. */
+typedef struct CommandStats
+{
+	SimpleStats latency;
+	int64		retries;		/* errors that caused a retry */
+	int64		failures;		/* errors that were not retried */
+} CommandStats;
+
 /*
  * The instr_time type is expensive when dealing with time arithmetic.  Define
  * a type to hold microseconds instead.  Type int64 is good enough for about
@@ -678,6 +686,8 @@ typedef struct
 									 * delays */
 
 	StatsData	stats;
+	StatsData  *script_stats;	/* per-script stats owned by this thread */
+	CommandStats *command_stats;	/* indexed by Command.stats_index */
 	int64		latency_late;	/* count executed but late transactions */
 } TState;
 
@@ -741,10 +751,7 @@ static const char *const QUERYMODE[] = {"simple", "extended", "prepared"};
  *				variable name that receives the value.
  * aset			do gset on all possible queries of a combined query (\;).
  * expr			Parsed expression, if needed.
- * stats		Time spent in this command.
- * retries		Number of retries after a serialization or deadlock error in the
- *				current command.
- * failures		Number of errors in the current command that were not retried.
+ * stats_index	Index in each thread's command_stats array, across all scripts.
  */
 typedef struct Command
 {
@@ -757,9 +764,7 @@ typedef struct Command
 	char	   *prepname;
 	char	   *varprefix;
 	PgBenchExpr *expr;
-	SimpleStats stats;
-	int64		retries;
-	int64		failures;
+	size_t		stats_index;
 } Command;
 
 typedef struct ParsedScript
@@ -1408,6 +1413,10 @@ addToSimpleStats(SimpleStats *ss, double val)
 static void
 mergeSimpleStats(SimpleStats *acc, SimpleStats *ss)
 {
+	/* Empty stats have zeroed min/max and must not affect the accumulator */
+	if (ss->count == 0)
+		return;
+
 	if (acc->count == 0 || ss->min < acc->min)
 		acc->min = ss->min;
 	if (acc->count == 0 || ss->max > acc->max)
@@ -1434,6 +1443,23 @@ initStats(StatsData *sd, pg_time_usec_t start)
 	sd->other_sql_failures = 0;
 	initSimpleStats(&sd->latency);
 	initSimpleStats(&sd->lag);
+}
+
+/*
+ * Merge transaction statistics, leaving the aggregate interval start unchanged.
+ */
+static void
+mergeStats(StatsData *acc, StatsData *stats)
+{
+	mergeSimpleStats(&acc->latency, &stats->latency);
+	mergeSimpleStats(&acc->lag, &stats->lag);
+	acc->cnt += stats->cnt;
+	acc->cnt_skipped += stats->cnt_skipped;
+	acc->retries += stats->retries;
+	acc->retried += stats->retried;
+	acc->serialization_failures += stats->serialization_failures;
+	acc->deadlock_failures += stats->deadlock_failures;
+	acc->other_sql_failures += stats->other_sql_failures;
 }
 
 /*
@@ -4109,11 +4135,12 @@ advanceConnectionState(TState *thread, CState *st, StatsData *agg)
 				 */
 				if (report_per_command)
 				{
-					pg_time_now_lazy(&now);
+					CommandStats *stats;
 
+					pg_time_now_lazy(&now);
 					command = sql_script[st->use_file].commands[st->command];
-					/* XXX could use a mutex here, but we choose not to */
-					addToSimpleStats(&command->stats,
+					stats = &thread->command_stats[command->stats_index];
+					addToSimpleStats(&stats->latency,
 									 PG_TIME_GET_DOUBLE(now - st->stmt_begin));
 				}
 
@@ -4245,7 +4272,8 @@ advanceConnectionState(TState *thread, CState *st, StatsData *agg)
 
 				/* Count tries and retries */
 				st->tries++;
-				command->retries++;
+				if (report_per_command)
+					thread->command_stats[command->stats_index].retries++;
 
 				/*
 				 * Reset the random state as they were at the beginning of the
@@ -4266,7 +4294,8 @@ advanceConnectionState(TState *thread, CState *st, StatsData *agg)
 				command = sql_script[st->use_file].commands[st->command];
 
 				/* Accumulate the failure. */
-				command->failures++;
+				if (report_per_command)
+					thread->command_stats[command->stats_index].failures++;
 
 				/*
 				 * Inform that the failed transaction will not be retried.
@@ -4793,9 +4822,8 @@ processXactStats(TState *thread, CState *st, pg_time_usec_t *now,
 	if (use_log)
 		doLog(thread, st, agg, tx_skipped, latency, lag);
 
-	/* XXX could use a mutex here, but we choose not to */
 	if (per_script_stats)
-		accumStats(&sql_script[st->use_file].stats, tx_skipped, latency, lag,
+		accumStats(&thread->script_stats[st->use_file], tx_skipped, latency, lag,
 				   st->estatus, st->tries);
 }
 
@@ -5675,12 +5703,9 @@ create_sql_command(PQExpBuffer buf)
 	my_command->type = SQL_COMMAND;
 	my_command->meta = META_NONE;
 	my_command->argc = 0;
-	my_command->retries = 0;
-	my_command->failures = 0;
 	memset(my_command->argv, 0, sizeof(my_command->argv));
 	my_command->varprefix = NULL;	/* allocated later, if needed */
 	my_command->expr = NULL;
-	initSimpleStats(&my_command->stats);
 	my_command->prepname = NULL;	/* set later, if needed */
 
 	return my_command;
@@ -5767,7 +5792,6 @@ process_backslash_command(PsqlScanState sstate, const char *source,
 	my_command = pg_malloc0_object(Command);
 	my_command->type = META_COMMAND;
 	my_command->argc = 0;
-	initSimpleStats(&my_command->stats);
 
 	/* Save first word (command name) */
 	j = 0;
@@ -6456,7 +6480,7 @@ printVersion(PGconn *con)
 
 /* print out results */
 static void
-printResults(StatsData *total,
+printResults(StatsData *total, const TState *threads,
 			 pg_time_usec_t total_duration, /* benchmarking time */
 			 pg_time_usec_t conn_total_duration,	/* is_connect */
 			 pg_time_usec_t conn_elapsed_duration,	/* !is_connect */
@@ -6667,20 +6691,28 @@ printResults(StatsData *total,
 					 *commands != NULL;
 					 commands++)
 				{
-					SimpleStats *cstats = &(*commands)->stats;
+					size_t		idx = (*commands)->stats_index;
+					CommandStats stats = {0};
+					double		latency;
+
+					for (int j = 0; j < nthreads; j++)
+					{
+						CommandStats *cs = &threads[j].command_stats[idx];
+
+						mergeSimpleStats(&stats.latency, &cs->latency);
+						stats.failures += cs->failures;
+						stats.retries += cs->retries;
+					}
+					latency = stats.latency.count > 0 ?
+						1000.0 * stats.latency.sum / stats.latency.count : 0.0;
 
 					if (max_tries == 1)
 						printf("   %11.3f  %10" PRId64 " %s\n",
-							   (cstats->count > 0) ?
-							   1000.0 * cstats->sum / cstats->count : 0.0,
-							   (*commands)->failures,
+							   latency, stats.failures,
 							   (*commands)->first_line);
 					else
 						printf("   %11.3f  %10" PRId64 " %10" PRId64 " %s\n",
-							   (cstats->count > 0) ?
-							   1000.0 * cstats->sum / cstats->count : 0.0,
-							   (*commands)->failures,
-							   (*commands)->retries,
+							   latency, stats.failures, stats.retries,
 							   (*commands)->first_line);
 				}
 			}
@@ -6815,6 +6847,7 @@ main(int argc, char **argv)
 
 	int			i;
 	int			nclients_dealt;
+	size_t		num_commands = 0;
 
 #ifdef HAVE_GETRLIMIT
 	struct rlimit rlim;
@@ -7166,8 +7199,11 @@ main(int argc, char **argv)
 		Command   **commands = sql_script[i].commands;
 
 		for (int j = 0; commands[j] != NULL; j++)
+		{
+			commands[j]->stats_index = num_commands++;
 			if (commands[j]->type == SQL_COMMAND)
 				postprocess_sql_command(commands[j]);
+		}
 
 		/* cannot overflow: weight is 32b, total_weight 64b */
 		total_weight += sql_script[i].weight;
@@ -7438,6 +7474,16 @@ main(int argc, char **argv)
 		thread->logfile = NULL; /* filled in later */
 		thread->latency_late = 0;
 		initStats(&thread->stats, 0);
+		thread->script_stats = NULL;
+		if (per_script_stats)
+		{
+			thread->script_stats = pg_malloc_array(StatsData, num_scripts);
+			for (int j = 0; j < num_scripts; j++)
+				initStats(&thread->script_stats[j], 0);
+		}
+		thread->command_stats = NULL;
+		if (report_per_command)
+			thread->command_stats = pg_malloc0_array(CommandStats, num_commands);
 
 		nclients_dealt += thread->nstate;
 	}
@@ -7487,20 +7533,20 @@ main(int argc, char **argv)
 		if (i > 0)
 			THREAD_JOIN(thread->thread);
 
+		/* The thread has finished updating its statistics. */
+		if (per_script_stats)
+		{
+			for (int j = 0; j < num_scripts; j++)
+				mergeStats(&sql_script[j].stats, &thread->script_stats[j]);
+			pg_free(thread->script_stats);
+		}
+
 		for (int j = 0; j < thread->nstate; j++)
 			if (thread->state[j].state != CSTATE_FINISHED)
 				exit_code = 2;
 
 		/* aggregate thread level stats */
-		mergeSimpleStats(&stats.latency, &thread->stats.latency);
-		mergeSimpleStats(&stats.lag, &thread->stats.lag);
-		stats.cnt += thread->stats.cnt;
-		stats.cnt_skipped += thread->stats.cnt_skipped;
-		stats.retries += thread->stats.retries;
-		stats.retried += thread->stats.retried;
-		stats.serialization_failures += thread->stats.serialization_failures;
-		stats.deadlock_failures += thread->stats.deadlock_failures;
-		stats.other_sql_failures += thread->stats.other_sql_failures;
+		mergeStats(&stats, &thread->stats);
 		latency_late += thread->latency_late;
 		conn_total_duration += thread->conn_duration;
 
@@ -7523,8 +7569,12 @@ main(int argc, char **argv)
 	 * here encompasses all transactions so that tps shown is somehow slightly
 	 * underestimated.
 	 */
-	printResults(&stats, pg_time_now() - bench_start, conn_total_duration,
-				 bench_start - start_time, latency_late);
+	printResults(&stats, threads, pg_time_now() - bench_start,
+				 conn_total_duration, bench_start - start_time, latency_late);
+
+	if (report_per_command)
+		for (i = 0; i < nthreads; i++)
+			pg_free(threads[i].command_stats);
 
 	THREAD_BARRIER_DESTROY(&barrier);
 
