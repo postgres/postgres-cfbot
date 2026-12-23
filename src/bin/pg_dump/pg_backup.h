@@ -199,7 +199,7 @@ typedef struct _dumpOptions
 	int			enable_row_security;
 	int			load_via_partition_root;
 
-	/* default, if no "inclusion" switches appear, is to dump everything */
+	/* true unless a schema or table inclusion switch is used */
 	bool		include_everything;
 
 	int			outputClean;
