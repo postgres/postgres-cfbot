@@ -93,6 +93,7 @@ extern PGDLLIMPORT bool LoadedSSL;
 pg_noreturn extern void PostmasterMain(int argc, char *argv[]);
 extern void ClosePostmasterPorts(bool am_syslogger);
 extern void InitProcessGlobals(void);
+extern bool CheckReservedConnections(int superuser_reserved, int elevel);
 
 extern int	MaxLivePostmasterChildren(void);
 

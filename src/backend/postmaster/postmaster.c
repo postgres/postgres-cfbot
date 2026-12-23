@@ -841,14 +841,7 @@ PostmasterMain(int argc, char *argv[])
 	/*
 	 * Check for invalid combinations of GUC settings.
 	 */
-	if (SuperuserReservedConnections + ReservedConnections >= MaxConnections)
-	{
-		write_stderr("%s: \"superuser_reserved_connections\" (%d) plus \"reserved_connections\" (%d) must be less than \"max_connections\" (%d)\n",
-					 progname,
-					 SuperuserReservedConnections, ReservedConnections,
-					 MaxConnections);
-		ExitPostmaster(1);
-	}
+	CheckReservedConnections(SuperuserReservedConnections, ERROR);
 	if (XLogArchiveMode > ARCHIVE_MODE_OFF && wal_level == WAL_LEVEL_MINIMAL)
 		ereport(ERROR,
 				(errmsg("WAL archival cannot be enabled when \"wal_level\" is \"minimal\"")));
@@ -1947,6 +1940,25 @@ ClosePostmasterPorts(bool am_syslogger)
 #endif
 }
 
+
+/*
+ * At startup, check the combination only after reading all settings, since
+ * they can appear in any order.  On reload, only superuser_reserved_connections
+ * can change, so check it against the running limits.
+ */
+bool
+CheckReservedConnections(int superuser_reserved, int elevel)
+{
+	if (superuser_reserved + ReservedConnections >= MaxConnections)
+	{
+		ereport(elevel,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("\"superuser_reserved_connections\" (%d) plus \"reserved_connections\" (%d) must be less than \"max_connections\" (%d)",
+						superuser_reserved, ReservedConnections, MaxConnections)));
+		return false;
+	}
+	return true;
+}
 
 /*
  * InitProcessGlobals -- set MyStartTime[stamp], random seeds

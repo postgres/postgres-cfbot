@@ -796,10 +796,15 @@ include_dir 'conf.d'
        </para>
 
        <para>
-        The default value is three connections. The value must be less
+        The default value is three connections.  The value must be less
         than <varname>max_connections</varname> minus
         <varname>reserved_connections</varname>.
-        This parameter can only be set at server start.
+        This parameter can only be set in the <filename>postgresql.conf</filename>
+        file or on the server command line.  Reloading the configuration
+        affects only new connections; existing connections are not terminated.
+        On reload, the value is checked against the running
+        <varname>max_connections</varname> and
+        <varname>reserved_connections</varname>.
        </para>
       </listitem>
      </varlistentry>

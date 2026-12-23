@@ -2952,12 +2952,13 @@
 },
 
 # see max_connections
-{ name => 'superuser_reserved_connections', type => 'int', context => 'PGC_POSTMASTER', group => 'CONN_AUTH_SETTINGS',
+{ name => 'superuser_reserved_connections', type => 'int', context => 'PGC_SIGHUP', group => 'CONN_AUTH_SETTINGS',
   short_desc => 'Sets the number of connection slots reserved for superusers.',
   variable => 'SuperuserReservedConnections',
   boot_val => '3',
   min => '0',
   max => 'MAX_BACKENDS',
+  check_reload => 'CheckReservedConnections',
 },
 
 { name => 'sync_replication_slots', type => 'bool', context => 'PGC_SIGHUP', group => 'REPLICATION_STANDBY',
