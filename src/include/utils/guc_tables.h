@@ -156,6 +156,7 @@ struct config_int
 	int			min;
 	int			max;
 	GucIntCheckHook check_hook;
+	bool		(*check_reload) (int newval, int elevel);
 	GucIntAssignHook assign_hook;
 	GucShowHook show_hook;
 	/* variable fields, initialized at runtime: */

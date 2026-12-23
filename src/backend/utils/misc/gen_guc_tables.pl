@@ -58,7 +58,7 @@ sub validate_guc_entry
 	my %valid_fields = map { $_ => 1 } (
 		@required_common,
 		qw(long_desc flags ifdef min max options
-		  check_hook assign_hook show_hook
+		  check_hook check_reload assign_hook show_hook
 		  line_number));
 
 	for my $f (sort keys %$entry)
@@ -162,6 +162,8 @@ sub print_table
 		  if $entry->{type} eq 'enum';
 		printf $ofh "\t\t\t.check_hook = %s,\n", $entry->{check_hook}
 		  if $entry->{check_hook};
+		printf $ofh "\t\t\t.check_reload = %s,\n", $entry->{check_reload}
+		  if $entry->{check_reload};
 		printf $ofh "\t\t\t.assign_hook = %s,\n", $entry->{assign_hook}
 		  if $entry->{assign_hook};
 		printf $ofh "\t\t\t.show_hook = %s,\n", $entry->{show_hook}

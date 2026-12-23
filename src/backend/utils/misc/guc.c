@@ -475,6 +475,18 @@ ProcessConfigFileInternal(GucContext context, bool applySettings, int elevel)
 			continue;
 		}
 
+		/* Check the boot value before discarding the old file source. */
+		if (context == PGC_SIGHUP && gconf->vartype == PGC_INT &&
+			gconf->_int.check_reload &&
+			!gconf->_int.check_reload(gconf->_int.boot_val, elevel))
+		{
+			record_config_file_error(psprintf("parameter \"%s\" could not be reset to its default value",
+											  gconf->name),
+									 NULL, 0, &head, &tail);
+			error = true;
+			continue;
+		}
+
 		/* No more to do if we're just doing show_all_file_settings() */
 		if (!applySettings)
 			continue;
@@ -3761,6 +3773,13 @@ set_config_with_handle(const char *name, config_handle *handle,
 												  source, elevel,
 												  &newval_union, &newextra))
 						return 0;
+					if (context == PGC_SIGHUP && !is_reload &&
+						conf->check_reload && !conf->check_reload(newval, elevel))
+					{
+						if (newextra && !extra_field_used(record, newextra))
+							guc_free(newextra);
+						return 0;
+					}
 				}
 				else if (source == PGC_S_DEFAULT)
 				{
