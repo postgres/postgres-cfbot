@@ -17760,6 +17760,15 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 			 * above, do the pg_constraint manipulations in a single SQL
 			 * command.  (Actually, two in special cases, if we're doing an
 			 * upgrade from < 18).
+			 *
+			 * These UPDATEs, and the one for CHECK constraints below, include
+			 * "contypid = 0" so that they can use the index on (conrelid,
+			 * contypid, conname).  The catalogs of the new cluster have no
+			 * statistics yet, and without that clause the planner may pick the
+			 * index on (conname, connamespace) instead, which visits every
+			 * constraint with the same name.  With many partitions, all of whose
+			 * not-null constraints are usually named alike, that made the restore
+			 * quadratic.
 			 */
 			firstitem = true;
 			firstitem_extra = true;
@@ -17784,7 +17793,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 						{
 							appendPQExpBufferStr(q, "UPDATE pg_catalog.pg_constraint\n"
 												 "SET conislocal = false\n"
-												 "WHERE contype = 'n' AND conrelid = ");
+												 "WHERE contype = 'n' AND contypid = 0 AND conrelid = ");
 							appendStringLiteralAH(q, qualrelname, fout);
 							appendPQExpBufferStr(q, "::pg_catalog.regclass AND\n"
 												 "conname IN (");
@@ -17800,7 +17809,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 						{
 							appendPQExpBufferStr(extra, "UPDATE pg_catalog.pg_constraint\n"
 												 "SET conislocal = false\n"
-												 "WHERE contype = 'n' AND conrelid = ");
+												 "WHERE contype = 'n' AND contypid = 0 AND conrelid = ");
 							appendStringLiteralAH(extra, qualrelname, fout);
 							appendPQExpBufferStr(extra, "::pg_catalog.regclass AND\n"
 												 "conkey IN (");
@@ -17852,7 +17861,7 @@ dumpTableSchema(Archive *fout, const TableInfo *tbinfo)
 				{
 					appendPQExpBufferStr(extra, "UPDATE pg_catalog.pg_constraint\n"
 										 "SET conislocal = false\n"
-										 "WHERE contype = 'c' AND conrelid = ");
+										 "WHERE contype = 'c' AND contypid = 0 AND conrelid = ");
 					appendStringLiteralAH(extra, qualrelname, fout);
 					appendPQExpBufferStr(extra, "::pg_catalog.regclass\n");
 					appendPQExpBufferStr(extra, "  AND conname IN (");
