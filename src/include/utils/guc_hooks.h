@@ -83,7 +83,9 @@ extern const char *show_log_timezone(void);
 extern void assign_maintenance_io_concurrency(int newval, void *extra);
 extern void assign_io_max_combine_limit(int newval, void *extra);
 extern void assign_io_combine_limit(int newval, void *extra);
+extern bool check_max_wal_size(int newval, int elevel);
 extern void assign_max_wal_size(int newval, void *extra);
+extern bool check_min_wal_size(int newval, int elevel);
 extern bool check_max_stack_depth(int *newval, void **extra, GucSource source);
 extern void assign_max_stack_depth(int newval, void *extra);
 extern bool check_multixact_member_buffers(int *newval, void **extra,

@@ -2216,6 +2216,7 @@
   boot_val => 'DEFAULT_MAX_WAL_SEGS * (DEFAULT_XLOG_SEG_SIZE / (1024 * 1024))',
   min => '2',
   max => 'MAX_KILOBYTES',
+  check_reload => 'check_max_wal_size',
   assign_hook => 'assign_max_wal_size',
 },
 
@@ -2278,6 +2279,7 @@
   boot_val => 'DEFAULT_MIN_WAL_SEGS * (DEFAULT_XLOG_SEG_SIZE / (1024 * 1024))',
   min => '2',
   max => 'MAX_KILOBYTES',
+  check_reload => 'check_min_wal_size',
 },
 
 { name => 'multixact_member_buffers', type => 'int', context => 'PGC_POSTMASTER', group => 'RESOURCES_MEM',

@@ -2280,6 +2280,37 @@ CalculateCheckpointSegments(void)
 		CheckPointSegments = 1;
 }
 
+/*
+ * The segment size is known only after reading the control file.
+ * Apply the same limit then and on subsequent configuration reloads.
+ */
+static bool
+check_wal_size(const char *name, int mb, int elevel)
+{
+	if (ConvertToXSegs(mb, wal_segment_size) < 2)
+	{
+		ereport(elevel,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 /* translator: both %s are GUC names */
+				 errmsg("\"%s\" must be at least twice \"%s\"",
+						name, "wal_segment_size")));
+		return false;
+	}
+	return true;
+}
+
+bool
+check_min_wal_size(int newval, int elevel)
+{
+	return check_wal_size("min_wal_size", newval, elevel);
+}
+
+bool
+check_max_wal_size(int newval, int elevel)
+{
+	return check_wal_size("max_wal_size", newval, elevel);
+}
+
 void
 assign_max_wal_size(int newval, void *extra)
 {
@@ -4690,17 +4721,8 @@ ReadControlFile(void)
 					PGC_S_DYNAMIC_DEFAULT);
 
 	/* check and update variables dependent on wal_segment_size */
-	if (ConvertToXSegs(min_wal_size_mb, wal_segment_size) < 2)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-		/* translator: both %s are GUC names */
-						errmsg("\"%s\" must be at least twice \"%s\"",
-							   "min_wal_size", "wal_segment_size")));
-
-	if (ConvertToXSegs(max_wal_size_mb, wal_segment_size) < 2)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-		/* translator: both %s are GUC names */
-						errmsg("\"%s\" must be at least twice \"%s\"",
-							   "max_wal_size", "wal_segment_size")));
+	check_min_wal_size(min_wal_size_mb, ERROR);
+	check_max_wal_size(max_wal_size_mb, ERROR);
 
 	UsableBytesInSegment =
 		(wal_segment_size / XLOG_BLCKSZ * UsableBytesInPage) -
