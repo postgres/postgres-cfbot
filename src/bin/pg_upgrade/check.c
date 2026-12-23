@@ -2022,10 +2022,10 @@ check_for_unicode_update(ClusterInfo *cluster)
 		"patterns(p) AS ( "
 		"  SELECT '{FUNCEXPR :funcid ' || procid::text || '[ }]' FROM functions "
 		"  UNION "
-		"  SELECT '{OPEXPR :opno ' || operid::text || ' (:\\w+ \\w+ )*' || "
+		"  SELECT '{OPEXPR :opno ' || operid::text || E' (:\\\\w+ \\\\w+ )*' || "
 		"         ':inputcollid ' || collid::text || '[ }]' FROM coll_operators "
 		"  UNION "
-		"  SELECT '{FUNCEXPR :funcid ' || procid::text || ' (:\\w+ \\w+ )*' || "
+		"  SELECT '{FUNCEXPR :funcid ' || procid::text || E' (:\\\\w+ \\\\w+ )*' || "
 		"         ':inputcollid ' || collid::text || '[ }]' FROM coll_functions "
 		") "
 
