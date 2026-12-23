@@ -1840,3 +1840,230 @@ EXPLAIN (COSTS OFF)
 WITH cte AS (SELECT DISTINCT two, thousand FROM tenk1)
 SELECT * FROM cte t1, cte t2
 WHERE t1.two = 0 AND t2.two = 0 AND t1.thousand = t2.thousand;
+
+--
+-- Recursive CTEs with multi-batch HashJoin retention.
+--
+BEGIN;
+SET LOCAL work_mem = '64kB';
+SET LOCAL hash_mem_multiplier = 1.0;
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL enable_nestloop = off;
+SET LOCAL enable_mergejoin = off;
+SET LOCAL enable_material = off;
+
+CREATE TEMP TABLE rec_edges (src int NOT NULL, dst int NOT NULL, pad text NOT NULL);
+INSERT INTO rec_edges
+SELECT i, i + 1, repeat('e', 80) FROM generate_series(1, 3000) i
+UNION ALL SELECT 1, 100, repeat('x', 80)
+UNION ALL SELECT 100, 101, repeat('x', 80)
+UNION ALL SELECT 3000, 1, repeat('c', 80);
+ANALYZE rec_edges;
+
+CREATE OR REPLACE FUNCTION rec_find_hash_stats(query text)
+RETURNS TABLE (original int, final int, loops int) LANGUAGE plpgsql AS
+$$
+DECLARE
+  whole_plan json;
+  stack json[];
+  cur json;
+  child json;
+BEGIN
+  FOR whole_plan IN
+    EXECUTE 'EXPLAIN (ANALYZE, FORMAT ''json'') ' || query
+  LOOP
+    stack := ARRAY[json_extract_path(whole_plan, '0', 'Plan')];
+    WHILE cardinality(stack) > 0 LOOP
+      cur := stack[1];
+      stack := stack[2:];
+      IF cur->>'Node Type' = 'Hash' THEN
+        original := cur->>'Original Hash Batches';
+        final := cur->>'Hash Batches';
+        loops := (cur->>'Actual Loops')::int;
+        RETURN NEXT;
+      END IF;
+      IF cur->'Plans' IS NOT NULL THEN
+        FOR child IN SELECT json_array_elements(cur->'Plans') LOOP
+          stack := stack || child;
+        END LOOP;
+      END IF;
+    END LOOP;
+  END LOOP;
+END;
+$$;
+
+-- UNION reachability with invariant Hash(rec_edges) built once
+EXPLAIN (COSTS OFF)
+WITH RECURSIVE reach(n) AS (
+  SELECT i FROM generate_series(1, 400) i
+  UNION
+  SELECT e.dst FROM reach r JOIN rec_edges e ON r.n = e.src
+)
+SELECT count(*), min(n), max(n) FROM reach;
+
+WITH RECURSIVE reach(n) AS (
+  SELECT i FROM generate_series(1, 400) i
+  UNION
+  SELECT e.dst FROM reach r JOIN rec_edges e ON r.n = e.src
+)
+SELECT count(*), min(n), max(n) FROM reach;
+
+SELECT original > 1 AS multibatch, final >= original AS sane, loops
+FROM rec_find_hash_stats($$
+  WITH RECURSIVE reach(n) AS (
+    SELECT i FROM generate_series(1, 400) i
+    UNION
+    SELECT e.dst FROM reach r JOIN rec_edges e ON r.n = e.src
+  )
+  SELECT count(*) FROM reach
+$$);
+
+-- UNION ALL traversal hitting empty termination iteration
+WITH RECURSIVE paths(n, depth) AS (
+  SELECT i, 0 FROM generate_series(2600, 2995) i
+  UNION ALL
+  SELECT e.dst, p.depth + 1 FROM paths p JOIN rec_edges e ON p.n = e.src
+  WHERE p.depth < 6 AND e.dst <> 1
+)
+SELECT count(*), min(n), max(n), max(depth) FROM paths;
+
+SELECT original > 1 AS multibatch, loops
+FROM rec_find_hash_stats($$
+  WITH RECURSIVE paths(n, depth) AS (
+    SELECT i, 0 FROM generate_series(2600, 2995) i
+    UNION ALL
+    SELECT e.dst, p.depth + 1 FROM paths p JOIN rec_edges e ON p.n = e.src
+    WHERE p.depth < 6 AND e.dst <> 1
+  )
+  SELECT count(*) FROM paths
+$$);
+
+-- Dynamic batch growth (1 -> N) inside RecursiveUnion
+SAVEPOINT grow_test;
+SET LOCAL work_mem = '128kB';
+CREATE TEMP TABLE rec_edges_grow (src int NOT NULL, dst int NOT NULL, pad text NOT NULL);
+ALTER TABLE rec_edges_grow SET (autovacuum_enabled = 'false');
+INSERT INTO rec_edges_grow
+SELECT i, i + 1, repeat('g', 80) FROM generate_series(1, 4000) i;
+ANALYZE rec_edges_grow;
+UPDATE pg_class SET reltuples = 50 WHERE oid = 'rec_edges_grow'::regclass;
+
+WITH RECURSIVE paths(n, depth) AS (
+  SELECT i, 0 FROM generate_series(1, 100) i
+  UNION ALL
+  SELECT e.dst, p.depth + 1 FROM paths p JOIN rec_edges_grow e ON p.n = e.src
+  WHERE p.depth < 8
+)
+SELECT count(*), min(n), max(n), max(depth) FROM paths;
+
+SELECT original = 1 AS started_one, final > 1 AS grew, loops
+FROM rec_find_hash_stats($$
+  WITH RECURSIVE paths(n, depth) AS (
+    SELECT i, 0 FROM generate_series(1, 100) i
+    UNION ALL
+    SELECT e.dst, p.depth + 1 FROM paths p JOIN rec_edges_grow e ON p.n = e.src
+    WHERE p.depth < 8
+  )
+  SELECT count(*) FROM paths
+$$);
+ROLLBACK TO grow_test;
+
+-- Hash on worktable-dependent side must rebuild each iteration
+SAVEPOINT wt_hash_test;
+CREATE TEMP TABLE rec_wt_seed (n int NOT NULL, pad text NOT NULL);
+ALTER TABLE rec_wt_seed SET (autovacuum_enabled = 'false');
+INSERT INTO rec_wt_seed SELECT i, repeat('s', 120) FROM generate_series(1, 1000) i;
+ANALYZE rec_wt_seed;
+UPDATE pg_class SET reltuples = 1 WHERE oid = 'rec_wt_seed'::regclass;
+
+WITH RECURSIVE wt_hash(n, depth, pad) AS (
+  SELECT n, 0, pad FROM rec_wt_seed
+  UNION ALL
+  SELECT e.dst, w.depth + 1, w.pad FROM rec_edges e JOIN wt_hash w ON e.src = w.n
+  WHERE w.depth < 2 AND w.n <= 1000
+)
+SELECT count(*), min(n), max(n), max(depth) FROM wt_hash;
+
+SELECT final > 1 AS multibatch, loops > 1 AS rebuilt
+FROM rec_find_hash_stats($$
+  WITH RECURSIVE wt_hash(n, depth, pad) AS (
+    SELECT n, 0, pad FROM rec_wt_seed
+    UNION ALL
+    SELECT e.dst, w.depth + 1, w.pad FROM rec_edges e JOIN wt_hash w ON e.src = w.n
+    WHERE w.depth < 2 AND w.n <= 1000
+  )
+  SELECT count(*) FROM wt_hash
+$$);
+ROLLBACK TO wt_hash_test;
+
+-- MATERIALIZED non-recursive CTE on Hash side is retained
+WITH RECURSIVE
+  mat_edges AS MATERIALIZED (SELECT src, dst, pad FROM rec_edges),
+  r(n, depth, pad) AS (
+    SELECT i, 0, repeat('a', 80) FROM generate_series(1, 500) i
+    UNION ALL
+    SELECT e.dst, r.depth + 1, e.pad FROM r JOIN mat_edges e ON r.n = e.src
+    WHERE r.depth < 3
+  )
+SELECT count(*), min(n), max(n) FROM r;
+
+SELECT final > 1 AS multibatch, loops
+FROM rec_find_hash_stats($$
+  WITH RECURSIVE
+    mat_edges AS MATERIALIZED (SELECT src, dst, pad FROM rec_edges),
+    r(n, depth, pad) AS (
+      SELECT i, 0, repeat('a', 80) FROM generate_series(1, 500) i
+      UNION ALL
+      SELECT e.dst, r.depth + 1, e.pad FROM r JOIN mat_edges e ON r.n = e.src
+      WHERE r.depth < 3
+    )
+  SELECT count(*) FROM r
+$$);
+
+-- Chained two-hop join and nested RecursiveUnion
+SELECT count(*), bool_and(original > 1) AS both_mb, max(loops) AS max_loops
+FROM rec_find_hash_stats($$
+  WITH RECURSIVE two_hop(n, depth) AS (
+    SELECT i, 0 FROM generate_series(1, 1000) i
+    UNION ALL
+    SELECT e2.dst, t.depth + 1
+    FROM two_hop t JOIN rec_edges e1 ON t.n = e1.src JOIN rec_edges e2 ON e1.dst = e2.src
+    WHERE t.depth < 2
+  )
+  SELECT count(*) FROM two_hop
+$$);
+
+SELECT original > 1 AS multibatch, loops
+FROM rec_find_hash_stats($$
+  WITH RECURSIVE outer_cte(n, depth) AS (
+    SELECT 1, 0
+    UNION ALL
+    SELECT sub.n, outer_cte.depth + 1
+    FROM outer_cte
+    CROSS JOIN LATERAL (
+      WITH RECURSIVE inner_cte(n, step) AS (
+        SELECT g, 0 FROM generate_series(outer_cte.n, outer_cte.n + 400) g
+        UNION ALL
+        SELECT e.dst, inner_cte.step + 1 FROM inner_cte JOIN rec_edges e ON inner_cte.n = e.src
+        WHERE inner_cte.step < 2
+      )
+      SELECT max(n) AS n FROM inner_cte
+    ) sub
+    WHERE outer_cte.depth < 2
+  )
+  SELECT n, depth FROM outer_cte
+$$);
+
+ROLLBACK;
+
+-- EXEC_FLAG_RESCAN must not cause Sort on outer of NestLoop to cache output
+CREATE TEMP SEQUENCE rec_seq;
+WITH RECURSIVE t(n, v) AS (
+  SELECT 1, 0::bigint
+  UNION ALL
+  SELECT t.n + 1, s.v
+  FROM t JOIN (SELECT nextval('rec_seq') AS v FROM generate_series(1, 1) ORDER BY 1) s ON true
+  WHERE t.n < 4
+)
+SELECT n, v FROM t ORDER BY n;
+DROP SEQUENCE rec_seq;

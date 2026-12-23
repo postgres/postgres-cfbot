@@ -266,12 +266,19 @@ ExecInitNestLoop(NestLoop *node, EState *estate, int eflags)
 	 * such parameters, then there is no point in REWIND support at all in the
 	 * inner child, because it will always be rescanned with fresh parameter
 	 * values.
+	 *
+	 * Also set EXEC_FLAG_RESCAN when the outer plan is expected to produce
+	 * more than one row, so nodes such as HashJoin can retain parameter-free
+	 * state across rescans.  If plan_rows is underestimated at 1 or less,
+	 * ExecReScanHashJoin will still enable retention on the first rescan.
 	 */
 	outerPlanState(nlstate) = ExecInitNode(outerPlan(node), estate, eflags);
 	if (node->nestParams == NIL)
 		eflags |= EXEC_FLAG_REWIND;
 	else
 		eflags &= ~EXEC_FLAG_REWIND;
+	if (outerPlan(node)->plan_rows > 1.0)
+		eflags |= EXEC_FLAG_RESCAN;
 	innerPlanState(nlstate) = ExecInitNode(innerPlan(node), estate, eflags);
 
 	/*

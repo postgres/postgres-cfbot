@@ -979,12 +979,18 @@ InitPlan(QueryDesc *queryDesc, int eflags)
 		/*
 		 * A subplan will never need to do BACKWARD scan nor MARK/RESTORE. If
 		 * it is a parameterless subplan (not initplan), we suggest that it be
-		 * prepared to handle REWIND efficiently; otherwise there is no need.
+		 * prepared to handle REWIND and RESCAN efficiently.  If it has
+		 * external parameters (a correlated subplan or undirect-correlated
+		 * initplan), set RESCAN so parameter-free subtrees inside it can
+		 * retain state across invocations; otherwise there is no need.
 		 */
 		sp_eflags = eflags
-			& ~(EXEC_FLAG_REWIND | EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK);
+			& ~(EXEC_FLAG_REWIND | EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK |
+				EXEC_FLAG_RESCAN);
 		if (bms_is_member(i, plannedstmt->rewindPlanIDs))
-			sp_eflags |= EXEC_FLAG_REWIND;
+			sp_eflags |= EXEC_FLAG_REWIND | EXEC_FLAG_RESCAN;
+		else if (subplan != NULL && !bms_is_empty(subplan->extParam))
+			sp_eflags |= EXEC_FLAG_RESCAN;
 
 		subplanstate = ExecInitNode(subplan, estate, sp_eflags);
 

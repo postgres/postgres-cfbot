@@ -353,12 +353,27 @@ typedef struct HashJoinTableData
 	/*
 	 * These arrays are allocated for the life of the hash join, but only if
 	 * nbatch > 1.  A file is opened only when we first write a tuple into it
-	 * (otherwise its pointer remains NULL).  Note that the zero'th array
-	 * elements never get used, since we will process rather than dump out any
-	 * tuples of batch zero.
+	 * (otherwise its pointer remains NULL).  outerBatchFile[0] is never used;
+	 * innerBatchFile[0] is used only when retainBatches is set and batch 0
+	 * must be spilled before advancing to a later batch.
 	 */
 	BufFile   **innerBatchFile; /* buffered virtual temp file per batch */
 	BufFile   **outerBatchFile; /* buffered virtual temp file per batch */
+
+	/*
+	 * Serial hash joins whose inner input has no external parameters keep
+	 * innerBatchFile[0..nbatch-1] open (in spillCxt) and skew buckets (in
+	 * hashCxt) until ExecHashTableDestroy instead of closing each batch file
+	 * after loading it.  innerBatchNbatch[i] records nbatch at the time
+	 * innerBatchFile[i] was created; if nbatch has grown since then, loading
+	 * the file repartitions its tuples and discards the stale file so a clean
+	 * replacement can be saved before resetting the table.
+	 */
+	int		   *innerBatchNbatch;	/* nbatch when innerBatchFile[i] was
+									 * opened, or 0 if NULL */
+	bool		retainBatches;	/* true to retain inner batch files across
+								 * rescans */
+	bool		batch0Loaded;	/* true if batch 0 is resident in memory */
 
 	Size		spaceUsed;		/* memory space currently used by tuples */
 	Size		spaceAllowed;	/* upper limit for space used */
