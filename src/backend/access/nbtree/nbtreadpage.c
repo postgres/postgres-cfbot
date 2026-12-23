@@ -2474,9 +2474,16 @@ _bt_advance_array_keys(IndexScanDesc scan, BTReadPageState *pstate,
 		{
 			if (array->num_elems == -1)
 			{
-				/* Skip array's new element is tupdatum (or MINVAL/MAXVAL) */
+				MemoryContext oldContext;
+
+				/*
+				 * Skip array's new element is tupdatum (or MINVAL/MAXVAL).
+				 * Any copy of tupdatum must be allocated in arrayContext.
+				 */
+				oldContext = MemoryContextSwitchTo(so->arrayContext);
 				_bt_skiparray_set_element(rel, cur, array, result,
 										  tupdatum, tupnull);
+				MemoryContextSwitchTo(oldContext);
 				skip_array_advanced = true;
 			}
 			else if (array->cur_elem != set_elem)
@@ -2874,20 +2881,22 @@ _bt_advance_array_keys_increment(IndexScanDesc scan, ScanDirection dir,
 	{
 		BTArrayKeyInfo *array = &so->arrayKeys[i];
 		ScanKey		skey = &so->keyData[array->scan_key];
+		MemoryContext oldContext;
+		bool		advanced;
 
 		if (array->num_elems == -1)
 			*skip_array_set = true;
 
+		/* A new skip array element must be allocated in arrayContext */
+		oldContext = MemoryContextSwitchTo(so->arrayContext);
 		if (ScanDirectionIsForward(dir))
-		{
-			if (_bt_array_increment(rel, skey, array))
-				return true;
-		}
+			advanced = _bt_array_increment(rel, skey, array);
 		else
-		{
-			if (_bt_array_decrement(rel, skey, array))
-				return true;
-		}
+			advanced = _bt_array_decrement(rel, skey, array);
+		MemoryContextSwitchTo(oldContext);
+
+		if (advanced)
+			return true;
 
 		/*
 		 * Couldn't increment (or decrement) array.  Handle array roll over.
