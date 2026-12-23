@@ -1870,6 +1870,21 @@ $node->pgbench(
 # Clean up
 $node->safe_psql('postgres', 'DROP TABLE counter;');
 
+# Check that failures and retries are counted for the correct command.
+$node->pgbench(
+	"-n -r -c 4 -j $nthreads -t 50 --max-tries=3",
+	0,
+	[
+		qr{failed transactions: 200\b},
+		qr{total number of retries: 400\b},
+		qr{\s0\s+0 SELECT 1;},
+		qr{\s200\s+400 DO \$\$}
+	],
+	[qr{^$}],
+	'per-command failures and retries across threads',
+	{ '001_command_stats' =>
+	  q{SELECT 1; DO $$ BEGIN RAISE serialization_failure; END $$;} });
+
 # Test --continue-on-error
 $node->safe_psql('postgres', 'CREATE TABLE unique_table(i int unique);');
 
