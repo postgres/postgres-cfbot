@@ -42,6 +42,7 @@
 #include "miscadmin.h"
 #include "pg_trace.h"
 #include "pgstat.h"
+#include "storage/ipc.h"
 #include "storage/proc.h"
 #include "storage/subsystems.h"
 #include "storage/sync.h"
@@ -760,6 +761,13 @@ TransactionIdGetStatus(TransactionId xid, XLogRecPtr *lsn)
 	return status;
 }
 
+/* Auto-tuned value, shared by the shmem sizing and the check hook */
+static int
+CLOGAutotuneBuffers(void)
+{
+	return SimpleLruAutotuneBuffers(512, 1024);
+}
+
 /*
  * Number of shared CLOG buffers.
  *
@@ -772,7 +780,7 @@ CLOGShmemBuffers(void)
 {
 	/* auto-tune based on shared buffers */
 	if (transaction_buffers == 0)
-		return SimpleLruAutotuneBuffers(512, 1024);
+		return CLOGAutotuneBuffers();
 
 	return Min(Max(16, transaction_buffers), CLOG_MAX_ALLOWED_BUFFERS);
 }
@@ -832,6 +840,14 @@ CLOGShmemInit(void *arg)
 bool
 check_transaction_buffers(int *newval, void **extra, GucSource source)
 {
+	/*
+	 * 0 requests auto-tuning.  Once shared memory is set up, the auto-tuned
+	 * value is known; substitute it so that an unchanged setting re-read from
+	 * the configuration file is not reported as requiring a restart.
+	 */
+	if (*newval == 0 && shared_memory_initialized)
+		*newval = CLOGAutotuneBuffers();
+
 	return check_slru_buffers("transaction_buffers", newval);
 }
 

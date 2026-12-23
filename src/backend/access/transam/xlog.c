@@ -5284,10 +5284,10 @@ check_wal_buffers(int *newval, void **extra, GucSource source)
 	if (*newval == -1)
 	{
 		/*
-		 * If we haven't yet changed the boot_val default of -1, just let it
-		 * be.  We'll fix it when XLOGShmemRequest is called.
+		 * If shared memory isn't set up yet, just let it be.  We'll fix it
+		 * when XLOGShmemRequest is called.
 		 */
-		if (XLOGbuffers == -1)
+		if (!shared_memory_initialized)
 			return true;
 
 		/* Otherwise, substitute the auto-tune value */

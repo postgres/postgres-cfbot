@@ -44,6 +44,7 @@
 #include "storage/aio.h"
 #include "storage/aio_internal.h"
 #include "storage/aio_subsys.h"
+#include "storage/ipc.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
 #include "utils/injection_point.h"
@@ -1344,8 +1345,13 @@ check_io_max_concurrency(int *newval, void **extra, GucSource source)
 	{
 		/*
 		 * Auto-tuning will be applied later during startup, as auto-tuning
-		 * depends on the value of various GUCs.
+		 * depends on the value of various GUCs.  Once shared memory is set
+		 * up, the auto-tuned value is known; substitute it so that an
+		 * unchanged setting re-read from the configuration file is not
+		 * reported as requiring a restart.
 		 */
+		if (shared_memory_initialized)
+			*newval = AioChooseMaxConcurrency();
 		return true;
 	}
 	else if (*newval == 0)

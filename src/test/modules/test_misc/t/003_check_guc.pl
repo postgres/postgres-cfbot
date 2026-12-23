@@ -12,7 +12,17 @@ use Test::More;
 
 my $node = PostgreSQL::Test::Cluster->new('main');
 $node->init;
-$node->start;
+# Request auto-tuning explicitly, for the check at the end of this test.
+$node->append_conf(
+	'postgresql.conf', qq(
+commit_timestamp_buffers = 0
+io_max_concurrency = -1
+shared_buffers = 16MB
+subtransaction_buffers = 0
+transaction_buffers = 0
+));
+# Also request it on the command line after another value.
+$node->start(options => '-c transaction_buffers=64 -c transaction_buffers=0');
 
 # Grab the names of all the parameters that can be listed in the
 # configuration sample file.  config_file is an exception, it is not
@@ -131,5 +141,27 @@ foreach my $param (@lines_with_tabs)
 {
 	print("found tab in line $param in postgresql.conf.sample\n");
 }
+
+# Re-reading the file via pg_file_settings must not flag them as changed.
+my $pending_restart = $node->safe_psql(
+	'postgres',
+	"SELECT count(*) FROM pg_file_settings;
+     SELECT coalesce(string_agg(name, ', ' ORDER BY name), 'none')
+     FROM pg_settings
+   WHERE name IN ('commit_timestamp_buffers', 'io_max_concurrency',
+                  'subtransaction_buffers', 'transaction_buffers')
+     AND pending_restart");
+# Only keep the output of the last query.
+$pending_restart = (split("\n", $pending_restart))[-1];
+is($pending_restart, 'none',
+	'auto-tuned parameters set to auto-tune are not pending restart');
+
+# It must get the same auto-tuned value as subtransaction_buffers.
+is( $node->safe_psql(
+		'postgres',
+		"SELECT current_setting('transaction_buffers') =
+                current_setting('subtransaction_buffers')"),
+	't',
+	'auto-tuning requested on the command line after another value');
 
 done_testing();
