@@ -74,6 +74,8 @@ typedef pg_atomic_uint64 dsa_pointer_atomic;
 #define DSA_ALLOC_NO_OOM	0x02	/* no failure if out-of-memory */
 #define DSA_ALLOC_ZERO		0x04	/* zero allocated memory */
 
+#define DSA_2MB_HUGEPAGES_TRY	0x01
+
 /* A sentinel value for dsa_pointer used to indicate failure to allocate. */
 #define InvalidDsaPointer ((dsa_pointer) 0)
 
@@ -115,14 +117,20 @@ typedef pg_atomic_uint64 dsa_pointer_atomic;
 
 /* Create dsa_area with default segment sizes */
 #define dsa_create(tranche_id) \
+	dsa_create_extended(tranche_id, 0)
+
+#define dsa_create_extended(tranche_id, flags) \
 	dsa_create_ext(tranche_id, DSA_DEFAULT_INIT_SEGMENT_SIZE, \
-				   DSA_MAX_SEGMENT_SIZE)
+				   DSA_MAX_SEGMENT_SIZE, flags)
 
 /* Create dsa_area with default segment sizes in an existing share memory space */
 #define dsa_create_in_place(place, size, tranche_id, segment) \
+	dsa_create_in_place_extended(place, size, tranche_id, segment, 0)
+
+#define dsa_create_in_place_extended(place, size, tranche_id, segment, flags) \
 	dsa_create_in_place_ext(place, size, tranche_id, segment, \
 							DSA_DEFAULT_INIT_SEGMENT_SIZE, \
-							DSA_MAX_SEGMENT_SIZE)
+							DSA_MAX_SEGMENT_SIZE, flags)
 
 /*
  * The type used for dsa_area handles.  dsa_handle values can be shared with
@@ -139,11 +147,11 @@ typedef dsm_handle dsa_handle;
 #define DSA_HANDLE_INVALID ((dsa_handle) DSM_HANDLE_INVALID)
 
 extern dsa_area *dsa_create_ext(int tranche_id, size_t init_segment_size,
-								size_t max_segment_size);
+								size_t max_segment_size, int flags);
 extern dsa_area *dsa_create_in_place_ext(void *place, size_t size,
 										 int tranche_id, dsm_segment *segment,
 										 size_t init_segment_size,
-										 size_t max_segment_size);
+										 size_t max_segment_size, int flags);
 extern dsa_area *dsa_attach(dsa_handle handle);
 extern bool dsa_is_attached(dsa_handle handle);
 extern dsa_area *dsa_attach_in_place(void *place, dsm_segment *segment);
