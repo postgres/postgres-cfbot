@@ -146,7 +146,9 @@
  * large enough to amortize hash setup cost.  (This threshold is compared to
  * the sum of the lengths of the two MCV lists.  This is simplistic but seems
  * to work well enough.)  In debug builds, we use a smaller threshold so that
- * the regression tests cover both paths well.
+ * the regression tests cover both paths well.  var_eq_const_init() uses the
+ * same threshold, compared to the number of constants plus the length of the
+ * MCV list.
  */
 #ifndef USE_ASSERT_CHECKING
 #define EQJOINSEL_MCV_HASH_THRESHOLD 200
@@ -177,11 +179,31 @@ typedef struct MCVHashContext
 /* forward reference */
 typedef struct MCVHashTable_hash MCVHashTable_hash;
 
+/* State of var_eq_const() for estimating many constants of one var */
+struct VarEqConstState
+{
+	VariableStatData *vardata;	/* the var; must outlive the state */
+	Oid			collation;		/* collation to compare with */
+	bool		varonleft;		/* is the var on the operator's left? */
+	bool		negate;			/* estimate <> rather than = ? */
+	double		nullfrac;		/* the var's fraction of NULLs */
+	AttStatsSlot sslot;			/* the var's most common values */
+	FmgrInfo	eqproc;			/* the operator's function */
+	MCVHashTable_hash *hashtable;	/* hash table over sslot's values, or NULL
+									 * for a linear search */
+	MCVHashContext hash_context;	/* private_data of hashtable */
+	FmgrInfo	hash_proc;		/* hash function of hash_context */
+	bool		have_other_selec;	/* is other_selec set? */
+	double		other_selec;	/* selectivity of a constant not in sslot */
+};
+
 /* Hooks for plugins to get control when we ask for stats */
 get_relation_stats_hook_type get_relation_stats_hook = NULL;
 get_index_stats_hook_type get_index_stats_hook = NULL;
 
 static double eqsel_internal(PG_FUNCTION_ARGS, bool negate);
+static void var_eq_const_build_hash(VarEqConstState *state, Oid oproid);
+static double var_eq_const_other_selec(VarEqConstState *state);
 static double eqjoinsel_inner(FmgrInfo *eqproc, Oid collation,
 							  Oid hashLeft, Oid hashRight,
 							  VariableStatData *vardata1, VariableStatData *vardata2,
@@ -369,10 +391,8 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 			 Datum constval, bool constisnull,
 			 bool varonleft, bool negate)
 {
+	VarEqConstState *state;
 	double		selec;
-	double		nullfrac = 0.0;
-	bool		isdefault;
-	Oid			opfuncoid;
 
 	/*
 	 * If the constant is NULL, assume operator is strict and return zero, ie,
@@ -380,6 +400,35 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 	 */
 	if (constisnull)
 		return 0.0;
+
+	state = var_eq_const_init(vardata, oproid, collation, varonleft, negate, 1);
+	selec = var_eq_const_lookup(state, constval);
+	var_eq_const_free(state);
+
+	return selec;
+}
+
+/*
+ * var_eq_const_init --- prepare to estimate var = const for some constants
+ *
+ * The var's statistics are fetched and checked once.  Estimate each constant
+ * with var_eq_const_lookup(), then call var_eq_const_free().  nconsts is the
+ * number of constants the caller expects to estimate.  If there are enough,
+ * a hash table over the most common values replaces the linear search, if
+ * the operator has hash functions.
+ */
+VarEqConstState *
+var_eq_const_init(VariableStatData *vardata, Oid oproid, Oid collation,
+				  bool varonleft, bool negate, int nconsts)
+{
+	VarEqConstState *state = palloc0_object(VarEqConstState);
+	Oid			opfuncoid;
+	bool		isdefault;
+
+	state->vardata = vardata;
+	state->collation = collation;
+	state->varonleft = varonleft;
+	state->negate = negate;
 
 	/*
 	 * Grab the nullfrac for use below.  Note we allow use of nullfrac
@@ -390,7 +439,7 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 		Form_pg_statistic stats;
 
 		stats = (Form_pg_statistic) GETSTRUCT(vardata->statsTuple);
-		nullfrac = stats->stanullfrac;
+		state->nullfrac = stats->stanullfrac;
 	}
 
 	/*
@@ -402,113 +451,24 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 	 */
 	if (vardata->isunique && vardata->rel && vardata->rel->tuples >= 1.0)
 	{
-		selec = 1.0 / vardata->rel->tuples;
+		state->other_selec = 1.0 / vardata->rel->tuples;
+		state->have_other_selec = true;
 	}
 	else if (HeapTupleIsValid(vardata->statsTuple) &&
 			 statistic_proc_security_check(vardata,
 										   (opfuncoid = get_opcode(oproid))))
 	{
-		AttStatsSlot sslot;
-		bool		match = false;
-		int			i;
-
-		/*
-		 * Is the constant "=" to any of the column's most common values?
-		 * (Although the given operator may not really be "=", we will assume
-		 * that seeing whether it returns TRUE is an appropriate test.  If you
-		 * don't like this, maybe you shouldn't be using eqsel for your
-		 * operator...)
-		 */
-		if (get_attstatsslot(&sslot, vardata->statsTuple,
+		if (get_attstatsslot(&state->sslot, vardata->statsTuple,
 							 STATISTIC_KIND_MCV, InvalidOid,
 							 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
 		{
-			LOCAL_FCINFO(fcinfo, 2);
-			FmgrInfo	eqproc;
-
-			fmgr_info(opfuncoid, &eqproc);
-
-			/*
-			 * Save a few cycles by setting up the fcinfo struct just once.
-			 * Using FunctionCallInvoke directly also avoids failure if the
-			 * eqproc returns NULL, though really equality functions should
-			 * never do that.
-			 */
-			InitFunctionCallInfoData(*fcinfo, &eqproc, 2, collation,
-									 NULL, NULL);
-			fcinfo->args[0].isnull = false;
-			fcinfo->args[1].isnull = false;
-			/* be careful to apply operator right way 'round */
-			if (varonleft)
-				fcinfo->args[1].value = constval;
-			else
-				fcinfo->args[0].value = constval;
-
-			for (i = 0; i < sslot.nvalues; i++)
-			{
-				Datum		fresult;
-
-				if (varonleft)
-					fcinfo->args[0].value = sslot.values[i];
-				else
-					fcinfo->args[1].value = sslot.values[i];
-				fcinfo->isnull = false;
-				fresult = FunctionCallInvoke(fcinfo);
-				if (!fcinfo->isnull && DatumGetBool(fresult))
-				{
-					match = true;
-					break;
-				}
-			}
+			fmgr_info(opfuncoid, &state->eqproc);
+			/* a single lookup can never pay for building the hash table */
+			if (nconsts > 1 &&
+				nconsts + state->sslot.nvalues >= EQJOINSEL_MCV_HASH_THRESHOLD)
+				var_eq_const_build_hash(state, oproid);
 		}
-		else
-		{
-			/* no most-common-value info available */
-			i = 0;				/* keep compiler quiet */
-		}
-
-		if (match)
-		{
-			/*
-			 * Constant is "=" to this common value.  We know selectivity
-			 * exactly (or as exactly as ANALYZE could calculate it, anyway).
-			 */
-			selec = sslot.numbers[i];
-		}
-		else
-		{
-			/*
-			 * Comparison is against a constant that is neither NULL nor any
-			 * of the common values.  Its selectivity cannot be more than
-			 * this:
-			 */
-			double		sumcommon = 0.0;
-			double		otherdistinct;
-
-			for (i = 0; i < sslot.nnumbers; i++)
-				sumcommon += sslot.numbers[i];
-			selec = 1.0 - sumcommon - nullfrac;
-			CLAMP_PROBABILITY(selec);
-
-			/*
-			 * and in fact it's probably a good deal less. We approximate that
-			 * all the not-common values share this remaining fraction
-			 * equally, so we divide by the number of other distinct values.
-			 */
-			otherdistinct = get_variable_numdistinct(vardata, &isdefault) -
-				sslot.nnumbers;
-			if (otherdistinct > 1)
-				selec /= otherdistinct;
-
-			/*
-			 * Another cross-check: selectivity shouldn't be estimated as more
-			 * than the least common "most common value".
-			 */
-			if (sslot.nnumbers > 0 && selec > sslot.numbers[sslot.nnumbers - 1])
-				selec = sslot.numbers[sslot.nnumbers - 1];
-		}
-
-		free_attstatsslot(&sslot);
+		/* else no most-common-value info available */
 	}
 	else
 	{
@@ -517,15 +477,233 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 		 * of distinct values and assuming they are equally common. (The guess
 		 * is unlikely to be very good, but we do know a few special cases.)
 		 */
-		selec = 1.0 / get_variable_numdistinct(vardata, &isdefault);
+		state->other_selec = 1.0 / get_variable_numdistinct(vardata,
+															&isdefault);
+		state->have_other_selec = true;
 	}
 
+	return state;
+}
+
+/*
+ * var_eq_const_lookup --- the var_eq_const() estimate for one constant
+ *
+ * The constant must not be NULL.
+ */
+double
+var_eq_const_lookup(VarEqConstState *state, Datum constval)
+{
+	AttStatsSlot *sslot = &state->sslot;
+	double		selec;
+	bool		match = false;
+	int			i = 0;
+
+	/*
+	 * Is the constant "=" to any of the column's most common values?
+	 * (Although the given operator may not really be "=", we will assume that
+	 * seeing whether it returns TRUE is an appropriate test.  If you don't
+	 * like this, maybe you shouldn't be using eqsel for your operator...)
+	 */
+	if (state->hashtable != NULL)
+	{
+		MCVHashEntry *entry = MCVHashTable_lookup(state->hashtable, constval);
+
+		if (entry != NULL)
+		{
+			match = true;
+			i = entry->index;
+		}
+	}
+	else if (sslot->nvalues > 0)
+	{
+		LOCAL_FCINFO(fcinfo, 2);
+
+		/*
+		 * Save a few cycles by setting up the fcinfo struct just once.  Using
+		 * FunctionCallInvoke directly also avoids failure if the eqproc
+		 * returns NULL, though really equality functions should never do
+		 * that.
+		 */
+		InitFunctionCallInfoData(*fcinfo, &state->eqproc, 2,
+								 state->collation, NULL, NULL);
+		fcinfo->args[0].isnull = false;
+		fcinfo->args[1].isnull = false;
+		/* be careful to apply operator right way 'round */
+		if (state->varonleft)
+			fcinfo->args[1].value = constval;
+		else
+			fcinfo->args[0].value = constval;
+
+		for (i = 0; i < sslot->nvalues; i++)
+		{
+			Datum		fresult;
+
+			if (state->varonleft)
+				fcinfo->args[0].value = sslot->values[i];
+			else
+				fcinfo->args[1].value = sslot->values[i];
+			fcinfo->isnull = false;
+			fresult = FunctionCallInvoke(fcinfo);
+			if (!fcinfo->isnull && DatumGetBool(fresult))
+			{
+				match = true;
+				break;
+			}
+		}
+	}
+
+	if (match)
+	{
+		/*
+		 * Constant is "=" to this common value.  We know selectivity exactly
+		 * (or as exactly as ANALYZE could calculate it, anyway).
+		 */
+		selec = sslot->numbers[i];
+	}
+	else
+		selec = var_eq_const_other_selec(state);
+
 	/* now adjust if we wanted <> rather than = */
-	if (negate)
-		selec = 1.0 - selec - nullfrac;
+	if (state->negate)
+		selec = 1.0 - selec - state->nullfrac;
 
 	/* result should be in range, but make sure... */
 	CLAMP_PROBABILITY(selec);
+
+	return selec;
+}
+
+/*
+ * var_eq_const_free --- release what var_eq_const_init() allocated
+ */
+void
+var_eq_const_free(VarEqConstState *state)
+{
+	if (state->hashtable != NULL)
+	{
+		MCVHashTable_destroy(state->hashtable);
+		pfree(state->hash_context.equal_fcinfo);
+		pfree(state->hash_context.hash_fcinfo);
+	}
+	free_attstatsslot(&state->sslot);
+	pfree(state);
+}
+
+/*
+ * var_eq_const_build_hash --- hash the most common values, if the operator
+ * has hash functions
+ */
+static void
+var_eq_const_build_hash(VarEqConstState *state, Oid oproid)
+{
+	AttStatsSlot *sslot = &state->sslot;
+	FunctionCallInfo equal_fcinfo;
+	FunctionCallInfo hash_fcinfo;
+	Oid			hashLeft;
+	Oid			hashRight;
+
+	/*
+	 * The operator of a container type such as an array takes the same type
+	 * on both sides, so the var's type is its left input type.
+	 */
+	if (!get_op_hash_functions_ext(oproid, state->vardata->vartype,
+								   &hashLeft, &hashRight))
+		return;
+
+	equal_fcinfo = palloc0(SizeForFunctionCallInfo(2));
+	InitFunctionCallInfoData(*equal_fcinfo, &state->eqproc, 2,
+							 state->collation, NULL, NULL);
+	equal_fcinfo->args[0].isnull = false;
+	equal_fcinfo->args[1].isnull = false;
+
+	/* the table holds the var's values, hashed with the var's side's function */
+	hash_fcinfo = palloc0(SizeForFunctionCallInfo(1));
+	fmgr_info(state->varonleft ? hashLeft : hashRight, &state->hash_proc);
+	InitFunctionCallInfoData(*hash_fcinfo, &state->hash_proc, 1,
+							 state->collation, NULL, NULL);
+	hash_fcinfo->args[0].isnull = false;
+
+	state->hash_context.equal_fcinfo = equal_fcinfo;
+	state->hash_context.hash_fcinfo = hash_fcinfo;
+	/* mcvs_equal() puts the table's value first only if reversed */
+	state->hash_context.op_is_reversed = state->varonleft;
+	state->hash_context.insert_mode = true;
+	get_typlenbyval(sslot->valuetype, &state->hash_context.hash_typlen,
+					&state->hash_context.hash_typbyval);
+
+	state->hashtable = MCVHashTable_create(CurrentMemoryContext,
+										   sslot->nvalues,
+										   &state->hash_context);
+	for (int i = 0; i < sslot->nvalues; i++)
+	{
+		bool		found = false;
+		MCVHashEntry *entry = MCVHashTable_insert(state->hashtable,
+												  sslot->values[i],
+												  &found);
+
+		/* keep the first of duplicates, as eqjoinsel_find_matches() does */
+		if (likely(!found))
+			entry->index = i;
+	}
+
+	/* the constants are hashed with the function for their side */
+	state->hash_context.insert_mode = false;
+	if (hashLeft != hashRight)
+	{
+		fmgr_info(state->varonleft ? hashRight : hashLeft, &state->hash_proc);
+		InitFunctionCallInfoData(*hash_fcinfo, &state->hash_proc, 1,
+								 state->collation, NULL, NULL);
+		hash_fcinfo->args[0].isnull = false;
+	}
+}
+
+/*
+ * var_eq_const_other_selec --- selectivity of a constant that is neither
+ * NULL nor any of the most common values
+ *
+ * It does not depend on the constant, so it is computed once.
+ */
+static double
+var_eq_const_other_selec(VarEqConstState *state)
+{
+	AttStatsSlot *sslot = &state->sslot;
+	double		sumcommon = 0.0;
+	double		otherdistinct;
+	double		selec;
+	bool		isdefault;
+	int			i;
+
+	if (state->have_other_selec)
+		return state->other_selec;
+
+	/*
+	 * Comparison is against a constant that is neither NULL nor any of the
+	 * common values.  Its selectivity cannot be more than this:
+	 */
+	for (i = 0; i < sslot->nnumbers; i++)
+		sumcommon += sslot->numbers[i];
+	selec = 1.0 - sumcommon - state->nullfrac;
+	CLAMP_PROBABILITY(selec);
+
+	/*
+	 * and in fact it's probably a good deal less. We approximate that all the
+	 * not-common values share this remaining fraction equally, so we divide
+	 * by the number of other distinct values.
+	 */
+	otherdistinct = get_variable_numdistinct(state->vardata, &isdefault) -
+		sslot->nnumbers;
+	if (otherdistinct > 1)
+		selec /= otherdistinct;
+
+	/*
+	 * Another cross-check: selectivity shouldn't be estimated as more than
+	 * the least common "most common value".
+	 */
+	if (sslot->nnumbers > 0 && selec > sslot->numbers[sslot->nnumbers - 1])
+		selec = sslot->numbers[sslot->nnumbers - 1];
+
+	state->other_selec = selec;
+	state->have_other_selec = true;
 
 	return selec;
 }
@@ -4626,7 +4804,7 @@ estimate_multivariate_ndistinct(PlannerInfo *root, RelOptInfo *rel,
 				if (!AttrNumberIsForUserDefinedAttr(attnum))
 					continue;
 
-				if (bms_is_member(attnum, info->keys))
+				if (stat_covers_attnum(info, attnum))
 					nshared_vars++;
 
 				continue;
@@ -4691,14 +4869,15 @@ estimate_multivariate_ndistinct(PlannerInfo *root, RelOptInfo *rel,
 		ListCell   *lc2;
 		Bitmapset  *matched = NULL;
 		AttrNumber	attnum_offset;
+		int			nexprs = stat_num_expressions(matched_info);
 
 		/*
 		 * How much we need to offset the attnums? If there are no
 		 * expressions, no offset is needed. Otherwise offset enough to move
 		 * the lowest one (which is equal to number of expressions) to 1.
 		 */
-		if (matched_info->exprs)
-			attnum_offset = (list_length(matched_info->exprs) + 1);
+		if (nexprs > 0)
+			attnum_offset = nexprs + 1;
 		else
 			attnum_offset = 0;
 
@@ -4728,7 +4907,7 @@ estimate_multivariate_ndistinct(PlannerInfo *root, RelOptInfo *rel,
 					continue;
 
 				/* Is the variable covered by the statistics object? */
-				if (!bms_is_member(attnum, matched_info->keys))
+				if (!stat_covers_attnum(matched_info, attnum))
 					continue;
 
 				attnum = attnum + attnum_offset;
@@ -4754,6 +4933,13 @@ estimate_multivariate_ndistinct(PlannerInfo *root, RelOptInfo *rel,
 			foreach(lc3, matched_info->exprs)
 			{
 				Node	   *expr = (Node *) lfirst(lc3);
+
+				/*
+				 * columns have no per-expression stats, so count expressions
+				 * only
+				 */
+				if (bms_is_member(foreach_current_index(lc3), matched_info->columns))
+					continue;
 
 				if (equal(varinfo->var, expr))
 				{
@@ -5920,6 +6106,13 @@ examine_variable(PlannerInfo *root, Node *node, int varRelid,
 			foreach(expr_item, info->exprs)
 			{
 				Node	   *expr = (Node *) lfirst(expr_item);
+
+				/*
+				 * columns have no per-expression stats, so count expressions
+				 * only
+				 */
+				if (bms_is_member(foreach_current_index(expr_item), info->columns))
+					continue;
 
 				Assert(expr);
 

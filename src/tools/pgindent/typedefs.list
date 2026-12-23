@@ -944,6 +944,7 @@ FormData_pg_shdepend
 FormData_pg_statistic
 FormData_pg_statistic_ext
 FormData_pg_statistic_ext_data
+FormData_pg_statistic_ext_rel
 FormData_pg_subscription
 FormData_pg_subscription_rel
 FormData_pg_tablespace
@@ -1004,6 +1005,7 @@ Form_pg_shdepend
 Form_pg_statistic
 Form_pg_statistic_ext
 Form_pg_statistic_ext_data
+Form_pg_statistic_ext_rel
 Form_pg_subscription
 Form_pg_subscription_rel
 Form_pg_tablespace
@@ -1408,8 +1410,24 @@ JoinCostWorkspace
 JoinDomain
 JoinExpr
 JoinHashEntry
+JoinKeysAttrs
+JoinKeysGroup
+JoinKeysTable_hash
+JoinKeysTable_iterator
+JoinMCVCandidate
+JoinMCVFilter
 JoinPath
 JoinPathExtraData
+JoinReservoir
+JoinSample
+JoinSampleColumn
+JoinScanGroup
+JoinScanTable_hash
+JoinScanTable_iterator
+JoinStatCond
+JoinStatRel
+JoinStatsLookup
+JoinStatsOrder
 JoinState
 JoinTreeItem
 JoinType
@@ -3000,6 +3018,7 @@ StartupStatusEnum
 StatApproxReadStreamPrivate
 StatEntry
 StatExtEntry
+StatExtExprsCacheEnt
 StateFileChunk
 StatisticExtInfo
 StatsBuildData
@@ -3362,6 +3381,7 @@ ValuesScanState
 Var
 VarBit
 VarChar
+VarEqConstState
 VarParamState
 VarReturningType
 VarString

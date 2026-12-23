@@ -3575,6 +3575,10 @@ typedef struct CreateStatsStmt
 	bool		if_not_exists;	/* do nothing if stats name already exists */
 	Oid			owner;			/* OID of owner, or InvalidOid for default */
 	Node	   *stxstattarget;	/* statistics target, or NULL for default */
+
+	/* Join statistics fields, set by transformStatsStmt */
+	List	   *joinrels;		/* OIDs of the tables, in position order */
+	List	   *joinconds;		/* join conditions (list of OpExpr) */
 } CreateStatsStmt;
 
 /*
@@ -4019,6 +4023,9 @@ typedef struct VacuumStmt
  * If the OID field is set, it always identifies the table to process.
  * Then the relation field can be NULL; if it isn't, it's used only to report
  * failure to open/lock the relation.
+ *
+ * ANALYZE STATISTICS targets a join statistics object instead, which stxname
+ * and stxoid identify in the same way.
  */
 typedef struct VacuumRelation
 {
@@ -4026,6 +4033,9 @@ typedef struct VacuumRelation
 	RangeVar   *relation;		/* table name to process, or NULL */
 	Oid			oid;			/* table's OID; InvalidOid if not looked up */
 	List	   *va_cols;		/* list of column names, or NIL for all */
+	List	   *stxname;		/* statistics object name to process, or NIL */
+	Oid			stxoid;			/* statistics object's OID; InvalidOid if not
+								 * looked up */
 } VacuumRelation;
 
 /* ----------------------

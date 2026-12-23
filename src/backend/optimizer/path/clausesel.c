@@ -130,12 +130,19 @@ clauselist_selectivity_ext(PlannerInfo *root,
 
 	/*
 	 * If there's exactly one clause, just go directly to
-	 * clause_selectivity_ext(). None of what we might do below is relevant.
+	 * clause_selectivity_ext(). None of what we might do below is relevant,
+	 * but for the correction by join statistics, applied here too.
 	 */
 	if (list_length(clauses) == 1)
-		return clause_selectivity_ext(root, (Node *) linitial(clauses),
-									  varRelid, jointype, sjinfo,
-									  use_extended_stats);
+	{
+		s1 = clause_selectivity_ext(root, (Node *) linitial(clauses),
+									varRelid, jointype, sjinfo,
+									use_extended_stats);
+		if (use_extended_stats && varRelid != 0)
+			s1 = join_mcv_restriction_selectivity(root, clauses, varRelid,
+												  s1);
+		return s1;
+	}
 
 	/*
 	 * Determine if these clauses reference a single relation.  If so, and if
@@ -337,6 +344,16 @@ clauselist_selectivity_ext(PlannerInfo *root,
 		pfree(rqlist);
 		rqlist = rqnext;
 	}
+
+	/*
+	 * Clauses on varRelid that also mention other relations are join clauses
+	 * applied by a parameterized scan of varRelid.  Correct their estimate
+	 * with join statistics, as the join step would (see
+	 * join_mcv_restriction_selectivity()).  Statistics on several join
+	 * conditions need all the clauses at once.
+	 */
+	if (use_extended_stats && varRelid != 0)
+		s1 = join_mcv_restriction_selectivity(root, clauses, varRelid, s1);
 
 	return s1;
 }
