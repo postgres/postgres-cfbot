@@ -184,6 +184,8 @@ static TupleTableSlot *ExecMerge(ModifyTableContext *context,
 								 ItemPointer tupleid,
 								 HeapTuple oldtuple,
 								 bool canSetTag);
+static void ExecInitMergeTupleSlots(ModifyTableState *mtstate,
+								   ResultRelInfo *resultRelInfo);
 static void ExecInitMerge(ModifyTableState *mtstate, EState *estate);
 static TupleTableSlot *ExecMergeMatched(ModifyTableContext *context,
 										ResultRelInfo *resultRelInfo,
@@ -4007,9 +4009,6 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 	/*
 	 * Create a MergeActionState for each action on the mergeActionList and
 	 * add it to either a list of matched actions or not-matched actions.
-	 *
-	 * Similar logic appears in ExecInitPartitionInfo(), so if changing
-	 * anything here, do so there too.
 	 */
 	i = 0;
 	foreach(lc, mergeActionLists)
@@ -4039,10 +4038,7 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
 			TupleTableSlot *tgtslot;
 			TupleDesc	tgtdesc;
 
-			/*
-			 * Build action merge state for this rel.  (For partitions,
-			 * equivalent code exists in ExecInitPartitionInfo.)
-			 */
+			/* Build action merge state for this rel. */
 			action_state = makeNode(MergeActionState);
 			action_state->mas_action = action;
 			action_state->mas_whenqual = ExecInitQual((List *) action->qual,
@@ -4274,7 +4270,7 @@ ExecInitMerge(ModifyTableState *mtstate, EState *estate)
  * We mark 'projectNewInfoValid' even though the projections themselves
  * are not initialized here.
  */
-void
+static void
 ExecInitMergeTupleSlots(ModifyTableState *mtstate,
 						ResultRelInfo *resultRelInfo)
 {
