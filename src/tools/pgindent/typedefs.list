@@ -665,6 +665,7 @@ DecodingWorkerShared
 DefElem
 DefElemAction
 DefaultACLInfo
+DeferredChildRescan
 DefineStmt
 DefnDumperPtr
 DeleteStmt
@@ -2207,6 +2208,7 @@ PartitionMap
 PartitionPruneCombineOp
 PartitionPruneContext
 PartitionPruneInfo
+PartitionPruneParam
 PartitionPruneState
 PartitionPruneStep
 PartitionPruneStepCombine

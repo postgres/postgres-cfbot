@@ -135,6 +135,7 @@ ExecInitMergeAppend(MergeAppend *node, EState *estate, int eflags)
 	mergeplanstates = palloc_array(PlanState *, nplans);
 	mergestate->mergeplans = mergeplanstates;
 	mergestate->ms_nplans = nplans;
+	ExecInitDeferredChildRescan(&mergestate->ms_child_rescan, nplans);
 
 	mergestate->ms_slots = palloc0_array(TupleTableSlot *, nplans);
 	mergestate->ms_heap = binaryheap_allocate(nplans, heap_compare_slots,
@@ -286,6 +287,15 @@ ExecMergeAppend(PlanState *pstate)
 		if (node->ms_valid_subplans == NULL)
 			node->ms_valid_subplans =
 				ExecFindMatchingSubPlans(node->ms_prune_state, false, NULL);
+
+		/*
+		 * Deliver any deferred rescan signaling to the subplans we're about
+		 * to execute.
+		 */
+		i = -1;
+		while ((i = bms_next_member(node->ms_valid_subplans, i)) >= 0)
+			ExecPrepareDeferredChild(&node->ms_child_rescan,
+									 node->mergeplans[i], i);
 
 		/*
 		 * First time through: pull the first tuple from each valid subplan,
@@ -462,8 +472,6 @@ ExecEndMergeAppend(MergeAppendState *node)
 void
 ExecReScanMergeAppend(MergeAppendState *node)
 {
-	int			i;
-
 	/* If there are any async subplans, reset async requests made for them. */
 	if (node->ms_nasyncplans > 0)
 		ExecMergeAppendAsyncReset(node);
@@ -474,31 +482,26 @@ ExecReScanMergeAppend(MergeAppendState *node)
 	 * the new parameter values.
 	 */
 	if (node->ms_prune_state &&
-		bms_overlap(node->ps.chgParam,
-					node->ms_prune_state->execparamids))
+		ExecPartitionPruneParamsChanged(node->ms_prune_state,
+										node->ps.chgParam))
 	{
 		bms_free(node->ms_valid_subplans);
 		node->ms_valid_subplans = NULL;
 	}
 
-	for (i = 0; i < node->ms_nplans; i++)
-	{
-		PlanState  *subnode = node->mergeplans[i];
-
-		/*
-		 * ExecReScan doesn't know about my subplans, so I have to do
-		 * changed-parameter signaling myself.
-		 */
-		if (node->ps.chgParam != NULL)
-			UpdateChangedParamSet(subnode, node->ps.chgParam);
-
-		/*
-		 * If chgParam of subnode is not null then plan will be re-scanned by
-		 * first ExecProcNode or by first ExecAsyncRequest.
-		 */
-		if (subnode->chgParam == NULL)
-			ExecReScan(subnode);
-	}
+	/*
+	 * ExecReScan doesn't know about my subplans, so I have to do
+	 * changed-parameter signaling myself.  With run-time pruning, most of
+	 * them might not be executed before the next rescan, so defer the
+	 * signaling until each subplan is next executed; see ExecMergeAppend.
+	 * Otherwise all of them will be executed, so just do it right away.
+	 */
+	if (node->ms_prune_state && node->ms_prune_state->do_exec_prune)
+		ExecDeferChildRescan(&node->ms_child_rescan, node->mergeplans,
+							 node->ms_nplans, node->ps.chgParam);
+	else
+		ExecReScanChildren(node->mergeplans, node->ms_nplans,
+						   node->ps.chgParam);
 
 	binaryheap_reset(node->ms_heap);
 	node->ms_initialized = false;
