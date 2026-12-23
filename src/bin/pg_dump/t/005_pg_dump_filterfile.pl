@@ -40,6 +40,8 @@ $node->safe_psql(
 t
 t
 \"(a int)");
+$node->safe_psql('postgres', "CREATE TABLE \"a\n\nb\" (id int)");
+$node->safe_psql('postgres', "CREATE TABLE \"a\n\rb\" (id int)");
 
 $node->safe_psql('postgres',
 	"INSERT INTO table_one VALUES('*** TABLE ONE ***')");
@@ -250,6 +252,43 @@ like(
 	$dump,
 	qr/^CREATE TABLE public.\"strange aaa/m,
 	"dump table with new line in name");
+
+# Test a quoted table name containing an empty line.
+for my $eol ("\n", "\r\n")
+{
+	open $inputfile, '>:raw', "$tempdir/inputfile.txt"
+	  or die "unable to open filterfile for writing";
+	print $inputfile "include table \"a${eol}${eol}b\"$eol";
+	close $inputfile;
+
+	command_like(
+		[
+			'pg_dump',
+			'--port' => $port,
+			'--schema-only',
+			'--filter' => "$tempdir/inputfile.txt",
+			'postgres'
+		],
+		qr/^CREATE TABLE public\."a\r?\n\r?\nb"/m,
+		"dump table with an empty line in its name");
+}
+
+# A bare \r at the start of a continuation line is part of the name.
+open $inputfile, '>:raw', "$tempdir/inputfile.txt"
+  or die "unable to open filterfile for writing";
+print $inputfile "include table \"a\n\rb\"\n";
+close $inputfile;
+
+command_like(
+	[
+		'pg_dump',
+		'--port' => $port,
+		'--schema-only',
+		'--filter' => "$tempdir/inputfile.txt",
+		'postgres'
+	],
+	qr/^CREATE TABLE public\."a\r?\n\rb"/m,
+	"dump table with a bare carriage return in its name");
 
 # Test excluding multiline quoted tablename from dump
 open $inputfile, '>', "$tempdir/inputfile.txt"
