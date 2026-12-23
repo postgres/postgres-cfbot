@@ -1632,6 +1632,62 @@ text_starts_with(PG_FUNCTION_ARGS)
 }
 
 Datum
+text_ends_with(PG_FUNCTION_ARGS)
+{
+	text	   *arg1 = PG_GETARG_TEXT_PP(0);
+	text	   *arg2 = PG_GETARG_TEXT_PP(1);
+	Oid			collid = PG_GET_COLLATION();
+	pg_locale_t mylocale;
+	bool		result;
+	int			len1,
+				len2;
+
+	check_collation_set(collid);
+
+	mylocale = pg_newlocale_from_collation(collid);
+
+	if (!mylocale->deterministic)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("nondeterministic collations are not supported for substring searches")));
+
+	len1 = VARSIZE_ANY_EXHDR(arg1);
+	len2 = VARSIZE_ANY_EXHDR(arg2);
+
+	if (len2 > len1)
+		result = false;
+	else
+	{
+		const char *str1 = VARDATA_ANY(arg1);
+		const char *match = str1 + (len1 - len2);
+
+		result = (memcmp(match, VARDATA_ANY(arg2), len2) == 0);
+
+		/*
+		 * In multibyte encodings other than UTF-8, the suffix's bytes can
+		 * also appear starting in the middle of a character, so check that
+		 * the match begins at a character boundary.
+		 */
+		if (result && len2 > 0 &&
+			pg_database_encoding_max_length() > 1 &&
+			GetDatabaseEncoding() != PG_UTF8)
+		{
+			const char *p = str1;
+			const char *end = str1 + len1;
+
+			while (p < match)
+				p += pg_mblen_range(p, end);
+			result = (p == match);
+		}
+	}
+
+	PG_FREE_IF_COPY(arg1, 0);
+	PG_FREE_IF_COPY(arg2, 1);
+
+	PG_RETURN_BOOL(result);
+}
+
+Datum
 bttextcmp(PG_FUNCTION_ARGS)
 {
 	text	   *arg1 = PG_GETARG_TEXT_PP(0);
