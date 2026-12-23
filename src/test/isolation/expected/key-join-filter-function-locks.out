@@ -1,0 +1,24 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_replace_f s2_create_view s1_commit
+step s1_begin: BEGIN;
+step s1_replace_f: 
+	CREATE OR REPLACE FUNCTION key_join.f() RETURNS int
+		LANGUAGE sql VOLATILE AS 'SELECT 1';
+
+step s2_create_view: 
+	CREATE VIEW key_join.v AS
+	SELECT o.id AS order_id, c.id
+	FROM key_join.v_customers c
+	JOIN key_join.v_orders o FOR KEY c (region, id) <- o (region, customer_id);
+ <waiting ...>
+step s1_commit: COMMIT;
+step s2_create_view: <... completed>
+ERROR:  key join from o to c cannot be proven
+
+starting permutation: s1_begin s1_alter_h s2_alter_g s1_commit
+step s1_begin: BEGIN;
+step s1_alter_h: ALTER FUNCTION key_join.h() STABLE;
+step s2_alter_g: ALTER FUNCTION key_join.g() IMMUTABLE; <waiting ...>
+step s1_commit: COMMIT;
+step s2_alter_g: <... completed>

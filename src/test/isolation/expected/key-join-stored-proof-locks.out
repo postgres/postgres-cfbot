@@ -1,0 +1,55 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_create_view s2_create_view s1_commit
+step s1_begin: BEGIN;
+step s1_create_view: 
+	CREATE VIEW key_join.v AS
+	SELECT o.id, o.customer_id
+	FROM key_join.customers c
+	JOIN key_join.orders o FOR KEY c (id) <- o (customer_id);
+
+step s2_create_view: 
+	CREATE OR REPLACE VIEW key_join.v2 AS
+	SELECT o.id, o.customer_id
+	FROM key_join.customers c
+	JOIN key_join.orders o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step s1_commit: COMMIT;
+step s2_create_view: <... completed>
+
+starting permutation: s1_begin s1_create_matview s2_create_child s1_commit
+step s1_begin: BEGIN;
+step s1_create_matview: 
+	CREATE MATERIALIZED VIEW key_join.mv AS
+	SELECT o.id, o.customer_id
+	FROM key_join.customers c
+	JOIN key_join.orders o FOR KEY c (id) <- o (customer_id)
+	WITH NO DATA;
+
+step s2_create_child: CREATE TABLE key_join.vip_customers () INHERITS (key_join.customers); <waiting ...>
+step s1_commit: COMMIT;
+step s2_create_child: <... completed>
+ERROR:  key join from o to c cannot be proven
+
+starting permutation: s1_begin s1_create_view s2_insert_customer s1_commit
+step s1_begin: BEGIN;
+step s1_create_view: 
+	CREATE VIEW key_join.v AS
+	SELECT o.id, o.customer_id
+	FROM key_join.customers c
+	JOIN key_join.orders o FOR KEY c (id) <- o (customer_id);
+
+step s2_insert_customer: INSERT INTO key_join.customers VALUES (99);
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_create_view s2_analyze s2_vacuum s1_commit
+step s1_begin: BEGIN;
+step s1_create_view: 
+	CREATE VIEW key_join.v AS
+	SELECT o.id, o.customer_id
+	FROM key_join.customers c
+	JOIN key_join.orders o FOR KEY c (id) <- o (customer_id);
+
+step s2_analyze: ANALYZE key_join.customers;
+step s2_vacuum: VACUUM key_join.customers;
+step s1_commit: COMMIT;

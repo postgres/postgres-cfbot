@@ -1,0 +1,82 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_alter_f s2_as_other s2_alter_f s1_commit
+step s1_begin: BEGIN;
+step s1_alter_f: ALTER FUNCTION key_join.f() STABLE;
+step s2_as_other: SET ROLE regress_key_join_other;
+step s2_alter_f: ALTER FUNCTION key_join.f() IMMUTABLE;
+ERROR:  must be owner of function key_join.f
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_alter_f s2_as_other s2_replace_f s1_commit
+step s1_begin: BEGIN;
+step s1_alter_f: ALTER FUNCTION key_join.f() STABLE;
+step s2_as_other: SET ROLE regress_key_join_other;
+step s2_replace_f: 
+	CREATE OR REPLACE FUNCTION key_join.f() RETURNS int LANGUAGE sql RETURN 2;
+
+ERROR:  must be owner of function f
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_alter_f s2_as_owner s2_alter_f s1_owner_f s1_commit
+step s1_begin: BEGIN;
+step s1_alter_f: ALTER FUNCTION key_join.f() STABLE;
+step s2_as_owner: SET ROLE regress_key_join_owner;
+step s2_alter_f: ALTER FUNCTION key_join.f() IMMUTABLE; <waiting ...>
+step s1_owner_f: ALTER FUNCTION key_join.f() OWNER TO regress_key_join_other;
+step s1_commit: COMMIT;
+step s2_alter_f: <... completed>
+ERROR:  must be owner of function key_join.f
+
+starting permutation: s1_begin s1_alter_f s2_as_owner s2_replace_f s1_owner_f s1_commit
+step s1_begin: BEGIN;
+step s1_alter_f: ALTER FUNCTION key_join.f() STABLE;
+step s2_as_owner: SET ROLE regress_key_join_owner;
+step s2_replace_f: 
+	CREATE OR REPLACE FUNCTION key_join.f() RETURNS int LANGUAGE sql RETURN 2;
+ <waiting ...>
+step s1_owner_f: ALTER FUNCTION key_join.f() OWNER TO regress_key_join_other;
+step s1_commit: COMMIT;
+step s2_replace_f: <... completed>
+ERROR:  must be owner of function f
+
+starting permutation: s1_begin s1_alter_f s2_alter_f s1_drop_f s1_commit
+step s1_begin: BEGIN;
+step s1_alter_f: ALTER FUNCTION key_join.f() STABLE;
+step s2_alter_f: ALTER FUNCTION key_join.f() IMMUTABLE; <waiting ...>
+step s1_drop_f: DROP FUNCTION key_join.f();
+step s1_commit: COMMIT;
+step s2_alter_f: <... completed>
+ERROR:  function "key_join.f" was concurrently dropped
+
+starting permutation: s1_begin s1_alter_f s2_replace_f s1_drop_f s1_commit
+step s1_begin: BEGIN;
+step s1_alter_f: ALTER FUNCTION key_join.f() STABLE;
+step s2_replace_f: 
+	CREATE OR REPLACE FUNCTION key_join.f() RETURNS int LANGUAGE sql RETURN 2;
+ <waiting ...>
+step s1_drop_f: DROP FUNCTION key_join.f();
+step s1_commit: COMMIT;
+step s2_replace_f: <... completed>
+ERROR:  function "f" was concurrently dropped
+
+starting permutation: s1_begin s1_default_g s2_replace_g s1_view_g s1_commit s2_read_v
+step s1_begin: BEGIN;
+step s1_default_g: 
+	CREATE OR REPLACE FUNCTION key_join.g(a int DEFAULT 0) RETURNS int
+	LANGUAGE sql RETURN a;
+
+step s2_replace_g: 
+	CREATE OR REPLACE FUNCTION key_join.g(a int) RETURNS int
+	LANGUAGE sql RETURN a + 1;
+ <waiting ...>
+step s1_view_g: CREATE VIEW key_join.v AS SELECT key_join.g() AS x;
+step s1_commit: COMMIT;
+step s2_replace_g: <... completed>
+ERROR:  cannot remove parameter defaults from existing function
+step s2_read_v: SELECT x FROM key_join.v;
+x
+-
+0
+(1 row)
+

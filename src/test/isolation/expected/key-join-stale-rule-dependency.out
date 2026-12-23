@@ -1,0 +1,16 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_lock_rewrite s2_alter_fk s1_drop_consumer s1_commit
+step s1_begin: BEGIN;
+step s1_lock_rewrite: 
+	SET deadlock_timeout = '100ms';
+	LOCK TABLE pg_rewrite IN ACCESS EXCLUSIVE MODE;
+
+step s2_alter_fk: 
+	SET deadlock_timeout = '10s';
+	ALTER TABLE key_join.orders
+		ALTER CONSTRAINT orders_customer_id_fkey NOT ENFORCED;
+ <waiting ...>
+step s1_drop_consumer: DROP VIEW key_join.consumer;
+step s1_commit: COMMIT;
+step s2_alter_fk: <... completed>

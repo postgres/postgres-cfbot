@@ -47,6 +47,14 @@ injection_points_isolation = [
   'heap_lock_update',
   'on_conflict_probe_window',
   'multixact-aborted-updater',
+  'key_join_proof_race_bucket',
+  'key_join_proof_race_filter_function_prelock',
+  'key_join_proof_race_filter_operator_prelock',
+  'key_join_proof_race_indexes',
+  'key_join_proof_race_producer_view',
+  'key_join_proof_race_relation_facts',
+  'key_join_stale_function_dependency',
+  'key_join_cached_plan_inherit',
 ]
 
 # wait_cleanup terminates another backend, whose FATAL message can be lost
@@ -64,6 +72,7 @@ tests += {
     'sql': [
       'injection_points',
       'hashagg',
+      'key_join',
       'portal_bind',
       'reindex_conc',
       'vacuum',

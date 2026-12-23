@@ -129,6 +129,17 @@ test: partition-key-update-4
 test: plpgsql-toast
 test: cluster-conflict
 test: cluster-conflict-partition
+test: key-join-select-locks
+test: key-join-function-definition-race
+test: key-join-filter-function-locks
+test: key-join-plain-function-locks
+test: key-join-policy-function-deadlock
+test: key-join-recursive-revalidation-lock
+test: key-join-stored-proof-locks
+test: key-join-plain-view-locks
+test: key-join-stale-rule-dependency
+test: key-join-stale-table-rule-dependency
+test: key-join-stale-policy-dependency
 test: cluster-toast-value-reuse
 test: truncate-conflict
 test: serializable-parallel

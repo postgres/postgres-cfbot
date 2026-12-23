@@ -48,6 +48,7 @@
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
+#include "commands/keyjoin.h"
 #include "commands/proclang.h"
 #include "executor/executor.h"
 #include "executor/functions.h"
@@ -62,6 +63,7 @@
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
 #include "pgstat.h"
+#include "storage/lmgr.h"
 #include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
@@ -963,6 +965,8 @@ interpret_AS_clause(Oid languageOid, const char *languageName,
 				ParseState *pstate = make_parsestate(NULL);
 
 				pstate->p_sourcetext = queryString;
+				pstate->p_creating_stored_object = true;
+				pstate->p_stored_object_supports_key_join = true;
 				sql_fn_parser_setup(pstate, pinfo);
 				q = transformStmt(pstate, stmt);
 				if (q->commandType == CMD_UTILITY)
@@ -982,6 +986,8 @@ interpret_AS_clause(Oid languageOid, const char *languageName,
 			ParseState *pstate = make_parsestate(NULL);
 
 			pstate->p_sourcetext = queryString;
+			pstate->p_creating_stored_object = true;
+			pstate->p_stored_object_supports_key_join = true;
 			sql_fn_parser_setup(pstate, pinfo);
 			q = transformStmt(pstate, sql_body_in);
 			if (q->commandType == CMD_UTILITY)
@@ -1392,6 +1398,9 @@ AlterFunction(ParseState *pstate, AlterFunctionStmt *stmt)
 	DefElem    *rows_item = NULL;
 	DefElem    *support_item = NULL;
 	DefElem    *parallel_item = NULL;
+	char		old_volatile;
+	bool		old_strict;
+	bool		proof_props_changed;
 	ObjectAddress address;
 
 	rel = table_open(ProcedureRelationId, RowExclusiveLock);
@@ -1439,10 +1448,44 @@ AlterFunction(ParseState *pstate, AlterFunctionStmt *stmt)
 			elog(ERROR, "option \"%s\" not recognized", defel->defname);
 	}
 
+	/*
+	 * Key join proofs use only volatility and strictness.  Lock out concurrent
+	 * proofs and refetch only when one of them may change.
+	 */
+	if (volatility_item || strict_item)
+	{
+		heap_freetuple(tup);
+		LockDatabaseObject(ProcedureRelationId, funcOid, 0, AccessExclusiveLock);
+
+		tup = SearchSysCacheCopy1(PROCOID, ObjectIdGetDatum(funcOid));
+		if (!HeapTupleIsValid(tup))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_FUNCTION),
+					 errmsg("function \"%s\" was concurrently dropped",
+							NameListToString(stmt->func->objname))));
+
+		procForm = (Form_pg_proc) GETSTRUCT(tup);
+
+		/* Permission check: must own function */
+		if (!object_ownercheck(ProcedureRelationId, funcOid, GetUserId()))
+			aclcheck_error(ACLCHECK_NOT_OWNER, stmt->objtype,
+						   NameListToString(stmt->func->objname));
+
+		/*
+		 * Aggregates were already rejected on the pre-lock tuple, and routine
+		 * kind cannot change for an existing pg_proc OID.
+		 */
+		Assert(procForm->prokind != PROKIND_AGGREGATE);
+	}
+
+	old_volatile = procForm->provolatile;
+	old_strict = procForm->proisstrict;
 	if (volatility_item)
 		procForm->provolatile = interpret_func_volatility(volatility_item);
 	if (strict_item)
 		procForm->proisstrict = boolVal(strict_item->arg);
+	proof_props_changed = procForm->provolatile != old_volatile ||
+		procForm->proisstrict != old_strict;
 	if (security_def_item)
 		procForm->prosecdef = boolVal(security_def_item->arg);
 	if (leakproof_item)
@@ -1544,6 +1587,16 @@ AlterFunction(ParseState *pstate, AlterFunctionStmt *stmt)
 
 	table_close(rel, NoLock);
 	heap_freetuple(tup);
+
+	/*
+	 * Stored key-join proofs may rely on this function's volatility or
+	 * strictness; recheck them and fail if one no longer holds.
+	 */
+	if (proof_props_changed)
+	{
+		CommandCounterIncrement();
+		RevalidateDependentKeyJoinObjectsOnProcedure(funcOid);
+	}
 
 	return address;
 }

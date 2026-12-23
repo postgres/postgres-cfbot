@@ -17,12 +17,14 @@
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_rewrite.h"
+#include "commands/keyjoin.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_utilcmd.h"
@@ -162,8 +164,10 @@ InsertRule(const char *rulname,
 	 * Also install dependencies on objects referenced in action and qual.
 	 */
 	CheckUsageOnTypesInExpr((Node *) action, NIL, GetUserId());
+	CheckPrivilegesOnKeyJoinProofs((Node *) action, GetUserId());
 	recordDependencyOnExpr(&myself, (Node *) action, NIL,
 						   DEPENDENCY_NORMAL);
+	recordDependencyOnKeyJoinProofs(&myself, (Node *) action);
 
 	if (event_qual != NULL)
 	{
@@ -172,8 +176,10 @@ InsertRule(const char *rulname,
 
 		qry = getInsertSelectQuery(qry, NULL);
 		CheckUsageOnTypesInExpr(event_qual, qry->rtable, GetUserId());
+		CheckPrivilegesOnKeyJoinProofs(event_qual, GetUserId());
 		recordDependencyOnExpr(&myself, event_qual, qry->rtable,
 							   DEPENDENCY_NORMAL);
+		recordDependencyOnKeyJoinProofs(&myself, event_qual);
 	}
 
 	/* Post creation hook for new rule */
@@ -477,6 +483,13 @@ DefineQueryRewrite(const char *rulename,
 		 * rule.
 		 */
 		SetRelationRuleStatus(event_relid, true);
+	}
+
+	/* Recheck the FOR KEY proofs that go through a replaced view. */
+	if (replace && event_type == CMD_SELECT)
+	{
+		CommandCounterIncrement();
+		RevalidateDependentKeyJoinObjectsOnRelation(event_relid);
 	}
 
 	ObjectAddressSet(address, RewriteRelationId, ruleId);

@@ -1,0 +1,19 @@
+Parsed test spec with 3 sessions
+
+starting permutation: create_view drop_idx release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT co.customer_id, co.order_id, i.id AS invoice_id
+	FROM key_join.customers_orders_v co
+	JOIN key_join.invoices_v i FOR KEY co (customer_id) <- i (customer_id);
+ <waiting ...>
+step drop_idx: 
+	DROP INDEX CONCURRENTLY key_join.orders_customer_id_bare_idx;
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+step create_view: <... completed>
+step drop_idx: <... completed>
+ERROR:  cannot drop index key_join.orders_customer_id_bare_idx because other objects depend on it

@@ -1,0 +1,13 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_enable_rls s2_alter_view s1_commit
+step s1_begin: BEGIN;
+step s1_enable_rls: ALTER TABLE key_join.t ENABLE ROW LEVEL SECURITY;
+step s2_alter_view: ALTER VIEW key_join.v SET (security_barrier = true);
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_alter_view s2_enable_rls s1_commit
+step s1_begin: BEGIN;
+step s1_alter_view: ALTER VIEW key_join.v SET (security_barrier = true);
+step s2_enable_rls: ALTER TABLE key_join.t ENABLE ROW LEVEL SECURITY;
+step s1_commit: COMMIT;

@@ -11,7 +11,7 @@ PGFILEDESC = "injection_points - facility for injection points"
 
 EXTRA_INSTALL = contrib/test_decoding
 
-REGRESS = injection_points hashagg portal_bind reindex_conc vacuum
+REGRESS = injection_points hashagg key_join portal_bind reindex_conc vacuum
 REGRESS_OPTS = --dlpath=$(top_builddir)/src/test/regress
 
 # wait_cleanup terminates another backend, whose FATAL message can be lost
@@ -39,7 +39,15 @@ ISOLATION = basic \
 	    $(WAIT_CLEANUP_TST) \
 	    heap_lock_update \
 	    on_conflict_probe_window \
-	    multixact-aborted-updater
+	    multixact-aborted-updater \
+	    key_join_proof_race_bucket \
+	    key_join_proof_race_filter_function_prelock \
+	    key_join_proof_race_filter_operator_prelock \
+	    key_join_proof_race_indexes \
+	    key_join_proof_race_producer_view \
+	    key_join_proof_race_relation_facts \
+	    key_join_stale_function_dependency \
+	    key_join_cached_plan_inherit
 
 # some isolation tests require wal_level=replica
 ISOLATION_OPTS = --temp-config $(top_srcdir)/src/test/modules/injection_points/extra.conf

@@ -1244,6 +1244,9 @@ retry:
 	relation->rd_fkeylist = NIL;
 	relation->rd_fkeyvalid = false;
 
+	/* nor are constraint OIDs */
+	relation->rd_conoids = NULL;
+
 	/* TOAST type data is not loaded till asked for */
 	relation->rd_toastchunkidtype = InvalidOid;
 
@@ -2510,6 +2513,8 @@ RelationDestroyRelation(Relation relation, bool remember_tupdesc)
 	}
 	FreeTriggerDesc(relation->trigdesc);
 	list_free_deep(relation->rd_fkeylist);
+	if (relation->rd_conoids)
+		pfree(relation->rd_conoids);
 	list_free(relation->rd_indexlist);
 	list_free(relation->rd_statlist);
 	bms_free(relation->rd_keyattr);
@@ -4844,6 +4849,137 @@ RelationGetFKeyList(Relation relation)
 }
 
 /*
+ * RelationGetConstraintOids -- get the not-null and unique constraint OIDs
+ *
+ * The OIDs are collected only if someone requests them.  We scan
+ * pg_constraint once and keep the result in rd_conoids, so that we won't
+ * have to compute it again.  Any change to a pg_constraint row of the
+ * relation sends a relcache inval (see CacheInvalidateHeapTupleCommon),
+ * which frees rd_conoids, so that we recompute it on next request.
+ *
+ * CAUTION: the result is part of the relcache's data and could vanish in a
+ * relcache entry reset.  Callers must take what they need from it before
+ * doing anything that might trigger a cache flush.
+ */
+static RelationConstraintOids *
+RelationGetConstraintOids(Relation relation)
+{
+	int			natts = RelationGetNumberOfAttributes(relation);
+	Oid		   *notnull;
+	List	   *indexoids = NIL;
+	List	   *index_conoids = NIL;
+	Relation	conrel;
+	SysScanDesc conscan;
+	ScanKeyData skey;
+	HeapTuple	htup;
+	RelationConstraintOids *result;
+	Size		size;
+	int			n;
+
+	if (relation->rd_conoids)
+		return relation->rd_conoids;
+
+	/* Scan into local memory first, so an error leaks nothing in the cache */
+	notnull = palloc0_array(Oid, natts > 0 ? natts : 1);
+	ScanKeyInit(&skey,
+				Anum_pg_constraint_conrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(RelationGetRelid(relation)));
+	conrel = table_open(ConstraintRelationId, AccessShareLock);
+	conscan = systable_beginscan(conrel, ConstraintRelidTypidNameIndexId, true,
+								 NULL, 1, &skey);
+	while (HeapTupleIsValid(htup = systable_getnext(conscan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(htup);
+
+		switch (con->contype)
+		{
+			case CONSTRAINT_NOTNULL:
+				{
+					AttrNumber	attnum = extractNotNullColumn(htup);
+
+					if (attnum > 0 && attnum <= natts &&
+						!OidIsValid(notnull[attnum - 1]))
+						notnull[attnum - 1] = con->oid;
+					break;
+				}
+			case CONSTRAINT_PRIMARY:
+			case CONSTRAINT_UNIQUE:
+				/* These own their index; FKs set conindid to another one. */
+				if (OidIsValid(con->conindid))
+				{
+					indexoids = lappend_oid(indexoids, con->conindid);
+					index_conoids = lappend_oid(index_conoids, con->oid);
+				}
+				break;
+			default:
+				break;
+		}
+	}
+	systable_endscan(conscan);
+	table_close(conrel, AccessShareLock);
+
+	n = list_length(indexoids);
+	size = MAXALIGN(sizeof(RelationConstraintOids)) +
+		sizeof(Oid) * (natts + 2 * n);
+	result = MemoryContextAlloc(CacheMemoryContext, size);
+	result->natts = natts;
+	result->notnull = (Oid *) ((char *) result +
+							   MAXALIGN(sizeof(RelationConstraintOids)));
+	result->nindexes = n;
+	result->indexoids = result->notnull + natts;
+	result->index_conoids = result->indexoids + n;
+	memcpy(result->notnull, notnull, sizeof(Oid) * natts);
+	for (int i = 0; i < n; i++)
+	{
+		result->indexoids[i] = list_nth_oid(indexoids, i);
+		result->index_conoids[i] = list_nth_oid(index_conoids, i);
+	}
+	pfree(notnull);
+	list_free(indexoids);
+	list_free(index_conoids);
+
+	relation->rd_conoids = result;
+	return result;
+}
+
+/*
+ * RelationGetNotNullConstraintOid -- OID of a column's not-null constraint
+ *
+ * Returns InvalidOid if the column has none.  The constraint may be invalid
+ * or not enforced; callers check pg_constraint.
+ */
+Oid
+RelationGetNotNullConstraintOid(Relation relation, AttrNumber attnum)
+{
+	RelationConstraintOids *conoids = RelationGetConstraintOids(relation);
+
+	if (attnum <= 0 || attnum > conoids->natts)
+		return InvalidOid;
+	return conoids->notnull[attnum - 1];
+}
+
+/*
+ * RelationGetUniqueIndexConstraintOid -- OID of the constraint owning an index
+ *
+ * Like get_index_constraint(), for a unique index of this relation, but
+ * cached.  Returns the primary key or unique constraint owning the index, or
+ * InvalidOid if there is none.  Exclusion constraints are not tracked.
+ */
+Oid
+RelationGetUniqueIndexConstraintOid(Relation relation, Oid indexoid)
+{
+	RelationConstraintOids *conoids = RelationGetConstraintOids(relation);
+
+	for (int i = 0; i < conoids->nindexes; i++)
+	{
+		if (conoids->indexoids[i] == indexoid)
+			return conoids->index_conoids[i];
+	}
+	return InvalidOid;
+}
+
+/*
  * RelationGetIndexList -- get a list of OIDs of indexes on this relation
  *
  * The index list is created only if someone requests it.  We scan pg_index
@@ -6606,6 +6742,7 @@ load_relcache_init_file(bool shared)
 		rel->rd_statlist = NIL;
 		rel->rd_fkeyvalid = false;
 		rel->rd_fkeylist = NIL;
+		rel->rd_conoids = NULL;
 		rel->rd_createSubid = InvalidSubTransactionId;
 		rel->rd_newRelfilelocatorSubid = InvalidSubTransactionId;
 		rel->rd_firstRelfilelocatorSubid = InvalidSubTransactionId;

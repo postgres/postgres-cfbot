@@ -565,3 +565,8 @@ ECPG: block limit_clause LIMIT select_limit_value ',' select_offset_value
 	}
 ECPG: rule SignedIconst Iconst
 	| civar
+ECPG: block join_qual FOR KEY qualified_name '(' name_list ')' '<' '-' qualified_name '(' name_list ')'
+	{
+		/* The backend wants <- without anything in between. */
+		@$ = cat_str(10, "for key", @3, "(", @5, ")", "<-", @9, "(", @11, ")");
+	}

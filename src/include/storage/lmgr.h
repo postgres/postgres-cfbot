@@ -101,6 +101,8 @@ extern bool ConditionalLockDatabaseObject(Oid classid, Oid objid,
 extern void UnlockDatabaseObject(Oid classid, Oid objid, uint16 objsubid,
 								 LOCKMODE lockmode);
 
+#define KEYJOIN_INHERIT_SHAPE_OBJSUBID	0xFFFF
+
 /* Lock a shared-across-databases object (other than a relation) */
 extern void LockSharedObject(Oid classid, Oid objid, uint16 objsubid,
 							 LOCKMODE lockmode);

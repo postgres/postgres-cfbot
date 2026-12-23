@@ -1,0 +1,98 @@
+Parsed test spec with 3 sessions
+
+starting permutation: create_view drop_fk release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_id, o.id AS order_id,
+		   o.customer_id AS order_customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step drop_fk: 
+	ALTER TABLE key_join.orders DROP CONSTRAINT orders_customer_id_fkey;
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+step create_view: <... completed>
+step drop_fk: <... completed>
+ERROR:  cannot drop constraint orders_customer_id_fkey on table key_join.orders because other objects depend on it
+
+starting permutation: create_view drop_not_null release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_id, o.id AS order_id,
+		   o.customer_id AS order_customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step drop_not_null: 
+	ALTER TABLE key_join.orders ALTER COLUMN customer_id DROP NOT NULL;
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+step create_view: <... completed>
+step drop_not_null: <... completed>
+ERROR:  cannot drop constraint orders_customer_id_not_null on table key_join.orders because other objects depend on it
+
+starting permutation: create_view drop_pk_cascade release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_id, o.id AS order_id,
+		   o.customer_id AS order_customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step drop_pk_cascade: 
+	ALTER TABLE key_join.customers DROP CONSTRAINT customers_pkey CASCADE;
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+ddl: NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to constraint orders_customer_id_fkey on table key_join.orders
+drop cascades to view key_join.consumer
+step create_view: <... completed>
+step drop_pk_cascade: <... completed>
+
+starting permutation: create_view enable_rls release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_id, o.id AS order_id,
+		   o.customer_id AS order_customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step enable_rls: 
+	ALTER TABLE key_join.customers ENABLE ROW LEVEL SECURITY;
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+step create_view: <... completed>
+step enable_rls: <... completed>
+ERROR:  key join from o to c cannot be proven
+
+starting permutation: create_view add_inherits release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_id, o.id AS order_id,
+		   o.customer_id AS order_customer_id
+	FROM key_join.customers_v c
+	LEFT JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step add_inherits: 
+	CREATE TABLE key_join.vip_customers () INHERITS (key_join.customers);
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+step create_view: <... completed>
+step add_inherits: <... completed>
+ERROR:  key join from o to c cannot be proven
