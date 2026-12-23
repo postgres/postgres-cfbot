@@ -3488,6 +3488,15 @@ description | Waiting for a newly initialized WAL file to reach durable storage
     corresponding I/O operations in case <varname>track_io_timing</varname>
     was not enabled for the entire time since the last stats reset.
    </para>
+   <para>
+    Known limitation: with asynchronous I/O, these columns track the time a
+    backend spent waiting for its I/O to complete.  In rare circumstances,
+    such as when the I/O worker submission queue is full with
+    <literal>io_method=worker</literal>, or when the kernel executes a small
+    buffered read as part of its submission with
+    <literal>io_method=io_uring</literal>, <structfield>read_time</structfield>
+    can be lower than the time actually spent on reading.
+   </para>
   </note>
 
 
@@ -3522,6 +3531,14 @@ description | Waiting for a newly initialized WAL file to reach durable storage
    With asynchronous I/O, a read that had already completed in the background
    by the time the backend needed its result is recorded with only its
    submission time and appears in the lowest buckets.
+   Known limitation: with asynchronous I/O, this view tracks the time a
+   backend spent waiting for its I/O to complete.  In rare circumstances,
+   such as when the I/O worker submission queue is full with
+   <literal>io_method=worker</literal>, or when the kernel executes a small
+   buffered read as part of its submission with
+   <literal>io_method=io_uring</literal>, the time recorded for some reads
+   can be lower than the time actually spent on reading, so they might be
+   recorded in lower latency buckets than their actual latency.
   </para>
 
   <para>
