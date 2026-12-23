@@ -92,6 +92,11 @@ update people set fn.first = 'Jack';
 
 select (fn).first, substr((fn).last, 1, 20), length((fn).last) from people;
 
+-- After DROP COLUMN, old and new rows should form values of the same size.
+alter table pp drop column f1;
+insert into pp default values;
+select count(distinct pg_column_size(pp)) = 1 as same_size from pp;
+
 -- Test row comparison semantics.  Prior to PG 8.2 we did this in a totally
 -- non-spec-compliant way.
 
