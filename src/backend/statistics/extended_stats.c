@@ -1898,7 +1898,7 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 
 		if (is_or)
 		{
-			bool	   *or_matches = NULL;
+			MCVMatchedResult	   *or_matches = NULL;
 			Selectivity simple_or_sel = 0.0,
 						stat_sel = 0.0;
 			MCVList    *mcv_list;
