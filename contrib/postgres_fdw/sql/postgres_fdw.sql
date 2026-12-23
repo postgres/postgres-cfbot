@@ -3077,6 +3077,16 @@ update utrtest set a = 1 where a = 2 returning *;
 -- The new values are concatenated with ' triggered !'
 update utrtest set a = 1 where a = 2 returning *;
 
+-- Initial pruning removes the foreign partition from the scan.  Fetch
+-- the value changed by the remote trigger when routing a row back to it.
+delete from utrtest;
+insert into utrtest values (2, 'qux');
+set plan_cache_mode = force_generic_plan;
+prepare utr_move(int) as update utrtest set a = 1 where a = $1 returning *;
+execute utr_move(2);
+deallocate utr_move;
+reset plan_cache_mode;
+
 drop trigger loct_br_insert_trigger on loct;
 
 -- We can move rows to a foreign partition that has been updated already,

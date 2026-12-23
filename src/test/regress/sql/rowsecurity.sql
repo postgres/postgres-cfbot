@@ -2663,6 +2663,28 @@ reset rls_test.blah;
 drop function rls_f(text);
 drop table rls_t, test_t;
 
+-- Check a permitted move after initial pruning.  The destination has
+-- payload in the first column, and only its value satisfies the policy.
+CREATE TABLE rls_move (pkey int, payload int) PARTITION BY LIST (pkey);
+CREATE TABLE rls_move_1 PARTITION OF rls_move FOR VALUES IN (1);
+CREATE TABLE rls_move_2 PARTITION OF rls_move FOR VALUES IN (2);
+CREATE TABLE rls_move_3 (payload int, pkey int);
+ALTER TABLE rls_move ATTACH PARTITION rls_move_3 FOR VALUES IN (3);
+INSERT INTO rls_move VALUES (2, 20);
+ALTER TABLE rls_move ENABLE ROW LEVEL SECURITY;
+CREATE POLICY rls_move_pol ON rls_move USING (true) WITH CHECK (payload > 10);
+GRANT SELECT, UPDATE ON rls_move TO regress_rls_alice;
+SET ROLE regress_rls_alice;
+SET plan_cache_mode = force_generic_plan;
+PREPARE rls_move_upd(int) AS UPDATE rls_move SET pkey = 3 WHERE pkey = $1;
+EXECUTE rls_move_upd(2);
+DEALLOCATE rls_move_upd;
+RESET plan_cache_mode;
+UPDATE rls_move SET payload = 0 WHERE pkey = 3;
+SELECT pkey, payload FROM rls_move;
+RESET ROLE;
+DROP TABLE rls_move;
+
 --
 -- Clean up objects
 --
