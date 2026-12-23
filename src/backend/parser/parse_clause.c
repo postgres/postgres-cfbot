@@ -2434,7 +2434,9 @@ addGroupingTarget(GroupClauseState *gcs, TargetEntry *tle,
  * Looking up the targetlist entry is the only step in which the SQL92 and
  * SQL99 interpretations of a grouping item differ (SQL92 additionally allows
  * output-column names and numbers).  If the expression is not already in the
- * targetlist, it is added as a resjunk entry.
+ * targetlist, it is added as a resjunk entry.  Items supplied by GROUP BY
+ * ALL (see groupByAllTargets) are already targetlist entries, so they need
+ * no lookup.
  *
  * If seen_local is not NULL, the item belongs to a list within which
  * duplicates (GROUP BY x, x) can be eliminated, and *seen_local tracks the
@@ -2452,7 +2454,10 @@ transformGroupingItem(GroupClauseState *gcs, Node *gexpr,
 	TargetEntry *tle;
 	Index		ref;
 
-	if (gcs->useSQL99)
+	/* Items supplied by GROUP BY ALL are already targetlist entries */
+	if (IsA(gexpr, TargetEntry))
+		tle = (TargetEntry *) gexpr;
+	else if (gcs->useSQL99)
 		tle = findTargetlistEntrySQL99(gcs->pstate, gexpr,
 									   gcs->targetlist, gcs->exprKind);
 	else
@@ -2558,6 +2563,59 @@ transformGroupingSet(GroupClauseState *gcs, GroupingSet *gset, bool toplevel)
 
 
 /*
+ * groupByAllTargets -
+ *	  build the implicit grouping list for GROUP BY ALL
+ *
+ * GROUP BY ALL groups by every non-junk targetlist entry that does not
+ * contain an aggregate or window function of the current query level.  The
+ * entries themselves are returned as the grouping items, to be passed to
+ * transformGroupClause() in place of an explicit list, so they go through
+ * exactly the same code path as an explicitly written GROUP BY list; in
+ * particular, an entry that also appears in ORDER BY inherits that item's
+ * equality and ordering semantics, just as it would if spelled out.
+ *
+ * If no entry qualifies, the SQL standard says to treat the clause as
+ * "GROUP BY ()", so return an empty grouping set in that case.  This means
+ * the whole input forms a single group, even if it is empty.
+ */
+List *
+groupByAllTargets(ParseState *pstate, List *targetlist)
+{
+	List	   *result = NIL;
+
+	foreach_node(TargetEntry, tle, targetlist)
+	{
+		/* Ignore junk TLEs */
+		if (tle->resjunk)
+			continue;
+
+		/*
+		 * TLEs containing aggregates are not okay to add to GROUP BY (compare
+		 * checkTargetlistEntrySQL92).  But the SQL standard directs us to
+		 * skip them, so it's fine.
+		 */
+		if (pstate->p_hasAggs &&
+			contain_aggs_of_level((Node *) tle->expr, 0))
+			continue;
+
+		/*
+		 * Likewise, TLEs containing window functions are not okay to add to
+		 * GROUP BY, and the SQL standard directs us to skip them.
+		 */
+		if (pstate->p_hasWindowFuncs &&
+			contain_windowfuncs((Node *) tle->expr))
+			continue;
+
+		result = lappend(result, tle);
+	}
+
+	if (result == NIL)
+		result = list_make1(makeGroupingSet(GROUPING_SET_EMPTY, NIL, -1));
+
+	return result;
+}
+
+/*
  * transformGroupClause -
  *	  transform a GROUP BY clause
  *
@@ -2593,6 +2651,9 @@ transformGroupingSet(GroupClauseState *gcs, GroupingSet *gset, bool toplevel)
  * sets, or an explicit GROUP BY (). This has the same effect as specifying
  * aggregates or a HAVING clause with no GROUP BY; the output is one row per
  * grouping set even if the input is empty.
+ *
+ * For GROUP BY ALL, the caller passes the list built by groupByAllTargets()
+ * as grouplist, and it is then processed like any other.
  *
  * Returns the transformed (flat) groupClause.
  *
