@@ -37,6 +37,7 @@
 #include "storage/shmem.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
+#include "utils/injection_point.h"
 #include "utils/pidfile.h"
 
 
@@ -104,6 +105,8 @@ static void IpcMemoryDelete(int status, Datum shmId);
 static IpcMemoryState PGSharedMemoryAttach(IpcMemoryId shmId,
 										   void *attachAt,
 										   PGShmemHeader **addr);
+static void *TryAnonymousSegment(List *subsegments, Size *size, Size page_size,
+								 int flags);
 
 
 /*
@@ -590,19 +593,64 @@ check_huge_page_size(int *newval, void **extra, GucSource source)
 }
 
 /*
+ * Get the page size being used by the shared memory.
+ *
+ * The function should be called only after the shared memory has been setup.
+ */
+size_t
+GetOSPageSize(void)
+{
+	size_t		os_page_size;
+
+	Assert(huge_pages_status != HUGE_PAGES_UNKNOWN);
+
+	os_page_size = sysconf(_SC_PAGESIZE);
+
+	/* If huge pages are actually in use, use huge page size */
+	if (huge_pages_status == HUGE_PAGES_ON)
+		GetHugePageSize(&os_page_size, NULL);
+
+	return os_page_size;
+}
+
+/*
  * Creates an anonymous mmap()ed shared memory segment.
  *
- * Pass the requested size in *size.  This function will modify *size to the
- * actual size of the allocation, if it ends up allocating a segment that is
- * larger than requested.
+ * ... with the given subsegment allocated one after the other in that segment.
+ *
+ * The function allocates address space large enough to cover all the
+ * subsegments. Each subsegment gets address space worth its maximum size.
+ * Memory pages covering the initial size of each subsegment against its address
+ * space. The address space between the initial end of the segment and the
+ * maximal end of the segment remains reserved but not populated. Since these
+ * ends need not be page aligned, we round them to page boundaries as needed.
+ * This means that memory after the initial end upto the immediate page boundary
+ * will be allocated.  Also the memory page containing the maximal end of the
+ * structure will be allocated for the next subsegment.
+ *
+ * The function first tries to allocate the segment using huge pages if
+ * requested, and falls back to ordinary pages if that fails. It uses the
+ * TryAnonymousSegment() helper function to create anonymous segments and
+ * allocate memory pages according to the given memory layout in both cases.
+ *
+ * The size of the memory segment is returned through the 'size'.  The memory
+ * page size used is returned in `page_size`.
  */
 static void *
-CreateAnonymousSegment(Size *size)
+CreateAnonymousSegment(List *subsegments, Size *size, Size *page_size)
 {
-	Size		allocsize = *size;
+	Size		allocsize;
 	void	   *ptr = MAP_FAILED;
 	int			mmap_errno = 0;
 	int			mmap_flags = MAP_SHARED | MAP_ANONYMOUS | MAP_HASSEMAPHORE;
+
+#ifdef HAVE_RESIZABLE_SHMEM
+	if (list_length(subsegments) > 1)
+		mmap_flags |= MAP_NORESERVE;
+#else
+	if (list_length(subsegments) > 1)
+		elog(FATAL, "resizable shared memory is not supported on this platform");
+#endif
 
 #ifndef MAP_HUGETLB
 	/* PGSharedMemoryCreate should have dealt with this case */
@@ -610,23 +658,17 @@ CreateAnonymousSegment(Size *size)
 #else
 	if (huge_pages == HUGE_PAGES_ON || huge_pages == HUGE_PAGES_TRY)
 	{
-		/*
-		 * Round up the request size to a suitable large value.
-		 */
 		Size		hugepagesize;
 		int			huge_mmap_flags;
 
 		GetHugePageSize(&hugepagesize, &huge_mmap_flags);
-
-		if (allocsize % hugepagesize != 0)
-			allocsize = add_size(allocsize, hugepagesize - (allocsize % hugepagesize));
-
-		ptr = mmap(NULL, allocsize, PROT_READ | PROT_WRITE,
-				   mmap_flags | huge_mmap_flags, -1, 0);
+		ptr = TryAnonymousSegment(subsegments, &allocsize, hugepagesize,
+								  mmap_flags | huge_mmap_flags);
 		mmap_errno = errno;
+		if (ptr != MAP_FAILED)
+			*page_size = hugepagesize;
 		if (huge_pages == HUGE_PAGES_TRY && ptr == MAP_FAILED)
-			elog(DEBUG1, "mmap(%zu) with MAP_HUGETLB failed, huge pages disabled: %m",
-				 allocsize);
+			elog(DEBUG1, "could not allocate huge-page shared memory, falling back to ordinary pages: %m");
 	}
 #endif
 
@@ -640,13 +682,8 @@ CreateAnonymousSegment(Size *size)
 
 	if (ptr == MAP_FAILED && huge_pages != HUGE_PAGES_ON)
 	{
-		/*
-		 * Use the original size, not the rounded-up value, when falling back
-		 * to non-huge pages.
-		 */
-		allocsize = *size;
-		ptr = mmap(NULL, allocsize, PROT_READ | PROT_WRITE,
-				   mmap_flags, -1, 0);
+		*page_size = sysconf(_SC_PAGESIZE);
+		ptr = TryAnonymousSegment(subsegments, &allocsize, *page_size, mmap_flags);
 		mmap_errno = errno;
 	}
 
@@ -654,7 +691,7 @@ CreateAnonymousSegment(Size *size)
 	{
 		errno = mmap_errno;
 		ereport(FATAL,
-				(errmsg("could not map anonymous shared memory: %m"),
+				(errmsg("could not create anonymous shared memory segment: %m"),
 				 (mmap_errno == ENOMEM) ?
 				 errhint("This error usually means that PostgreSQL's request "
 						 "for a shared memory segment exceeded available memory, "
@@ -667,6 +704,225 @@ CreateAnonymousSegment(Size *size)
 
 	*size = allocsize;
 	return ptr;
+}
+
+/*
+ * Returns pointer to the anonymous shared memory segment when it successfully
+ * maps the address space and allocates the memory covering the initial
+ * requirement against each subsegment. MAP_FAILED otherwise.
+ *
+ * `flags` is used to map the memory segment and `page_size` is used to allocate
+ * memory pages against the mapped segment.  The function does not verify the
+ * consistency between these two parameters.
+ *
+ * In case the memory allocation fails against any of the subsegments, the
+ * successful allocations for previous subsegments are released.
+ *
+ * PGSharedMemoryProcessLayout() performs the actual memory allocation for the
+ * subsegments.
+ */
+static void *
+TryAnonymousSegment(List *subsegments, Size *size, Size page_size, int flags)
+{
+	void	   *ptr;
+#ifdef HAVE_RESIZABLE_SHMEM
+	Size		initial_size;
+	Size		minimum_size;
+#endif
+
+	/*
+	 * The address space to be reserved spans till the maximum end of the last
+	 * subsegment.
+	 */
+	*size = ((PGShmemSubsegment *) llast(subsegments))->maximum_end;
+
+	/*
+	 * Round up to the nearest page boundary since the memory will be
+	 * allocated in pages anyway.
+	 */
+	if (*size % page_size != 0)
+		*size = add_size(*size, page_size - (*size % page_size));
+
+	ptr = mmap(NULL, *size, PROT_READ | PROT_WRITE, flags, -1, 0);
+	if (ptr == MAP_FAILED)
+		return MAP_FAILED;
+
+#ifdef HAVE_RESIZABLE_SHMEM
+
+	/*
+	 * If we are not using MAP_NORESERVE, memory is reserved by mmap() itself
+	 * nothing more to do.
+	 */
+	if ((flags & MAP_NORESERVE) == 0)
+	{
+		/*
+		 * When there are more than one subsegment, we should be using
+		 * MAP_NORESERVE lest we allocate more memory than necessary
+		 * initially.
+		 */
+		Assert(list_length(subsegments) == 1);
+		return ptr;
+	}
+
+	if (!PGSharedMemoryProcessLayout(subsegments, page_size, ptr,
+									 &initial_size, &minimum_size))
+	{
+		int			save_errno = errno;
+
+		/* Also releases pages populated before a partial allocation failure. */
+		if (munmap(ptr, *size) != 0)
+			elog(FATAL, "could not unmap failed shared memory allocation: %m");
+		errno = save_errno;
+		return MAP_FAILED;
+	}
+#endif
+
+	return ptr;
+}
+
+/*
+ * Given the memory layout specified by the subsegments, apply the layout in the
+ * address space starting at the given address. When address is NULL, only
+ * calculate the required memory sizes.
+ *
+ * Returns false on a system-call failure, leaving errno set.  The caller must
+ * unmap the segment to release any partial allocation.  The output sizes are
+ * only set on success.  With address == NULL, no system calls are performed.
+ */
+bool
+PGSharedMemoryProcessLayout(List *subsegments, Size page_size, void *address,
+							Size *initial, Size *minimum)
+{
+#ifdef HAVE_RESIZABLE_SHMEM
+	Size		initial_allocated_end = 0;
+	Size		minimum_allocated_end = 0;
+	Size		initial_size = 0;
+	Size		minimum_size = 0;
+#endif
+
+	Assert(page_size > 0);
+
+	/* NULL address is always page-aligned. */
+	Assert(address == (void *) TYPEALIGN(page_size, address));
+
+	/*
+	 * On the platforms which do not support resizable shared memory this
+	 * function will be called only to calculate the required amount of
+	 * memory. We don't expect multiple subsegments as well as a mapped
+	 * address in those cases, and the single subsegment must be fixed-size.
+	 */
+#define RETURN_FIXED_SHMEM_LAYOUT() \
+	do { \
+		PGShmemSubsegment *segment; \
+		Size		size; \
+		\
+		Assert(address == NULL && list_length(subsegments) == 1); \
+		segment = linitial(subsegments); \
+		Assert(segment->start == 0); \
+		Assert(segment->minimum_end == segment->initial_end && \
+			   segment->maximum_end == segment->initial_end); \
+		size = segment->initial_end; \
+		if (size % page_size != 0) \
+			size = add_size(size, page_size - (size % page_size)); \
+		*initial = *minimum = size; \
+		return true; \
+	} while (0)
+
+	/* We do not support resizable shared memory for SysV segments. */
+	if (shared_memory_type == SHMEM_TYPE_SYSV)
+		RETURN_FIXED_SHMEM_LAYOUT();
+
+#ifndef HAVE_RESIZABLE_SHMEM
+	RETURN_FIXED_SHMEM_LAYOUT();
+#else
+
+	/*
+	 * For every subsegment, calculate the boundaries of the memory hole
+	 * towards the end of the segment. Since we allocate memory in pages,
+	 * round up the initial and minimum ends to the nearest page boundary. If
+	 * a subsegment has its maximal end in the middle of a page, that page
+	 * will be allocated because of the next subsegment. Consider all these
+	 * paddings when calculating the initial and minimum memory requirements.
+	 */
+	foreach_ptr(PGShmemSubsegment, segment, subsegments)
+	{
+		Size		maximum_end = segment->maximum_end;
+		Size		initial_end = TYPEALIGN(page_size, segment->initial_end);
+		Size		minimum_end = TYPEALIGN(page_size, segment->minimum_end);
+		Size		hole_end = TYPEALIGN_DOWN(page_size, maximum_end);
+		Size		segment_end = maximum_end;
+
+		Assert(segment->start <= segment->minimum_end);
+		Assert(segment->minimum_end <= segment->initial_end);
+		Assert(segment->initial_end <= segment->maximum_end);
+
+		/*
+		 * Allocate memory for the initial portion of the subsegment, if not
+		 * already allocated.
+		 */
+		if (initial_end > initial_allocated_end)
+		{
+			if (address != NULL &&
+				madvise((char *) address + initial_allocated_end,
+						initial_end - initial_allocated_end,
+						MADV_POPULATE_WRITE) != 0)
+				return false;
+			initial_size = add_size(initial_size,
+									initial_end - initial_allocated_end);
+		}
+		if (minimum_end > minimum_allocated_end)
+			minimum_size = add_size(minimum_size,
+									minimum_end - minimum_allocated_end);
+
+		/*
+		 * Render the unused part ofthe subsegment as inaccessible. If the
+		 * maximum end of the subsegment is not page-aligned, the page where
+		 * it lands will be shared by the next subsegment. In that case leave
+		 * that page accessible.
+		 */
+		if (address != NULL && initial_end < hole_end &&
+			mprotect((char *) address + initial_end, hole_end - initial_end,
+					 PROT_NONE) != 0)
+			return false;
+
+		initial_allocated_end = Max(initial_end, hole_end);
+		minimum_allocated_end = Max(minimum_end, hole_end);
+
+		/*
+		 * Align the end of the segment to the nearest page boundary, if
+		 * required. Adjust the sizes to consider the padding upto the maximal
+		 * end.
+		 */
+		if (segment_end % page_size != 0)
+			segment_end = add_size(segment_end,
+								   page_size - (segment_end % page_size));
+
+		/* Retain the possibly shared page at an unaligned maximum end. */
+		if (segment_end > initial_allocated_end)
+		{
+			if (address != NULL)
+			{
+				Assert(segment_end - initial_allocated_end == page_size);
+				if (madvise((char *) address + initial_allocated_end,
+							segment_end - initial_allocated_end,
+							MADV_POPULATE_WRITE) != 0)
+					return false;
+			}
+			initial_size = add_size(initial_size,
+									segment_end - initial_allocated_end);
+		}
+		if (segment_end > minimum_allocated_end)
+			minimum_size = add_size(minimum_size,
+									segment_end - minimum_allocated_end);
+
+		initial_allocated_end = segment_end;
+		minimum_allocated_end = segment_end;
+	}
+	*initial = initial_size;
+	*minimum = minimum_size;
+	return true;
+#endif
+#undef RETURN_FIXED_SHMEM_LAYOUT
 }
 
 /*
@@ -689,9 +945,12 @@ AnonymousShmemDetach(int status, Datum arg)
 /*
  * PGSharedMemoryCreate
  *
- * Create a shared memory segment of the given size and initialize its
- * standard header.  Also, register an on_shmem_exit callback to release
- * the storage.
+ * Create a shared memory segment with the given subsegment layout and
+ * initialize its standard header.  Also, register an on_shmem_exit callback to
+ * release the storage.
+ *
+ * Anonymous shared memory mappings may host multiple resizable subsegments.
+ * Other mappings have a single fixed-size subsegment.
  *
  * Dead Postgres segments pertinent to this DataDir are recycled if found, but
  * we do not fail upon collision with foreign shmem segments.  The idea here
@@ -699,14 +958,15 @@ AnonymousShmemDetach(int status, Datum arg)
  * postmaster or backend.
  */
 PGShmemHeader *
-PGSharedMemoryCreate(Size size,
-					 PGShmemHeader **shim)
+PGSharedMemoryCreate(List *subsegments, PGShmemHeader **shim)
 {
 	IpcMemoryKey NextShmemSegID;
 	void	   *memAddress;
 	PGShmemHeader *hdr;
 	struct stat statbuf;
 	Size		sysvsize;
+	Size		page_size;
+	Size		size;
 
 	/*
 	 * We use the data directory's ID info (inode and device numbers) to
@@ -733,12 +993,9 @@ PGSharedMemoryCreate(Size size,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("huge pages not supported with the current \"shared_memory_type\" setting")));
 
-	/* Room for a header? */
-	Assert(size > MAXALIGN(sizeof(PGShmemHeader)));
-
 	if (shared_memory_type == SHMEM_TYPE_MMAP)
 	{
-		AnonymousShmem = CreateAnonymousSegment(&size);
+		AnonymousShmem = CreateAnonymousSegment(subsegments, &size, &page_size);
 		AnonymousShmemSize = size;
 
 		/* Register on-exit routine to unmap the anonymous segment */
@@ -749,12 +1006,34 @@ PGSharedMemoryCreate(Size size,
 	}
 	else
 	{
-		sysvsize = size;
+		PGShmemSubsegment *subsegment;
+
+		/*
+		 * We do not support resizable shared memory segments when SysV memory
+		 * is used. Hence there should be only one subsegment.
+		 */
+		Assert(list_length(subsegments) == 1);
+		subsegment = linitial(subsegments);
+
+		Assert(subsegment->start == 0);
+		Assert(subsegment->initial_end == subsegment->maximum_end &&
+			   subsegment->minimum_end == subsegment->maximum_end);
+
+		size = subsegment->initial_end;
+		sysvsize = subsegment->initial_end;
+		page_size = sysconf(_SC_PAGESIZE);
 
 		/* huge pages are only available with mmap */
 		SetConfigOption("huge_pages_status", "off",
 						PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
+
+		/* resizable shared memory is only available with mmap */
+		SetConfigOption("have_resizable_shmem", "off",
+						PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
 	}
+
+	/* Room for a header? */
+	Assert(size > MAXALIGN(sizeof(PGShmemHeader)));
 
 	/*
 	 * Loop till we find a free IPC key.  Trust CreateDataDirLockFile() to
@@ -855,6 +1134,7 @@ PGSharedMemoryCreate(Size size,
 	 * Initialize space allocation status for segment.
 	 */
 	hdr->totalsize = size;
+	hdr->page_size = page_size;
 	hdr->content_offset = MAXALIGN(sizeof(PGShmemHeader));
 	*shim = hdr;
 
@@ -990,4 +1270,184 @@ PGSharedMemoryDetach(void)
 				 AnonymousShmem, AnonymousShmemSize);
 		AnonymousShmem = NULL;
 	}
+}
+
+/*
+ * Make sure that the memory of given size from the given address is released.
+ *
+ * The address and size are expected to be page aligned.
+ *
+ * Only supported on platforms that support anonymous shared memory.
+ *
+ * On success returns true. false if system call fails.
+ */
+bool
+PGSharedMemoryEnsureFreed(void *addr, Size size)
+{
+#ifndef HAVE_RESIZABLE_SHMEM
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+#else
+	if (!AnonymousShmem)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("only anonymous shared memory can be freed"));
+
+#ifdef USE_ASSERT_CHECKING
+	{
+		size_t		os_page_size = GetOSPageSize();
+
+		Assert(addr == (void *) TYPEALIGN(os_page_size, addr));
+		Assert(size == TYPEALIGN(os_page_size, size));
+	}
+#endif
+
+	if (madvise(addr, size, MADV_REMOVE) == -1)
+	{
+		ereport(WARNING, errmsg("could not free shared memory: %m"));
+		return false;
+	}
+
+	return true;
+#endif
+}
+
+/*
+ * Make sure that the memory pages worth the given size are allocated at the
+ * given address.
+ *
+ * The address and size are expected to be page aligned.  The caller is
+ * responsible for ensuring that the range is already writable; this function
+ * only populates it.
+ *
+ * Only supported on platforms that support anonymous shared memory.
+ *
+ * Returns true on success, false otherwise. Any partial allocation is rolled
+ * back.
+ */
+bool
+PGSharedMemoryEnsureAllocated(void *addr, Size size)
+{
+#ifndef HAVE_RESIZABLE_SHMEM
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+#else
+	bool		simulate_failure = false;
+	bool		result = true;
+
+	if (!AnonymousShmem)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("only anonymous shared memory can be allocated at runtime"));
+
+#ifdef USE_ASSERT_CHECKING
+	{
+		size_t		os_page_size = GetOSPageSize();
+
+		Assert(addr == (void *) TYPEALIGN(os_page_size, addr));
+		Assert(size == TYPEALIGN(os_page_size, size));
+	}
+#endif
+
+	if (madvise(addr, size, MADV_POPULATE_WRITE) == -1)
+	{
+		ereport(WARNING,
+				errmsg("could not allocate %zu bytes of shared memory at %p: %m",
+					   size, addr));
+		result = false;
+	}
+
+	/*
+	 * Simulate memory allocation failure.
+	 *
+	 * Loading a library could run _PG_init(), whose shared memory requests
+	 * could try to acquire ShmemIndexLock, which the caller might have
+	 * already held. This can lead to self-deadlock. Assume that the caller
+	 * has loaded the injection point and use cached one here.
+	 */
+	if (result)
+		INJECTION_POINT_CACHED("shmem-allocate", &simulate_failure);
+
+	if (simulate_failure)
+	{
+		ereport(WARNING,
+				errmsg("simulated shared memory allocation failure"));
+		result = false;
+	}
+
+	/* Failed population can leave some or all of the pages allocated. */
+	if (!result)
+	{
+		if (madvise(addr, size, MADV_REMOVE) == -1)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYSTEM_ERROR),
+					 errmsg("could not release %zu bytes of shared memory at %p after failed allocation: %m",
+							size, addr)));
+	}
+
+	return result;
+#endif
+}
+
+/*
+ * Set memory protection on the given region of shared memory.
+ *
+ * Makes [rw_start, rw_end) readable and writable, and [rw_end, prot_end)
+ * inaccessible.
+ *
+ * All addresses are expected to be page aligned.
+ *
+ * Only supported on platforms that support resizable shared memory.
+ *
+ * On success returns true, false if system call fails.
+ */
+bool
+PGSharedMemoryProtect(void *rw_start, void *rw_end, void *prot_end)
+{
+#ifndef HAVE_RESIZABLE_SHMEM
+	ereport(ERROR,
+			errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			errmsg("resizable shared memory is not supported on this platform"));
+#else
+
+	if (!AnonymousShmem)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("only anonymous shared memory can be protected at runtime"));
+
+#ifdef USE_ASSERT_CHECKING
+	{
+		size_t		os_page_size = GetOSPageSize();
+
+		Assert(rw_start == (void *) TYPEALIGN(os_page_size, rw_start));
+		Assert(rw_end == (void *) TYPEALIGN(os_page_size, rw_end));
+		Assert(prot_end == (void *) TYPEALIGN(os_page_size, prot_end));
+	}
+#endif
+	Assert(rw_end >= rw_start);
+
+	if (rw_end > rw_start)
+	{
+		if (mprotect(rw_start, (char *) rw_end - (char *) rw_start,
+					 PROT_READ | PROT_WRITE) != 0)
+		{
+			ereport(WARNING, errmsg("could not protect shared memory: %m"));
+			return false;
+		}
+	}
+
+	if (prot_end > rw_end)
+	{
+		if (mprotect(rw_end, (char *) prot_end - (char *) rw_end,
+					 PROT_NONE) != 0)
+		{
+			ereport(WARNING, errmsg("could not protect shared memory: %m"));
+			return false;
+		}
+	}
+
+	return true;
+#endif
 }

@@ -14,6 +14,8 @@
  */
 #include "postgres.h"
 
+#include <unistd.h>
+
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/dsm.h"
@@ -50,33 +52,57 @@ RequestAddinShmemSpace(Size size)
 }
 
 /*
- * CalculateShmemSize
- *		Calculates the amount of shared memory needed.
+ * PlanShmemLayout
+ *		Plan shared memory layout.
+ *
+ * Expected to be called only once after collecting all shared memory requests
+ * but before allocating the shared memory segment at the startup or server
+ * restart.
+ *
+ * It uses ShmemPlanRequestedLayout() to arrange the shared memory requests into
+ * subsegments and adds the final subsegment for any additional memory not
+ * covered by the requests.
+ *
+ * We take some care to ensure that the total size request doesn't overflow
+ * size_t.  If this gets through, we don't need to be so careful during the
+ * actual allocation phase.
+ *
+ * The returned list may be freed after the requested structures have been
+ * initialized.
  */
-Size
-CalculateShmemSize(void)
+List *
+PlanShmemLayout(void)
 {
-	Size		size;
+	List	   *subsegments = ShmemPlanRequestedLayout();
+	PGShmemSubsegment *last = llast(subsegments);
+	size_t		fixed_addins;
 
 	/*
 	 * Size of the Postgres shared-memory block is estimated via moderately-
 	 * accurate estimates for the big hogs, plus 100K for the stuff that's too
 	 * small to bother with estimating.
 	 *
-	 * We take some care to ensure that the total size request doesn't
-	 * overflow size_t.  If this gets through, we don't need to be so careful
-	 * during the actual allocation phase.
+	 * Also include additional requested shmem from preload libraries.
+	 *
+	 * Create a new subsegment for the additional memory if the last
+	 * subsegment is resizable; we need every resizable structure to end the
+	 * subsegment that contains it.
 	 */
-	size = 100000;
-	size = add_size(size, ShmemGetRequestedSize());
+	if (last->maximum_end != last->minimum_end)
+	{
+		Size		start = last->maximum_end;
 
-	/* include additional requested shmem from preload libraries */
-	size = add_size(size, total_addin_request);
+		last = palloc0(sizeof(PGShmemSubsegment));
+		last->start = start;
+		last->minimum_end = last->initial_end = last->maximum_end = start;
+		subsegments = lappend(subsegments, last);
+	}
 
-	/* might as well round it off to a multiple of a typical page size */
-	size = add_size(size, 8192 - (size % 8192));
-
-	return size;
+	fixed_addins = add_size(100000, total_addin_request);
+	last->initial_end = add_size(last->initial_end, fixed_addins);
+	last->minimum_end = add_size(last->minimum_end, fixed_addins);
+	last->maximum_end = add_size(last->maximum_end, fixed_addins);
+	return subsegments;
 }
 
 #ifdef EXEC_BACKEND
@@ -115,24 +141,34 @@ AttachSharedMemoryStructs(void)
 /*
  * CreateSharedMemoryAndSemaphores
  *		Creates and initializes shared memory and semaphores.
+ *
+ * The shared memory is laid out in subsegments specified in the input list.
  */
 void
-CreateSharedMemoryAndSemaphores(void)
+CreateSharedMemoryAndSemaphores(List *subsegments)
 {
 	PGShmemHeader *shim;
 	PGShmemHeader *seghdr;
-	Size		size;
+	int			subsegment_no = 0;
 
 	Assert(!IsUnderPostmaster);
 
-	/* Compute the size of the shared-memory block */
-	size = CalculateShmemSize();
-	elog(DEBUG3, "invoking IpcMemoryCreate(size=%zu)", size);
+	foreach_ptr(PGShmemSubsegment, segment, subsegments)
+	{
+		elog(DEBUG3, "shared memory subsegment %d: initial size=%zu, minimum size=%zu, maximum size=%zu",
+			 subsegment_no, segment->initial_end - segment->start,
+			 segment->minimum_end - segment->start,
+			 segment->maximum_end - segment->start);
+		subsegment_no++;
+	}
 
 	/*
-	 * Create the shmem segment
+	 * Create the shmem segment.
+	 *
+	 * Reserve enough shared address space to accommodate every requested
+	 * structure grown to its maximum size.
 	 */
-	seghdr = PGSharedMemoryCreate(size, &shim);
+	seghdr = PGSharedMemoryCreate(subsegments, &shim);
 
 	/*
 	 * Make sure that huge pages are never reported as "unknown" while the
@@ -157,6 +193,14 @@ CreateSharedMemoryAndSemaphores(void)
 	 */
 	if (shmem_startup_hook)
 		shmem_startup_hook();
+
+	/*
+	 * Make the resizable shared memory structures inaccessible in the
+	 * postmaster. Do this after initializing shared memory. See
+	 * ShmemProtectResizableStructsInPM() for details.
+	 */
+	if (IsPostmasterEnvironment)
+		ShmemProtectResizableStructsInPM();
 }
 
 /*
@@ -183,38 +227,86 @@ RegisterBuiltinShmemCallbacks(void)
  * InitializeShmemGUCs
  *
  * This function initializes runtime-computed GUCs related to the amount of
- * shared memory required for the current configuration.
+ * shared memory required for the current configuration. The shared memory is
+ * planned to be laid out per given subsegments list and the layout is expected
+ * to be computed based on the current configuration.
  */
 void
-InitializeShmemGUCs(void)
+InitializeShmemGUCs(List *subsegments)
 {
 	char		buf[64];
-	Size		size_b;
-	Size		size_mb;
-	Size		hp_size;
+	size_t		initial_b;
+	size_t		min_b;
+	size_t		max_b;
+	size_t		hp_size;
+	size_t		size_mb;
+	Size		page_size;
+#ifdef WIN32
+	SYSTEM_INFO sysinfo;
+#else
+	long		os_page_size;
+#endif
+
+	max_b = ((PGShmemSubsegment *) llast(subsegments))->maximum_end;
 
 	/*
-	 * Calculate the shared memory size and round up to the nearest megabyte.
+	 * Compute the initial and minimum shared memory allocation requirements
+	 * using default page size.
 	 */
-	size_b = CalculateShmemSize();
-	size_mb = add_size(size_b, (1024 * 1024) - 1) / (1024 * 1024);
+#ifdef WIN32
+	GetSystemInfo(&sysinfo);
+	page_size = sysinfo.dwPageSize;
+#else
+	os_page_size = sysconf(_SC_PAGESIZE);
+	if (os_page_size <= 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYSTEM_ERROR),
+				 errmsg("could not determine system page size")));
+	page_size = os_page_size;
+#endif
+	PGSharedMemoryProcessLayout(subsegments, page_size, NULL, &initial_b, &min_b);
+
+	/* Round each size up to the nearest megabyte. */
+	size_mb = add_size(initial_b, (1024 * 1024) - 1) / (1024 * 1024);
 	sprintf(buf, "%zu", size_mb);
-	SetConfigOption("shared_memory_size", buf,
+	SetConfigOption("shared_memory_initial_size", buf,
+					PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
+
+	size_mb = add_size(min_b, (1024 * 1024) - 1) / (1024 * 1024);
+	sprintf(buf, "%zu", size_mb);
+	SetConfigOption("shared_memory_minimum_size", buf,
+					PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
+
+	size_mb = add_size(max_b, (1024 * 1024) - 1) / (1024 * 1024);
+	sprintf(buf, "%zu", size_mb);
+	SetConfigOption("shared_memory_maximum_size", buf,
 					PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
 
 	/*
-	 * Calculate the number of huge pages required.
+	 * Compute the initial and minimum shared memory allocation requirements
+	 * using huge page size.
 	 */
 	GetHugePageSize(&hp_size, NULL);
 	if (hp_size != 0)
 	{
-		Size		hp_required;
+		size_t		hp_required;
 
-		hp_required = size_b / hp_size;
-		if (size_b % hp_size != 0)
-			hp_required = add_size(hp_required, 1);
+		PGSharedMemoryProcessLayout(subsegments, hp_size, NULL,
+									&initial_b, &min_b);
+
+		hp_required = initial_b / hp_size + (initial_b % hp_size != 0);
 		sprintf(buf, "%zu", hp_required);
-		SetConfigOption("shared_memory_size_in_huge_pages", buf,
+		SetConfigOption("shared_memory_initial_size_in_huge_pages", buf,
+						PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
+
+		hp_required = min_b / hp_size + (min_b % hp_size != 0);
+		sprintf(buf, "%zu", hp_required);
+		SetConfigOption("shared_memory_minimum_size_in_huge_pages", buf,
+						PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
+
+		hp_required = max_b / hp_size + (max_b % hp_size != 0);
+		sprintf(buf, "%zu", hp_required);
+		SetConfigOption("shared_memory_maximum_size_in_huge_pages", buf,
 						PGC_INTERNAL, PGC_S_DYNAMIC_DEFAULT);
 	}
 

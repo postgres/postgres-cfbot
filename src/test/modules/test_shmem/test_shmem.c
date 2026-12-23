@@ -7,6 +7,10 @@
  * that is not exercised by any other module in the repository is the
  * allocating (non-DSM) shared memory after postmaster startup.
  *
+ * This file is also shared for testing resizable shared memory allocations
+ * through the same extension. Also the shared memory structure in this file is
+ * used to test that a fixed size shared memory allocation can not be resized.
+ *
  * Copyright (c) 2020-2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
@@ -19,7 +23,9 @@
 
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "storage/ipc.h"
 #include "storage/shmem.h"
+#include "test_resizable_shmem.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/injection_point.h"
@@ -46,6 +52,7 @@ static bool test_shmem_guc_defined = false;
 static void test_shmem_request(void *arg);
 static void test_shmem_init(void *arg);
 static void test_shmem_attach(void *arg);
+static void test_shmem_reset(int code, Datum arg);
 
 static const ShmemCallbacks TestShmemCallbacks = {
 	.flags = SHMEM_CALLBACKS_ALLOW_AFTER_STARTUP,
@@ -78,6 +85,9 @@ test_shmem_init(void *arg)
 	if (attached_or_initialized)
 		elog(ERROR, "attach or initialize already called in this process");
 	attached_or_initialized = true;
+
+	/* Arrange to reset the flag on the postmaster induced restart. */
+	on_shmem_exit(test_shmem_reset, 0);
 }
 
 static void
@@ -93,6 +103,12 @@ test_shmem_attach(void *arg)
 	attached_or_initialized = true;
 }
 
+static void
+test_shmem_reset(int code, Datum arg)
+{
+	attached_or_initialized = false;
+}
+
 void
 _PG_init(void)
 {
@@ -102,7 +118,7 @@ _PG_init(void)
 	{
 		/*
 		 * The minimum size that makes sense is sizeof(TestShmemData), but we
-		 * allow -1 so that we can test passing SHMEM_ATTACH_UNKNOWN_SIZE.
+		 * allow -1 so that we can test SHMEM_ATTACH_UNKNOWN_SIZE.
 		 */
 		DefineCustomIntVariable("test_shmem.area_size",
 								"Size of the shmem area to request.",
@@ -117,7 +133,9 @@ _PG_init(void)
 		MarkGUCPrefixReserved("test_shmem");
 		test_shmem_guc_defined = true;
 	}
+
 	RegisterShmemCallbacks(&TestShmemCallbacks);
+	ResizableShmemInit();
 }
 
 PG_FUNCTION_INFO_V1(get_test_shmem_attach_count);
@@ -130,7 +148,6 @@ get_test_shmem_attach_count(PG_FUNCTION_ARGS)
 		elog(ERROR, "shmem area not yet initialized");
 	PG_RETURN_INT32(TestShmem->attach_count);
 }
-
 
 /*
  * Callback for test_shmem_register().  test_shmem_register() provides the
@@ -183,4 +200,18 @@ test_shmem_register(PG_FUNCTION_ARGS)
 	*attached = new_value;
 
 	PG_RETURN_INT32(old_value);
+}
+
+/*
+ * Attempt to resize the fixed-size shared memory structure.  This should
+ * fail because the structure was not allocated with a maximum_size.
+ */
+PG_FUNCTION_INFO_V1(test_shmem_resize_fixed);
+Datum
+test_shmem_resize_fixed(PG_FUNCTION_ARGS)
+{
+	int32		new_size = PG_GETARG_INT32(0);
+
+	ShmemResizeStruct("test_shmem area", new_size);
+	PG_RETURN_VOID();
 }

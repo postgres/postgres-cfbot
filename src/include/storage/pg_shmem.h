@@ -24,7 +24,36 @@
 #ifndef PG_SHMEM_H
 #define PG_SHMEM_H
 
+#include "nodes/pg_list.h"
 #include "storage/dsm_impl.h"
+
+/*
+ * Structure representing a subsegment of shared memory.
+ *
+ * When creating a shared memory segment, it is logically divided into
+ * subsegments. A subsegment hosts multiple fixed-size structures with an
+ * optional resizable structure at the end. They dictate the memory allocation
+ * against the address space of the shared memory segment during creation. They
+ * do not have any existence or meaning outside that process. All boundaries
+ * are byte offsets from the start of the shared memory segment, with exclusive
+ * ends, without any memory page alignment.
+ */
+typedef struct PGShmemSubsegment
+{
+	Size		start;
+
+	/*
+	 * For a subsegment containing no resizable structure, all the end offsets
+	 * are the same and correspond to the end of the last fixed sized
+	 * structure in that subsegment.
+	 */
+	Size		minimum_end;	/* offset where the minimal resizable
+								 * structure ends. */
+	Size		initial_end;	/* offset where the resizable structure ends
+								 * at startup. */
+	Size		maximum_end;	/* offset where the maximal resizable
+								 * structure ends. */
+}			PGShmemSubsegment;
 
 typedef struct PGShmemHeader	/* standard header for all Postgres shmem */
 {
@@ -39,6 +68,8 @@ typedef struct PGShmemHeader	/* standard header for all Postgres shmem */
 	dev_t		device;			/* device data directory is on */
 	ino_t		inode;			/* inode number of data directory */
 #endif
+	Size		page_size;		/* size of each memory page backing this
+								 * segment. */
 } PGShmemHeader;
 
 /* GUC variables */
@@ -85,10 +116,16 @@ extern void PGSharedMemoryReAttach(void);
 extern void PGSharedMemoryNoReAttach(void);
 #endif
 
-extern PGShmemHeader *PGSharedMemoryCreate(Size size,
+extern PGShmemHeader *PGSharedMemoryCreate(List *subsegments,
 										   PGShmemHeader **shim);
+extern bool PGSharedMemoryProcessLayout(List *subsegments, Size page_size,
+										void *address, Size *initial, Size *minimum);
 extern bool PGSharedMemoryIsInUse(unsigned long id1, unsigned long id2);
 extern void PGSharedMemoryDetach(void);
+extern bool PGSharedMemoryEnsureFreed(void *addr, Size size);
+extern bool PGSharedMemoryEnsureAllocated(void *addr, Size size);
+extern bool PGSharedMemoryProtect(void *rw_start, void *rw_end, void *prot_end);
 extern void GetHugePageSize(Size *hugepagesize, int *mmap_flags);
+extern size_t GetOSPageSize(void);
 
 #endif							/* PG_SHMEM_H */
