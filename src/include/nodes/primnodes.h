@@ -1691,8 +1691,11 @@ typedef struct JsonReturning
  * clause or an enclosing node's RETURNING clause.
  *
  * When deparsing a JsonValueExpr, get_rule_expr() prints raw_expr. However,
- * during the evaluation of a JsonValueExpr, the value of formatted_expr
- * takes precedence over that of raw_expr.
+ * during evaluation of a JsonValueExpr, only formatted_expr, which contains
+ * the same expression, is evaluated; raw_expr is only initialized by
+ * ExecInitExprRec(), so that e.g. any Aggrefs or WindowFuncs in it are set
+ * up (note that their arguments in raw_expr are still evaluated by the
+ * enclosing Agg or WindowAgg node).
  */
 typedef struct JsonValueExpr
 {
