@@ -20,7 +20,6 @@
 #include "catalog/partition.h"
 #include "executor/execPartition.h"
 #include "executor/executor.h"
-#include "executor/nodeModifyTable.h"
 #include "foreign/fdwapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
@@ -500,6 +499,10 @@ ExecFindPartition(ModifyTableState *mtstate,
  *		the proute->partitions array.
  *
  * Returns the ResultRelInfo
+ *
+ * For MERGE, a partition initialized here is only an insert destination,
+ * either for an INSERT action or for a cross-partition UPDATE.  The action
+ * has already been selected, so we need no MERGE action state here.
  */
 static ResultRelInfo *
 ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
@@ -975,112 +978,6 @@ ExecInitPartitionInfo(ModifyTableState *mtstate, EState *estate,
 	estate->es_tuple_routing_result_relations =
 		lappend(estate->es_tuple_routing_result_relations,
 				leaf_part_rri);
-
-	/*
-	 * Initialize information about this partition that's needed to handle
-	 * MERGE.  We take the "first" result relation's mergeActionList as
-	 * reference and make copy for this relation, converting stuff that
-	 * references attribute numbers to match this relation's.
-	 *
-	 * This duplicates much of the logic in ExecInitMerge(), so if something
-	 * changes there, look here too.
-	 */
-	if (node && node->operation == CMD_MERGE)
-	{
-		List	   *firstMergeActionList = linitial(mtstate->mt_mergeActionLists);
-		ListCell   *lc;
-		ExprContext *econtext = mtstate->ps.ps_ExprContext;
-		Node	   *joinCondition;
-
-		if (part_attmap == NULL)
-			part_attmap =
-				build_attrmap_by_name(RelationGetDescr(partrel),
-									  RelationGetDescr(firstResultRel),
-									  false);
-
-		if (unlikely(!leaf_part_rri->ri_projectNewInfoValid))
-			ExecInitMergeTupleSlots(mtstate, leaf_part_rri);
-
-		/* Initialize state for join condition checking. */
-		joinCondition =
-			map_variable_attnos(linitial(mtstate->mt_mergeJoinConditions),
-								firstVarno, 0,
-								part_attmap,
-								RelationGetForm(partrel)->reltype,
-								&found_whole_row);
-		/* We ignore the value of found_whole_row. */
-		leaf_part_rri->ri_MergeJoinCondition =
-			ExecInitQual((List *) joinCondition, &mtstate->ps);
-
-		foreach(lc, firstMergeActionList)
-		{
-			/* Make a copy for this relation to be safe.  */
-			MergeAction *action = copyObject(lfirst(lc));
-			MergeActionState *action_state;
-
-			/* Generate the action's state for this relation */
-			action_state = makeNode(MergeActionState);
-			action_state->mas_action = action;
-
-			/* And put the action in the appropriate list */
-			leaf_part_rri->ri_MergeActions[action->matchKind] =
-				lappend(leaf_part_rri->ri_MergeActions[action->matchKind],
-						action_state);
-
-			switch (action->commandType)
-			{
-				case CMD_INSERT:
-
-					/*
-					 * ExecCheckPlanOutput() already done on the targetlist
-					 * when "first" result relation initialized and it is same
-					 * for all result relations.
-					 */
-					action_state->mas_proj =
-						ExecBuildProjectionInfo(action->targetList, econtext,
-												leaf_part_rri->ri_newTupleSlot,
-												&mtstate->ps,
-												RelationGetDescr(partrel));
-					break;
-				case CMD_UPDATE:
-
-					/*
-					 * Convert updateColnos from "first" result relation
-					 * attribute numbers to this result rel's.
-					 */
-					if (part_attmap)
-						action->updateColnos =
-							adjust_partition_colnos_using_map(action->updateColnos,
-															  part_attmap);
-					action_state->mas_proj =
-						ExecBuildUpdateProjection(action->targetList,
-												  true,
-												  action->updateColnos,
-												  RelationGetDescr(leaf_part_rri->ri_RelationDesc),
-												  econtext,
-												  leaf_part_rri->ri_newTupleSlot,
-												  &mtstate->ps);
-					break;
-				case CMD_DELETE:
-				case CMD_NOTHING:
-					/* Nothing to do */
-					break;
-
-				default:
-					elog(ERROR, "unknown action in MERGE WHEN clause");
-			}
-
-			/* found_whole_row intentionally ignored. */
-			action->qual =
-				map_variable_attnos(action->qual,
-									firstVarno, 0,
-									part_attmap,
-									RelationGetForm(partrel)->reltype,
-									&found_whole_row);
-			action_state->mas_whenqual =
-				ExecInitQual((List *) action->qual, &mtstate->ps);
-		}
-	}
 	MemoryContextSwitchTo(oldcxt);
 
 	return leaf_part_rri;
