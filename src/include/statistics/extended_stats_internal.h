@@ -69,6 +69,9 @@ typedef struct StatsBuildData
 } StatsBuildData;
 
 
+extern Node *statext_strip_clause_wrappers(Node *node);
+extern bool statext_expressions_equal(Node *expr1, Node *expr2);
+
 extern MVNDistinct *statext_ndistinct_build(double totalrows, StatsBuildData *data);
 extern bytea *statext_ndistinct_serialize(MVNDistinct *ndistinct);
 extern MVNDistinct *statext_ndistinct_deserialize(bytea *data);
