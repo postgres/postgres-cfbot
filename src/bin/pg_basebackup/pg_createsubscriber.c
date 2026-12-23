@@ -13,6 +13,7 @@
 
 #include "postgres_fe.h"
 
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -2367,7 +2368,9 @@ main(int argc, char **argv)
 				canonicalize_path(opt.socket_dir);
 				break;
 			case 't':
-				opt.recovery_timeout = atoi(optarg);
+				if (!option_parse_int(optarg, "-t/--recovery-timeout", 0, INT_MAX,
+									  &opt.recovery_timeout))
+					exit(1);
 				break;
 			case 'T':
 				opt.two_phase = true;
