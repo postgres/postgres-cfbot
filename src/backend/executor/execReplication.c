@@ -631,6 +631,8 @@ update_most_recent_deletion_info(TupleTableSlot *scanslot,
  *
  * The commit timestamp of the deleting transaction is used to determine which
  * tuple was deleted most recently.
+ *
+ * Caller must ensure that 'rel' uses the heap access method.
  */
 bool
 RelationFindDeletedTupleInfoSeq(Relation rel, Oid identidxoid,
@@ -646,6 +648,7 @@ RelationFindDeletedTupleInfoSeq(Relation rel, Oid identidxoid,
 	Bitmapset  *indexbitmap = NULL;
 	TupleDesc	desc PG_USED_FOR_ASSERTS_ONLY = RelationGetDescr(rel);
 
+	Assert(rel->rd_tableam == GetHeapamTableAmRoutine());
 	Assert(equalTupleDescs(desc, searchslot->tts_tupleDescriptor));
 
 	*delete_xid = InvalidFullTransactionId;
@@ -736,6 +739,7 @@ RelationFindDeletedTupleInfoByIndex(Relation rel, Oid idxoid,
 	TypeCacheEntry **eq = NULL;
 	TupleDesc	desc PG_USED_FOR_ASSERTS_ONLY = RelationGetDescr(rel);
 
+	Assert(rel->rd_tableam == GetHeapamTableAmRoutine());
 	Assert(equalTupleDescs(desc, searchslot->tts_tupleDescriptor));
 	Assert(OidIsValid(idxoid));
 
