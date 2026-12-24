@@ -1477,6 +1477,142 @@ convert_ANY_sublink_to_join(PlannerInfo *root, SubLink *sublink,
 }
 
 /*
+ * negate_sublink_testexpr
+ *		Attempt to logically negate the testexpr of an ALL_SUBLINK.
+ *
+ * This helper is used to transform ALL sublinks into ANY sublinks.  It returns
+ * a newly allocated negated expression tree, or NULL if negation is not
+ * possible.
+ *
+ * The testexpr may have been through eval_const_expressions, so give up on
+ * any shape we don't recognize.
+ */
+Node *
+negate_sublink_testexpr(Node *testexpr)
+{
+	if (testexpr == NULL)
+		return NULL;
+	if (IsA(testexpr, OpExpr))
+	{
+		/* single-column comparison */
+		OpExpr	   *opexpr = (OpExpr *) testexpr;
+		Oid			negator = get_negator(opexpr->opno);
+
+		if (OidIsValid(negator))
+		{
+			OpExpr	   *newopexpr = makeNode(OpExpr);
+
+			newopexpr->opno = negator;
+			newopexpr->opfuncid = get_opcode(negator);
+			newopexpr->opresulttype = opexpr->opresulttype;
+			newopexpr->opretset = opexpr->opretset;
+			newopexpr->opcollid = opexpr->opcollid;
+			newopexpr->inputcollid = opexpr->inputcollid;
+			newopexpr->args = opexpr->args;
+			newopexpr->location = opexpr->location;
+			return (Node *) newopexpr;
+		}
+	}
+	else if (is_andclause(testexpr) || is_orclause(testexpr))
+	{
+		/* multi-column equality or inequality checks */
+		BoolExpr   *bexpr = (BoolExpr *) testexpr;
+		List	   *nargs = NIL;
+
+		/*--------------------
+		 * Apply DeMorgan's Laws:
+		 *		(NOT (AND A B)) => (OR (NOT A) (NOT B))
+		 *		(NOT (OR A B))	=> (AND (NOT A) (NOT B))
+		 * i.e., swap AND for OR and negate each subclause.
+		 *--------------------
+		 */
+		foreach_ptr(Node, arg, bexpr->args)
+		{
+			Node	   *negated_arg = negate_sublink_testexpr(arg);
+
+			if (negated_arg == NULL)
+				return NULL;
+
+			nargs = lappend(nargs, negated_arg);
+		}
+
+		return (bexpr->boolop == AND_EXPR) ?
+			(Node *) makeBoolExpr(OR_EXPR, nargs, bexpr->location) :
+			(Node *) makeBoolExpr(AND_EXPR, nargs, bexpr->location);
+	}
+	else if (IsA(testexpr, RowCompareExpr))
+	{
+		/* multi-column ordering checks */
+		RowCompareExpr *rcexpr = (RowCompareExpr *) testexpr;
+		RowCompareExpr *newrcexpr;
+		List	   *negated_opnos = NIL;
+		CompareType negated_cmptype;
+		ListCell   *lc1,
+				   *lc2;
+
+		switch (rcexpr->cmptype)
+		{
+			case COMPARE_LT:
+				negated_cmptype = COMPARE_GE;
+				break;
+			case COMPARE_LE:
+				negated_cmptype = COMPARE_GT;
+				break;
+			case COMPARE_GE:
+				negated_cmptype = COMPARE_LT;
+				break;
+			case COMPARE_GT:
+				negated_cmptype = COMPARE_LE;
+				break;
+			default:
+				/* EQ and NE cases aren't allowed here */
+				elog(ERROR, "unrecognized compare type: %d",
+					 (int) rcexpr->cmptype);
+				negated_cmptype = COMPARE_INVALID;	/* keep compiler quiet */
+				break;
+		}
+
+		/*
+		 * A row comparison is evaluated using its opfamilies, so the negated
+		 * operators must come from the same opfamilies, not from negators.
+		 */
+		forboth(lc1, rcexpr->opnos, lc2, rcexpr->opfamilies)
+		{
+			Oid			opno = lfirst_oid(lc1);
+			Oid			opfamily = lfirst_oid(lc2);
+			int			strategy;
+			Oid			lefttype;
+			Oid			righttype;
+			Oid			negated_opno;
+
+			get_op_opfamily_properties(opno, opfamily, false,
+									   &strategy, &lefttype, &righttype);
+			negated_opno = get_opfamily_member_for_cmptype(opfamily,
+														   lefttype,
+														   righttype,
+														   negated_cmptype);
+			if (!OidIsValid(negated_opno))
+				return NULL;
+
+			negated_opnos = lappend_oid(negated_opnos, negated_opno);
+		}
+
+		newrcexpr = makeNode(RowCompareExpr);
+
+		newrcexpr->cmptype = negated_cmptype;
+		newrcexpr->opnos = negated_opnos;
+		newrcexpr->opfamilies = rcexpr->opfamilies;
+		newrcexpr->inputcollids = rcexpr->inputcollids;
+		newrcexpr->largs = rcexpr->largs;
+		newrcexpr->rargs = rcexpr->rargs;
+
+		return (Node *) newrcexpr;
+	}
+
+	return NULL;
+}
+
+/*
  * sublink_testexpr_is_not_nullable: verify that testexpr of an ANY_SUBLINK
  * guarantees a non-null result, assuming the sub-select's outputs are also
  * non-null.
@@ -2319,6 +2455,29 @@ process_sublinks_mutator(Node *node, process_sublinks_context *context)
 		testexpr = process_sublinks_mutator(sublink->testexpr, &locContext);
 
 		/*
+		 * Convert an ALL SubLink to NOT (ANY SubLink) if possible, so that
+		 * the SubPlan can be hashed.  The ANY is underneath a NOT, so it must
+		 * not be treated as a top-level qual.
+		 */
+		if (sublink->subLinkType == ALL_SUBLINK)
+		{
+			Node	   *negated_expr = negate_sublink_testexpr(testexpr);
+
+			if (negated_expr != NULL)
+			{
+				Node	   *any_subplan;
+
+				any_subplan = make_subplan(context->root,
+										   (Query *) sublink->subselect,
+										   ANY_SUBLINK,
+										   sublink->subLinkId,
+										   negated_expr,
+										   false);
+				return (Node *) make_notclause((Expr *) any_subplan);
+			}
+		}
+
+		/*
 		 * Now build the SubPlan node and make the expr to return.
 		 */
 		return make_subplan(context->root,
@@ -2327,6 +2486,35 @@ process_sublinks_mutator(Node *node, process_sublinks_context *context)
 							sublink->subLinkId,
 							testexpr,
 							context->isTopQual);
+	}
+
+	/*
+	 * Likewise, convert NOT (ALL SubLink) to an ANY SubLink if possible.  The
+	 * ANY replaces the NOT clause, so it's a top-level qual if the NOT is.
+	 */
+	if (is_notclause(node))
+	{
+		SubLink    *sublink = (SubLink *) get_notclausearg((Expr *) node);
+
+		if (sublink && IsA(sublink, SubLink) &&
+			sublink->subLinkType == ALL_SUBLINK)
+		{
+			Node	   *negated_expr = negate_sublink_testexpr(sublink->testexpr);
+
+			if (negated_expr != NULL)
+			{
+				locContext.isTopQual = false;
+				negated_expr = process_sublinks_mutator(negated_expr,
+														&locContext);
+
+				return make_subplan(context->root,
+									(Query *) sublink->subselect,
+									ANY_SUBLINK,
+									sublink->subLinkId,
+									negated_expr,
+									context->isTopQual);
+			}
+		}
 	}
 
 	/*
