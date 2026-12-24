@@ -879,10 +879,10 @@ pg_rewrite_query(Query *query)
 			Query	   *new_query = stringToNodeWithLocations(str);
 
 			/*
-			 * queryId is not saved in stored rules, but we must preserve it
-			 * here to avoid breaking pg_stat_statements.
+			 * Preserve transient fields that aren't saved in stored rules.
 			 */
 			new_query->queryId = curr_query->queryId;
+			new_query->rowtypeDeps = curr_query->rowtypeDeps;
 
 			new_list = lappend(new_list, new_query);
 			pfree(str);

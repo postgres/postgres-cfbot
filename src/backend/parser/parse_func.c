@@ -2138,6 +2138,8 @@ ParseComplexProjection(ParseState *pstate, const char *funcname, Node *first_arg
 	if (!tupdesc)
 		return NULL;			/* unresolvable RECORD type */
 
+	/* A new column could take precedence over a function of the same name. */
+	recordRowtypeDependency(pstate, tupdesc->tdtypeid);
 	for (i = 0; i < tupdesc->natts; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(tupdesc, i);

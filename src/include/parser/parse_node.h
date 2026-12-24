@@ -184,6 +184,9 @@ typedef Node *(*CoerceParamHook) (ParseState *pstate, Param *param,
  * interpretation of ColumnRefs and ParamRefs.
  *
  * p_ref_hook_state: passthrough state for the parser hook functions.
+ *
+ * p_rowtypeDeps: relation OIDs of named rowtypes consulted during analysis.
+ * Only maintained in the outermost ParseState.
  */
 struct ParseState
 {
@@ -235,6 +238,8 @@ struct ParseState
 	ParseParamRefHook p_paramref_hook;
 	CoerceParamHook p_coerce_param_hook;
 	void	   *p_ref_hook_state;	/* common passthrough link for above */
+
+	List	   *p_rowtypeDeps;	/* named rowtype dependencies */
 };
 
 /*

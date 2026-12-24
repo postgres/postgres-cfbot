@@ -6063,6 +6063,16 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 
 	newexpr = copyObject(newexpr);
 
+	/*
+	 * There will be no trace of the function in the plan tree.  Record the
+	 * dependencies before discarding the function body.
+	 */
+	if (context->root)
+	{
+		record_plan_function_dependency(context->root, funcid);
+		record_plan_rowtype_dependencies(context->root, querytree);
+	}
+
 	MemoryContextDelete(mycxt);
 
 	/*
@@ -6086,13 +6096,6 @@ inline_function(Oid funcid, Oid result_type, Oid result_collid,
 			newexpr = (Node *) newnode;
 		}
 	}
-
-	/*
-	 * Since there is now no trace of the function in the plan tree, we must
-	 * explicitly record the plan's dependency on the function.
-	 */
-	if (context->root)
-		record_plan_function_dependency(context->root, funcid);
 
 	/*
 	 * Recursively try to simplify the modified expression.  Here we must add
@@ -6446,6 +6449,7 @@ inline_function_in_from(PlannerInfo *root, RangeTblEntry *rte)
 	 * explicitly record the plan's dependency on the function.
 	 */
 	record_plan_function_dependency(root, func_oid);
+	record_plan_rowtype_dependencies(root, querytree);
 
 	/*
 	 * We must also notice if the inserted query adds a dependency on the
