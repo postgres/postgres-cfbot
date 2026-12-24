@@ -15,10 +15,7 @@
 
 #include "postgres.h"
 
-#include <math.h>
-
 #include "access/spgist_private.h"
-#include "utils/float.h"
 #include "utils/fmgrprotos.h"
 #include "utils/geo_decls.h"
 
@@ -26,38 +23,10 @@
 	DatumGetFloat8(DirectFunctionCall2(point_distance, \
 									   PointPGetDatum(p1), PointPGetDatum(p2)))
 
-/* Point-box distance in the assumption that box is aligned by axis */
-static double
-point_box_distance(Point *point, BOX *box)
-{
-	double		dx,
-				dy;
-
-	if (isnan(point->x) || isnan(box->low.x) ||
-		isnan(point->y) || isnan(box->low.y))
-		return get_float8_nan();
-
-	if (point->x < box->low.x)
-		dx = box->low.x - point->x;
-	else if (point->x > box->high.x)
-		dx = point->x - box->high.x;
-	else
-		dx = 0.0;
-
-	if (point->y < box->low.y)
-		dy = box->low.y - point->y;
-	else if (point->y > box->high.y)
-		dy = point->y - box->high.y;
-	else
-		dy = 0.0;
-
-	return hypot(dx, dy);
-}
-
 /*
  * Returns distances from given key to array of ordering scan keys.  Leaf key
- * is expected to be point, non-leaf key is expected to be box.  Scan key
- * arguments are expected to be points.
+ * is expected to be point, non-leaf key is expected to be box, a bound for
+ * the points below it.  Scan key arguments are expected to be points.
  */
 double *
 spg_key_orderbys_distances(Datum key, bool isLeaf,
@@ -72,7 +41,7 @@ spg_key_orderbys_distances(Datum key, bool isLeaf,
 		Point	   *point = DatumGetPointP(orderbys->sk_argument);
 
 		*distance = isLeaf ? point_point_distance(point, DatumGetPointP(key))
-			: point_box_distance(point, DatumGetBoxP(key));
+			: point_box_distance_bound(point, DatumGetBoxP(key));
 	}
 
 	return distances;
