@@ -21,7 +21,7 @@ PostgreSQL documentation
 
  <refsynopsisdiv>
 <synopsis>
-LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] [, ...] [ IN <replaceable class="parameter">lockmode</replaceable> MODE ] [ NOWAIT ]
+LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] [, ...] [ IN <replaceable class="parameter">lockmode</replaceable> MODE ] [ NOWAIT | LOW PRIORITY ]
 
 <phrase>where <replaceable class="parameter">lockmode</replaceable> is one of:</phrase>
 
@@ -155,6 +155,18 @@ LOCK [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ * ] 
       any conflicting locks to be released: if the specified lock(s)
       cannot be acquired immediately without waiting, the transaction
       is aborted.
+     </para>
+    </listitem>
+   </varlistentry>
+
+   <varlistentry>
+    <term><literal>LOW PRIORITY</literal></term>
+    <listitem>
+     <para>
+      Specifies that <command>LOCK TABLE</command> should wait at low
+      priority: while it waits, a later lock request from another session
+      that conflicts only with low-priority requests can be granted without
+      waiting for it.
      </para>
     </listitem>
    </varlistentry>
