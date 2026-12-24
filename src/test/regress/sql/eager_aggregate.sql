@@ -184,6 +184,41 @@ SELECT t1.a, avg(t2.c)
   JOIN eager_agg_t2 t2 ON t1.b = t2.b AND t1.c > t2.b * random()
 GROUP BY t1.a ORDER BY t1.a;
 
+-- Ensure eager aggregation is not applied to a relation that is laterally
+-- referenced by a relation containing volatile functions
+EXPLAIN (COSTS OFF)
+SELECT t1.a, avg(t2.c)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.b = t2.b
+  CROSS JOIN LATERAL (SELECT 1 WHERE t1.a + t2.b > random() OFFSET 0) s
+GROUP BY t1.a ORDER BY t1.a;
+
+EXPLAIN (COSTS OFF)
+SELECT t1.a, avg(t2.c)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.b = t2.b
+  CROSS JOIN LATERAL generate_series(t1.a, t2.b + (random() * 0)::int) g
+GROUP BY t1.a ORDER BY t1.a;
+
+-- Likewise when the volatile functions are in a join clause between the
+-- laterally-referencing relation and another relation
+EXPLAIN (COSTS OFF)
+SELECT t1.a, avg(t2.c)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.b = t2.b
+  CROSS JOIN LATERAL generate_series(1, t2.b) g
+  JOIN eager_agg_t3 t3 ON g + t3.a > random() * 10
+GROUP BY t1.a ORDER BY t1.a;
+
+-- Eager aggregation is still applied when the laterally-referencing relation
+-- contains no volatile functions
+EXPLAIN (COSTS OFF)
+SELECT t1.a, avg(t2.c)
+  FROM eager_agg_t1 t1
+  JOIN eager_agg_t2 t2 ON t1.b = t2.b
+  CROSS JOIN LATERAL (SELECT 1 WHERE t1.a + t2.b > 0 OFFSET 0) s
+GROUP BY t1.a ORDER BY t1.a;
+
 -- Eager aggregation must not push a partial aggregate onto the inner side of a
 -- SEMI or ANTI join
 EXPLAIN (VERBOSE, COSTS OFF)
