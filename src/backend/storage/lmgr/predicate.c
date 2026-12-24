@@ -1587,9 +1587,11 @@ GetSerializableTransactionSnapshot(Snapshot snapshot)
 	/*
 	 * A special optimization is available for SERIALIZABLE READ ONLY
 	 * DEFERRABLE transactions -- we can wait for a suitable snapshot and
-	 * thereby avoid all SSI overhead once it's running.
+	 * thereby avoid all SSI overhead once it's running.  The top-level
+	 * transaction must be READ ONLY for that; see
+	 * GetSerializableTransactionSnapshotInt.
 	 */
-	if (XactReadOnly && XactDeferrable)
+	if (GetTopReadOnlyTransactionNestLevel() == 1 && XactDeferrable)
 		return GetSafeSnapshot(snapshot);
 
 	return GetSerializableTransactionSnapshotInt(snapshot,
@@ -1657,6 +1659,13 @@ GetSerializableTransactionSnapshotInt(Snapshot snapshot,
 	VirtualTransactionId vxid;
 	SERIALIZABLEXACT *sxact,
 			   *othersxact;
+
+	/*
+	 * We can't trust XactReadOnly here, because it is also set if only a
+	 * subtransaction is READ ONLY.  The snapshot we take is used by the whole
+	 * transaction, which can still write after that subtransaction ends.
+	 */
+	bool		topLevelIsReadOnly = (GetTopReadOnlyTransactionNestLevel() == 1);
 
 	/* We only do this for serializable transactions.  Once. */
 	Assert(MySerializableXact == InvalidSerializableXact);
@@ -1729,7 +1738,7 @@ GetSerializableTransactionSnapshotInt(Snapshot snapshot,
 	 * overlap this one, but it can't meet the other condition of overlapping
 	 * a transaction which committed before this one started.
 	 */
-	if (XactReadOnly && PredXact->WritableSxactCount == 0)
+	if (topLevelIsReadOnly && PredXact->WritableSxactCount == 0)
 	{
 		ReleasePredXact(sxact);
 		LWLockRelease(SerializableXactHashLock);
@@ -1752,7 +1761,7 @@ GetSerializableTransactionSnapshotInt(Snapshot snapshot,
 	dlist_init(&sxact->predicateLocks);
 	dlist_node_init(&sxact->finishedLink);
 	sxact->flags = 0;
-	if (XactReadOnly)
+	if (topLevelIsReadOnly)
 	{
 		dlist_iter	iter;
 
