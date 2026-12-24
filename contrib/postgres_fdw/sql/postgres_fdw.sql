@@ -362,6 +362,15 @@ EXPLAIN (VERBOSE, COSTS OFF)
   SELECT * FROM "S 1"."T 1" a, ft2 b WHERE a."C 1" = 47 AND b.c1 = a.c2;
 SELECT * FROM "S 1"."T 1" a, ft2 b WHERE a."C 1" = 47 AND b.c1 = a.c2;
 
+-- parameterized remote path with subscripted outer Var
+CREATE TABLE loct_sub (arr int[]);
+INSERT INTO loct_sub VALUES (ARRAY[7, 47]);
+ANALYZE loct_sub;
+EXPLAIN (VERBOSE, COSTS OFF)
+  SELECT a.arr, b.c1, b.c2 FROM loct_sub a LEFT JOIN ft2 b ON b.c1 = a.arr[1];
+SELECT a.arr, b.c1, b.c2 FROM loct_sub a LEFT JOIN ft2 b ON b.c1 = a.arr[1];
+DROP TABLE loct_sub;
+
 -- check both safe and unsafe join conditions
 EXPLAIN (VERBOSE, COSTS OFF)
   SELECT * FROM ft2 a, ft2 b
