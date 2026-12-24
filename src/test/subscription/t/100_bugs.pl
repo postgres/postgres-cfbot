@@ -374,6 +374,84 @@ is( $result, qq(1
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_sch");
 $node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_sch");
 
+# The apply worker caches which local table each published table maps to.
+# After tables are renamed, two cache entries can point to the same local
+# table.  When that table changed, only the first of those entries was marked
+# as out of date, so the worker could write rows to the wrong table.
+foreach my $node ($node_publisher, $node_subscriber)
+{
+	$node->safe_psql(
+		'postgres', qq(
+		CREATE TABLE tab_a (v text);
+		CREATE TABLE tab_b (v text);
+	));
+}
+$node_publisher->safe_psql('postgres',
+	"CREATE PUBLICATION pub1 FOR TABLE tab_a, tab_b");
+$node_subscriber->safe_psql('postgres',
+	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
+);
+$node_subscriber->wait_for_subscription_sync($node_publisher, 'sub1');
+
+# Swap the names of the two tables, on the subscriber only.
+my $swap_tables = qq(
+	BEGIN;
+	ALTER TABLE tab_a RENAME TO tab_tmp;
+	ALTER TABLE tab_b RENAME TO tab_a;
+	ALTER TABLE tab_tmp RENAME TO tab_b;
+	COMMIT;
+);
+
+# The bug appears only if the worker finds the entry that is already out of
+# date first.  The test cannot control that order, so run it twice, sending
+# changes to a different table each time.  One of the two rounds is sure to
+# hit it.
+foreach my $table ('tab_a', 'tab_b')
+{
+	# Restart the apply worker to start with an empty cache.
+	$node_subscriber->safe_psql('postgres',
+		"ALTER SUBSCRIPTION sub1 DISABLE");
+	$node_subscriber->poll_query_until('postgres',
+		"SELECT count(*) = 0 FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker'"
+	) or die "timed out waiting for the apply worker to stop";
+	$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION sub1 ENABLE");
+
+	# Send a row to each table, so that both are cached.
+	$node_publisher->safe_psql(
+		'postgres', qq(
+		INSERT INTO tab_a VALUES ('init');
+		INSERT INTO tab_b VALUES ('init');
+	));
+	$node_publisher->wait_for_catchup('sub1');
+
+	# Swap the names, then change one table only.  Its entry is refreshed, and
+	# now both entries point to the same local table.
+	$node_subscriber->safe_psql('postgres', $swap_tables);
+	$node_publisher->safe_psql('postgres',
+		"INSERT INTO $table VALUES ('swapped')");
+	$node_publisher->wait_for_catchup('sub1');
+
+	# Swap the names back.  Both entries must now be marked as out of date.
+	$node_subscriber->safe_psql('postgres', $swap_tables);
+	$node_publisher->safe_psql('postgres',
+		"INSERT INTO $table VALUES ('final $table')");
+	$node_publisher->wait_for_catchup('sub1');
+
+	# The row must arrive in the table with the matching name.
+	is( $node_subscriber->safe_psql(
+			'postgres',
+			"SELECT count(*) FROM $table WHERE v = 'final $table'"),
+		'1',
+		"change is applied to $table after swapping table names twice");
+}
+
+$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
+$node_publisher->safe_psql('postgres', "DROP PUBLICATION pub1");
+foreach my $node ($node_publisher, $node_subscriber)
+{
+	$node->safe_psql('postgres', "DROP TABLE tab_a, tab_b");
+}
+
 $node_publisher->stop('fast');
 $node_subscriber->stop('fast');
 

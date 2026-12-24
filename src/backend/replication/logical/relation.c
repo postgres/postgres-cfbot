@@ -65,36 +65,24 @@ static void
 logicalrep_relmap_invalidate_cb(Datum arg, Oid reloid)
 {
 	LogicalRepRelMapEntry *entry;
+	HASH_SEQ_STATUS status;
 
 	/* Just to be sure. */
 	if (LogicalRepRelMap == NULL)
 		return;
 
-	if (reloid != InvalidOid)
+	hash_seq_init(&status, LogicalRepRelMap);
+
+	/*
+	 * Invalidate all entries if reloid is InvalidOid.  Otherwise, invalidate
+	 * all matching entries, since several entries can have the same
+	 * localreloid, e.g., after tables are renamed on the subscriber.
+	 *
+	 * TODO, use inverse lookup hashtable?
+	 */
+	while ((entry = (LogicalRepRelMapEntry *) hash_seq_search(&status)) != NULL)
 	{
-		HASH_SEQ_STATUS status;
-
-		hash_seq_init(&status, LogicalRepRelMap);
-
-		/* TODO, use inverse lookup hashtable? */
-		while ((entry = (LogicalRepRelMapEntry *) hash_seq_search(&status)) != NULL)
-		{
-			if (entry->localreloid == reloid)
-			{
-				entry->localrelvalid = false;
-				hash_seq_term(&status);
-				break;
-			}
-		}
-	}
-	else
-	{
-		/* invalidate all cache entries */
-		HASH_SEQ_STATUS status;
-
-		hash_seq_init(&status, LogicalRepRelMap);
-
-		while ((entry = (LogicalRepRelMapEntry *) hash_seq_search(&status)) != NULL)
+		if (reloid == InvalidOid || entry->localreloid == reloid)
 			entry->localrelvalid = false;
 	}
 }
