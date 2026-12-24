@@ -259,6 +259,7 @@ static ReorderBufferChange *ReorderBufferIterTXNNext(ReorderBuffer *rb, ReorderB
 static void ReorderBufferIterTXNFinish(ReorderBuffer *rb,
 									   ReorderBufferIterTXNState *state);
 static void ReorderBufferExecuteInvalidations(uint32 nmsgs, SharedInvalidationMessage *msgs);
+static void ReorderBufferExecuteTxnInvalidations(ReorderBufferTXN *txn, bool include_own);
 
 /*
  * ---------------------------------------
@@ -2221,6 +2222,7 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 						bool streaming)
 {
 	bool		using_subtxn;
+	bool		include_own_invals = rbtxn_is_streamed(txn);
 	MemoryContext ccxt = CurrentMemoryContext;
 	ResourceOwner cowner = CurrentResourceOwner;
 	ReorderBufferIterTXNState *volatile iterstate = NULL;
@@ -2229,23 +2231,45 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 	volatile bool stream_started = false;
 	ReorderBufferTXN *volatile curtxn = NULL;
 
+	using_subtxn = IsTransactionOrTransactionBlock();
+
+	/*
+	 * Invalidate caches for any concurrent catalog changes distributed to this
+	 * transaction (and, when resuming a streamed transaction, its own earlier
+	 * catalog changes) before installing its historic snapshot.  An
+	 * intervening transaction decoded under a different snapshot may have
+	 * repopulated syscache, relcache, or output-plugin caches (such as
+	 * pgoutput's RelationSyncCache) after those invalidations were executed.
+	 *
+	 * Execute the invalidations outside of a valid transaction state so that
+	 * entries are only marked invalid without accessing the catalog, matching
+	 * ReorderBufferImmediateInvalidation().
+	 */
+	if (rbtxn_distr_inval_overflowed(txn) ||
+		txn->ninvalidations_distributed > 0 ||
+		(include_own_invals && txn->ninvalidations > 0))
+	{
+		if (using_subtxn)
+		{
+			BeginInternalSubTransaction(streaming ? "stream" : "replay");
+			AbortCurrentTransaction();
+		}
+
+		ReorderBufferExecuteTxnInvalidations(txn, include_own_invals);
+
+		if (using_subtxn)
+		{
+			RollbackAndReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(ccxt);
+			CurrentResourceOwner = cowner;
+		}
+	}
+
 	/* build data to be able to lookup the CommandIds of catalog tuples */
 	ReorderBufferBuildTupleCidHash(rb, txn);
 
 	/* setup the initial snapshot */
 	SetupHistoricSnapshot(snapshot_now, txn->tuplecid_hash);
-
-	/*
-	 * Decoding needs access to syscaches et al., which in turn use
-	 * heavyweight locks and such. Thus we need to have enough state around to
-	 * keep track of those.  The easiest way is to simply use a transaction
-	 * internally.  That also allows us to easily enforce that nothing writes
-	 * to the database by checking for xid assignments.
-	 *
-	 * When we're called via the SQL SRF there's already a transaction
-	 * started, so start an explicit subtransaction there.
-	 */
-	using_subtxn = IsTransactionOrTransactionBlock();
 
 	PG_TRY();
 	{
@@ -2253,6 +2277,16 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 		int			changes_count = 0;	/* used to accumulate the number of
 										 * changes */
 
+		/*
+		 * Decoding needs access to syscaches et al., which in turn use
+		 * heavyweight locks and such. Thus we need to have enough state
+		 * around to keep track of those.  The easiest way is to simply use a
+		 * transaction internally.  That also allows us to easily enforce that
+		 * nothing writes to the database by checking for xid assignments.
+		 *
+		 * When we're called via the SQL SRF there's already a transaction
+		 * started, so start an explicit subtransaction there.
+		 */
 		if (using_subtxn)
 			BeginInternalSubTransaction(streaming ? "stream" : "replay");
 		else
@@ -2687,17 +2721,7 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 		AbortCurrentTransaction();
 
 		/* make sure there's no cache pollution */
-		if (rbtxn_distr_inval_overflowed(txn))
-		{
-			Assert(txn->ninvalidations_distributed == 0);
-			InvalidateSystemCaches();
-		}
-		else
-		{
-			ReorderBufferExecuteInvalidations(txn->ninvalidations, txn->invalidations);
-			ReorderBufferExecuteInvalidations(txn->ninvalidations_distributed,
-											  txn->invalidations_distributed);
-		}
+		ReorderBufferExecuteTxnInvalidations(txn, true);
 
 		if (using_subtxn)
 		{
@@ -2750,17 +2774,7 @@ ReorderBufferProcessTXN(ReorderBuffer *rb, ReorderBufferTXN *txn,
 		AbortCurrentTransaction();
 
 		/* make sure there's no cache pollution */
-		if (rbtxn_distr_inval_overflowed(txn))
-		{
-			Assert(txn->ninvalidations_distributed == 0);
-			InvalidateSystemCaches();
-		}
-		else
-		{
-			ReorderBufferExecuteInvalidations(txn->ninvalidations, txn->invalidations);
-			ReorderBufferExecuteInvalidations(txn->ninvalidations_distributed,
-											  txn->invalidations_distributed);
-		}
+		ReorderBufferExecuteTxnInvalidations(txn, true);
 
 		if (using_subtxn)
 		{
@@ -3767,8 +3781,15 @@ ReorderBufferAddDistributedInvalidations(ReorderBuffer *rb, TransactionId xid,
 												 msgs, nmsgs);
 	}
 
-	/* Queue the invalidation messages into the transaction */
-	ReorderBufferQueueInvalidations(rb, xid, lsn, nmsgs, msgs);
+	/*
+	 * Queue the invalidation messages into the transaction unless its prepare
+	 * was skipped.  Such a transaction will be replayed at COMMIT PREPARED
+	 * using its pre-prepare snapshot, so it only needs the accumulated
+	 * distributed invalidations to clear caches before and after replay (and
+	 * must not have changes queued past its recorded prepare end_lsn).
+	 */
+	if (!rbtxn_skip_prepared(txn))
+		ReorderBufferQueueInvalidations(rb, xid, lsn, nmsgs, msgs);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -3782,6 +3803,29 @@ ReorderBufferExecuteInvalidations(uint32 nmsgs, SharedInvalidationMessage *msgs)
 {
 	for (uint32 i = 0; i < nmsgs; i++)
 		LocalExecuteInvalidationMessage(&msgs[i]);
+}
+
+/*
+ * Execute a transaction's accumulated distributed invalidations (or invalidate
+ * all system caches if they overflowed), optionally preceded by the
+ * transaction's own invalidations.
+ */
+static void
+ReorderBufferExecuteTxnInvalidations(ReorderBufferTXN *txn, bool include_own)
+{
+	if (rbtxn_distr_inval_overflowed(txn))
+	{
+		Assert(txn->ninvalidations_distributed == 0);
+		InvalidateSystemCaches();
+	}
+	else
+	{
+		if (include_own)
+			ReorderBufferExecuteInvalidations(txn->ninvalidations,
+											  txn->invalidations);
+		ReorderBufferExecuteInvalidations(txn->ninvalidations_distributed,
+										  txn->invalidations_distributed);
+	}
 }
 
 /*
