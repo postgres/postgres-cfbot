@@ -1293,3 +1293,59 @@ get_index_ref_constraints(Oid indexId)
 
 	return result;
 }
+
+/*
+ * getDependentObjectsOfClass
+ *		Return the OIDs of the objects of catalog "classId" that have a
+ *		pg_depend entry (of any type) on the whole object
+ *		refClassId/refObjectId.
+ *
+ * This answers "what hangs from X" with one scan of the reference index.
+ * The list is sorted by OID and has no duplicates.  An entry here says only
+ * that some dependency exists; callers that want a specific relationship
+ * (members of a namespace, for example) must recheck each object.
+ */
+List *
+getDependentObjectsOfClass(Oid classId, Oid refClassId, Oid refObjectId)
+{
+	List	   *result = NIL;
+	Relation	depRel;
+	ScanKeyData key[3];
+	SysScanDesc scan;
+	HeapTuple	tup;
+
+	depRel = table_open(DependRelationId, AccessShareLock);
+
+	ScanKeyInit(&key[0],
+				Anum_pg_depend_refclassid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(refClassId));
+	ScanKeyInit(&key[1],
+				Anum_pg_depend_refobjid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(refObjectId));
+	ScanKeyInit(&key[2],
+				Anum_pg_depend_refobjsubid,
+				BTEqualStrategyNumber, F_INT4EQ,
+				Int32GetDatum(0));
+
+	scan = systable_beginscan(depRel, DependReferenceIndexId, true,
+							  NULL, 3, key);
+
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend deprec = (Form_pg_depend) GETSTRUCT(tup);
+
+		if (deprec->classid == classId && deprec->objsubid == 0)
+			result = lappend_oid(result, deprec->objid);
+	}
+
+	systable_endscan(scan);
+	table_close(depRel, AccessShareLock);
+
+	/* pg_depend may hold duplicate entries */
+	list_sort(result, list_oid_cmp);
+	list_deduplicate_oid(result);
+
+	return result;
+}
