@@ -4894,6 +4894,8 @@ ReplaceRoleInInitPriv(Oid oldroleid, Oid newroleid,
  * RemoveRoleFromInitPriv
  *
  * Used by shdepDropOwned to remove mentions of a role in pg_init_privs.
+ * If the current user does not own the object, raise a warning and leave
+ * the entry alone.
  */
 void
 RemoveRoleFromInitPriv(Oid roleid, Oid classid, Oid objid, int32 objsubid)
@@ -4948,6 +4950,37 @@ RemoveRoleFromInitPriv(Oid roleid, Oid classid, Oid objid, int32 objsubid)
 		return;
 	}
 
+	/* Must find out the owner's OID the hard way. */
+	cacheid = get_object_catcache_oid(classid);
+	objtuple = SearchSysCache1(cacheid, ObjectIdGetDatum(objid));
+	if (!HeapTupleIsValid(objtuple))
+		elog(ERROR, "cache lookup failed for %s %u",
+			 get_object_class_descr(classid), objid);
+
+	ownerId = DatumGetObjectId(SysCacheGetAttrNotNull(cacheid,
+													  objtuple,
+													  get_object_attnum_owner(classid)));
+	ReleaseSysCache(objtuple);
+
+	/*
+	 * Only the object owner can remove the role from the initial privileges,
+	 * so leave the entry alone if we aren't the owner.
+	 */
+	if (!has_privs_of_role(GetUserId(), ownerId))
+	{
+		ObjectAddress object;
+
+		ObjectAddressSubSet(object, classid, objid, objsubid);
+		ereport(WARNING,
+				(errcode(ERRCODE_WARNING_PRIVILEGE_NOT_REVOKED),
+				 errmsg("no initial privileges could be revoked for %s",
+						getObjectDescription(&object, false))));
+
+		systable_endscan(scan);
+		table_close(rel, RowExclusiveLock);
+		return;
+	}
+
 	/* Get a writable copy of the existing ACL. */
 	oldAclDatum = heap_getattr(oldtuple, Anum_pg_init_privs_initprivs,
 							   RelationGetDescr(rel), &isNull);
@@ -4960,18 +4993,6 @@ RemoveRoleFromInitPriv(Oid roleid, Oid classid, Oid objid, int32 objsubid)
 	 * merge_acl_with_grant throws away old_acl.
 	 */
 	noldmembers = aclmembers(old_acl, &oldmembers);
-
-	/* Must find out the owner's OID the hard way. */
-	cacheid = get_object_catcache_oid(classid);
-	objtuple = SearchSysCache1(cacheid, ObjectIdGetDatum(objid));
-	if (!HeapTupleIsValid(objtuple))
-		elog(ERROR, "cache lookup failed for %s %u",
-			 get_object_class_descr(classid), objid);
-
-	ownerId = DatumGetObjectId(SysCacheGetAttrNotNull(cacheid,
-													  objtuple,
-													  get_object_attnum_owner(classid)));
-	ReleaseSysCache(objtuple);
 
 	/*
 	 * Generate new ACL.  Grantor of rights is always the same as the owner.
