@@ -2571,6 +2571,59 @@ SELECT x, count(*) FROM test3ci GROUP BY x HAVING (CASE x WHEN ('{abc}'::text[]:
  abc |     2
 (1 row)
 
+-- Positive: IS NOT DISTINCT FROM with matching collation
+EXPLAIN (COSTS OFF)
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING x IS NOT DISTINCT FROM 'abc';
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ GroupAggregate
+   Group Key: x
+   ->  Sort
+         Sort Key: x COLLATE case_insensitive
+         ->  Seq Scan on test3ci
+               Filter: (NOT (x IS DISTINCT FROM 'abc'::text))
+(6 rows)
+
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING x IS NOT DISTINCT FROM 'abc';
+  x  | count 
+-----+-------
+ abc |     2
+(1 row)
+
+-- Negative: NULLIF and GREATEST compare with matching collation, but return
+-- the grouping column, which is then compared under a different one
+EXPLAIN (COSTS OFF)
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING NULLIF(x, 'def') = 'abc' COLLATE case_sensitive;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ HashAggregate
+   Group Key: x
+   Filter: (NULLIF(x, 'def'::text) = 'abc'::text COLLATE case_sensitive)
+   ->  Seq Scan on test3ci
+(4 rows)
+
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING NULLIF(x, 'def') = 'abc' COLLATE case_sensitive;
+  x  | count 
+-----+-------
+ abc |     2
+(1 row)
+
+EXPLAIN (COSTS OFF)
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING GREATEST(x, 'aaa') = 'abc' COLLATE case_sensitive;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ HashAggregate
+   Group Key: x
+   Filter: (GREATEST(x, 'aaa'::text) = 'abc'::text COLLATE case_sensitive)
+   ->  Seq Scan on test3ci
+(4 rows)
+
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING GREATEST(x, 'aaa') = 'abc' COLLATE case_sensitive;
+  x  | count 
+-----+-------
+ abc |     2
+(1 row)
+
 -- Negative: nested CASE with collation conflict
 EXPLAIN (COSTS OFF)
 SELECT x, count(*) FROM test3ci GROUP BY x HAVING (CASE WHEN (CASE x WHEN 'abc' COLLATE case_sensitive THEN 1 ELSE 0 END) = 1 THEN true ELSE false END);
