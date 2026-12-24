@@ -7720,6 +7720,7 @@ bool
 CreateCheckPoint(int flags)
 {
 	bool		shutdown;
+	bool		after_promotion;
 	CheckPoint	checkPoint;
 	XLogRecPtr	recptr;
 	XLogSegNo	_logSegNo;
@@ -8126,6 +8127,13 @@ CreateCheckPoint(int flags)
 	PriorRedoPtr = ControlFile->checkPointCopy.redo;
 
 	/*
+	 * The checkpoint requested by a promotion is the first one on the new
+	 * timeline, so the prior checkpoint is on the old one.
+	 */
+	after_promotion =
+		(ControlFile->checkPointCopy.ThisTimeLineID != checkPoint.ThisTimeLineID);
+
+	/*
 	 * Update the control file.
 	 */
 	LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
@@ -8220,6 +8228,16 @@ CreateCheckPoint(int flags)
 		UpdateCheckPointDistanceEstimate(RedoRecPtr - PriorRedoPtr);
 
 	INJECTION_POINT("checkpoint-before-old-wal-removal", NULL);
+
+	/*
+	 * Invalidate XID-aged replication slots, before the old-segment horizon
+	 * below, so that the WAL they retain is removed too. Not for a shutdown
+	 * or end-of-recovery checkpoint, or the checkpoint requested by a
+	 * promotion, where the transactions the slots followed have ended and a
+	 * slot that has not advanced would get invalidated.
+	 */
+	if (!shutdown && !after_promotion)
+		InvalidateXidAgedReplicationSlotsAtCheckpoint();
 
 	/*
 	 * Delete old log files, those no longer needed for last checkpoint to
@@ -8755,6 +8773,13 @@ CreateRestartPoint(int flags)
 	 */
 	if (XLogRecPtrIsValid(PriorRedoPtr))
 		UpdateCheckPointDistanceEstimate(RedoRecPtr - PriorRedoPtr);
+
+	/*
+	 * Invalidate XID-aged slots, except in a shutdown restartpoint or one
+	 * that finishes after a promotion, when recovery is already over.
+	 */
+	if (!(flags & CHECKPOINT_IS_SHUTDOWN) && RecoveryInProgress())
+		InvalidateXidAgedReplicationSlotsAtCheckpoint();
 
 	/*
 	 * Delete old log files, those no longer needed for last restartpoint to
