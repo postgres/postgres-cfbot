@@ -92,7 +92,7 @@ typedef struct FunctionCallInfoBaseData
 	bool		isnull;			/* function must set true if result is NULL */
 	short		nargs;			/* # arguments actually passed */
 #define FIELDNO_FUNCTIONCALLINFODATA_ARGS 6
-	NullableDatum args[FLEXIBLE_ARRAY_MEMBER];
+	pg_attribute_counted_by(nargs) NullableDatum args[FLEXIBLE_ARRAY_MEMBER];
 } FunctionCallInfoBaseData;
 
 /*
