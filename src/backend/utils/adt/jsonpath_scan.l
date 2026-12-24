@@ -129,12 +129,13 @@ hex_fail	\\x{hexdigit}{0,1}
 									return checkKeyword(yyscanner);
 								}
 
-<xnq>\/\*						{
-									yylval->str = yyextra->scanstring;
-									BEGIN xc;
-								}
-
 <xnq>({special}|\")				{
+									/*
+									 * "/" is in {special}, so this also
+									 * handles a comment right after the
+									 * word: the word is returned, and the
+									 * comment is scanned from INITIAL.
+									 */
 									yylval->str = yyextra->scanstring;
 									yyless(0);
 									BEGIN INITIAL;
