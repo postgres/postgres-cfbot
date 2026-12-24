@@ -32,6 +32,7 @@
 #include "storage/fd.h"
 #include "storage/latch.h"
 #include "storage/standby.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
@@ -665,6 +666,50 @@ pg_is_in_recovery(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Returns true if the server was started as a standby, i.e. a standby
+ * signal file was found at startup.  This allows telling a standby from
+ * an instance that is only in recovery, e.g. replaying WAL after a crash
+ * or performing point-in-time recovery from the archive.
+ */
+Datum
+pg_is_standby(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(GetStandbyModeRequested());
+}
+
+/*
+ * Returns the set of recovery flags as a text array.  Currently reports
+ * "PROMOTE_IS_TRIGGERED" and "STANDBY_MODE_REQUESTED".
+ */
+Datum
+pg_get_recovery_flags(PG_FUNCTION_ARGS)
+{
+	/*
+	 * Currently supported number of recovery flags is equal to two:
+	 * {RCV_PROMOTE_IS_TRIGGERED, RCV_STANDBY_MODE_REQUESTED}.
+	 */
+#define MAX_RECOVERY_FLAGS 2
+
+	uint32		recovery_flags;
+	int			cnt = 0;
+	Datum		flags[MAX_RECOVERY_FLAGS];
+	ArrayType  *txt_arr;
+
+	recovery_flags = GetXLogRecoveryFlags();
+
+	if (recovery_flags & RCV_PROMOTE_IS_TRIGGERED)
+		flags[cnt++] = CStringGetTextDatum("PROMOTE_IS_TRIGGERED");
+
+	if (recovery_flags & RCV_STANDBY_MODE_REQUESTED)
+		flags[cnt++] = CStringGetTextDatum("STANDBY_MODE_REQUESTED");
+
+	Assert(cnt <= MAX_RECOVERY_FLAGS);
+
+	txt_arr = construct_array_builtin(flags, cnt, TEXTOID);
+	PG_RETURN_ARRAYTYPE_P(txt_arr);
+}
+
+/*
  * Compute the difference in bytes between two WAL locations.
  */
 Datum
@@ -800,7 +845,9 @@ pg_stat_get_recovery(PG_FUNCTION_ARGS)
 
 	/* Take a lock to ensure value consistency */
 	SpinLockAcquire(&XLogRecoveryCtl->info_lck);
-	promote_triggered = XLogRecoveryCtl->SharedPromoteIsTriggered;
+	promote_triggered =
+		(XLogRecoveryCtl->sharedRecoveryFlags &
+		 RCV_PROMOTE_IS_TRIGGERED) != 0;
 	last_replayed_read_lsn = XLogRecoveryCtl->lastReplayedReadRecPtr;
 	last_replayed_end_lsn = XLogRecoveryCtl->lastReplayedEndRecPtr;
 	last_replayed_tli = XLogRecoveryCtl->lastReplayedTLI;

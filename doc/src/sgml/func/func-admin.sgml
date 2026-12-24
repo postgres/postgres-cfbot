@@ -672,6 +672,42 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
       <row>
        <entry role="func_table_entry"><para role="func_signature">
         <indexterm>
+         <primary>pg_is_standby</primary>
+        </indexterm>
+        <function>pg_is_standby</function> ()
+        <returnvalue>boolean</returnvalue>
+       </para>
+       <para>
+        Returns true if the server was started as a standby, i.e. a standby
+        signal file was found at startup.  This allows telling a standby from
+        an instance that is merely in recovery, e.g. replaying WAL after a
+        crash or performing point-in-time recovery from the archive.  The
+        function keeps returning true after the standby has been promoted,
+        until the server is stopped and restarted without the standby signal
+        file.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_get_recovery_flags</primary>
+        </indexterm>
+        <function>pg_get_recovery_flags</function> ()
+        <returnvalue>text[]</returnvalue>
+       </para>
+       <para>
+        Returns the set of recovery flags as an array of strings.  Currently
+        reports <literal>PROMOTE_IS_TRIGGERED</literal> when a standby
+        promotion has been triggered, and
+        <literal>STANDBY_MODE_REQUESTED</literal> when the server was started
+        as a standby, i.e. a standby signal file was found at startup.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry role="func_table_entry"><para role="func_signature">
+        <indexterm>
          <primary>pg_last_wal_receive_lsn</primary>
         </indexterm>
         <function>pg_last_wal_receive_lsn</function> ()
