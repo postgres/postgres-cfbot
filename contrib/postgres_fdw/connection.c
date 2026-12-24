@@ -513,6 +513,7 @@ construct_connection_params(ForeignServer *server, UserMapping *user,
 	const char **keywords;
 	const char **values;
 	char	   *appname = NULL;
+	ListCell   *cell;
 	int			n;
 
 	/*
@@ -523,6 +524,22 @@ construct_connection_params(ForeignServer *server, UserMapping *user,
 	n = list_length(server->options) + list_length(user->options) + 4 + 3;
 	keywords = palloc_array(const char *, n);
 	values = palloc_array(const char *, n);
+
+	/*
+	 * Reject a leftover passfile on the foreign server.  New DDL forbids it,
+	 * but older servers may still have it in srvoptions.
+	 */
+	foreach(cell, server->options)
+	{
+		DefElem    *def = (DefElem *) lfirst(cell);
+
+		if (strcmp(def->defname, "passfile") == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("passfile cannot be specified in options for foreign server \"%s\"",
+							server->servername),
+					 errhint("Specify passfile in a user mapping instead.")));
+	}
 
 	n = 0;
 	n += ExtractConnectionOptions(server->options,
