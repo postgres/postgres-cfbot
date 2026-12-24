@@ -452,6 +452,56 @@ foreach my $node ($node_publisher, $node_subscriber)
 	$node->safe_psql('postgres', "DROP TABLE tab_a, tab_b");
 }
 
+# The apply worker's cache must also be marked as out of date when a schema is
+# renamed.  That does not count as a change to the tables in the schema, so the
+# worker could keep writing rows to the old table.
+foreach my $node ($node_publisher, $node_subscriber)
+{
+	$node->safe_psql(
+		'postgres', qq(
+		CREATE SCHEMA sch_a;
+		CREATE SCHEMA sch_b;
+		CREATE TABLE sch_a.tab (v text);
+		CREATE TABLE sch_b.tab (v text);
+	));
+}
+$node_publisher->safe_psql('postgres',
+	"CREATE PUBLICATION pub1 FOR TABLE sch_a.tab, sch_b.tab");
+$node_subscriber->safe_psql('postgres',
+	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
+);
+$node_subscriber->wait_for_subscription_sync($node_publisher, 'sub1');
+
+# Send a row, so that the table is cached.
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO sch_a.tab VALUES ('init')");
+$node_publisher->wait_for_catchup('sub1');
+
+# Swap the names of the two schemas, on the subscriber only.
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	BEGIN;
+	ALTER SCHEMA sch_a RENAME TO sch_tmp;
+	ALTER SCHEMA sch_b RENAME TO sch_a;
+	ALTER SCHEMA sch_tmp RENAME TO sch_b;
+	COMMIT;
+));
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO sch_a.tab VALUES ('swapped')");
+$node_publisher->wait_for_catchup('sub1');
+
+# The row must arrive in the table in the schema with the matching name.
+is( $node_subscriber->safe_psql('postgres', "SELECT v FROM sch_a.tab"),
+	'swapped',
+	'change is applied to the right table after swapping schema names');
+
+$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
+$node_publisher->safe_psql('postgres', "DROP PUBLICATION pub1");
+foreach my $node ($node_publisher, $node_subscriber)
+{
+	$node->safe_psql('postgres', "DROP SCHEMA sch_a, sch_b CASCADE");
+}
+
 $node_publisher->stop('fast');
 $node_subscriber->stop('fast');
 

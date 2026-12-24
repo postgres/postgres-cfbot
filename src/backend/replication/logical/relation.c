@@ -88,6 +88,30 @@ logicalrep_relmap_invalidate_cb(Datum arg, Oid reloid)
 }
 
 /*
+ * Syscache invalidation callback for our relation map cache.
+ *
+ * Renaming a schema sends no relcache invalidation for the relations in it,
+ * and we cannot tell which entries are affected, so invalidate all of them.
+ */
+static void
+logicalrep_relmap_namespace_cb(Datum arg, SysCacheIdentifier cacheid,
+							   uint32 hashvalue)
+{
+	LogicalRepRelMapEntry *entry;
+	HASH_SEQ_STATUS status;
+
+	/* Nothing to invalidate if the relation map has not been created yet. */
+	if (LogicalRepRelMap == NULL)
+		return;
+
+	/* invalidate all cache entries */
+	hash_seq_init(&status, LogicalRepRelMap);
+
+	while ((entry = (LogicalRepRelMapEntry *) hash_seq_search(&status)) != NULL)
+		entry->localrelvalid = false;
+}
+
+/*
  * Initialize the relation map cache.
  */
 static void
@@ -111,6 +135,9 @@ logicalrep_relmap_init(void)
 
 	/* Watch for invalidation events. */
 	CacheRegisterRelcacheCallback(logicalrep_relmap_invalidate_cb,
+								  (Datum) 0);
+	CacheRegisterSyscacheCallback(NAMESPACEOID,
+								  logicalrep_relmap_namespace_cb,
 								  (Datum) 0);
 }
 
