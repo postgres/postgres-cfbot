@@ -441,6 +441,13 @@ gistchoose(Relation r, Page p, IndexTuple it,	/* it has compressed entry */
 		bool		zero_penalty;
 		int			j;
 
+		/*
+		 * Ignore skip tuples.  Its penalty is not a lower bound on its members'
+		 * penalties.
+		 */
+		if (GistTupleIsSkip(itup))
+			continue;
+
 		zero_penalty = true;
 
 		/* Loop over index attributes. */
