@@ -81,4 +81,30 @@ SELECT DISTINCT ON (y, x) x, y FROM (select * from distinct_on_tbl order by x, z
 
 RESET enable_hashagg;
 
+-- Keep the ORDER BY suffix after reordering the DISTINCT ON keys.
+DROP INDEX distinct_on_tbl_x_y_idx;
+CREATE INDEX distinct_on_tbl_x_y_z_idx ON distinct_on_tbl (x, y, z DESC);
+INSERT INTO distinct_on_tbl VALUES (0, 0, 21), (0, 0, 22);
+ANALYZE distinct_on_tbl;
+
+SET enable_seqscan TO OFF;
+-- The index provides the full ordering needed below Unique.
+SET enable_incremental_sort TO OFF;
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT ON (y, x) x, y, z FROM distinct_on_tbl ORDER BY y, x, z DESC;
+SELECT DISTINCT ON (y, x) x, y, z FROM distinct_on_tbl ORDER BY y, x, z DESC;
+RESET enable_incremental_sort;
+
+-- The index orders w before z, so the rows still need sorting below Unique.
+DROP INDEX distinct_on_tbl_x_y_z_idx;
+ALTER TABLE distinct_on_tbl ADD COLUMN w int DEFAULT 0;
+INSERT INTO distinct_on_tbl VALUES (0, 0, 23, 1), (0, 0, 1, 99);
+CREATE INDEX distinct_on_tbl_x_y_w_z_idx ON distinct_on_tbl (x, y, w DESC, z DESC);
+ANALYZE distinct_on_tbl;
+
+EXPLAIN (COSTS OFF)
+SELECT DISTINCT ON (y, x) x, y, z, w FROM distinct_on_tbl ORDER BY y, x, z DESC, w DESC;
+SELECT DISTINCT ON (y, x) x, y, z, w FROM distinct_on_tbl ORDER BY y, x, z DESC, w DESC;
+RESET enable_seqscan;
+
 DROP TABLE distinct_on_tbl;
