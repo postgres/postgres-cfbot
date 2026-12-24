@@ -1840,6 +1840,25 @@ _bt_readnextpage(IndexScanDesc scan, BlockNumber blkno,
 		/* no matching tuples on this page */
 		_bt_relbuf(rel, btnewbatch->buf);
 
+		/*
+		 * Give up if an opted-in planner scan (selfuncs.c) has now read too
+		 * many leaf pages without a match.  This bounds planning time when
+		 * the scanned end of the index is full of LP_DEAD-marked items.
+		 * (numNoMatchPages is only ever incremented here, so the first leaf
+		 * page, read by _bt_readfirstpage, never counts against the limit.)
+		 */
+		if (unlikely(scan->xs_index_pages_limit))
+		{
+			BTScanOpaque so = (BTScanOpaque) scan->opaque;
+
+			if (++so->numNoMatchPages >= scan->xs_index_pages_limit)
+			{
+				_bt_parallel_done(scan);
+				batchscan_release(scan, newbatch);
+				return NULL;
+			}
+		}
+
 		if (blkno == P_NONE ||
 			(ScanDirectionIsForward(dir) ?
 			 !btnewbatch->moreRight : !btnewbatch->moreLeft))
