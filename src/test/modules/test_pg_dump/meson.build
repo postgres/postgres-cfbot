@@ -17,6 +17,7 @@ tests += {
   'tap': {
     'tests': [
       't/001_base.pl',
+      't/002_config_table_fk.pl',
     ],
   },
 }

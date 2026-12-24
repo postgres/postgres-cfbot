@@ -397,6 +397,8 @@ SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
  sequence regress_seq_dumpable                      | role regress_dump_test_super | o
  sequence wgo_then_regular                          | role regress_dump_test_super | i
  sequence wgo_then_regular                          | role regress_dump_test_super | o
+ table regress_fk_child_dumpable                    | role regress_dump_test_super | o
+ table regress_fk_parent_dumpable                   | role regress_dump_test_super | o
  table regress_pg_dump_schema.test_table            | role regress_dump_test_role  | a
  table regress_pg_dump_schema.test_table            | role regress_dump_test_role  | i
  table regress_pg_dump_schema.test_table            | role regress_dump_test_super | i
@@ -411,7 +413,7 @@ SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
  type regress_pg_dump_schema.test_type              | role regress_dump_test_role  | i
  type regress_pg_dump_schema.test_type              | role regress_dump_test_super | i
  type regress_pg_dump_schema.test_type              | role regress_dump_test_super | o
-(40 rows)
+(42 rows)
 
 REASSIGN OWNED BY regress_dump_test_super TO CURRENT_ROLE;
 -- Substitute for current user's name to keep test output consistent
