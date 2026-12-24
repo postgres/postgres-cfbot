@@ -846,13 +846,16 @@ _CloseArchive(ArchiveHandle *AH)
 		}
 
 		if (ctx->tarFH == stdout)
-			fflush(stdout);
-		else
-			fclose(ctx->tarFH);
+		{
+			if (fflush(stdout) != 0)
+				WRITE_ERROR_EXIT;
+		}
+		else if (fclose(ctx->tarFH) != 0)
+			pg_fatal("could not close archive file: %m");
 
 		/* Sync the output file if one is defined */
-		if (AH->dosync && AH->fSpec)
-			(void) fsync_fname(AH->fSpec, false);
+		if (AH->dosync && AH->fSpec && fsync_fname(AH->fSpec, false) != 0)
+			exit_nicely(1);
 	}
 
 	AH->FH = NULL;
@@ -984,7 +987,8 @@ tarPrintf(TAR_MEMBER *th, const char *fmt, ...)
 		len = cnt;
 	}
 
-	cnt = tarWrite(p, cnt, th);
+	if (tarWrite(p, cnt, th) != cnt)
+		WRITE_ERROR_EXIT;
 	pg_free(p);
 	return (int) cnt;
 }
