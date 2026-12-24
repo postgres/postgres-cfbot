@@ -2590,6 +2590,15 @@ SELECT * FROM w AS w1 JOIN w AS w2 ON w1.f = w2.f;
   </para>
 
   <para>
+   A sub-<command>SELECT</command>, such as the body of a view or of an
+   inlined SQL function, whose <literal>WITH</literal> queries are all
+   folded or never referenced can be merged into the query that uses it,
+   as if written without <literal>WITH</literal>.  To keep it as an
+   optimization fence, mark a <literal>WITH</literal> query that it
+   references as <literal>MATERIALIZED</literal>.
+  </para>
+
+  <para>
    The examples above only show <literal>WITH</literal> being used with
    <command>SELECT</command>, but it can be attached in the same way to
    <command>INSERT</command>, <command>UPDATE</command>,

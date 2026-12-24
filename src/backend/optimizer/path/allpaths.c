@@ -3108,8 +3108,6 @@ set_cte_pathlist(PlannerInfo *root, RelOptInfo *rel, RangeTblEntry *rte)
 	if (ndx >= list_length(cteroot->cte_plan_ids))
 		elog(ERROR, "could not find plan for CTE \"%s\"", rte->ctename);
 	plan_id = list_nth_int(cteroot->cte_plan_ids, ndx);
-	if (plan_id <= 0)
-		elog(ERROR, "no plan was made for CTE \"%s\"", rte->ctename);
 
 	Assert(list_length(root->glob->subpaths) == list_length(root->glob->subplans));
 	ctepath = (Path *) list_nth(root->glob->subpaths, plan_id - 1);
