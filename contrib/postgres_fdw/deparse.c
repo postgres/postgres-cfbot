@@ -3378,12 +3378,12 @@ deparseSubscriptingRef(SubscriptingRef *node, deparse_expr_cxt *context)
 	appendStringInfoChar(buf, '(');
 
 	/*
-	 * Deparse referenced array expression first.  If that expression includes
-	 * a cast, we have to parenthesize to prevent the array subscript from
+	 * Deparse referenced container expression first.  If that expression
+	 * includes a cast, we have to parenthesize to prevent the subscript from
 	 * being taken as typename decoration.  We can avoid that in the typical
-	 * case of subscripting a Var, but otherwise do it.
+	 * case of subscripting a plain foreign Var, but otherwise do it.
 	 */
-	if (IsA(node->refexpr, Var))
+	if (isPlainForeignVar(node->refexpr, context))
 		deparseExpr(node->refexpr, context);
 	else
 	{
