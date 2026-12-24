@@ -178,6 +178,28 @@ SELECT JSON_VALUE(jsonb 'null', '$ts' PASSING timestamptz '2018-02-21 12:34:56 +
 select json_value('{"a": 1.234}', '$.a' returning int error on error);
 select json_value('{"a": "1.234"}', '$.a' returning int error on error);
 
+-- Non-finite numeric and float PASSING values become JSON strings, matching
+-- to_jsonb()
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'NaN'::numeric AS c),
+       JSON_QUERY(jsonb 'null', '$c' PASSING 'Infinity'::numeric AS c),
+       JSON_QUERY(jsonb 'null', '$c' PASSING '-Infinity'::numeric AS c);
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'NaN'::float4 AS c),
+       JSON_QUERY(jsonb 'null', '$c' PASSING 'Infinity'::float4 AS c),
+       JSON_QUERY(jsonb 'null', '$c' PASSING '-Infinity'::float4 AS c);
+SELECT JSON_QUERY(jsonb 'null', '$c' PASSING 'NaN'::float8 AS c),
+       JSON_QUERY(jsonb 'null', '$c' PASSING 'Infinity'::float8 AS c),
+       JSON_QUERY(jsonb 'null', '$c' PASSING '-Infinity'::float8 AS c);
+SELECT (JSON_QUERY(jsonb 'null', '$c' PASSING 'NaN'::numeric AS c)::text)::jsonb,
+       jsonb_typeof(JSON_QUERY(jsonb 'null', '$c' PASSING 'Infinity'::float8 AS c));
+SELECT JSON_VALUE(jsonb '{}', '$x' PASSING 'NaN'::numeric AS x RETURNING jsonb),
+       JSON_VALUE(jsonb '{}', '$x' PASSING 'Infinity'::float8 AS x RETURNING jsonb),
+       JSON_VALUE(jsonb '{}', '$x' PASSING '-Infinity'::float4 AS x RETURNING json);
+SELECT JSON_VALUE(jsonb '{}', '$x' PASSING 'NaN'::numeric AS x RETURNING numeric),
+       JSON_VALUE(jsonb '{}', '$x' PASSING 'Infinity'::float8 AS x RETURNING float8);
+SELECT j, jsonb_typeof(j)
+FROM JSON_TABLE(jsonb '{}', '$' PASSING 'NaN'::numeric AS x
+  COLUMNS (j jsonb PATH '$x'));
+
 -- JSON_QUERY
 
 SELECT JSON_VALUE(NULL::jsonb, '$');

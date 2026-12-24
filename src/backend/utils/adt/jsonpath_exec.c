@@ -3459,12 +3459,31 @@ JsonItemFromDatum(Datum val, Oid typid, int32 typmod, JsonbValue *res)
 	}
 }
 
-/* Initialize numeric value from the given datum */
+/*
+ * Initialize numeric value from the given datum, or represent it as a string
+ * if it is NaN or infinity, as to_jsonb() does, since JSON has no numeric NaN
+ * or infinity.
+ */
 static void
 JsonbValueInitNumericDatum(JsonbValue *jbv, Datum num)
 {
-	jbv->type = jbvNumeric;
-	jbv->val.numeric = DatumGetNumeric(num);
+	Numeric		n = DatumGetNumeric(num);
+
+	if (numeric_is_nan(n) || numeric_is_inf(n))
+	{
+		char	   *str;
+
+		str = DatumGetCString(DirectFunctionCall1(numeric_out,
+												  NumericGetDatum(n)));
+		jbv->type = jbvString;
+		jbv->val.string.val = str;
+		jbv->val.string.len = strlen(str);
+	}
+	else
+	{
+		jbv->type = jbvNumeric;
+		jbv->val.numeric = n;
+	}
 }
 
 /*
