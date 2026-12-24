@@ -50,6 +50,7 @@
 #include "commands/seclabel.h"
 #include "commands/tablespace.h"
 #include "common/file_perm.h"
+#include "common/file_utils.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -144,6 +145,10 @@ static void CreateDirAndVersionFile(char *dbpath, Oid dbid, Oid tsid,
 static void CreateDatabaseUsingFileCopy(Oid src_dboid, Oid dst_dboid,
 										Oid src_tsid, Oid dst_tsid);
 static void recovery_create_dbdir(char *path, bool only_tblspc);
+static char *database_copy_temp_path(const char *dst_path);
+static void copy_database_directory(const char *src_path,
+									const char *dst_path);
+static void remove_database_copy_temp(const char *dst_path);
 
 /*
  * Create a new database using the WAL_LOG strategy.
@@ -646,12 +651,8 @@ CreateDatabaseUsingFileCopy(Oid src_dboid, Oid dst_dboid, Oid src_tsid,
 
 		dstpath = GetDatabasePath(dst_dboid, dsttablespace);
 
-		/*
-		 * Copy this subdirectory to the new location
-		 *
-		 * We don't need to copy subdirectories
-		 */
-		copydir(srcpath, dstpath, false);
+		/* Copy this subdirectory to the new location */
+		copy_database_directory(srcpath, dstpath);
 
 		/* Record the filesystem change in XLOG */
 		{
@@ -2263,7 +2264,7 @@ movedb(const char *dbname, const char *tblspcname)
 		/*
 		 * Copy files from the old tablespace to the new one
 		 */
-		copydir(src_dbpath, dst_dbpath, false);
+		copy_database_directory(src_dbpath, dst_dbpath);
 
 		/*
 		 * Record the filesystem change in XLOG
@@ -2398,6 +2399,7 @@ movedb_failure_callback(int code, Datum arg)
 	/* Get rid of anything we managed to copy to the target directory */
 	dstpath = GetDatabasePath(fparms->dest_dboid, fparms->dest_tsoid);
 
+	remove_database_copy_temp(dstpath);
 	(void) rmtree(dstpath, true);
 
 	pfree(dstpath);
@@ -3095,6 +3097,8 @@ remove_dbtablespaces(Oid db_id)
 
 		dstpath = GetDatabasePath(db_id, dsttablespace);
 
+		remove_database_copy_temp(dstpath);
+
 		if (lstat(dstpath, &st) < 0 || !S_ISDIR(st.st_mode))
 		{
 			/* Assume we can ignore it */
@@ -3309,6 +3313,74 @@ database_is_invalid_oid(Oid dboid)
 
 
 /*
+ * Name of the temporary directory used to create database directory dst_path.
+ *
+ * It is next to dst_path, so that it can be renamed.  The name starts with the
+ * prefix of temporary files, which base backups and pg_rewind skip.
+ */
+static char *
+database_copy_temp_path(const char *dst_path)
+{
+	const char *sep = last_dir_separator(dst_path);
+
+	Assert(sep != NULL);
+
+	return psprintf("%.*s/%s%s", (int) (sep - dst_path), dst_path,
+					PG_TEMP_DBCOPY_PREFIX, sep + 1);
+}
+
+/*
+ * Copy database directory src_path to dst_path, which must not exist.
+ *
+ * The files are copied to a temporary directory, which is renamed when the
+ * copy is complete.  A database directory therefore never has a part of its
+ * files only, which replay of XLOG_DBASE_CREATE_FILE_COPY relies on.
+ */
+static void
+copy_database_directory(const char *src_path, const char *dst_path)
+{
+	char	   *tmp_path = database_copy_temp_path(dst_path);
+	char	   *parent_path;
+
+	/* Remove what an earlier attempt has left behind */
+	remove_database_copy_temp(dst_path);
+
+	/* We don't need to copy subdirectories */
+	copydir(src_path, tmp_path, false);
+
+	if (rename(tmp_path, dst_path) < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not rename file \"%s\" to \"%s\": %m",
+						tmp_path, dst_path)));
+
+	parent_path = pstrdup(dst_path);
+	get_parent_directory(parent_path);
+	fsync_fname(parent_path, true);
+
+	pfree(parent_path);
+	pfree(tmp_path);
+}
+
+/*
+ * Remove the temporary directory of copy_database_directory(), if any.
+ */
+static void
+remove_database_copy_temp(const char *dst_path)
+{
+	char	   *tmp_path = database_copy_temp_path(dst_path);
+	struct stat st;
+
+	if (lstat(tmp_path, &st) == 0 && S_ISDIR(st.st_mode) &&
+		!rmtree(tmp_path, true))
+		ereport(WARNING,
+				(errmsg("some useless files may be left behind in old database directory \"%s\"",
+						tmp_path)));
+
+	pfree(tmp_path);
+}
+
+/*
  * recovery_create_dbdir()
  *
  * During recovery, there's a case where we validly need to recover a missing
@@ -3371,14 +3443,36 @@ dbase_redo(XLogReaderState *record)
 		dst_path = GetDatabasePath(xlrec->db_id, xlrec->tablespace_id);
 
 		/*
-		 * Our theory for replaying a CREATE is to forcibly drop the target
-		 * subdirectory if present, then re-copy the source data. This may be
-		 * more work than needed, but it is simple to implement.
+		 * The source directory can be missing if a later record has dropped
+		 * it.  Create an empty one so that copydir below doesn't fail.  The
+		 * directory will be dropped soon by recovery.  Do this before
+		 * removing the target, as it fails once consistency is reached.
 		 */
+		if (stat(src_path, &st) < 0 && errno == ENOENT)
+			recovery_create_dbdir(src_path, false);
+
 		if (stat(dst_path, &st) == 0 && S_ISDIR(st.st_mode))
 		{
+			/*
+			 * Before consistency is reached, the data directory can be newer
+			 * than this record.  A target that exists is then the complete
+			 * database, see copy_database_directory(), in a state no older
+			 * than this record.  Keep it: the source may have changed or been
+			 * dropped since, so copying it again would not give the same
+			 * database.
+			 */
+			if (!reachedConsistency && !directory_is_empty(dst_path))
+			{
+				elog(DEBUG1, "keeping existing database directory \"%s\"",
+					 dst_path);
+				pfree(src_path);
+				pfree(dst_path);
+				return;
+			}
+
+			/* Otherwise it is a leftover, which is in the way of the copy */
 			if (!rmtree(dst_path, true))
-				/* If this failed, copydir() below is going to error. */
+				/* If this failed, the copy below is going to error. */
 				ereport(WARNING,
 						(errmsg("some useless files may be left behind in old database directory \"%s\"",
 								dst_path)));
@@ -3403,15 +3497,6 @@ dbase_redo(XLogReaderState *record)
 		pfree(parent_path);
 
 		/*
-		 * There's a case where the copy source directory is missing for the
-		 * same reason above.  Create the empty source directory so that
-		 * copydir below doesn't fail.  The directory will be dropped soon by
-		 * recovery.
-		 */
-		if (stat(src_path, &st) < 0 && errno == ENOENT)
-			recovery_create_dbdir(src_path, false);
-
-		/*
 		 * Force dirty buffers out to disk, to ensure source database is
 		 * up-to-date for the copy.
 		 */
@@ -3420,12 +3505,8 @@ dbase_redo(XLogReaderState *record)
 		/* Close all smgr fds in all backends. */
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
 
-		/*
-		 * Copy this subdirectory to the new location
-		 *
-		 * We don't need to copy subdirectories
-		 */
-		copydir(src_path, dst_path, false);
+		/* Copy this subdirectory to the new location */
+		copy_database_directory(src_path, dst_path);
 
 		pfree(src_path);
 		pfree(dst_path);
@@ -3486,6 +3567,12 @@ dbase_redo(XLogReaderState *record)
 
 		/* Close all smgr fds in all backends. */
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
+
+		/*
+		 * Update the minimum recovery point to cover this record before
+		 * removing the files, for the same reason as in xact_redo_commit().
+		 */
+		XLogFlush(record->EndRecPtr);
 
 		for (i = 0; i < xlrec->ntablespaces; i++)
 		{
