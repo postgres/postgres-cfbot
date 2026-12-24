@@ -511,10 +511,10 @@ COMMIT;
 EXPLAIN (COSTS OFF, PLAN_ADVICE)
 	SELECT dim_id FROM gt_fact WHERE false UNION
 	SELECT dim_id FROM gt_fact WHERE false;
-                          QUERY PLAN                           
----------------------------------------------------------------
+         QUERY PLAN          
+-----------------------------
  Result
-   Replaces: Aggregate on unnamed_subquery, unnamed_subquery_1
+   Replaces: Scan on *SETOP*
    One-Time Filter: false
 (3 rows)
 

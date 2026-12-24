@@ -575,6 +575,88 @@ EXCEPT
  EXCEPT ALL
  SELECT ten FROM tenk1 t2);
 
+-- Also check a dummy set operation that has no child plan at all.  Here the
+-- Result's targetlist holds the set operation's output Vars directly; the
+-- coercion is done in the leaf.
+EXPLAIN (COSTS OFF, VERBOSE)
+SELECT two FROM tenk1 WHERE 1=2
+UNION ALL
+SELECT ten::int8 FROM tenk1 WHERE 1=2;
+
+-- A field of a record-type output column of a dummy set operation must be
+-- deparsable, too
+EXPLAIN (COSTS OFF, VERBOSE)
+SELECT (r).f1 FROM
+  ((SELECT ROW(two, four) AS r FROM tenk1 WHERE 1=2
+    INTERSECT
+    SELECT ROW(two, four) FROM tenk1)
+   ORDER BY 1 LIMIT 3) ss;
+
+-- Ensure a nested set operation whose output is coerced by its parent
+-- refers to the right child output
+EXPLAIN (COSTS OFF, VERBOSE)
+(SELECT two FROM tenk1 t1
+ UNION
+ SELECT four FROM tenk1 t2)
+INTERSECT
+SELECT ten::int8 FROM tenk1 t3
+ORDER BY 1;
+
+(SELECT two FROM tenk1 t1
+ UNION
+ SELECT four FROM tenk1 t2)
+INTERSECT
+SELECT ten::int8 FROM tenk1 t3
+ORDER BY 1;
+
+-- Ensure the sort order of a nested set operation is recognized by its
+-- parent
+SET enable_hashagg TO off;
+EXPLAIN (COSTS OFF)
+SELECT unique1 FROM tenk1 INTERSECT SELECT unique2 FROM tenk1
+UNION
+SELECT unique1 FROM tenk1 WHERE unique1 < 5;
+
+EXPLAIN (COSTS OFF)
+(SELECT unique1 FROM tenk1 UNION SELECT unique2 FROM tenk1)
+EXCEPT
+(SELECT unique1 FROM tenk1 INTERSECT SELECT unique2 FROM tenk1 WHERE unique2 > 9990)
+ORDER BY 1;
+
+EXPLAIN (COSTS OFF)
+(SELECT unique1 FROM tenk1 UNION ALL SELECT unique2 FROM tenk1)
+EXCEPT
+SELECT unique1 FROM tenk1 WHERE unique1 < 5
+ORDER BY 1;
+
+-- Same, with a type that is only binary-compatible with the input type of
+-- its sort opclass.  The Merge Append must still find a sort operator.
+EXPLAIN (COSTS OFF)
+(SELECT stringu1::varchar FROM tenk1 WHERE unique1 < 3
+ UNION SELECT stringu2::varchar FROM tenk1 WHERE unique1 < 3
+ EXCEPT SELECT stringu1::varchar FROM tenk1 WHERE unique1 = 0)
+UNION
+(SELECT stringu1::varchar FROM tenk1 WHERE unique1 BETWEEN 5 AND 6
+ UNION SELECT stringu2::varchar FROM tenk1 WHERE unique1 BETWEEN 5 AND 6
+ EXCEPT SELECT stringu2::varchar FROM tenk1 WHERE unique1 = 5);
+
+-- Only the pathkeys before the first one that the parent cannot use count.
+-- Here the collation of b differs, so the order by c must not be used.
+CREATE TEMP TABLE union_coll (a int, b text, c int);
+INSERT INTO union_coll VALUES (1, 'x', 2), (1, 'y', 1), (2, 'x', 2), (2, 'y', 1);
+EXPLAIN (COSTS OFF)
+(SELECT a, b COLLATE "C", c FROM union_coll
+ INTERSECT SELECT a, b COLLATE "C", c FROM union_coll)
+INTERSECT SELECT a, b COLLATE "POSIX", c FROM union_coll ORDER BY a, c;
+(SELECT a, b COLLATE "C", c FROM union_coll
+ INTERSECT SELECT a, b COLLATE "C", c FROM union_coll)
+INTERSECT SELECT a, b COLLATE "POSIX", c FROM union_coll ORDER BY a, c;
+DROP TABLE union_coll;
+RESET enable_hashagg;
+
+-- The hint must not suggest a column of the set operation's own RTE
+SELECT 1 AS x UNION SELECT 2 ORDER BY xx;
+
 -- Test constraint exclusion of UNION ALL subqueries
 explain (costs off)
  SELECT * FROM
@@ -657,6 +739,32 @@ select distinct q1 from
    select distinct * from int8_tbl i82) ss
 where -q1 = q2;
 
+-- Test that the sort order of a sub-select is recognized when the input type
+-- of the sort opclass is polymorphic or only binary-compatible
+create temp table union_opc (a int[], v varchar(10));
+insert into union_opc select array[g], g from generate_series(1, 10) g;
+create index on union_opc (a);
+create index on union_opc (v);
+analyze union_opc;
+
+begin;
+set local enable_hashagg = off;
+set local enable_seqscan = off;
+set local enable_sort = off;
+set local enable_bitmapscan = off;
+
+explain (costs off)
+select a from union_opc union select a from union_opc;
+
+explain (costs off)
+select a from union_opc except select a from union_opc where a > array[5];
+
+explain (costs off)
+select v from union_opc union select v from union_opc;
+
+rollback;
+drop table union_opc;
+
 -- Test proper handling of parameterized appendrel paths when the
 -- potential join qual is expensive
 create function expensivefunc(int) returns int
@@ -709,7 +817,7 @@ left join lateral
   (select t1.tenthous from tenk2 t2 union all (values(1)))
 on true limit 1;
 
--- Test handling of Vars with varno 0 in estimate_array_length
+-- Test handling of RTE_SETOP Vars in estimate_array_length
 explain (verbose, costs off)
 select null::int[] union all select null::int[] union all select null::bigint[];
 
@@ -718,3 +826,70 @@ select null::int[] union all select null::int[] union all select null::bigint[];
 explain (costs off)
 select * from tenk1 t
 join (select ten from tenk1 union select ten from onek) s on s.ten = t.unique1;
+
+--
+-- Test Vars that reference a set operation's RTE_SETOP entry in query trees
+--
+
+-- RECORD field names come from the leftmost leaf query
+select (r).f1, (r).f2 from
+  (select row(1, 'a'::text) as r union select row(2, 'b'::text)) ss
+order by 1;
+with c as materialized
+  (select row(1, 'a'::text) as r union all select row(2, 'b'::text))
+select (r).* from c order by 1;
+
+-- likewise when deparsing a query tree or a plan tree
+create temp view setop_rec_view as
+  select (r).f2 as c2 from
+    (select row(q1, 'a'::text) as r from int8_tbl
+     union select row(q2, 'b'::text) from int8_tbl) ss;
+select pg_get_viewdef('setop_rec_view', true);
+explain (verbose, costs off) select c2 from setop_rec_view;
+
+-- This must complain about the ORDER BY, not about the record type
+select row(1, 2) as r union select row(3, 4) order by (r).f1;
+
+-- The rewriter renumbers a rule action that is a set operation
+begin;
+create rule t2_setop_rule as on insert to t2 do also
+  select q1 from int8_tbl union all select q2 from int8_tbl order by 1;
+insert into t2 values ('x');
+rollback;
+
+-- The target list's Vars are found in ORDER BY expressions, too
+select 1 as a union select 2 order by a::int4;
+select 1 as a union select 2 order by (select a);
+
+-- An outer query sees the column widths of a set operation
+create temp table union_w1 as
+  select repeat('a', 99) as t from generate_series(1, 100);
+create temp table union_w2 as
+  select repeat('b', 296) as t from generate_series(1, 100);
+analyze union_w1;
+analyze union_w2;
+create function explain_plan_estimate(query text, out rows int, out width int)
+language plpgsql as
+$$
+declare
+    plan json;
+begin
+    execute 'explain (format json) ' || query into plan;
+    rows := plan->0->'Plan'->>'Plan Rows';
+    width := plan->0->'Plan'->>'Plan Width';
+end;
+$$;
+select width from explain_plan_estimate('select * from
+  (select t from union_w1 union select t from union_w2 offset 0) ss
+  order by 1');
+select width from explain_plan_estimate('select * from
+  (select t from union_w1 intersect select t from union_w2 offset 0) ss
+  order by 1');
+drop table union_w1, union_w2;
+
+-- The output of a sub-select that is a UNION is known to be unique
+select rows from explain_plan_estimate('
+  (select unique1 from tenk1 union select unique2 from tenk1
+   order by 1 limit 500)
+  intersect select unique1 from tenk1');
+drop function explain_plan_estimate(text);
