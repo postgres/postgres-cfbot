@@ -16,6 +16,26 @@ my $port = $node->port;
 $node->init;
 $node->start;
 
+SKIP:
+{
+	skip "requires a writable /dev/full", 6
+	  unless -c '/dev/full' && -w '/dev/full';
+
+	# Test write errors, not failure to fsync a device.
+	my @opts = ('-p', $port, '--no-sync', '-f', '/dev/full');
+	foreach my $format (qw(custom tar))
+	{
+		command_fails_like(
+			[ 'pg_dump', @opts, "--format=$format", 'postgres' ],
+			qr/could not (?:write to output|close archive) file/,
+			"write error in a $format dump");
+	}
+	command_fails_like(
+		[ 'pg_dumpall', @opts, '--globals-only' ],
+		qr/could not write to output file/,
+		'write error in a globals-only dump');
+}
+
 #########################################
 # Verify that dumping foreign data includes only foreign tables of
 # matching servers

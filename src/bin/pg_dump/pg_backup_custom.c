@@ -766,17 +766,28 @@ _CloseArchive(ArchiveHandle *AH)
 		 * step if we're not dumping any data; there are no offsets to update
 		 * in that case.
 		 */
-		if (ctx->hasSeek && AH->public.dopt->dumpData &&
-			fseeko(AH->FH, tpos, SEEK_SET) == 0)
-			WriteToc(AH);
+		if (ctx->hasSeek && AH->public.dopt->dumpData)
+		{
+			/* Ignore seek failures, but not errors flushing the data. */
+			if (fseeko(AH->FH, tpos, SEEK_SET) == 0)
+				WriteToc(AH);
+			else if (ferror(AH->FH))
+				WRITE_ERROR_EXIT;
+		}
 	}
 
-	if (fclose(AH->FH) != 0)
+	if (AH->FH == stdout)
+	{
+		if (fflush(stdout) != 0)
+			WRITE_ERROR_EXIT;
+	}
+	else if (fclose(AH->FH) != 0)
 		pg_fatal("could not close archive file: %m");
 
 	/* Sync the output file if one is defined */
-	if (AH->dosync && AH->mode == archModeWrite && AH->fSpec)
-		(void) fsync_fname(AH->fSpec, false);
+	if (AH->dosync && AH->mode == archModeWrite && AH->fSpec &&
+		fsync_fname(AH->fSpec, false) != 0)
+		exit_nicely(1);
 
 	AH->FH = NULL;
 }
