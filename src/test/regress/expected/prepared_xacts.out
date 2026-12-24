@@ -296,6 +296,18 @@ SELECT * FROM pxtest_rowlock WHERE id = 1 FOR UPDATE NOWAIT;
 ERROR:  could not obtain lock on row in relation "pxtest_rowlock"
 ROLLBACK PREPARED 'regress_p1';
 ROLLBACK PREPARED 'regress_p2';
+-- A transaction that touched an ON COMMIT DELETE ROWS table and aborted
+-- leaves the table to be truncated before the next command.  That is done
+-- in a transaction of its own, so it must not stop the next transaction
+-- from being prepared.
+CREATE TEMP TABLE pxtest_oncommit (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+BEGIN;
+INSERT INTO pxtest_oncommit VALUES (1);
+ROLLBACK;
+BEGIN;
+PREPARE TRANSACTION 'regress_p3';
+COMMIT PREPARED 'regress_p3';
+DROP TABLE pxtest_oncommit;
 -- Clean up
 DROP TABLE pxtest2;
 -- pxtest3 was already dropped

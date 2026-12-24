@@ -69,6 +69,43 @@ SELECT * FROM temptest;
 
 DROP TABLE temptest;
 
+-- after an aborted transaction, ON COMMIT DELETE ROWS tables are truncated
+-- before the next command, so their files don't keep growing
+CREATE TEMP TABLE temptest(col int PRIMARY KEY) ON COMMIT DELETE ROWS;
+
+BEGIN;
+INSERT INTO temptest SELECT generate_series(1, 1000);
+ROLLBACK;
+
+SELECT pg_relation_size('temptest') AS heap_size;
+
+BEGIN;
+INSERT INTO temptest SELECT generate_series(1, 1000);
+SELECT 1/0;
+ROLLBACK;
+
+SELECT pg_relation_size('temptest') AS heap_size;
+
+-- an error in a single-statement transaction too
+INSERT INTO temptest SELECT generate_series(1, 1000) UNION ALL SELECT 1;
+
+SELECT pg_relation_size('temptest') AS heap_size;
+SELECT * FROM temptest;
+
+-- ROLLBACK AND CHAIN does not go back to the main loop, but must truncate too
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+INSERT INTO temptest SELECT generate_series(1, 1000);
+ROLLBACK AND CHAIN;
+SELECT pg_relation_size('temptest') AS heap_size;
+SHOW transaction_isolation;
+INSERT INTO temptest SELECT generate_series(1, 1000);
+SELECT 1/0;
+ROLLBACK AND CHAIN;
+SELECT pg_relation_size('temptest') AS heap_size;
+ROLLBACK;
+
+DROP TABLE temptest;
+
 BEGIN;
 CREATE TEMP TABLE temptest(col) ON COMMIT DELETE ROWS AS SELECT 1;
 
