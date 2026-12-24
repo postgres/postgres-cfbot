@@ -1790,7 +1790,9 @@ shdepReassignOwned_Owner(Form_pg_shdepend sdepForm, Oid oldrole, Oid newrole)
 		!have_createdb_privilege())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("permission denied to change owner of database")));
+				 errmsg("permission denied to change owner of database"),
+				 errdetail("Only roles with the %s attribute may change the owner of a database.",
+						   "CREATEDB")));
 
 	/* Issue the appropriate ALTER OWNER call */
 	switch (sdepForm->classid)
