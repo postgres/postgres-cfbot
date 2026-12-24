@@ -4416,6 +4416,9 @@ ExecBuildHash32Expr(TupleDesc desc, const TupleTableSlotOps *ops,
 
 		fmgr_info(funcid, finfo);
 
+		/* Initialize function call parameter structure too */
+		InitFunctionCallInfoData(*fcinfo, finfo, 1, inputcollid, NULL, NULL);
+
 		/*
 		 * Build the steps to evaluate the hash function's argument, placing
 		 * the value in the 0th argument of the hash func.
@@ -4445,9 +4448,6 @@ ExecBuildHash32Expr(TupleDesc desc, const TupleTableSlotOps *ops,
 		 * as well just set this for all ops.  FIRSTs won't look at it.
 		 */
 		scratch.d.hashdatum.iresult = iresult;
-
-		/* Initialize function call parameter structure too */
-		InitFunctionCallInfoData(*fcinfo, finfo, 1, inputcollid, NULL, NULL);
 
 		scratch.d.hashdatum.finfo = finfo;
 		scratch.d.hashdatum.fcinfo_data = fcinfo;
