@@ -14,10 +14,16 @@ setup
   CREATE TABLE d3_listp2 PARTITION OF d3_listp FOR VALUES IN (2);
   CREATE TABLE d3_pid (pid int);
   INSERT INTO d3_listp VALUES (1);
+
+  CREATE TABLE d3_identity (id int GENERATED ALWAYS AS IDENTITY, a int)
+    PARTITION BY LIST (a);
+  CREATE TABLE d3_identity1 PARTITION OF d3_identity FOR VALUES IN (1);
+  INSERT INTO d3_identity (a) VALUES (1);
 }
 
 teardown {
     DROP TABLE IF EXISTS d3_listp, d3_listp1, d3_listp2, d3_pid;
+    DROP TABLE d3_identity, d3_identity1;
 }
 
 session s1
@@ -41,6 +47,7 @@ step s1list			{ SELECT relname FROM pg_catalog.pg_class
 					  WHERE relname LIKE 'd3_listp%' ORDER BY 1; }
 step s1describe		{ SELECT 'd3_listp' AS root, * FROM pg_partition_tree('d3_listp')
 					  UNION ALL SELECT 'd3_listp1', * FROM pg_partition_tree('d3_listp1'); }
+step s1identity		{ SELECT count(*) FROM d3_identity; }
 
 session s2
 step s2begin		{ BEGIN; }
@@ -50,6 +57,10 @@ step s2detach2		{ ALTER TABLE d3_listp DETACH PARTITION d3_listp2 CONCURRENTLY; 
 step s2detachfinal	{ ALTER TABLE d3_listp DETACH PARTITION d3_listp1 FINALIZE; }
 step s2drop			{ DROP TABLE d3_listp1; }
 step s2commit		{ COMMIT; }
+step s2detachid1		{ ALTER TABLE d3_identity DETACH PARTITION d3_identity1 CONCURRENTLY; }
+
+session s3
+step s3insertid1		{ INSERT INTO d3_identity1 (a) VALUES (1) RETURNING id; }
 
 # Try various things while the partition is in "being detached" state, with
 # no session waiting.
@@ -94,3 +105,7 @@ permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s1b s1spart s2detac
 permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s2begin s2detachfinal s2commit
 permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s2begin s2detachfinal s1spart s2commit
 permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s2begin s2detachfinal s1insertpart s2commit
+
+# A partition pending detach keeps its identity column until the detach is
+# finalized, so an INSERT into it still uses the topmost table's sequence.
+permutation s1b s1identity s2detachid1 s3insertid1 s1c
