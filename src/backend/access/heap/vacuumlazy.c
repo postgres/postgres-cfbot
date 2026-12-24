@@ -1075,6 +1075,33 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 			appendStringInfo(&buf,
 							 _("removable cutoff: %u, which was %d XIDs old when operation ended\n"),
 							 vacrel->cutoffs.OldestXmin, diff);
+			if (vacrel->recently_dead_tuples > 0)
+			{
+				XidHorizonBlocker *blocker = &vacrel->cutoffs.OldestXminBlocker;
+
+				switch (blocker->type)
+				{
+					case XHB_NONE:
+						break;
+					case XHB_TRANSACTION:
+						appendStringInfo(&buf, _("removable cutoff was held back by: transaction (pid = %d)\n"),
+										 blocker->pid);
+						break;
+					case XHB_PREPARED_TRANSACTION:
+						appendStringInfoString(&buf, _("removable cutoff was held back by: prepared transaction\n"));
+						break;
+					case XHB_XMIN_TRANSACTION:
+						appendStringInfo(&buf, _("removable cutoff was held back by: transaction holding snapshot (pid = %d)\n"),
+										 blocker->pid);
+						break;
+					case XHB_HOT_STANDBY_FEEDBACK:
+						appendStringInfoString(&buf, _("removable cutoff was held back by: hot standby feedback\n"));
+						break;
+					case XHB_REPLICATION_SLOT:
+						appendStringInfoString(&buf, _("removable cutoff was held back by: replication slot\n"));
+						break;
+				}
+			}
 			if (frozenxid_updated)
 			{
 				diff = (int32) (vacrel->NewRelfrozenXid -

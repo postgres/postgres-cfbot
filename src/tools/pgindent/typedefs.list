@@ -3537,6 +3537,10 @@ XactLockTableWaitInfo
 XidBoundsViolation
 XidCacheStatus
 XidCommitStatus
+XidHorizonBlocker
+XidHorizonBlockerType
+XidHorizonCandidate
+XidHorizonCandidates
 XidStatus
 XmlExpr
 XmlExprOp
