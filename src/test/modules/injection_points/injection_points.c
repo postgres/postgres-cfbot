@@ -292,19 +292,21 @@ injection_wait(const char *name, const void *private_data, void *arg)
 	 */
 	delay_us = INJ_WAIT_INITIAL_US;
 
-	pgstat_report_wait_start(injection_wait_event);
 	PG_ENSURE_ERROR_CLEANUP(injection_wait_cleanup, Int32GetDatum(index));
 	{
 		while (pg_atomic_read_u32(&inj_state->wait_counts[index]) == old_wait_counts)
 		{
 			CHECK_FOR_INTERRUPTS();
+
+			pgstat_report_wait_start(injection_wait_event);
 			pg_usleep(delay_us);
+			pgstat_report_wait_end();
+
 			if (delay_us < INJ_WAIT_MAX_US)
 				delay_us = Min(delay_us * 2, INJ_WAIT_MAX_US);
 		}
 	}
 	PG_END_ENSURE_ERROR_CLEANUP(injection_wait_cleanup, Int32GetDatum(index));
-	pgstat_report_wait_end();
 
 	/* Remove this injection point from the waiters. */
 	injection_wait_cleanup(0, Int32GetDatum(index));
