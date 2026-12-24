@@ -1593,6 +1593,7 @@ LSEG
 LUID
 LVRelState
 LVSavedErrInfo
+LVScanData
 LWLock
 LWLockHandle
 LWLockMode
@@ -2116,6 +2117,7 @@ PTOKEN_PRIVILEGES
 PTOKEN_USER
 PUTENVPROC
 PVIndStats
+PVIndexShared
 PVIndVacStatus
 PVOID
 PVShared
@@ -2151,6 +2153,9 @@ ParallelHashJoinBatch
 ParallelHashJoinBatchAccessor
 ParallelHashJoinState
 ParallelIndexScanDesc
+ParallelLVDeadPage
+ParallelLVShared
+ParallelLVState
 ParallelSlot
 ParallelSlotArray
 ParallelSlotResultHandler
@@ -3197,6 +3202,7 @@ TidScanState
 TidStore
 TidStoreIter
 TidStoreIterResult
+TidStoreLookupCache
 TimeADT
 TimeLineHistoryCmd
 TimeLineHistoryEntry
@@ -3346,6 +3352,7 @@ VacAttrStatsP
 VacDeadItemsInfo
 VacErrPhase
 VacOptValue
+VacTidReapedState
 VacuumCutoffs
 VacuumParams
 VacuumRelation

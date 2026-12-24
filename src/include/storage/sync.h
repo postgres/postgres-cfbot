@@ -62,5 +62,7 @@ extern void ProcessSyncRequests(void);
 extern void RememberSyncRequest(const FileTag *ftag, SyncRequestType type);
 extern bool RegisterSyncRequest(const FileTag *ftag, SyncRequestType type,
 								bool retryOnError);
+extern bool RegisterSyncRequestOnce(const FileTag *ftag,
+									uint64 *queue_generation);
 
 #endif							/* SYNC_H */
