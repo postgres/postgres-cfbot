@@ -446,6 +446,13 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, b
       <filename>.DS_Store</filename> as well as any file or directory
       beginning with <filename>pgsql_tmp</filename>, are omitted.
      </para>
+     <para>
+      Regular files located directly in <filename>pg_wal/</filename> that do
+      not belong to <productname>PostgreSQL</productname>, for example a
+      placeholder file kept there to reserve disk space, are ignored.  They are
+      neither copied from the source cluster nor removed from the target
+      cluster.
+     </para>
     </step>
     <step>
      <para>
