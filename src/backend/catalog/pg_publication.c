@@ -1228,33 +1228,35 @@ GetSchemaPublications(Oid schemaid)
 List *
 GetSchemaPublicationRelations(Oid schemaid, PublicationPartOpt pub_partopt)
 {
-	Relation	classRel;
-	ScanKeyData key[1];
-	TableScanDesc scan;
-	HeapTuple	tuple;
+	static const char pubkinds[] = {RELKIND_RELATION, RELKIND_PARTITIONED_TABLE, '\0'};
+	List	   *schemarels;
+	ListCell   *lc;
 	List	   *result = NIL;
 
 	Assert(OidIsValid(schemaid));
 
-	classRel = table_open(RelationRelationId, AccessShareLock);
+	/* get all the tables present in the specified schema */
+	schemarels = GetNamespaceRelations(schemaid, pubkinds);
 
-	ScanKeyInit(&key[0],
-				Anum_pg_class_relnamespace,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(schemaid));
-
-	/* get all the relations present in the specified schema */
-	scan = table_beginscan_catalog(classRel, 1, key);
-	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
+	foreach(lc, schemarels)
 	{
-		Form_pg_class relForm = (Form_pg_class) GETSTRUCT(tuple);
-		Oid			relid = relForm->oid;
+		Oid			relid = lfirst_oid(lc);
+		HeapTuple	tuple;
+		Form_pg_class relForm;
 		char		relkind;
+		bool		publishable;
 
-		if (!is_publishable_class(relid, relForm))
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+		if (!HeapTupleIsValid(tuple))
+			continue;
+		relForm = (Form_pg_class) GETSTRUCT(tuple);
+		publishable = is_publishable_class(relid, relForm);
+		relkind = relForm->relkind;
+		ReleaseSysCache(tuple);
+
+		if (!publishable)
 			continue;
 
-		relkind = get_rel_relkind(relid);
 		if (relkind == RELKIND_RELATION)
 			result = lappend_oid(result, relid);
 		else if (relkind == RELKIND_PARTITIONED_TABLE)
@@ -1268,13 +1270,12 @@ GetSchemaPublicationRelations(Oid schemaid, PublicationPartOpt pub_partopt)
 			 */
 			partitionrels = GetPubPartitionOptionRelations(partitionrels,
 														   pub_partopt,
-														   relForm->oid);
+														   relid);
 			result = list_concat_unique_oid(result, partitionrels);
 		}
 	}
 
-	table_endscan(scan);
-	table_close(classRel, AccessShareLock);
+	list_free(schemarels);
 	return result;
 }
 
