@@ -20,6 +20,7 @@ contrib_targets += pg_prewarm
 install_data(
   'pg_prewarm--1.0--1.1.sql',
   'pg_prewarm--1.1--1.2.sql',
+  'pg_prewarm--1.2--1.3.sql',
   'pg_prewarm--1.1.sql',
   'pg_prewarm.control',
   kwargs: contrib_data_args,
@@ -37,6 +38,7 @@ tests += {
   'tap': {
     'tests': [
       't/001_basic.pl',
+      't/002_autoprewarm_status.pl',
     ],
   },
 }
