@@ -2464,6 +2464,18 @@ FileSize(File file)
 	return lseek(VfdCache[file].fd, 0, SEEK_END);
 }
 
+/*
+ * Would temporary files growing by 'growth' bytes exceed temp_file_limit?
+ * Lets a caller check before starting a write that it must not leave half
+ * done.
+ */
+bool
+TempFileLimitExceeded(uint64 growth)
+{
+	return temp_file_limit >= 0 &&
+		temporary_files_size + growth > (uint64) temp_file_limit * (uint64) 1024;
+}
+
 int
 FileTruncate(File file, pgoff_t offset, uint32 wait_event_info)
 {

@@ -1970,6 +1970,43 @@ include_dir 'conf.d'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-temp-file-extra-buffers" xreflabel="temp_file_extra_buffers">
+      <term><varname>temp_file_extra_buffers</varname> (<type>integer</type>)
+      <indexterm>
+       <primary><varname>temp_file_extra_buffers</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets the number of extra buffers, each of <symbol>BLCKSZ</symbol>
+        bytes (typically 8kB), that each temporary file may keep beyond its
+        own buffer and the buffers of blocks that are held.  The default is
+        one buffer; the allowed range is 1 to 1024.  The value is taken when
+        a temporary file is created or opened.  A temporary file with no held
+        blocks uses at most one buffer more than this many if it is read or
+        written in pieces smaller than a block; one read and written only in
+        block-aligned whole blocks, as by sorts, uses none.  This memory is
+        not counted against
+        <xref linkend="guc-work-mem"/>, and data that is still in a buffer
+        when a temporary file is deleted is never written, so it is not
+        counted in <xref linkend="guc-temp-file-limit"/>,
+        <xref linkend="guc-log-temp-files"/> or the temporary block
+        statistics.  A tuplestore, which holds the rows of window functions,
+        materialized common table expressions and cursors among others,
+        spills to a temporary file for its rows and, if it may be read
+        backward, to a second one for their positions.  In each it holds the
+        block that each of its read positions and its write position is in,
+        except the one of them that is being moved, which uses the file's own
+        buffer and the extra ones.  So each file uses at most a buffer for
+        each such block, one more, and this many: with one read position and
+        the write position, one held block's buffer, the file's own and the
+        default extra one, three for each file.  Hash join and parallel hash
+        join batch files, of which there can be many, use at most one buffer
+        each.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-max-prepared-transactions" xreflabel="max_prepared_transactions">
       <term><varname>max_prepared_transactions</varname> (<type>integer</type>)
       <indexterm>

@@ -538,6 +538,8 @@ sts_parallel_scan_next(SharedTuplestoreAccessor *accessor, void *meta_data)
 				accessor->read_file =
 					BufFileOpenFileSet(&accessor->fileset->fs, name, O_RDONLY,
 									   false);
+				/* Read a chunk at a time, in order */
+				BufFileLimitBuffers(accessor->read_file, 1);
 				MemoryContextSwitchTo(oldcxt);
 			}
 

@@ -50,6 +50,7 @@ extern Tuplestorestate *tuplestore_begin_heap(bool randomAccess,
 											  int maxKBytes);
 
 extern void tuplestore_set_eflags(Tuplestorestate *state, int eflags);
+extern void tuplestore_use_stepping_stones(Tuplestorestate *state);
 
 extern void tuplestore_puttupleslot(Tuplestorestate *state,
 									TupleTableSlot *slot);
@@ -58,6 +59,7 @@ extern void tuplestore_putvalues(Tuplestorestate *state, TupleDesc tdesc,
 								 const Datum *values, const bool *isnull);
 
 extern int	tuplestore_alloc_read_pointer(Tuplestorestate *state, int eflags);
+extern void tuplestore_free_read_pointer(Tuplestorestate *state, int ptr);
 
 extern void tuplestore_select_read_pointer(Tuplestorestate *state, int ptr);
 

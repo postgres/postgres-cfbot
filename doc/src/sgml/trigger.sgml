@@ -805,6 +805,13 @@ typedef struct Trigger
         <structfield>tg_relation</structfield>, or a <symbol>NULL</symbol> pointer
         if there is no <literal>NEW TABLE</literal> transition relation.
        </para>
+       <para>
+        Queries that refer to a transition relation read its tuplestore
+        through read pointer 0, so code that also reads
+        <structfield>tg_oldtable</structfield> or
+        <structfield>tg_newtable</structfield> directly should allocate a read
+        pointer of its own.
+       </para>
       </listitem>
      </varlistentry>
 
