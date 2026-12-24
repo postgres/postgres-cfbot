@@ -845,6 +845,11 @@ _CloseArchive(ArchiveHandle *AH)
 				WRITE_ERROR_EXIT;
 		}
 
+		if (ctx->tarFH == stdout)
+			fflush(stdout);
+		else
+			fclose(ctx->tarFH);
+
 		/* Sync the output file if one is defined */
 		if (AH->dosync && AH->fSpec)
 			(void) fsync_fname(AH->fSpec, false);
