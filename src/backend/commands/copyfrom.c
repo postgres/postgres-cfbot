@@ -1785,6 +1785,8 @@ BeginCopyFrom(ParseState *pstate,
 	for (int attnum = 1; attnum <= num_phys_attrs; attnum++)
 	{
 		Form_pg_attribute att = TupleDescAttr(tupDesc, attnum - 1);
+		bool		omitted;
+		Expr	   *defexpr;
 
 		/* We don't need info for dropped attributes */
 		if (att->attisdropped)
@@ -1803,47 +1805,59 @@ BeginCopyFrom(ParseState *pstate,
 		 * the column list, unless the DEFAULT option was given. We never need
 		 * default values for generated columns.
 		 */
-		if ((cstate->opts.default_print != NULL ||
-			 !list_member_int(cstate->attnumlist, attnum)) &&
-			!att->attgenerated)
+		if (att->attgenerated)
+			continue;
+
+		omitted = !list_member_int(cstate->attnumlist, attnum);
+		if (omitted)
 		{
-			Expr	   *defexpr = (Expr *) build_column_default(cstate->rel,
-																attnum);
+			bool		is_domain_null;
 
-			if (defexpr != NULL)
-			{
-				/* Run the expression through planner */
-				defexpr = expression_planner(defexpr);
-
-				/* Initialize executable expression in copycontext */
-				defexprs[attnum - 1] = ExecInitExpr(defexpr, NULL);
-
-				/* if NOT copied from input */
-				/* use default value if one exists */
-				if (!list_member_int(cstate->attnumlist, attnum))
-				{
-					defmap[num_defaults] = attnum - 1;
-					num_defaults++;
-				}
-
-				/*
-				 * If a default expression looks at the table being loaded,
-				 * then it could give the wrong answer when using
-				 * multi-insert. Since database access can be dynamic this is
-				 * hard to test for exactly, so we use the much wider test of
-				 * whether the default expression is volatile. We allow for
-				 * the special case of when the default expression is the
-				 * nextval() of a sequence which in this specific case is
-				 * known to be safe for use with the multi-insert
-				 * optimization. Hence we use this special case function
-				 * checker rather than the standard check for
-				 * contain_volatile_functions().  Note also that we already
-				 * ran the expression through expression_planner().
-				 */
-				if (!volatile_defexprs)
-					volatile_defexprs = contain_volatile_functions_not_nextval((Node *) defexpr);
-			}
+			defexpr = (Expr *) build_column_default_or_domain_null(cstate->rel,
+																   attnum, &is_domain_null);
+			if (is_domain_null && cstate->opts.on_error == COPY_ON_ERROR_IGNORE)
+				cstate->implicit_domain_nulls =
+					bms_add_member(cstate->implicit_domain_nulls, attnum - 1);
 		}
+		else if (cstate->opts.default_print != NULL)
+		{
+			/* A DEFAULT marker in the input requires an actual default. */
+			defexpr = (Expr *) build_column_default(cstate->rel, attnum);
+		}
+		else
+			continue;
+
+		if (defexpr == NULL)
+			continue;
+
+		/* Run the expression through planner */
+		defexpr = expression_planner(defexpr);
+
+		/* Initialize executable expression in copycontext */
+		defexprs[attnum - 1] = ExecInitExpr(defexpr, NULL);
+
+		if (omitted)
+		{
+			defmap[num_defaults] = attnum - 1;
+			num_defaults++;
+		}
+
+		/*
+		 * If a default expression looks at the table being loaded,
+		 * then it could give the wrong answer when using
+		 * multi-insert. Since database access can be dynamic this is
+		 * hard to test for exactly, so we use the much wider test of
+		 * whether the default expression is volatile. We allow for
+		 * the special case of when the default expression is the
+		 * nextval() of a sequence which in this specific case is
+		 * known to be safe for use with the multi-insert
+		 * optimization. Hence we use this special case function
+		 * checker rather than the standard check for
+		 * contain_volatile_functions().  Note also that we already
+		 * ran the expression through expression_planner().
+		 */
+		if (!volatile_defexprs)
+			volatile_defexprs = contain_volatile_functions_not_nextval((Node *) defexpr);
 	}
 
 	cstate->defaults = palloc0_array(bool, tupDesc->natts);
