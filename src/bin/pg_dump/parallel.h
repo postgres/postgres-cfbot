@@ -81,5 +81,6 @@ extern void DispatchJobForTocEntry(ArchiveHandle *AH,
 extern void ParallelBackupEnd(ArchiveHandle *AH, ParallelState *pstate);
 
 extern void set_archive_cancel_info(ArchiveHandle *AH, PGconn *conn);
+extern void ExitIfCancelRequested(void);
 
 #endif							/* PG_DUMP_PARALLEL_H */
