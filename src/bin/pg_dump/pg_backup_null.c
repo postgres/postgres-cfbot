@@ -223,6 +223,7 @@ _CloseArchive(ArchiveHandle *AH)
 {
 	/* Sync the output file if one is defined */
 	if (AH->dosync && AH->mode == archModeWrite && AH->fSpec &&
-		strcmp(AH->fSpec, "-") != 0)
-		(void) fsync_fname(AH->fSpec, false);
+		strcmp(AH->fSpec, "-") != 0 &&
+		fsync_fname(AH->fSpec, false) != 0)
+		exit_nicely(1);
 }
