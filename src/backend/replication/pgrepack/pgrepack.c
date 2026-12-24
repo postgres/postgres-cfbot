@@ -274,7 +274,7 @@ repack_store_change(LogicalDecodingContext *ctx, Relation relation,
 			 * out-of-line
 			 */
 			varlen = (varlena *) DatumGetPointer(slot->tts_values[i]);
-			if (!VARATT_IS_EXTERNAL(varlen))
+			if (!VARATT_IS_OUT_OF_LINE(varlen))
 				continue;
 
 			/*

@@ -277,6 +277,26 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
 
 REVOKE ALL ON pg_statistic FROM public;
 
+-- dictionaries are built from column contents, so protect them as such
+REVOKE ALL ON pg_toast_dictionary FROM public;
+
+-- but let anyone who can read a column see its dictionaries' metadata
+CREATE VIEW pg_toast_dictionaries WITH (security_barrier) AS
+    SELECT
+        d.oid AS dictid,
+        n.nspname AS schemaname,
+        c.relname AS tablename,
+        a.attname AS attname,
+        d.tdcurrent AS is_current,
+        d.tdretired AS is_retired,
+        octet_length(d.tddict) AS dict_size
+    FROM pg_toast_dictionary d JOIN pg_class c ON (c.oid = d.tdrelid)
+         JOIN pg_attribute a ON (c.oid = a.attrelid AND a.attnum = d.tdattnum)
+         LEFT JOIN pg_namespace n ON (n.oid = c.relnamespace)
+    WHERE NOT a.attisdropped
+    AND has_column_privilege(c.oid, a.attnum, 'select')
+    AND (c.relrowsecurity = false OR NOT row_security_active(c.oid));
+
 CREATE VIEW pg_stats_ext WITH (security_barrier) AS
     SELECT cn.nspname AS schemaname,
            c.relname AS tablename,
@@ -1303,6 +1323,20 @@ CREATE VIEW pg_stat_wal AS
         w.wal_buffers_full,
         w.stats_reset
     FROM pg_stat_get_wal() w;
+
+CREATE VIEW pg_stat_toast_dictionary AS
+    SELECT
+        t.compressed,
+        t.compress_skipped,
+        t.decompressed,
+        t.contained,
+        t.cache_hits,
+        t.cache_misses,
+        t.dicts_trained,
+        t.dicts_retired,
+        t.dicts_deleted,
+        t.stats_reset
+    FROM pg_stat_get_toast_dictionary() t;
 
 CREATE VIEW pg_stat_progress_analyze AS
     SELECT

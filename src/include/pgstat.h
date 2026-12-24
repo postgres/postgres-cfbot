@@ -278,7 +278,7 @@ typedef struct PgStat_TableXactStatus
  * ------------------------------------------------------------
  */
 
-#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBD
+#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBE
 
 typedef struct PgStat_ArchiverStats
 {
@@ -587,6 +587,33 @@ typedef struct PgStat_WalStats
 	PgStat_WalCounters wal_counters;
 	TimestampTz stat_reset_timestamp;
 } PgStat_WalStats;
+
+/* -------
+ * PgStat_ToastDictCounters	TOAST compression dictionary activity
+ *
+ * Cluster-wide counters of the use of TOAST compression dictionaries (the
+ * zstd_dict and lz4_dict compression methods).  See pgstat_toast_dict.c for
+ * what each counts.
+ * -------
+ */
+typedef struct PgStat_ToastDictCounters
+{
+	PgStat_Counter compressed;
+	PgStat_Counter compress_skipped;
+	PgStat_Counter decompressed;
+	PgStat_Counter contained;
+	PgStat_Counter cache_hits;
+	PgStat_Counter cache_misses;
+	PgStat_Counter dicts_trained;
+	PgStat_Counter dicts_retired;
+	PgStat_Counter dicts_deleted;
+} PgStat_ToastDictCounters;
+
+typedef struct PgStat_ToastDictStats
+{
+	PgStat_ToastDictCounters counters;
+	TimestampTz stat_reset_timestamp;
+} PgStat_ToastDictStats;
 
 /* -------
  * PgStat_Backend		Backend statistics
@@ -928,6 +955,22 @@ extern void pgstat_report_subscription_conflict(Oid subid, ConflictType type);
 extern void pgstat_create_subscription(Oid subid);
 extern void pgstat_drop_subscription(Oid subid);
 extern PgStat_StatSubEntry *pgstat_fetch_stat_subscription(Oid subid);
+
+
+/*
+ * Functions in pgstat_toast_dict.c
+ */
+
+extern void pgstat_count_toast_dict_compressed(void);
+extern void pgstat_count_toast_dict_compress_skipped(void);
+extern void pgstat_count_toast_dict_decompressed(void);
+extern void pgstat_count_toast_dict_contained(void);
+extern void pgstat_count_toast_dict_cache_hits(void);
+extern void pgstat_count_toast_dict_cache_misses(void);
+extern void pgstat_count_toast_dict_dicts_trained(void);
+extern void pgstat_count_toast_dict_dicts_retired(void);
+extern void pgstat_count_toast_dict_dicts_deleted(void);
+extern PgStat_ToastDictStats *pgstat_fetch_stat_toast_dict(void);
 
 
 /*

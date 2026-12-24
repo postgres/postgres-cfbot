@@ -454,8 +454,9 @@ static void exec_init_tuple_store(PLpgSQL_execstate *estate);
 static void exec_set_found(PLpgSQL_execstate *estate, bool state);
 static void plpgsql_create_econtext(PLpgSQL_execstate *estate);
 static void plpgsql_destroy_econtext(PLpgSQL_execstate *estate);
-static void assign_simple_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
-							  Datum newvalue, bool isnull, bool freeable);
+static inline void assign_simple_var(PLpgSQL_execstate *estate,
+									 PLpgSQL_var *var, Datum newvalue,
+									 bool isnull, bool freeable);
 static void assign_text_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
 							const char *str);
 static void assign_record_var(PLpgSQL_execstate *estate, PLpgSQL_rec *rec,
@@ -8833,9 +8834,9 @@ exec_set_found(PLpgSQL_execstate *estate, bool state)
 
 	/*
 	 * Use pg_assume() to avoid a spurious warning with some compilers, by
-	 * telling the compiler that the VARATT_IS_EXTERNAL_NON_EXPANDED() branch
-	 * in assign_simple_var() will never be reached when called from here, due
-	 * to "found" being a boolean (i.e. a byvalue type), not a varlena.
+	 * telling the compiler that the detoasting branch in assign_simple_var()
+	 * will never be reached when called from here, due to "found" being a
+	 * boolean (i.e. a byvalue type), not a varlena.
 	 */
 	pg_assume(var->datatype->typlen != -1);
 
@@ -9008,8 +9009,12 @@ plpgsql_subxact_cb(SubXactEvent event, SubTransactionId mySubid,
  * This should be the only mechanism for assignment to simple variables,
  * lest we do the release of the old value incorrectly (not to mention
  * the detoasting business).
+ *
+ * It is marked inline because it runs for every assignment, and the test for
+ * values that must be made self-contained otherwise makes it big enough that
+ * the compiler stops inlining it into exec_assign_value().
  */
-static void
+static inline void
 assign_simple_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
 				  Datum newvalue, bool isnull, bool freeable)
 {
@@ -9027,7 +9032,8 @@ assign_simple_var(PLpgSQL_execstate *estate, PLpgSQL_var *var,
 	 * not a problem since all array entries are always detoasted.)
 	 */
 	if (!estate->atomic && !isnull && var->datatype->typlen == -1 &&
-		VARATT_IS_EXTERNAL_NON_EXPANDED(DatumGetPointer(newvalue)))
+		VARATT_HAS_EXTERNAL_REFS(DatumGetPointer(newvalue)) &&
+		!VARATT_IS_EXTERNAL_EXPANDED(DatumGetPointer(newvalue)))
 	{
 		MemoryContext oldcxt;
 		Datum		detoasted;
