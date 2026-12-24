@@ -588,5 +588,97 @@ SELECT pg_describe_object(classid,objid,objsubid) COLLATE "C" AS obj,
 -----+--------+---------
 (0 rows)
 
+-- Only the object owner can remove a role from pg_init_privs via DROP OWNED BY.
+CREATE ROLE regress_dump_test_owner;
+CREATE ROLE regress_dump_test_member;
+GRANT regress_dump_test_role TO regress_dump_test_member;
+CREATE TABLE test_pg_dump_initpriv (c1 int);
+ALTER TABLE test_pg_dump_initpriv OWNER TO regress_dump_test_owner;
+GRANT SELECT ON test_pg_dump_initpriv TO regress_dump_test_role;
+ALTER EXTENSION test_pg_dump ADD TABLE test_pg_dump_initpriv;
+-- A non-owner cannot revoke either the regular ACL or the initial privilege.
+-- Suppress warnings here because their order follows pg_shdepend scan order.
+SET ROLE regress_dump_test_member;
+SET client_min_messages = error;
+DROP OWNED BY regress_dump_test_role RESTRICT;
+RESET client_min_messages;
+RESET ROLE;
+SELECT relacl FROM pg_class WHERE oid = 'test_pg_dump_initpriv'::regclass;
+                                                   relacl                                                    
+-------------------------------------------------------------------------------------------------------------
+ {regress_dump_test_owner=arwdDxtm/regress_dump_test_owner,regress_dump_test_role=r/regress_dump_test_owner}
+(1 row)
+
+SELECT initprivs FROM pg_init_privs
+  WHERE objoid = 'test_pg_dump_initpriv'::regclass;
+                                                  initprivs                                                  
+-------------------------------------------------------------------------------------------------------------
+ {regress_dump_test_owner=arwdDxtm/regress_dump_test_owner,regress_dump_test_role=r/regress_dump_test_owner}
+(1 row)
+
+SELECT deptype FROM pg_shdepend
+  WHERE refobjid = 'regress_dump_test_role'::regrole
+    AND objid = 'test_pg_dump_initpriv'::regclass
+  ORDER BY 1;
+ deptype 
+---------
+ a
+ i
+(2 rows)
+
+-- Revoke the regular ACL so only the pg_init_privs entry remains, and check
+-- the warning directly.
+REVOKE SELECT ON test_pg_dump_initpriv FROM regress_dump_test_role;
+SET ROLE regress_dump_test_member;
+DROP OWNED BY regress_dump_test_role RESTRICT;
+WARNING:  no initial privileges could be revoked for table test_pg_dump_initpriv
+RESET ROLE;
+-- Non-inheriting membership in the owner role is not enough.
+GRANT regress_dump_test_owner TO regress_dump_test_member WITH INHERIT FALSE;
+SET ROLE regress_dump_test_member;
+DROP OWNED BY regress_dump_test_role RESTRICT;
+WARNING:  no initial privileges could be revoked for table test_pg_dump_initpriv
+RESET ROLE;
+SELECT initprivs FROM pg_init_privs
+  WHERE objoid = 'test_pg_dump_initpriv'::regclass;
+                                                  initprivs                                                  
+-------------------------------------------------------------------------------------------------------------
+ {regress_dump_test_owner=arwdDxtm/regress_dump_test_owner,regress_dump_test_role=r/regress_dump_test_owner}
+(1 row)
+
+-- Inheriting the owner role allows removing the initial privilege.
+GRANT regress_dump_test_owner TO regress_dump_test_member WITH INHERIT TRUE;
+SET ROLE regress_dump_test_member;
+DROP OWNED BY regress_dump_test_role RESTRICT;
+RESET ROLE;
+SELECT initprivs FROM pg_init_privs
+  WHERE objoid = 'test_pg_dump_initpriv'::regclass;
+                         initprivs                          
+------------------------------------------------------------
+ {regress_dump_test_owner=arwdDxtm/regress_dump_test_owner}
+(1 row)
+
+-- Same check for a column-level initial privilege.
+ALTER EXTENSION test_pg_dump DROP TABLE test_pg_dump_initpriv;
+GRANT SELECT (c1) ON test_pg_dump_initpriv TO regress_dump_test_role;
+ALTER EXTENSION test_pg_dump ADD TABLE test_pg_dump_initpriv;
+REVOKE SELECT (c1) ON test_pg_dump_initpriv FROM regress_dump_test_role;
+SET ROLE regress_dump_test_role;
+DROP OWNED BY regress_dump_test_role RESTRICT;
+WARNING:  no initial privileges could be revoked for column c1 of table test_pg_dump_initpriv
+RESET ROLE;
+SELECT objsubid, initprivs FROM pg_init_privs
+  WHERE objoid = 'test_pg_dump_initpriv'::regclass
+  ORDER BY 1;
+ objsubid |                         initprivs                          
+----------+------------------------------------------------------------
+        0 | {regress_dump_test_owner=arwdDxtm/regress_dump_test_owner}
+        1 | {regress_dump_test_role=r/regress_dump_test_owner}
+(2 rows)
+
+ALTER EXTENSION test_pg_dump DROP TABLE test_pg_dump_initpriv;
+DROP TABLE test_pg_dump_initpriv;
+DROP ROLE regress_dump_test_member;
+DROP ROLE regress_dump_test_owner;
 DROP ROLE regress_dump_test_super;
 DROP ROLE regress_dump_test_role;
