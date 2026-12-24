@@ -184,6 +184,7 @@ typedef struct PortalData
 	 * belonging to them.  In the case of a held cursor, we avoid needing to
 	 * keep such a snapshot by forcibly detoasting the data.
 	 */
+	Snapshot	boundSnapshot;	/* snapshot registered on resowner at Bind */
 	Snapshot	holdSnapshot;	/* registered snapshot, or NULL if none */
 
 	/*
@@ -231,6 +232,7 @@ extern Portal CreateNewPortal(void);
 extern void PinPortal(Portal portal);
 extern void UnpinPortal(Portal portal);
 extern void MarkPortalActive(Portal portal);
+extern void PortalReleaseBoundSnapshot(Portal portal);
 extern void MarkPortalDone(Portal portal);
 extern void MarkPortalFailed(Portal portal);
 extern void PortalDrop(Portal portal, bool isTopCommit);
