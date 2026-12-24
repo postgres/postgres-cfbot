@@ -694,6 +694,8 @@ main(int argc, char *argv[])
 		if (dosync)
 			(void) fsync_fname(filename, false);
 	}
+	else
+		fflush(OPF);
 
 	exit_nicely(0);
 }
@@ -1676,6 +1678,8 @@ dumpDatabases(PGconn *conn)
 
 		if (filename)
 			fclose(OPF);
+		else
+			fflush(OPF);
 
 		ret = runPgDump(dbname, create_opts);
 		if (ret != 0)

@@ -23,6 +23,7 @@
  */
 #include "postgres_fe.h"
 
+#include "common/file_utils.h"
 #include "fe_utils/string_utils.h"
 #include "libpq/libpq-fs.h"
 #include "pg_backup_archiver.h"
@@ -220,5 +221,8 @@ _WriteBuf(ArchiveHandle *AH, const void *buf, size_t len)
 static void
 _CloseArchive(ArchiveHandle *AH)
 {
-	/* Nothing to do */
+	/* Sync the output file if one is defined */
+	if (AH->dosync && AH->mode == archModeWrite && AH->fSpec &&
+		strcmp(AH->fSpec, "-") != 0)
+		(void) fsync_fname(AH->fSpec, false);
 }
