@@ -4323,12 +4323,29 @@ my %tests = (
 		create_sql => 'CREATE STATISTICS dump_test.test_ext_stats_expr
 							ON (2 * col1) FROM dump_test.test_fifth_table',
 		regexp => qr/^
-			\QCREATE STATISTICS dump_test.test_ext_stats_expr ON (2 * col1) FROM dump_test.test_fifth_table;\E
-		    /xms,
+			\QCREATE STATISTICS dump_test.test_ext_stats_expr ON ((2 * col1)) FROM dump_test.test_fifth_table;\E
+			/xms,
 		like =>
 		  { %full_runs, %dump_test_schema_runs, section_post_data => 1, },
 		unlike => {
 			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	'CREATE STATISTICS extended_stats_json_object' => {
+		create_order => 100,
+		create_sql => 'CREATE STATISTICS dump_test.test_ext_stats_json_object
+							ON (json_object(\'a\' : (col2 IS JSON) WITH UNIQUE KEYS RETURNING jsonb))
+							FROM dump_test.test_table',
+		regexp => qr/^
+			\QCREATE STATISTICS dump_test.test_ext_stats_json_object ON (JSON_OBJECT('a' : (col2 IS JSON) WITH UNIQUE KEYS RETURNING jsonb)) FROM dump_test.test_table;\E
+			/xms,
+		like =>
+		  { %full_runs, %dump_test_schema_runs, section_post_data => 1, },
+		unlike => {
+			exclude_dump_test_schema => 1,
+			exclude_test_table => 1,
 			only_dump_measurement => 1,
 		},
 	},
