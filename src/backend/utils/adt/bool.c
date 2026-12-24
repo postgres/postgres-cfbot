@@ -188,11 +188,11 @@ Datum
 boolsend(PG_FUNCTION_ARGS)
 {
 	bool		arg1 = PG_GETARG_BOOL(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendbyte(&buf, arg1 ? 1 : 0);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendbyte(buf, arg1 ? 1 : 0);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*

@@ -833,15 +833,11 @@ logicalrep_write_tuple(StringInfo out, Relation rel, TupleTableSlot *slot,
 		 */
 		if (binary && OidIsValid(typclass->typsend))
 		{
-			bytea	   *outputbytes;
-			int			len;
+			FmgrInfo	flinfo;
 
 			pq_sendbyte(out, LOGICALREP_COLUMN_BINARY);
-			outputbytes = OidSendFunctionCall(typclass->typsend, values[i]);
-			len = VARSIZE(outputbytes) - VARHDRSZ;
-			pq_sendint(out, len, 4);	/* length */
-			pq_sendbytes(out, VARDATA(outputbytes), len);	/* data */
-			pfree(outputbytes);
+			fmgr_info(typclass->typsend, &flinfo);
+			SendFunctionCallInto(&flinfo, values[i], out);
 		}
 		else
 		{
