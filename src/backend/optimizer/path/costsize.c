@@ -2322,13 +2322,27 @@ cost_append(AppendPath *apath, PlannerInfo *root)
 {
 	RelOptInfo *rel = apath->path.parent;
 	ListCell   *l;
-	uint64		enable_mask = PGS_APPEND;
 
-	if (apath->path.parallel_workers == 0)
-		enable_mask |= PGS_CONSIDER_NONPARTIAL;
+	if (apath->is_or_expansion)
+	{
+		/*
+		 * An OR-expansion AppendPath sits on the unexpanded joinrel solely to
+		 * compete on cost; rel->pgs_mask controls partitionwise/scan advice
+		 * for the unexpanded relation and does not apply to the Append node
+		 * itself (arm-level advice propagates via subpath->disabled_nodes).
+		 */
+		apath->path.disabled_nodes = 0;
+	}
+	else
+	{
+		uint64		enable_mask = PGS_APPEND;
 
-	apath->path.disabled_nodes =
-		(rel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
+		if (apath->path.parallel_workers == 0)
+			enable_mask |= PGS_CONSIDER_NONPARTIAL;
+
+		apath->path.disabled_nodes =
+			(rel->pgs_mask & enable_mask) == enable_mask ? 0 : 1;
+	}
 	apath->path.startup_cost = 0;
 	apath->path.total_cost = 0;
 	apath->path.rows = 0;
