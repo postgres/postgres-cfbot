@@ -268,9 +268,14 @@ PostgreSQL documentation
         <literal>/some/path</literal> directory. Storing a backup on the
         server requires superuser privileges or having privileges of the
         <literal>pg_write_server_files</literal> role. If the target is set to
-        <literal>blackhole</literal>, the contents are discarded and not
-        stored anywhere. This should only be used for testing purposes, as you
-        will not end up with an actual backup.
+        <literal>server-blackhole</literal>, the contents are discarded by the
+        server and not stored anywhere. If the target is set to
+        <literal>client-blackhole</literal>, the backup is sent to
+        <application>pg_basebackup</application> as usual, but discarded instead
+        of being written to disk; this can be used to measure how fast a backup
+        can be produced without being limited by the speed of the local
+        storage.  Both blackhole targets should only be used for testing
+        purposes, as you will not end up with an actual backup.
        </para>
 
        <para>
@@ -653,6 +658,40 @@ PostgreSQL documentation
      </varlistentry>
 
      <varlistentry>
+      <term><option>--transfer-mode=<replaceable class="parameter">mode</replaceable></option></term>
+      <listitem>
+       <para>
+        Selects how <command>pg_basebackup</command> performs the I/O.
+        When set to <literal>io_uring</literal>, files are written using
+        direct I/O (bypassing the OS's cache) and asynchronous I/O through
+        <literal>io_uring</literal> facility, which can considerably speed
+        up backups when writing to fast storage.  This mode is only available
+        on Linux in builds configured with <option>--with-liburing</option>,
+        where it is the default and it might require being not disabled using
+        sysctl <literal>kernel.io_uring_disabled</literal>.
+        It is also disabled when writing to standard output, filesystem does not
+        support direct I/O or when <literal>gzip</literal> compressed output
+        was requested (<literal>lz4</literal> and <literal>zstd</literal>
+        compressed output can still use it). In such cases
+        <command>pg_basebackup</command> falls back to regular buffered
+        writes.
+       </para>
+       <para>
+        When set to <literal>no_io_uring</literal>, which is the default
+        everywhere else, regular buffered writes are always used.
+       </para>
+       <para>
+        Using <literal>io_uring</literal> when the backup is written to a
+        <acronym>FUSE</acronym> file system (especially operating in direct I/O
+        mode) is not recommended as it may silently corrupt the backup.  Before
+        adopting such setup ensure in-depth testing (for example with
+        <xref linkend="app-pgverifybackup"/>) or consider using the
+        <literal>no_io_uring</literal> mode.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry>
       <term><option>-v</option></term>
       <term><option>--verbose</option></term>
       <listitem>
@@ -769,6 +808,26 @@ PostgreSQL documentation
         the server has no free replication slots.  Using a replication slot
         is almost always preferred, because it prevents needed WAL from being
         removed by the server during the backup.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry>
+      <term><option>--no-fallocate</option></term>
+      <listitem>
+       <para>
+        By default, on platforms that support it,
+        <command>pg_basebackup</command> will try to preallocate disk space
+        for the files it writes to using <function>posix_fallocate()</function>,
+        which usually makes the backup faster.  This option disables the
+        preallocation, so that files grow as data is written to them.  That
+        can be useful on file systems where preallocation is slow or unsupported
+        (e.g. NFSv3, but it works on NFSv4.2) or otherwise undesirable (e.g. on
+        BTRFS where it disarms in-line compression).  Note that
+        <option>--transfer-mode=io_uring</option> can be considerably slower without
+        preallocation.  The same effect can be
+        achieved by setting the environment variable
+        <envar>PG_BASEBACKUP_NO_FALLOCATE</envar>.
        </para>
       </listitem>
      </varlistentry>
