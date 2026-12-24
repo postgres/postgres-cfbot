@@ -25,7 +25,7 @@ PG_FUNCTION_INFO_V1(gist_translate_cmptype_btree);
 Datum
 gbtreekey_in(PG_FUNCTION_ARGS)
 {
-	Oid			typioparam = PG_GETARG_OID(1);
+	Oid			typioparam = PG_NARGS() > 1 ? PG_GETARG_OID(1) : InvalidOid;
 
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
