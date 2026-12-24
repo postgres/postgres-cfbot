@@ -69,12 +69,43 @@ sub run_test
 	  "$test_primary_datadir/tst_primary_dir/primary_subdir/primary_file3",
 	  "in primary3";
 
+	# Create files in pg_wal/ that the server does not know about.  These
+	# should be left alone on both nodes.
+	append_to_file "$test_standby_datadir/pg_wal/tst_both_wal_file",
+	  "in standby";
+	append_to_file "$test_standby_datadir/pg_wal/tst_standby_wal_file",
+	  "in standby";
+	append_to_file "$test_primary_datadir/pg_wal/tst_both_wal_file",
+	  "in primary";
+	append_to_file "$test_primary_datadir/pg_wal/tst_primary_wal_file",
+	  "in primary";
+
+	# Directories in pg_wal/ should be processed like anywhere else.
+	mkdir "$test_standby_datadir/pg_wal/tst_standby_wal_dir";
+	append_to_file
+	  "$test_standby_datadir/pg_wal/tst_standby_wal_dir/standby_file",
+	  "in standby";
+	mkdir "$test_primary_datadir/pg_wal/tst_primary_wal_dir";
+	append_to_file
+	  "$test_primary_datadir/pg_wal/tst_primary_wal_dir/primary_file",
+	  "in primary";
+
+	# Files other than WAL segments that the server can store in pg_wal/.
+	# These should still be copied from the standby.
+	my @known_wal_files = (
+		'0000000100000000000000FF.partial',
+		'0000000100000000000000FF.00000028.backup');
+	append_to_file "$test_standby_datadir/pg_wal/$_", "in standby"
+	  foreach @known_wal_files;
+
 	RewindTest::promote_standby();
 	RewindTest::run_pg_rewind($test_mode);
 
 	# List files in the data directory after rewind. All the files that
 	# were present in the standby should be present after rewind, and
 	# all the files that were added on the primary should be removed.
+	# The exception is unknown files located directly in pg_wal/, where only
+	# the ones that were added on the primary should be present.
 	my @paths;
 	find(
 		sub {
@@ -99,6 +130,10 @@ sub run_test
 	is_deeply(
 		\@paths,
 		[
+			"$test_primary_datadir/pg_wal/tst_both_wal_file",
+			"$test_primary_datadir/pg_wal/tst_primary_wal_file",
+			"$test_primary_datadir/pg_wal/tst_standby_wal_dir",
+			"$test_primary_datadir/pg_wal/tst_standby_wal_dir/standby_file",
 			"$test_primary_datadir/tst_both_dir",
 			"$test_primary_datadir/tst_both_dir/both_file1",
 			"$test_primary_datadir/tst_both_dir/both_file2",
@@ -112,6 +147,15 @@ sub run_test
 			"$test_primary_datadir/tst_standby_dir/standby_subdir/standby_file4"
 		],
 		"file lists match");
+
+	is(slurp_file("$test_primary_datadir/pg_wal/tst_both_wal_file"),
+		"in primary", "unknown file in pg_wal/ is not overwritten");
+
+	foreach my $file (@known_wal_files, '00000002.history')
+	{
+		ok( -f "$test_primary_datadir/pg_wal/$file",
+			"pg_wal/$file is copied from the source");
+	}
 
 	RewindTest::clean_rewind_test();
 	return;
