@@ -1054,8 +1054,14 @@ finalize_aggregate(AggState *aggstate,
 	int			i;
 	ListCell   *lc;
 	AggStatePerTrans pertrans = &aggstate->pertrans[peragg->transno];
+	int			numFinalArgs = peragg->numFinalArgs;
 
 	oldContext = MemoryContextSwitchTo(aggstate->ss.ps.ps_ExprContext->ecxt_per_tuple_memory);
+
+	InitFunctionCallInfoData(*fcinfo, &peragg->finalfn,
+							 numFinalArgs,
+							 pertrans->aggCollation,
+							 (Node *) aggstate, NULL);
 
 	/*
 	 * Evaluate any direct arguments.  We do this even if there's no finalfn
@@ -1080,15 +1086,8 @@ finalize_aggregate(AggState *aggstate,
 	 */
 	if (OidIsValid(peragg->finalfn_oid))
 	{
-		int			numFinalArgs = peragg->numFinalArgs;
-
 		/* set up aggstate->curperagg for AggGetAggref() */
 		aggstate->curperagg = peragg;
-
-		InitFunctionCallInfoData(*fcinfo, &peragg->finalfn,
-								 numFinalArgs,
-								 pertrans->aggCollation,
-								 (Node *) aggstate, NULL);
 
 		/* Fill in the transition state value */
 		fcinfo->args[0].value =
