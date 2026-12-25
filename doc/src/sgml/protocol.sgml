@@ -3591,7 +3591,7 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
         <listitem>
          <para>
           Unlogged relations, except for the init fork which is required to
-          recreate the (empty) unlogged relation on recovery.
+          reset the relation during recovery.
          </para>
         </listitem>
         <listitem>
