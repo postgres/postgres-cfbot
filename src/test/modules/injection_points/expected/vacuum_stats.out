@@ -1,0 +1,858 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_attach_after_scan s1_vac s2_del s2_wakeup_after_scan s2_check s2_wait_prunable s1_vac s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_del: 
+	DELETE FROM vac_stats_t WHERE id BETWEEN 3 AND 7;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         5
+(1 row)
+
+step s2_wait_prunable: 
+	CALL vac_stats_wait_prunable();
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         0
+(1 row)
+
+
+starting permutation: s1_attach_after_scan s1_vac s2_upd s2_wakeup_after_scan s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_upd: 
+	UPDATE vac_stats_t SET val = val + 1 WHERE id BETWEEN 3 AND 7;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         5
+(1 row)
+
+
+starting permutation: s1_attach_after_scan s1_vac s2_aborted_ins s2_flush s2_wakeup_after_scan s2_check s2_wait_prunable s1_vac s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_aborted_ins: 
+	BEGIN;
+	INSERT INTO vac_stats_t SELECT 100 + g, 0 FROM generate_series(1, 5) g;
+	ROLLBACK;
+
+step s2_flush: 
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         5
+(1 row)
+
+step s2_wait_prunable: 
+	CALL vac_stats_wait_prunable();
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         0
+(1 row)
+
+
+starting permutation: s2_begin_del s1_attach_after_scan s1_vac s2_commit_flush s2_wakeup_after_scan s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s2_begin_del: 
+	BEGIN;
+	DELETE FROM vac_stats_t WHERE id BETWEEN 8 AND 10;
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_commit_flush: 
+	COMMIT;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         3
+(1 row)
+
+
+starting permutation: s3_hold_snapshot s2_del_held s1_attach_after_scan s1_vac s2_del s2_wakeup_after_scan s2_check s3_commit
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s3_hold_snapshot: 
+	BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+	SELECT count(*) FROM vac_stats_t;
+
+count
+-----
+   18
+(1 row)
+
+step s2_del_held: 
+	DELETE FROM vac_stats_t WHERE id IN (11, 12);
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_del: 
+	DELETE FROM vac_stats_t WHERE id BETWEEN 3 AND 7;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         7
+(1 row)
+
+step s3_commit: 
+	COMMIT;
+
+
+starting permutation: s2_trunc_ins_unflushed s3_hold_snapshot s1_del_two s1_attach_after_scan s1_vac s2_check s2_commit_flush s2_check s2_wakeup_after_scan s2_check s3_commit
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s2_trunc_ins_unflushed: 
+	-- Trailing BEGIN keeps the backend inside a transaction so it does not go
+	-- idle outside a transaction and flush its pending TRUNCATE stats yet.
+	BEGIN;
+	TRUNCATE vac_stats_t;
+	INSERT INTO vac_stats_t SELECT g, 0 FROM generate_series(1, 10) g;
+	COMMIT;
+	BEGIN;
+
+step s3_hold_snapshot: 
+	BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+	SELECT count(*) FROM vac_stats_t;
+
+count
+-----
+   10
+(1 row)
+
+step s1_del_two: 
+	DELETE FROM vac_stats_t WHERE id IN (1, 2);
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         4
+(1 row)
+
+step s2_commit_flush: 
+	COMMIT;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         0
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         2
+(1 row)
+
+step s3_commit: 
+	COMMIT;
+
+
+starting permutation: s3_hold_snapshot s2_del_held s1_attach_after_scan s1_vac s2_reset_single_and_del s2_wakeup_after_scan s2_check s3_commit
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s3_hold_snapshot: 
+	BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+	SELECT count(*) FROM vac_stats_t;
+
+count
+-----
+   18
+(1 row)
+
+step s2_del_held: 
+	DELETE FROM vac_stats_t WHERE id IN (11, 12);
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_reset_single_and_del: 
+	SELECT pg_stat_reset_single_table_counters('vac_stats_t'::regclass);
+	DELETE FROM vac_stats_t WHERE id BETWEEN 3 AND 7;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_reset_single_table_counters
+-----------------------------------
+                                   
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         7
+(1 row)
+
+step s3_commit: 
+	COMMIT;
+
+
+starting permutation: s1_attach_after_scan s1_vac s2_reset_db_and_del s2_wakeup_after_scan s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+ <waiting ...>
+step s2_reset_db_and_del: 
+	SELECT pg_stat_reset();
+	DELETE FROM vac_stats_t WHERE id BETWEEN 3 AND 7;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_reset
+-------------
+             
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         5
+(1 row)
+
+
+starting permutation: s2_begin_aborted_subxact_ins s1_vac s2_commit_flush s2_check s1_vac s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s2_begin_aborted_subxact_ins: 
+	BEGIN;
+	SAVEPOINT sp;
+	INSERT INTO vac_stats_t SELECT 200 + g, 0 FROM generate_series(1, 5) g;
+	ROLLBACK TO SAVEPOINT sp;
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+
+step s2_commit_flush: 
+	COMMIT;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         5
+(1 row)
+
+step s1_vac: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_t;
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         0
+(1 row)
+
+
+starting permutation: s2_create_fresh_unflushed s1_attach_after_scan s1_vac_fresh s3_check_no_stats_fresh s2_populate_fresh_and_flush s2_wakeup_after_scan s2_check_fresh
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s2_create_fresh_unflushed: 
+	-- Create an empty table without touching it so no shared stats entry is
+	-- allocated before VACUUM pauses; trailing BEGIN suppresses idle flush.
+	BEGIN;
+	CREATE TABLE vac_stats_fresh (
+		id int NOT NULL,
+		val int NOT NULL
+	) WITH (autovacuum_enabled = off);
+	COMMIT;
+	BEGIN;
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac_fresh: 
+	VACUUM (FREEZE, INDEX_CLEANUP ON) vac_stats_fresh;
+ <waiting ...>
+step s3_check_no_stats_fresh: 
+	SELECT pg_stat_have_stats('relation',
+							  (SELECT oid FROM pg_database
+								WHERE datname = current_database()),
+							  'vac_stats_fresh'::regclass::oid::bigint)
+		AS has_stats;
+
+has_stats
+---------
+f        
+(1 row)
+
+step s2_populate_fresh_and_flush: 
+	COMMIT;
+	INSERT INTO vac_stats_fresh SELECT g, 0 FROM generate_series(1, 5) g;
+	DELETE FROM vac_stats_fresh WHERE id <= 3;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac_fresh: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check_fresh: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_fresh';
+
+n_dead_tup
+----------
+         3
+(1 row)
+
+
+starting permutation: s1_attach_after_scan s1_vac_no_idx s2_del s2_wakeup_after_scan s2_check
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+injection_points_set_local
+--------------------------
+                          
+(1 row)
+
+step s1_attach_after_scan: 
+	SELECT injection_points_attach('vacuum-after-heap-scan', 'wait');
+
+injection_points_attach
+-----------------------
+                       
+(1 row)
+
+step s1_vac_no_idx: 
+	VACUUM (FREEZE, INDEX_CLEANUP OFF) vac_stats_t;
+ <waiting ...>
+step s2_del: 
+	DELETE FROM vac_stats_t WHERE id BETWEEN 3 AND 7;
+	SELECT pg_stat_force_next_flush();
+
+pg_stat_force_next_flush
+------------------------
+                        
+(1 row)
+
+step s2_wakeup_after_scan: 
+	SELECT injection_points_detach('vacuum-after-heap-scan');
+	SELECT injection_points_wakeup('vacuum-after-heap-scan');
+ <waiting ...>
+step s1_vac_no_idx: <... completed>
+step s2_wakeup_after_scan: <... completed>
+injection_points_detach
+-----------------------
+                       
+(1 row)
+
+injection_points_wakeup
+-----------------------
+                       
+(1 row)
+
+step s2_check: 
+	SELECT n_dead_tup
+	  FROM pg_stat_user_tables
+	 WHERE relname = 'vac_stats_t';
+
+n_dead_tup
+----------
+         5
+(1 row)
+

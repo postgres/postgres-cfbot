@@ -257,12 +257,67 @@ pgstat_drop_relation(Relation rel)
 }
 
 /*
+ * Read a relation's current shared dead_tuples count and reset timestamp
+ * directly from shared memory.
+ *
+ * Used by VACUUM so pgstat_report_vacuum() can account for concurrent
+ * dead-tuple stats flushed after the heap scan without losing historical
+ * drift correction or being confused by stats resets.
+ */
+void
+pgstat_get_rel_dead_tuple_counts(Relation rel,
+								 PgStat_RelDeadTupleCounts *counts)
+{
+	Oid			dboid = (rel->rd_rel->relisshared ? InvalidOid : MyDatabaseId);
+	PgStat_EntryRef *entry_ref;
+	PgStatShared_Relation *shtabentry;
+	PgStat_StatTabEntry *tabentry;
+
+	Assert(pgstat_get_relation_kind(rel->rd_rel->relkind) ==
+		   PGSTAT_KIND_RELATION);
+
+	memset(counts, 0, sizeof(*counts));
+
+	if (!pgstat_track_counts)
+		return;
+
+	counts->valid = true;
+
+	/*
+	 * A newly created relation might not have a shared stats entry yet. Treat
+	 * a missing or dropped entry as a zero baseline so that we can account
+	 * for dead tuples reported to an entry created after the scan.
+	 */
+	entry_ref = pgstat_get_entry_ref(PGSTAT_KIND_RELATION, dboid,
+									 RelationGetRelid(rel), false, NULL);
+	if (entry_ref == NULL || entry_ref->shared_entry->dropped)
+		return;
+
+	(void) pgstat_lock_entry_shared(entry_ref, false);
+
+	shtabentry = (PgStatShared_Relation *) entry_ref->shared_stats;
+	tabentry = &shtabentry->stats;
+	counts->dead_tuples = tabentry->dead_tuples;
+	counts->stat_reset_time = tabentry->stat_reset_time;
+
+	pgstat_unlock_entry(entry_ref);
+}
+
+/*
  * Report that the table was just vacuumed and flush IO statistics.
  * livetuples is -1 if VACUUM could not produce a new estimate.
+ *
+ * If scan_counts is non-NULL and valid, positive net changes to dead_tuples
+ * flushed after scan_counts was captured are added on top of VACUUM's
+ * deadtuples count (with intervening stats resets detected via
+ * stat_reset_time).  Pass NULL to report VACUUM's estimates without adjusting
+ * dead_tuples for changes since the heap scan.
  */
 void
 pgstat_report_vacuum(Relation rel, PgStat_Counter livetuples,
-					 PgStat_Counter deadtuples, TimestampTz starttime)
+					 PgStat_Counter deadtuples,
+					 const PgStat_RelDeadTupleCounts *scan_counts,
+					 TimestampTz starttime)
 {
 	PgStat_EntryRef *entry_ref;
 	PgStatShared_Relation *shtabentry;
@@ -286,6 +341,40 @@ pgstat_report_vacuum(Relation rel, PgStat_Counter livetuples,
 	tabentry = &shtabentry->stats;
 
 	Assert(livetuples >= -1);
+	Assert(deadtuples >= 0);
+
+	if (scan_counts != NULL && scan_counts->valid)
+	{
+		if (tabentry->stat_reset_time != scan_counts->stat_reset_time)
+		{
+			/*
+			 * Stats were reset after scan_counts was captured, so any
+			 * dead_tuples currently recorded arrived post-reset.
+			 */
+			deadtuples += tabentry->dead_tuples;
+		}
+		else
+		{
+			PgStat_Counter dead_delta =
+				tabentry->dead_tuples - scan_counts->dead_tuples;
+
+			/*
+			 * Add only the positive net increase since scan_counts was
+			 * captured.  This avoids carrying forward historical upward drift
+			 * from before the scan and prevents a negative delta (from
+			 * on-access pruning or a delayed TRUNCATE flush) from reducing
+			 * dead tuples VACUUM directly observed.
+			 *
+			 * Note that because stats flushing is asynchronous with respect
+			 * to tuple visibility, a late flush of pre-scan DML can overcount
+			 * tuples VACUUM already removed or included in deadtuples, and
+			 * ignoring a negative delta can overestimate if pruning occurred
+			 * after the scan.
+			 */
+			if (dead_delta > 0)
+				deadtuples += dead_delta;
+		}
+	}
 
 	if (livetuples >= 0)
 		tabentry->live_tuples = livetuples;

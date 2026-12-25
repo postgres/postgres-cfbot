@@ -2340,6 +2340,7 @@ PgStat_LockEntry
 PgStat_PendingDroppedStatsItem
 PgStat_PendingIO
 PgStat_PendingLock
+PgStat_RelDeadTupleCounts
 PgStat_RelationStatus
 PgStat_SLRUStats
 PgStat_ShmemControl
