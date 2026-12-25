@@ -460,6 +460,8 @@
         (This is useful only with SQL-standard JSON path expressions, not
         <link linkend="functions-sqljson-check-expressions">predicate check
         expressions</link>, since those always return a value.)
+        Returns <literal>NULL</literal> if an error occurs while evaluating the
+        JSON path expression.
        </para>
        <para>
         <literal>'{"a":[1,2,3,4,5]}'::jsonb @? '$.a[*] ? (@ > 2)'</literal>

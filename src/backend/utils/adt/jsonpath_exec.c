@@ -2755,9 +2755,14 @@ executeDateTimeMethod(JsonPathExecContext *cxt, JsonPathItem *jsp,
 				switch (typid)
 				{
 					case DATEOID:
-						value = DirectFunctionCall1(date_timestamp,
-													value);
-						break;
+						{
+							ErrorSaveContext escontext = {T_ErrorSaveContext};
+
+							value = date2timestamp_safe(DatumGetDateADT(value),
+														cxt->throwErrors ? NULL : (Node *) &escontext);
+							res = escontext.error_occurred ? jperError : jperOk;
+							break;
+						}
 					case TIMEOID:
 					case TIMETZOID:
 						RETURN_ERROR(ereport(ERROR,
@@ -2812,23 +2817,28 @@ executeDateTimeMethod(JsonPathExecContext *cxt, JsonPathItem *jsp,
 				switch (typid)
 				{
 					case DATEOID:
-						checkTimezoneIsUsedForCast(cxt->useTz,
-												   "date", "timestamptz");
+						{
+							ErrorSaveContext escontext = {T_ErrorSaveContext};
 
-						/*
-						 * Get the timezone value explicitly since JsonbValue
-						 * keeps that separate.
-						 */
-						j2date(DatumGetDateADT(value) + POSTGRES_EPOCH_JDATE,
-							   &(tm.tm_year), &(tm.tm_mon), &(tm.tm_mday));
-						tm.tm_hour = 0;
-						tm.tm_min = 0;
-						tm.tm_sec = 0;
-						tz = DetermineTimeZoneOffset(&tm, session_timezone);
+							checkTimezoneIsUsedForCast(cxt->useTz,
+													   "date", "timestamptz");
 
-						value = DirectFunctionCall1(date_timestamptz,
-													value);
-						break;
+							/*
+							 * Get the timezone value explicitly since
+							 * JsonbValue keeps that separate.
+							 */
+							j2date(DatumGetDateADT(value) + POSTGRES_EPOCH_JDATE,
+								   &(tm.tm_year), &(tm.tm_mon), &(tm.tm_mday));
+							tm.tm_hour = 0;
+							tm.tm_min = 0;
+							tm.tm_sec = 0;
+							tz = DetermineTimeZoneOffset(&tm, session_timezone);
+
+							value = date2timestamptz_safe(DatumGetDateADT(value),
+														  cxt->throwErrors ? NULL : (Node *) &escontext);
+							res = escontext.error_occurred ? jperError : jperOk;
+							break;
+						}
 					case TIMEOID:
 					case TIMETZOID:
 						RETURN_ERROR(ereport(ERROR,
