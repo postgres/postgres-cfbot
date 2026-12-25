@@ -346,9 +346,8 @@ PostgreSQL documentation
          The database to connect to.  See the description
          of the actions for what this means in detail.
          The <replaceable>dbname</replaceable> can be a <link
-         linkend="libpq-connstring">connection string</link>.  If so,
-         connection string parameters will override any conflicting
-         command line options.
+         linkend="libpq-connstring">connection string</link>.  Separate command-line
+         options override the corresponding values in the connection string.
         </para>
         <para>
          This parameter is required for <option>--create-slot</option>
