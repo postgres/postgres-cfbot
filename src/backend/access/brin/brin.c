@@ -591,6 +591,7 @@ bringetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 	int64		totalpages = 0;
 	FmgrInfo   *consistentFn;
 	MemoryContext oldcxt;
+	MemoryContext scanCxt;
 	MemoryContext perRangeCxt;
 	BrinMemTuple *dtup;
 	BrinTuple  *btup = NULL;
@@ -617,6 +618,18 @@ bringetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 	heapRel = table_open(heapOid, AccessShareLock);
 	nblocks = RelationGetNumberOfBlocks(heapRel);
 	table_close(heapRel, AccessShareLock);
+
+	/*
+	 * Everything allocated below, except the pages added to the bitmap, is
+	 * needed only until we return.  Allocate it in a memory context of its
+	 * own and delete that at the end: a bitmap index scan that is rescanned,
+	 * for example on the inner side of a nested loop, calls us once per
+	 * rescan in the same executor context.
+	 */
+	scanCxt = AllocSetContextCreate(CurrentMemoryContext,
+									"bringetbitmap scan cxt",
+									ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(scanCxt);
 
 	/*
 	 * Make room for the consistent support procedures of indexed columns.  We
@@ -734,17 +747,17 @@ bringetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 		}
 	}
 
-	/* allocate an initial in-memory tuple, out of the per-range memcxt */
+	/* allocate an initial in-memory tuple, out of the scan memcxt */
 	dtup = brin_new_memtuple(bdesc);
 
 	/*
 	 * Setup and use a per-range memory context, which is reset every time we
 	 * loop below.  This avoids having to free the tuples within the loop.
 	 */
-	perRangeCxt = AllocSetContextCreate(CurrentMemoryContext,
+	perRangeCxt = AllocSetContextCreate(scanCxt,
 										"bringetbitmap cxt",
 										ALLOCSET_DEFAULT_SIZES);
-	oldcxt = MemoryContextSwitchTo(perRangeCxt);
+	MemoryContextSwitchTo(perRangeCxt);
 
 	/*
 	 * Now scan the revmap.  We start by querying for heap page 0,
@@ -953,8 +966,9 @@ bringetbitmap(IndexScanDesc scan, TIDBitmap *tbm)
 		}
 	}
 
+	/* this also deletes perRangeCxt and the in-memory tuple's context */
 	MemoryContextSwitchTo(oldcxt);
-	MemoryContextDelete(perRangeCxt);
+	MemoryContextDelete(scanCxt);
 
 	if (buf != InvalidBuffer)
 		ReleaseBuffer(buf);
