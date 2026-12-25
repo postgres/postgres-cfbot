@@ -603,7 +603,6 @@ main(int argc, char **argv)
 
 			case 'e':			/* include extension(s) */
 				simple_string_list_append(&extension_include_patterns, optarg);
-				dopt.include_everything = false;
 				break;
 
 			case 'E':			/* Dump encoding */
@@ -1075,10 +1074,10 @@ main(int argc, char **argv)
 	/* non-matching exclusion patterns aren't an error */
 
 	/*
-	 * Dumping LOs is the default for dumps where an inclusion switch is not
-	 * used (an "include everything" dump).  -B can be used to exclude LOs
-	 * from those dumps.  -b can be used to include LOs even when an inclusion
-	 * switch is used.
+	 * Dumping LOs is the default for dumps where no schema or table inclusion
+	 * pattern is used (an "include everything" dump). -B can be used to
+	 * exclude LOs from those dumps.  -b can be used to include LOs even when
+	 * such an inclusion switch is used.
 	 *
 	 * -s means "schema only" and LOs are data, not schema, so we never
 	 * include LOs when -s is used.
@@ -1323,7 +1322,7 @@ help(const char *progname)
 	printf(_("  --no-blobs                   (same as --no-large-objects, deprecated)\n"));
 	printf(_("  -c, --clean                  clean (drop) database objects before recreating\n"));
 	printf(_("  -C, --create                 include commands to create database in dump\n"));
-	printf(_("  -e, --extension=PATTERN      dump the specified extension(s) only\n"));
+	printf(_("  -e, --extension=PATTERN      select which extension(s) to dump\n"));
 	printf(_("  -E, --encoding=ENCODING      dump the data in encoding ENCODING\n"));
 	printf(_("  -n, --schema=PATTERN         dump the specified schema(s) only\n"));
 	printf(_("  -N, --exclude-schema=PATTERN do NOT dump the specified schema(s)\n"));
