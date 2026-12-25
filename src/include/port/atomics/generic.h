@@ -428,3 +428,40 @@ pg_atomic_write_membarrier_u64_impl(volatile pg_atomic_uint64 *ptr, uint64 val)
 	(void) pg_atomic_exchange_u64_impl(ptr, val);
 }
 #endif
+
+#ifdef PG_HAVE_ATOMIC_PAIR128_SUPPORT
+
+/* Both words are readable as plain 64-bit atomics, in address order. */
+StaticAssertDecl(sizeof(pg_atomic_pair128) == 2 * sizeof(uint64),
+				 "pg_atomic_pair128 must be exactly two 64-bit words");
+
+#ifndef PG_HAVE_ATOMIC_INIT_PAIR128
+#define PG_HAVE_ATOMIC_INIT_PAIR128
+static inline void
+pg_atomic_init_pair128_impl(volatile pg_atomic_pair128 *ptr, uint64 first,
+							uint64 second)
+{
+	pg_atomic_init_u64_impl(&ptr->first, first);
+	pg_atomic_init_u64_impl(&ptr->second, second);
+}
+#endif
+
+#ifndef PG_HAVE_ATOMIC_READ_PAIR128_FIRST
+#define PG_HAVE_ATOMIC_READ_PAIR128_FIRST
+static inline uint64
+pg_atomic_read_pair128_first_impl(volatile pg_atomic_pair128 *ptr)
+{
+	return pg_atomic_read_u64_impl(&ptr->first);
+}
+#endif
+
+#ifndef PG_HAVE_ATOMIC_READ_PAIR128_SECOND
+#define PG_HAVE_ATOMIC_READ_PAIR128_SECOND
+static inline uint64
+pg_atomic_read_pair128_second_impl(volatile pg_atomic_pair128 *ptr)
+{
+	return pg_atomic_read_u64_impl(&ptr->second);
+}
+#endif
+
+#endif							/* PG_HAVE_ATOMIC_PAIR128_SUPPORT */
