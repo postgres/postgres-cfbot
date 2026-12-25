@@ -42,14 +42,46 @@
 #include <sys/time.h>
 #include <sys/resource.h>		/* for getrlimit */
 
-/* For testing, PGBENCH_USE_SELECT can be defined to force use of that code */
-#if defined(HAVE_PPOLL) && !defined(PGBENCH_USE_SELECT)
+/*
+ * For testing, PGBENCH_USE_SELECT, PGBENCH_USE_EPOLL, or PGBENCH_USE_PPOLL
+ * can be defined to force use of that backend at compile time.
+ *
+ * At runtime, the backend is chosen by the --socket-wait option or by the
+ * PGBENCH_SOCKET_WAIT environment variable (value "epoll", "ppoll", or
+ * "select").  If not set, a default is chosen in
+ * choose_socket_wait_backend() from the backends compiled in.
+ */
+
+/* Determine which backends are compiled in. */
+#if defined(PGBENCH_USE_EPOLL)
+#if !defined(HAVE_SYS_EPOLL_H) || !defined(HAVE_EPOLL_PWAIT2)
+#error "epoll_pwait2 function is not found"
+#endif
+#define POLL_USING_EPOLL
+#elif defined(PGBENCH_USE_PPOLL)
 #define POLL_USING_PPOLL
+#elif defined(PGBENCH_USE_SELECT)
+#define POLL_USING_SELECT
+#else
+#if defined(HAVE_SYS_EPOLL_H) && defined(HAVE_EPOLL_PWAIT2)
+#define POLL_USING_EPOLL
+#endif
+#ifdef HAVE_PPOLL
+#define POLL_USING_PPOLL
+#endif
+/* select() is POSIX and always available */
+#define POLL_USING_SELECT
+#endif
+
+#if defined(POLL_USING_EPOLL)
+#include <sys/epoll.h>
+#endif
+#if defined(POLL_USING_PPOLL)
 #ifdef HAVE_POLL_H
 #include <poll.h>
 #endif
-#else							/* no ppoll(), so use select() */
-#define POLL_USING_SELECT
+#endif
+#if defined(POLL_USING_SELECT)
 #include <sys/select.h>
 #endif
 
@@ -64,6 +96,7 @@
 #include "fe_utils/option_utils.h"
 #include "fe_utils/string_utils.h"
 #include "getopt_long.h"
+#include "lib/binaryheap.h"
 #include "libpq-fe.h"
 #include "pgbench.h"
 #include "port/pg_bitutils.h"
@@ -91,28 +124,64 @@
  * Multi-platform socket set implementations
  */
 
-#ifdef POLL_USING_PPOLL
-#define SOCKET_WAIT_METHOD "ppoll"
+typedef struct CState CState;
+typedef struct RunState RunState;
 
+typedef enum
+{
+	SOCKET_WAIT_SELECT,
+	SOCKET_WAIT_PPOLL,
+	SOCKET_WAIT_EPOLL,
+} socket_wait_method;
+
+/*
+ * socket_set: the client sockets that a thread is waiting on.  All wait
+ * backends share this struct, their specific fields gathered in a union,
+ * so that the backend can be selected at runtime (see
+ * choose_socket_wait_backend()).  Fields are grouped into #if blocks, as
+ * they depend on types from headers that may not be available.
+ */
 typedef struct socket_set
 {
-	int			maxfds;			/* allocated length of pollfds[] array */
+	int			maxfds;			/* allocated length of states[] array */
 	int			curfds;			/* number currently in use */
-	pg_attribute_counted_by(maxfds) struct pollfd pollfds[FLEXIBLE_ARRAY_MEMBER];
-} socket_set;
+	CState	  **states;			/* maps slot index (0..curfds-1) to CState */
+	bool	   *read;			/* same length as states[]; whether the
+								 * registered socket waits for read or for
+								 * write */
+	socket_wait_method method;	/* wait backend, chosen at runtime */
+	bool		batch;			/* wait backend is batch based */
 
-#endif							/* POLL_USING_PPOLL */
+	union
+	{
+#ifdef POLL_USING_EPOLL
+		struct
+		{
+			int			epfd;	/* epoll file descriptor */
+			struct epoll_event *revents;	/* received events */
+		}			epoll;
+#endif
+
+#ifdef POLL_USING_PPOLL
+		struct
+		{
+			struct pollfd *pollfds; /* poll descriptor array, maxfds entries */
+		}			ppoll;
+#endif
 
 #ifdef POLL_USING_SELECT
-#define SOCKET_WAIT_METHOD "select"
-
-typedef struct socket_set
-{
-	int			maxfd;			/* largest FD currently set in fds */
-	fd_set		fds;
+		struct
+		{
+			int			maxfd;	/* largest FD currently set in the sets */
+			fd_set		fds;	/* registration set: sockets we wait to read
+								 * on */
+			fd_set		wfds;	/* registration set: sockets we wait to write
+								 * on */
+			int		   *state_fds;	/* stored connection fds */
+		}			select;
+#endif
+	}			u;
 } socket_set;
-
-#endif							/* POLL_USING_SELECT */
 
 /*
  * Multi-platform thread implementations
@@ -260,7 +329,7 @@ static bool use_quiet;			/* quiet logging onto stderr */
 static int	agg_interval;		/* log aggregates instead of individual
 								 * transactions */
 static bool per_script_stats = false;	/* whether to collect stats per script */
-static int	progress = 0;		/* thread progress report every this seconds */
+static double progress = 0;		/* thread progress report every this seconds */
 static bool progress_timestamp = false; /* progress report with Unix time */
 static int	nclients = 1;		/* number of clients */
 static int	nthreads = 1;		/* number of threads */
@@ -268,6 +337,7 @@ static bool is_connect;			/* establish connection for each transaction */
 static bool report_per_command = false; /* report per-command latencies,
 										 * retries after errors and failures
 										 * (errors without retrying) */
+static bool low_latency = false;	/* low latency mode by polling fds often */
 static int	main_pid;			/* main process id used in log filename */
 
 /*
@@ -489,125 +559,43 @@ static pg_prng_state base_random_sequence;
 static THREAD_BARRIER_T barrier;
 
 /*
- * Connection state machine states.
+ * Result of executeMetaCommand().
  */
 typedef enum
 {
-	/*
-	 * The client must first choose a script to execute.  Once chosen, it can
-	 * either be throttled (state CSTATE_PREPARE_THROTTLE under --rate), start
-	 * right away (state CSTATE_START_TX) or not start at all if the timer was
-	 * exceeded (state CSTATE_FINISHED).
-	 */
-	CSTATE_CHOOSE_SCRIPT,
+	META_RESULT_END_COMMAND,
+	META_RESULT_ABORTED,
+} MetaCommandResult;
 
-	/*
-	 * CSTATE_START_TX performs start-of-transaction processing.  Establishes
-	 * a new connection for the transaction in --connect mode, records the
-	 * transaction start time, and proceed to the first command.
-	 *
-	 * Note: once a script is started, it will either error or run till its
-	 * end, where it may be interrupted. It is not interrupted while running,
-	 * so pgbench --time is to be understood as tx are allowed to start in
-	 * that time, and will finish when their work is completed.
-	 */
-	CSTATE_START_TX,
+typedef enum
+{
+	CORO_DONE,
+	CORO_CONTINUE,
+	CORO_YIELD,
+} CoroResult;
 
-	/*
-	 * In CSTATE_PREPARE_THROTTLE state, we calculate when to begin the next
-	 * transaction, and advance to CSTATE_THROTTLE.  CSTATE_THROTTLE state
-	 * sleeps until that moment, then advances to CSTATE_START_TX, or
-	 * CSTATE_FINISHED if the next transaction would start beyond the end of
-	 * the run.
-	 */
-	CSTATE_PREPARE_THROTTLE,
-	CSTATE_THROTTLE,
+typedef CoroResult (*CoroFunc) (RunState *run, CState *st);
 
-	/*
-	 * We loop through these states, to process each command in the script:
-	 *
-	 * CSTATE_START_COMMAND starts the execution of a command.  On a SQL
-	 * command, the command is sent to the server, and we move to
-	 * CSTATE_WAIT_RESULT state unless in pipeline mode. On a \sleep
-	 * meta-command, the timer is set, and we enter the CSTATE_SLEEP state to
-	 * wait for it to expire. Other meta-commands are executed immediately. If
-	 * the command about to start is actually beyond the end of the script,
-	 * advance to CSTATE_END_TX.
-	 *
-	 * CSTATE_WAIT_RESULT waits until we get a result set back from the server
-	 * for the current command.
-	 *
-	 * CSTATE_SLEEP waits until the end of \sleep.
-	 *
-	 * CSTATE_END_COMMAND records the end-of-command timestamp, increments the
-	 * command counter, and loops back to CSTATE_START_COMMAND state.
-	 *
-	 * CSTATE_SKIP_COMMAND is used by conditional branches which are not
-	 * executed. It quickly skip commands that do not need any evaluation.
-	 * This state can move forward several commands, till there is something
-	 * to do or the end of the script.
-	 */
-	CSTATE_START_COMMAND,
-	CSTATE_WAIT_RESULT,
-	CSTATE_SLEEP,
-	CSTATE_END_COMMAND,
-	CSTATE_SKIP_COMMAND,
-
-	/*
-	 * States for failed commands.
-	 *
-	 * If the SQL/meta command fails, in CSTATE_ERROR clean up after an error:
-	 * (1) clear the conditional stack; (2) if we have an unterminated
-	 * (possibly failed) transaction block, send the rollback command to the
-	 * server and wait for the result in CSTATE_WAIT_ROLLBACK_RESULT.  If
-	 * something goes wrong with rolling back, go to CSTATE_ABORTED.
-	 *
-	 * But if everything is ok we are ready for future transactions: if this
-	 * is a serialization or deadlock error and we can re-execute the
-	 * transaction from the very beginning, go to CSTATE_RETRY; otherwise go
-	 * to CSTATE_FAILURE.
-	 *
-	 * In CSTATE_RETRY report an error, set the same parameters for the
-	 * transaction execution as in the previous tries and process the first
-	 * transaction command in CSTATE_START_COMMAND.
-	 *
-	 * In CSTATE_FAILURE report a failure, set the parameters for the
-	 * transaction execution as they were before the first run of this
-	 * transaction (except for a random state) and go to CSTATE_END_TX to
-	 * complete this transaction.
-	 */
-	CSTATE_ERROR,
-	CSTATE_WAIT_ROLLBACK_RESULT,
-	CSTATE_RETRY,
-	CSTATE_FAILURE,
-
-	/*
-	 * CSTATE_END_TX performs end-of-transaction processing.  It calculates
-	 * latency, and logs the transaction.  In --connect mode, it closes the
-	 * current connection.
-	 *
-	 * Then either starts over in CSTATE_CHOOSE_SCRIPT, or enters
-	 * CSTATE_FINISHED if we have no more work to do.
-	 */
-	CSTATE_END_TX,
-
-	/*
-	 * Final states.  CSTATE_ABORTED means that the script execution was
-	 * aborted because a command failed, CSTATE_FINISHED means success.
-	 */
-	CSTATE_ABORTED,
-	CSTATE_FINISHED,
-} ConnectionStateEnum;
+typedef struct
+{
+	CoroFunc	func;
+	int			line;
+} Coroutine;
+#define CORO_STACK 8
 
 /*
  * Connection state.
  */
-typedef struct
+struct CState
 {
 	PGconn	   *con;			/* connection handle to DB */
 	int			id;				/* client No. */
-	ConnectionStateEnum state;	/* state machine's current state. */
 	ConditionalStack cstack;	/* enclosing conditionals state */
+
+	bool		finished;
+	bool		aborted;
+	uint16		coro_depth;
+	Coroutine	coro_stack[CORO_STACK];
 
 	/*
 	 * Separate randomness for each client. This is used for random functions
@@ -617,7 +605,14 @@ typedef struct
 
 	int			use_file;		/* index in sql_script for this client */
 	int			command;		/* command number in script */
+	int			prepare_num;	/* number of the command being prepared */
 	int			num_syncs;		/* number of ongoing sync commands */
+	bool		received_sync;	/* last non-NULL result read by
+								 * discardUntilSync was a pipeline sync */
+	PGresult   *res;			/* current result processed by
+								 * readCommandResponse */
+	int			qrynum;			/* query number in multicommand simple query */
+	bool		waitBusyError;	/* PQconsumeInput failed in waitBusyLoop */
 
 	/* client variables */
 	Variables	variables;
@@ -627,6 +622,8 @@ typedef struct
 	pg_time_usec_t sleep_until; /* scheduled start time of next cmd */
 	pg_time_usec_t txn_begin;	/* used for measuring schedule lag times */
 	pg_time_usec_t stmt_begin;	/* used for measuring statement latencies */
+	pg_time_usec_t con_begin;	/* used for measuring connection time */
+	pg_time_usec_t con_deadline;	/* deadline for a connection attempt */
 
 	/* whether client prepared each command of each script */
 	bool	  **prepared;
@@ -646,7 +643,15 @@ typedef struct
 	int64		cnt;			/* client transaction count, for -t; skipped
 								 * and failed transactions are also counted
 								 * here */
-} CState;
+
+	int			sockidx;		/* index in socket_set while waiting for
+								 * input; -1 when not present in the set */
+
+	pg_time_usec_t when;		/* wakeup time (key for the heap) */
+
+	struct CState *next_ready;	/* next client in the thread's ready list */
+	bool		is_ready;		/* this client is in ready list */
+};
 
 /*
  * Thread state
@@ -680,6 +685,33 @@ typedef struct
 	StatsData	stats;
 	int64		latency_late;	/* count executed but late transactions */
 } TState;
+
+/*
+ * Thread-run state, local to threadRun() and passed down to the routines
+ * advancing clients, instead of the whole TState.  'thread' is kept here for
+ * routines that also need the rest of the thread state.
+ */
+typedef struct RunState
+{
+	TState	   *thread;			/* thread this state belongs to */
+	socket_set *sockets;		/* sockets the thread waits on */
+
+	binaryheap *wakeup_heap;	/* binary heap of sleeping/throttled clients */
+
+	StatsData	aggs;			/* aggregation-interval stats */
+
+	/* list of clients ready to run (not waiting for I/O, sleep, or throttle) */
+	CState	   *ready;			/* head of singly-linked ready list */
+
+	/*
+	 * gettimeofday() isn't free, so the current time is obtained lazily by
+	 * pg_time_now_lazy() the first time it is needed, and reused afterwards.
+	 * Zero means "not set yet".  It is reset after establishing a connection
+	 * or executing a shell command or expression, which might have taken a
+	 * non-negligible amount of time, and refreshed after each wait.
+	 */
+	pg_time_usec_t now;
+} RunState;
 
 /*
  * queries read from files
@@ -772,12 +804,15 @@ typedef struct ParsedScript
 
 static ParsedScript sql_script[MAX_SCRIPTS];	/* SQL script files */
 static int	num_scripts;		/* number of scripts in sql_script[] */
+static int	num_commands;		/* total number of commands */
 static int64 total_weight = 0;
 
 static bool verbose_errors = false; /* print verbose messages of all errors */
 
 static bool exit_on_abort = false;	/* exit when any client is aborted */
 static bool continue_on_error = false;	/* continue after errors */
+static char *socket_wait_opt = NULL;	/* --socket-wait option */
+static socket_wait_method socket_wait_engine;
 
 /* Builtin test scripts */
 typedef struct BuiltinScript
@@ -833,21 +868,28 @@ static void setIntValue(PgBenchValue *pv, int64 ival);
 static void setDoubleValue(PgBenchValue *pv, double dval);
 static bool evaluateExpr(CState *st, PgBenchExpr *expr,
 						 PgBenchValue *retval);
-static ConnectionStateEnum executeMetaCommand(CState *st, pg_time_usec_t *now);
-static void doLog(TState *thread, CState *st,
-				  StatsData *agg, bool tx_skipped, double latency, double lag);
-static void processXactStats(TState *thread, CState *st, pg_time_usec_t *now,
-							 bool tx_skipped, StatsData *agg);
+static MetaCommandResult executeMetaCommand(RunState *run, CState *st);
+static void skipFalseConditionBranch(CState *st);
+static void doLog(RunState *run, CState *st,
+				  bool tx_skipped, double latency, double lag);
+static void processXactStats(RunState *run, CState *st, bool tx_skipped);
 static void addScript(const ParsedScript *script);
 static THREAD_FUNC_RETURN_TYPE THREAD_FUNC_CC threadRun(void *arg);
-static void finishCon(CState *st);
+static void finishCon(socket_set *sockets, CState *st);
 static void setalarm(int seconds);
 static socket_set *alloc_socket_set(int count);
 static void free_socket_set(socket_set *sa);
-static void clear_socket_set(socket_set *sa);
-static void add_socket_to_set(socket_set *sa, int fd, int idx);
-static int	wait_on_socket_set(socket_set *sa, int64 usecs);
-static bool socket_has_input(socket_set *sa, int fd, int idx);
+static void add_socket_to_set(socket_set *sa, CState *st);
+static void add_socket_to_wset(socket_set *sa, CState *st);
+static void remove_socket_from_set(socket_set *sa, CState *st);
+static int	wait_on_socket_set(RunState *run, int64 usecs);
+static socket_wait_method choose_socket_wait_backend(void);
+static const char *socket_wait_backend_name(socket_wait_method method);
+
+static int	wakeup_heap_compare(bh_node_type a, bh_node_type b, void *arg);
+static void wakeup_heap_insert(binaryheap *heap, CState *st, pg_time_usec_t when);
+static pg_time_usec_t wakeup_heap_peek_min(binaryheap *heap);
+static void wakeup_heap_remove(binaryheap *heap, CState *st);
 
 /* callback used to build rows for COPY during data loading */
 typedef void (*initRowMethod) (PQExpBufferData *sql, int64 curr);
@@ -892,11 +934,13 @@ pg_time_now(void)
 	return (pg_time_usec_t) INSTR_TIME_GET_MICROSEC(now);
 }
 
-static inline void
-pg_time_now_lazy(pg_time_usec_t *now)
+static inline pg_time_usec_t
+pg_time_now_lazy(RunState *run)
 {
-	if ((*now) == 0)
-		(*now) = pg_time_now();
+	if (run->now == 0)
+		run->now = pg_time_now();
+
+	return run->now;
 }
 
 #define PG_TIME_GET_DOUBLE(t) (0.000001 * (t))
@@ -962,11 +1006,13 @@ usage(void)
 		   "  --failures-detailed      report the failures grouped by basic types\n"
 		   "  --log-prefix=PREFIX      prefix for transaction time log file\n"
 		   "                           (default: \"pgbench_log\")\n"
+		   "  --low-latency            enable low latency mode by checking sockets more often\n"
 		   "  --max-tries=NUM          max number of tries to run transaction (default: 1)\n"
 		   "  --progress-timestamp     use Unix epoch timestamps for progress\n"
 		   "  --random-seed=SEED       set random seed (\"time\", \"rand\", integer)\n"
 		   "  --sampling-rate=NUM      fraction of transactions to log (e.g., 0.01 for 1%%)\n"
 		   "  --show-script=NAME       show builtin script code, then exit\n"
+		   "  --socket-wait=METHOD     socket wait method (\"epoll\", \"ppoll\", \"select\")\n"
 		   "  --verbose-errors         print messages of all errors\n"
 		   "\nCommon options:\n"
 		   "  --debug                  print debugging output\n"
@@ -1521,13 +1567,14 @@ tryExecuteStatement(PGconn *con, const char *sql)
 	PQclear(res);
 }
 
+static char *password = NULL;
+
 /* set up a connection to the backend */
 static PGconn *
 doConnect(void)
 {
 	PGconn	   *conn;
 	bool		new_pass;
-	static char *password = NULL;
 
 	/*
 	 * Start the connection.  Loop until we have a password if requested by
@@ -3065,86 +3112,38 @@ chooseScript(TState *thread)
 static void
 allocCStatePrepared(CState *st)
 {
+	size_t		alloc_size;
+	bool	   *bools;
+	int			curbool = 0;
+
 	Assert(st->prepared == NULL);
 
-	st->prepared = pg_malloc_array(bool *, num_scripts);
+	alloc_size = mul_size(sizeof(bool *), num_scripts);
+	alloc_size = add_size(alloc_size, mul_size(sizeof(bool), num_commands));
+
+	st->prepared = (bool **) pg_malloc0(alloc_size);
+	bools = (bool *) (st->prepared + num_scripts);
+
 	for (int i = 0; i < num_scripts; i++)
 	{
 		ParsedScript *script = &sql_script[i];
 		int			numcmds;
 
+		st->prepared[i] = bools + curbool;
 		for (numcmds = 0; script->commands[numcmds] != NULL; numcmds++)
 			;
-		st->prepared[i] = pg_malloc0_array(bool, numcmds);
+		curbool += numcmds;
 	}
+
+	Assert(curbool == num_commands);
 }
 
-/*
- * Prepare the SQL command from st->use_file at command_num.
- */
-static void
-prepareCommand(CState *st, int command_num)
+static bool
+commandIsPrepared(CState *st)
 {
-	Command    *command = sql_script[st->use_file].commands[command_num];
-
-	/* No prepare for non-SQL commands */
-	if (command->type != SQL_COMMAND)
-		return;
-
 	if (!st->prepared)
-		allocCStatePrepared(st);
-
-	if (!st->prepared[st->use_file][command_num])
-	{
-		PGresult   *res;
-
-		pg_log_debug("client %d preparing %s", st->id, command->prepname);
-		res = PQprepare(st->con, command->prepname,
-						command->argv[0], command->argc - 1, NULL);
-		if (PQresultStatus(res) != PGRES_COMMAND_OK)
-			pg_log_error("%s", PQerrorMessage(st->con));
-		PQclear(res);
-		st->prepared[st->use_file][command_num] = true;
-	}
-}
-
-/*
- * Prepare all the commands in the script that come after the \startpipeline
- * that's at position st->command, and the first \endpipeline we find.
- *
- * This sets the ->prepared flag for each relevant command as well as the
- * \startpipeline itself, but doesn't move the st->command counter.
- */
-static void
-prepareCommandsInPipeline(CState *st)
-{
-	int			j;
-	Command   **commands = sql_script[st->use_file].commands;
-
-	Assert(commands[st->command]->type == META_COMMAND &&
-		   commands[st->command]->meta == META_STARTPIPELINE);
-
-	if (!st->prepared)
-		allocCStatePrepared(st);
-
-	/*
-	 * We set the 'prepared' flag on the \startpipeline itself to flag that we
-	 * don't need to do this next time without calling prepareCommand(), even
-	 * though we don't actually prepare this command.
-	 */
-	if (st->prepared[st->use_file][st->command])
-		return;
-
-	for (j = st->command + 1; commands[j] != NULL; j++)
-	{
-		if (commands[j]->type == META_COMMAND &&
-			commands[j]->meta == META_ENDPIPELINE)
-			break;
-
-		prepareCommand(st, j);
-	}
-
-	st->prepared[st->use_file][st->command] = true;
+		return false;
+	return st->prepared[st->use_file][st->command];
 }
 
 /* Send a SQL command, using the chosen querymode */
@@ -3179,9 +3178,9 @@ sendCommand(CState *st, Command *command)
 	{
 		const char *params[MAX_ARGS];
 
-		prepareCommand(st, st->command);
 		getQueryParams(&st->variables, command, params);
 
+		Assert(commandIsPrepared(st));
 		pg_log_debug("client %d sending %s", st->id, command->prepname);
 		r = PQsendQueryPrepared(st->con, command->prepname, command->argc - 1,
 								params, NULL, NULL, 0);
@@ -3199,43 +3198,17 @@ sendCommand(CState *st, Command *command)
 }
 
 /*
- * Read and discard all available results from the connection.
- */
-static void
-discardAvailableResults(CState *st)
-{
-	PGresult   *res = NULL;
-
-	for (;;)
-	{
-		res = PQgetResult(st->con);
-
-		/*
-		 * Read and discard results until PQgetResult() returns NULL (no more
-		 * results) or a connection failure is detected. If the pipeline
-		 * status is PQ_PIPELINE_ABORTED, more results may still be available
-		 * even after PQgetResult() returns NULL, so continue reading in that
-		 * case.
-		 */
-		if ((res == NULL && PQpipelineStatus(st->con) != PQ_PIPELINE_ABORTED) ||
-			PQstatus(st->con) == CONNECTION_BAD)
-			break;
-
-		PQclear(res);
-	}
-	PQclear(res);
-}
-
-/*
  * Determine the error status based on the connection status and error code.
  */
 static EStatus
-getSQLErrorStatus(CState *st, const char *sqlState)
+getSQLErrorStatus(CState *st, PGresult *res)
 {
-	discardAvailableResults(st);
+	const char *sqlState;
+
 	if (PQstatus(st->con) == CONNECTION_BAD)
 		return ESTATUS_CONN_ERROR;
 
+	sqlState = PQresultErrorField(res, PG_DIAG_SQLSTATE);
 	if (sqlState != NULL)
 	{
 		if (strcmp(sqlState, ERRCODE_T_R_SERIALIZATION_FAILURE) == 0)
@@ -3269,7 +3242,8 @@ canContinueOnError(EStatus estatus)
 }
 
 /*
- * Process query response from the backend.
+ * Process a result received by waitForResults and saved in st->res,
+ * storing the output into variables when needed.
  *
  * If varprefix is not NULL, it's the variable name prefix where to store
  * the results of the *last* command (META_GSET) or *all* commands
@@ -3281,8 +3255,8 @@ static bool
 readCommandResponse(CState *st, MetaCommand meta, char *varprefix)
 {
 	PGresult   *res;
-	PGresult   *next_res;
-	int			qrynum = 0;
+	const char *context = (meta == META_ASET) ? "aset" : "gset";
+	int			ntuples;
 
 	/*
 	 * varprefix should be set only with \gset or \aset, and \endpipeline and
@@ -3292,150 +3266,62 @@ readCommandResponse(CState *st, MetaCommand meta, char *varprefix)
 		   ((meta == META_ENDPIPELINE) && varprefix == NULL) ||
 		   ((meta == META_GSET || meta == META_ASET) && varprefix != NULL));
 
-	res = PQgetResult(st->con);
+	res = st->res;
+	Assert(PQresultStatus(res) == PGRES_TUPLES_OK);
 
-	while (res != NULL)
+	ntuples = PQntuples(res);
+
+	if (meta == META_GSET && ntuples != 1)
 	{
-		bool		is_last;
-
-		/* peek at the next result to know whether the current is last */
-		next_res = PQgetResult(st->con);
-		is_last = (next_res == NULL);
-
-		switch (PQresultStatus(res))
-		{
-			case PGRES_COMMAND_OK:	/* non-SELECT commands */
-			case PGRES_EMPTY_QUERY: /* may be used for testing no-op overhead */
-				if (is_last && meta == META_GSET)
-				{
-					pg_log_error("client %d script %d command %d query %d: expected one row, got %d",
-								 st->id, st->use_file, st->command, qrynum, 0);
-					st->estatus = ESTATUS_META_COMMAND_ERROR;
-					goto error;
-				}
-				break;
-
-			case PGRES_TUPLES_OK:
-				if ((is_last && meta == META_GSET) || meta == META_ASET)
-				{
-					int			ntuples = PQntuples(res);
-					const char *context = (meta == META_ASET) ? "aset" : "gset";
-
-					if (meta == META_GSET && ntuples != 1)
-					{
-						/* under \gset, report the error */
-						pg_log_error("client %d script %d command %d query %d: expected one row, got %d",
-									 st->id, st->use_file, st->command, qrynum, PQntuples(res));
-						st->estatus = ESTATUS_META_COMMAND_ERROR;
-						goto error;
-					}
-					else if (meta == META_ASET && ntuples <= 0)
-					{
-						/* coldly skip empty result under \aset */
-						break;
-					}
-
-					/* store results into variables */
-					for (int fld = 0; fld < PQnfields(res); fld++)
-					{
-						char	   *varname = PQfname(res, fld);
-						bool		ok;
-
-						/* allocate varname only if necessary, freed below */
-						if (*varprefix != '\0')
-							varname = psprintf("%s%s", varprefix, varname);
-
-						/* store last row result */
-						if (PQgetisnull(res, ntuples - 1, fld))
-						{
-							PgBenchValue nullval;
-
-							setNullValue(&nullval);
-							ok = putVariableValue(&st->variables, context,
-												  varname, &nullval);
-						}
-						else
-							ok = putVariable(&st->variables, context, varname,
-											 PQgetvalue(res, ntuples - 1, fld));
-
-						if (!ok)
-						{
-							/* internal error */
-							pg_log_error("client %d script %d command %d query %d: error storing into variable %s",
-										 st->id, st->use_file, st->command, qrynum, varname);
-							st->estatus = ESTATUS_META_COMMAND_ERROR;
-							goto error;
-						}
-
-						if (*varprefix != '\0')
-							pfree(varname);
-					}
-				}
-				/* otherwise the result is simply thrown away by PQclear below */
-				break;
-
-			case PGRES_PIPELINE_SYNC:
-				pg_log_debug("client %d pipeline ending, ongoing syncs: %d",
-							 st->id, st->num_syncs);
-				st->num_syncs--;
-				if (st->num_syncs == 0 && PQexitPipelineMode(st->con) != 1)
-					pg_log_error("client %d failed to exit pipeline mode: %s", st->id,
-								 PQresultErrorMessage(res));
-				break;
-
-			case PGRES_COPY_IN:
-			case PGRES_COPY_OUT:
-			case PGRES_COPY_BOTH:
-				pg_log_error("COPY is not supported in pgbench, aborting");
-
-				/*
-				 * We need to exit the copy state.  Otherwise, PQgetResult()
-				 * will always return an empty PGresult as an effect of
-				 * getCopyResult(), leading to an infinite loop in the error
-				 * cleanup done below.
-				 */
-				PQendcopy(st->con);
-				goto error;
-
-			case PGRES_NONFATAL_ERROR:
-			case PGRES_FATAL_ERROR:
-				st->estatus = getSQLErrorStatus(st, PQresultErrorField(res,
-																	   PG_DIAG_SQLSTATE));
-				if (canRetryError(st->estatus) || canContinueOnError(st->estatus))
-				{
-					if (verbose_errors)
-						commandError(st, PQresultErrorMessage(res));
-					goto error;
-				}
-				pg_fallthrough;
-
-			default:
-				/* anything else is unexpected */
-				pg_log_error("client %d script %d aborted in command %d query %d: %s",
-							 st->id, st->use_file, st->command, qrynum,
-							 PQresultErrorMessage(res));
-				goto error;
-		}
-
-		PQclear(res);
-		qrynum++;
-		res = next_res;
+		/* under \gset, report the error */
+		pg_log_error("client %d script %d command %d query %d: expected one row, got %d",
+					 st->id, st->use_file, st->command, st->qrynum, PQntuples(res));
+		st->estatus = ESTATUS_META_COMMAND_ERROR;
+		return false;
+	}
+	else if (meta == META_ASET && ntuples <= 0)
+	{
+		/* coldly skip empty result under \aset */
+		return true;
 	}
 
-	if (qrynum == 0)
+	/* store results into variables */
+	for (int fld = 0; fld < PQnfields(res); fld++)
 	{
-		pg_log_error("client %d command %d: no results", st->id, st->command);
-		return false;
+		char	   *varname = PQfname(res, fld);
+		bool		ok;
+
+		/* allocate varname only if necessary, freed below */
+		if (*varprefix != '\0')
+			varname = psprintf("%s%s", varprefix, varname);
+
+		/* store last row result */
+		if (PQgetisnull(res, ntuples - 1, fld))
+		{
+			PgBenchValue nullval;
+
+			setNullValue(&nullval);
+			ok = putVariableValue(&st->variables, context,
+								  varname, &nullval);
+		}
+		else
+			ok = putVariable(&st->variables, context, varname,
+							 PQgetvalue(res, ntuples - 1, fld));
+
+		if (!ok)
+		{
+			/* internal error */
+			pg_log_error("client %d script %d command %d query %d: error storing into variable %s",
+						 st->id, st->use_file, st->command, st->qrynum, varname);
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			return false;
+		}
+
+		if (*varprefix != '\0')
+			pfree(varname);
 	}
 
 	return true;
-
-error:
-	PQclear(res);
-	PQclear(next_res);
-	discardAvailableResults(st);
-
-	return false;
 }
 
 /*
@@ -3488,7 +3374,7 @@ evaluateSleep(Variables *variables, int argc, char **argv, int *usecs)
  * Returns true if the error can be retried.
  */
 static bool
-doRetry(CState *st, pg_time_usec_t *now)
+doRetry(RunState *run, CState *st)
 {
 	Assert(st->estatus != ESTATUS_NO_ERROR);
 
@@ -3515,8 +3401,7 @@ doRetry(CState *st, pg_time_usec_t *now)
 	 */
 	if (latency_limit)
 	{
-		pg_time_now_lazy(now);
-		if (*now - st->txn_scheduled > latency_limit)
+		if (pg_time_now_lazy(run) - st->txn_scheduled > latency_limit)
 			return false;
 	}
 
@@ -3528,75 +3413,6 @@ doRetry(CState *st, pg_time_usec_t *now)
 
 	/* OK */
 	return true;
-}
-
-/*
- * Read and discard results until the last sync point.
- */
-static int
-discardUntilSync(CState *st)
-{
-	bool		received_sync = false;
-
-	/*
-	 * Send a Sync message to ensure at least one PGRES_PIPELINE_SYNC is
-	 * received and to avoid an infinite loop, since all earlier ones may have
-	 * already been received.
-	 */
-	if (!PQpipelineSync(st->con))
-	{
-		pg_log_error("client %d aborted: failed to send a pipeline sync",
-					 st->id);
-		return 0;
-	}
-
-	/*
-	 * Continue reading results until the last sync point, i.e., until
-	 * reaching null just after PGRES_PIPELINE_SYNC.
-	 */
-	for (;;)
-	{
-		PGresult   *res = PQgetResult(st->con);
-
-		if (PQstatus(st->con) == CONNECTION_BAD)
-		{
-			pg_log_error("client %d aborted while rolling back the transaction after an error; perhaps the backend died while processing",
-						 st->id);
-			PQclear(res);
-			return 0;
-		}
-
-		if (PQresultStatus(res) == PGRES_PIPELINE_SYNC)
-			received_sync = true;
-		else if (received_sync && res == NULL)
-		{
-			/*
-			 * Reset ongoing sync count to 0 since all PGRES_PIPELINE_SYNC
-			 * results have been discarded.
-			 */
-			st->num_syncs = 0;
-			break;
-		}
-		else
-		{
-			/*
-			 * If a PGRES_PIPELINE_SYNC is followed by something other than
-			 * PGRES_PIPELINE_SYNC or NULL, another PGRES_PIPELINE_SYNC will
-			 * appear later. Reset received_sync to false to wait for it.
-			 */
-			received_sync = false;
-		}
-		PQclear(res);
-	}
-
-	/* exit pipeline */
-	if (PQexitPipelineMode(st->con) != 1)
-	{
-		pg_log_error("client %d aborted: failed to exit pipeline mode for rolling back the failed transaction",
-					 st->id);
-		return 0;
-	}
-	return 1;
 }
 
 /*
@@ -3641,7 +3457,7 @@ getTransactionStatus(PGconn *con)
  * Print verbose messages of an error
  */
 static void
-printVerboseErrorMessages(CState *st, pg_time_usec_t *now, bool is_retry)
+printVerboseErrorMessages(RunState *run, CState *st, bool is_retry)
 {
 	PQExpBufferData buf;
 
@@ -3663,9 +3479,9 @@ printVerboseErrorMessages(CState *st, pg_time_usec_t *now, bool is_retry)
 	 */
 	if (latency_limit)
 	{
-		pg_time_now_lazy(now);
 		appendPQExpBuffer(&buf, ", %.3f%% of the maximum time of tries was used",
-						  (100.0 * (*now - st->txn_scheduled) / latency_limit));
+						  100.0 *
+						  (pg_time_now_lazy(run) - st->txn_scheduled) / latency_limit);
 	}
 	appendPQExpBufferStr(&buf, ")\n");
 
@@ -3675,712 +3491,1174 @@ printVerboseErrorMessages(CState *st, pg_time_usec_t *now, bool is_retry)
 }
 
 /*
- * Advance the state machine of a connection.
+ * Add a client to the thread's ready list (those ready to run).
+ * The ready list is a singly-linked list using CState.next_ready.
  */
 static void
-advanceConnectionState(TState *thread, CState *st, StatsData *agg)
+ready_add(RunState *run, CState *st)
 {
+	if (st->is_ready)
+		return;
 
-	/*
-	 * gettimeofday() isn't free, so we get the current timestamp lazily the
-	 * first time it's needed, and reuse the same value throughout this
-	 * function after that.  This also ensures that e.g. the calculated
-	 * latency reported in the log file and in the totals are the same. Zero
-	 * means "not set yet".  Reset "now" when we execute shell commands or
-	 * expressions, which might take a non-negligible amount of time, though.
-	 */
-	pg_time_usec_t now = 0;
+	st->is_ready = true;
+	st->next_ready = run->ready;
+	run->ready = st;
+}
 
-	/*
-	 * Loop in the state machine, until we have to wait for a result from the
-	 * server or have to sleep for throttling or \sleep.
-	 *
-	 * Note: In the switch-statement below, 'break' will loop back here,
-	 * meaning "continue in the state machine".  Return is used to return to
-	 * the caller, giving the thread the opportunity to advance another
-	 * client.
-	 */
-	for (;;)
+static CoroResult coro_invoke(CState *st, CoroFunc func);
+static CoroResult coro_abort(CState *st);
+static CoroResult coro_return(CState *st);
+
+static CoroResult
+coro_invoke(CState *st, CoroFunc func)
+{
+	if (st->coro_depth >= CORO_STACK)
 	{
-		Command    *command;
-
-		switch (st->state)
-		{
-				/* Select transaction (script) to run.  */
-			case CSTATE_CHOOSE_SCRIPT:
-				st->use_file = chooseScript(thread);
-				Assert(conditional_stack_empty(st->cstack));
-
-				/* reset transaction variables to default values */
-				st->estatus = ESTATUS_NO_ERROR;
-				st->tries = 1;
-
-				pg_log_debug("client %d executing script \"%s\"",
-							 st->id, sql_script[st->use_file].desc);
-
-				/*
-				 * If time is over, we're done; otherwise, get ready to start
-				 * a new transaction, or to get throttled if that's requested.
-				 */
-				st->state = timer_exceeded ? CSTATE_FINISHED :
-					throttle_delay > 0 ? CSTATE_PREPARE_THROTTLE : CSTATE_START_TX;
-				break;
-
-				/* Start new transaction (script) */
-			case CSTATE_START_TX:
-				pg_time_now_lazy(&now);
-
-				/* establish connection if needed, i.e. under --connect */
-				if (st->con == NULL)
-				{
-					pg_time_usec_t start = now;
-
-					if ((st->con = doConnect()) == NULL)
-					{
-						/*
-						 * as the bench is already running, we do not abort
-						 * the process
-						 */
-						pg_log_error("client %d aborted while establishing connection", st->id);
-						st->state = CSTATE_ABORTED;
-						break;
-					}
-
-					/* reset now after connection */
-					now = pg_time_now();
-
-					thread->conn_duration += now - start;
-
-					/* Reset session-local state */
-					pg_free(st->prepared);
-					st->prepared = NULL;
-				}
-
-				/*
-				 * It is the first try to run this transaction. Remember the
-				 * random state: maybe it will get an error and we will need
-				 * to run it again.
-				 */
-				st->random_state = st->cs_func_rs;
-
-				/* record transaction start time */
-				st->txn_begin = now;
-
-				/*
-				 * When not throttling, this is also the transaction's
-				 * scheduled start time.
-				 */
-				if (!throttle_delay)
-					st->txn_scheduled = now;
-
-				/* Begin with the first command */
-				st->state = CSTATE_START_COMMAND;
-				st->command = 0;
-				break;
-
-				/*
-				 * Handle throttling once per transaction by sleeping.
-				 */
-			case CSTATE_PREPARE_THROTTLE:
-
-				/*
-				 * Generate a delay such that the series of delays will
-				 * approximate a Poisson distribution centered on the
-				 * throttle_delay time.
-				 *
-				 * If transactions are too slow or a given wait is shorter
-				 * than a transaction, the next transaction will start right
-				 * away.
-				 */
-				Assert(throttle_delay > 0);
-
-				thread->throttle_trigger +=
-					getPoissonRand(&thread->ts_throttle_rs, throttle_delay);
-				st->txn_scheduled = thread->throttle_trigger;
-
-				/*
-				 * If --latency-limit is used, and this slot is already late
-				 * so that the transaction will miss the latency limit even if
-				 * it completed immediately, skip this time slot and loop to
-				 * reschedule.
-				 */
-				if (latency_limit)
-				{
-					pg_time_now_lazy(&now);
-
-					if (thread->throttle_trigger < now - latency_limit)
-					{
-						processXactStats(thread, st, &now, true, agg);
-
-						/*
-						 * Finish client if -T or -t was exceeded.
-						 *
-						 * Stop counting skipped transactions under -T as soon
-						 * as the timer is exceeded. Because otherwise it can
-						 * take a very long time to count all of them
-						 * especially when quite a lot of them happen with
-						 * unrealistically high rate setting in -R, which
-						 * would prevent pgbench from ending immediately.
-						 * Because of this behavior, note that there is no
-						 * guarantee that all skipped transactions are counted
-						 * under -T though there is under -t. This is OK in
-						 * practice because it's very unlikely to happen with
-						 * realistic setting.
-						 */
-						if (timer_exceeded || (nxacts > 0 && st->cnt >= nxacts))
-							st->state = CSTATE_FINISHED;
-
-						/* Go back to top of loop with CSTATE_PREPARE_THROTTLE */
-						break;
-					}
-				}
-
-				/*
-				 * stop client if next transaction is beyond pgbench end of
-				 * execution; otherwise, throttle it.
-				 */
-				st->state = end_time > 0 && st->txn_scheduled > end_time ?
-					CSTATE_FINISHED : CSTATE_THROTTLE;
-				break;
-
-				/*
-				 * Wait until it's time to start next transaction.
-				 */
-			case CSTATE_THROTTLE:
-				pg_time_now_lazy(&now);
-
-				if (now < st->txn_scheduled)
-					return;		/* still sleeping, nothing to do here */
-
-				/* done sleeping, but don't start transaction if we're done */
-				st->state = timer_exceeded ? CSTATE_FINISHED : CSTATE_START_TX;
-				break;
-
-				/*
-				 * Send a command to server (or execute a meta-command)
-				 */
-			case CSTATE_START_COMMAND:
-				command = sql_script[st->use_file].commands[st->command];
-
-				/*
-				 * Transition to script end processing if done, but close up
-				 * shop if a pipeline is open at this point.
-				 */
-				if (command == NULL)
-				{
-					if (PQpipelineStatus(st->con) == PQ_PIPELINE_OFF)
-						st->state = CSTATE_END_TX;
-					else
-					{
-						pg_log_error("client %d aborted: end of script reached with pipeline open",
-									 st->id);
-						st->state = CSTATE_ABORTED;
-					}
-
-					break;
-				}
-
-				/* record begin time of next command, and initiate it */
-				if (report_per_command)
-				{
-					pg_time_now_lazy(&now);
-					st->stmt_begin = now;
-				}
-
-				/* Execute the command */
-				if (command->type == SQL_COMMAND)
-				{
-					/* disallow \aset and \gset in pipeline mode */
-					if (PQpipelineStatus(st->con) != PQ_PIPELINE_OFF)
-					{
-						if (command->meta == META_GSET)
-						{
-							commandFailed(st, "gset", "\\gset is not allowed in pipeline mode");
-							st->state = CSTATE_ABORTED;
-							break;
-						}
-						else if (command->meta == META_ASET)
-						{
-							commandFailed(st, "aset", "\\aset is not allowed in pipeline mode");
-							st->state = CSTATE_ABORTED;
-							break;
-						}
-					}
-
-					if (!sendCommand(st, command))
-					{
-						commandFailed(st, "SQL", "SQL command send failed");
-						st->state = CSTATE_ABORTED;
-					}
-					else
-					{
-						/* Wait for results, unless in pipeline mode */
-						if (PQpipelineStatus(st->con) == PQ_PIPELINE_OFF)
-							st->state = CSTATE_WAIT_RESULT;
-						else
-							st->state = CSTATE_END_COMMAND;
-					}
-				}
-				else if (command->type == META_COMMAND)
-				{
-					/*-----
-					 * Possible state changes when executing meta commands:
-					 * - on errors CSTATE_ABORTED
-					 * - on sleep CSTATE_SLEEP
-					 * - else CSTATE_END_COMMAND
-					 */
-					st->state = executeMetaCommand(st, &now);
-					if (st->state == CSTATE_ABORTED)
-						st->estatus = ESTATUS_META_COMMAND_ERROR;
-				}
-
-				/*
-				 * We're now waiting for an SQL command to complete, or
-				 * finished processing a metacommand, or need to sleep, or
-				 * something bad happened.
-				 */
-				Assert(st->state == CSTATE_WAIT_RESULT ||
-					   st->state == CSTATE_END_COMMAND ||
-					   st->state == CSTATE_SLEEP ||
-					   st->state == CSTATE_ABORTED);
-				break;
-
-				/*
-				 * non executed conditional branch
-				 */
-			case CSTATE_SKIP_COMMAND:
-				Assert(!conditional_active(st->cstack));
-				/* quickly skip commands until something to do... */
-				while (true)
-				{
-					command = sql_script[st->use_file].commands[st->command];
-
-					/* cannot reach end of script in that state */
-					Assert(command != NULL);
-
-					/*
-					 * if this is conditional related, update conditional
-					 * state
-					 */
-					if (command->type == META_COMMAND &&
-						(command->meta == META_IF ||
-						 command->meta == META_ELIF ||
-						 command->meta == META_ELSE ||
-						 command->meta == META_ENDIF))
-					{
-						switch (conditional_stack_peek(st->cstack))
-						{
-							case IFSTATE_FALSE:
-								if (command->meta == META_IF)
-								{
-									/* nested if in skipped branch - ignore */
-									conditional_stack_push(st->cstack,
-														   IFSTATE_IGNORED);
-									st->command++;
-								}
-								else if (command->meta == META_ELIF)
-								{
-									/* we must evaluate the condition */
-									st->state = CSTATE_START_COMMAND;
-								}
-								else if (command->meta == META_ELSE)
-								{
-									/* we must execute next command */
-									conditional_stack_poke(st->cstack,
-														   IFSTATE_ELSE_TRUE);
-									st->state = CSTATE_START_COMMAND;
-									st->command++;
-								}
-								else if (command->meta == META_ENDIF)
-								{
-									Assert(!conditional_stack_empty(st->cstack));
-									conditional_stack_pop(st->cstack);
-									if (conditional_active(st->cstack))
-										st->state = CSTATE_START_COMMAND;
-									/* else state remains CSTATE_SKIP_COMMAND */
-									st->command++;
-								}
-								break;
-
-							case IFSTATE_IGNORED:
-							case IFSTATE_ELSE_FALSE:
-								if (command->meta == META_IF)
-									conditional_stack_push(st->cstack,
-														   IFSTATE_IGNORED);
-								else if (command->meta == META_ENDIF)
-								{
-									Assert(!conditional_stack_empty(st->cstack));
-									conditional_stack_pop(st->cstack);
-									if (conditional_active(st->cstack))
-										st->state = CSTATE_START_COMMAND;
-								}
-								/* could detect "else" & "elif" after "else" */
-								st->command++;
-								break;
-
-							case IFSTATE_NONE:
-							case IFSTATE_TRUE:
-							case IFSTATE_ELSE_TRUE:
-							default:
-
-								/*
-								 * inconsistent if inactive, unreachable dead
-								 * code
-								 */
-								Assert(false);
-						}
-					}
-					else
-					{
-						/* skip and consider next */
-						st->command++;
-					}
-
-					if (st->state != CSTATE_SKIP_COMMAND)
-						/* out of quick skip command loop */
-						break;
-				}
-				break;
-
-				/*
-				 * Wait for the current SQL command to complete
-				 */
-			case CSTATE_WAIT_RESULT:
-				pg_log_debug("client %d receiving", st->id);
-
-				/*
-				 * Only check for new network data if we processed all data
-				 * fetched prior. Otherwise we end up doing a syscall for each
-				 * individual pipelined query, which has a measurable
-				 * performance impact.
-				 */
-				if (PQisBusy(st->con) && !PQconsumeInput(st->con))
-				{
-					/* there's something wrong */
-					commandFailed(st, "SQL", "perhaps the backend died while processing");
-					st->state = CSTATE_ABORTED;
-					break;
-				}
-				if (PQisBusy(st->con))
-					return;		/* don't have the whole result yet */
-
-				/* store or discard the query results */
-				if (readCommandResponse(st,
-										sql_script[st->use_file].commands[st->command]->meta,
-										sql_script[st->use_file].commands[st->command]->varprefix))
-				{
-					/*
-					 * outside of pipeline mode: stop reading results.
-					 * pipeline mode: continue reading results until an
-					 * end-of-pipeline response.
-					 */
-					if (PQpipelineStatus(st->con) != PQ_PIPELINE_ON)
-						st->state = CSTATE_END_COMMAND;
-				}
-				else if (canRetryError(st->estatus) || canContinueOnError(st->estatus))
-					st->state = CSTATE_ERROR;
-				else
-					st->state = CSTATE_ABORTED;
-				break;
-
-				/*
-				 * Wait until sleep is done. This state is entered after a
-				 * \sleep metacommand. The behavior is similar to
-				 * CSTATE_THROTTLE, but proceeds to CSTATE_START_COMMAND
-				 * instead of CSTATE_START_TX.
-				 */
-			case CSTATE_SLEEP:
-				pg_time_now_lazy(&now);
-				if (now < st->sleep_until)
-					return;		/* still sleeping, nothing to do here */
-				/* Else done sleeping. */
-				st->state = CSTATE_END_COMMAND;
-				break;
-
-				/*
-				 * End of command: record stats and proceed to next command.
-				 */
-			case CSTATE_END_COMMAND:
-
-				/*
-				 * command completed: accumulate per-command execution times
-				 * in thread-local data structure, if per-command latencies
-				 * are requested.
-				 */
-				if (report_per_command)
-				{
-					pg_time_now_lazy(&now);
-
-					command = sql_script[st->use_file].commands[st->command];
-					/* XXX could use a mutex here, but we choose not to */
-					addToSimpleStats(&command->stats,
-									 PG_TIME_GET_DOUBLE(now - st->stmt_begin));
-				}
-
-				/* Go ahead with next command, to be executed or skipped */
-				st->command++;
-				st->state = conditional_active(st->cstack) ?
-					CSTATE_START_COMMAND : CSTATE_SKIP_COMMAND;
-				break;
-
-				/*
-				 * Clean up after an error.
-				 */
-			case CSTATE_ERROR:
-				{
-					TStatus		tstatus;
-
-					Assert(st->estatus != ESTATUS_NO_ERROR);
-
-					/* Clear the conditional stack */
-					conditional_stack_reset(st->cstack);
-
-					/* Read and discard until a sync point in pipeline mode */
-					if (PQpipelineStatus(st->con) != PQ_PIPELINE_OFF)
-					{
-						if (!discardUntilSync(st))
-						{
-							st->state = CSTATE_ABORTED;
-							break;
-						}
-					}
-
-					/*
-					 * Check if we have a (failed) transaction block or not,
-					 * and roll it back if any.
-					 */
-					tstatus = getTransactionStatus(st->con);
-					if (tstatus == TSTATUS_IN_BLOCK)
-					{
-						/* Try to rollback a (failed) transaction block. */
-						if (!PQsendQuery(st->con, "ROLLBACK"))
-						{
-							pg_log_error("client %d aborted: failed to send sql command for rolling back the failed transaction",
-										 st->id);
-							st->state = CSTATE_ABORTED;
-						}
-						else
-							st->state = CSTATE_WAIT_ROLLBACK_RESULT;
-					}
-					else if (tstatus == TSTATUS_IDLE)
-					{
-						/*
-						 * If time is over, we're done; otherwise, check if we
-						 * can retry the error.
-						 */
-						st->state = timer_exceeded ? CSTATE_FINISHED :
-							doRetry(st, &now) ? CSTATE_RETRY : CSTATE_FAILURE;
-					}
-					else
-					{
-						if (tstatus == TSTATUS_CONN_ERROR)
-							pg_log_error("perhaps the backend died while processing");
-
-						pg_log_error("client %d aborted while receiving the transaction status", st->id);
-						st->state = CSTATE_ABORTED;
-					}
-					break;
-				}
-
-				/*
-				 * Wait for the rollback command to complete
-				 */
-			case CSTATE_WAIT_ROLLBACK_RESULT:
-				{
-					PGresult   *res;
-
-					pg_log_debug("client %d receiving", st->id);
-					if (!PQconsumeInput(st->con))
-					{
-						pg_log_error("client %d aborted while rolling back the transaction after an error; perhaps the backend died while processing",
-									 st->id);
-						st->state = CSTATE_ABORTED;
-						break;
-					}
-					if (PQisBusy(st->con))
-						return; /* don't have the whole result yet */
-
-					/*
-					 * Read and discard the query result;
-					 */
-					res = PQgetResult(st->con);
-					switch (PQresultStatus(res))
-					{
-						case PGRES_COMMAND_OK:
-							/* OK */
-							PQclear(res);
-							/* null must be returned */
-							res = PQgetResult(st->con);
-							Assert(res == NULL);
-
-							/*
-							 * If time is over, we're done; otherwise, check
-							 * if we can retry the error.
-							 */
-							st->state = timer_exceeded ? CSTATE_FINISHED :
-								doRetry(st, &now) ? CSTATE_RETRY : CSTATE_FAILURE;
-							break;
-						default:
-							pg_log_error("client %d aborted while rolling back the transaction after an error; %s",
-										 st->id, PQerrorMessage(st->con));
-							PQclear(res);
-							st->state = CSTATE_ABORTED;
-							break;
-					}
-					break;
-				}
-
-				/*
-				 * Retry the transaction after an error.
-				 */
-			case CSTATE_RETRY:
-				command = sql_script[st->use_file].commands[st->command];
-
-				/*
-				 * Inform that the transaction will be retried after the
-				 * error.
-				 */
-				if (verbose_errors)
-					printVerboseErrorMessages(st, &now, true);
-
-				/* Count tries and retries */
-				st->tries++;
-				command->retries++;
-
-				/*
-				 * Reset the random state as they were at the beginning of the
-				 * transaction.
-				 */
-				st->cs_func_rs = st->random_state;
-
-				/* Process the first transaction command. */
-				st->command = 0;
-				st->estatus = ESTATUS_NO_ERROR;
-				st->state = CSTATE_START_COMMAND;
-				break;
-
-				/*
-				 * Record a failed transaction.
-				 */
-			case CSTATE_FAILURE:
-				command = sql_script[st->use_file].commands[st->command];
-
-				/* Accumulate the failure. */
-				command->failures++;
-
-				/*
-				 * Inform that the failed transaction will not be retried.
-				 */
-				if (verbose_errors)
-					printVerboseErrorMessages(st, &now, false);
-
-				/* End the failed transaction. */
-				st->state = CSTATE_END_TX;
-				break;
-
-				/*
-				 * End of transaction (end of script, really).
-				 */
-			case CSTATE_END_TX:
-				{
-					TStatus		tstatus;
-
-					/* transaction finished: calculate latency and do log */
-					processXactStats(thread, st, &now, false, agg);
-
-					/*
-					 * missing \endif... cannot happen if CheckConditional was
-					 * okay
-					 */
-					Assert(conditional_stack_empty(st->cstack));
-
-					/*
-					 * We must complete all the transaction blocks that were
-					 * started in this script.
-					 */
-					tstatus = getTransactionStatus(st->con);
-					if (tstatus == TSTATUS_IN_BLOCK)
-					{
-						pg_log_error("client %d aborted: end of script reached without completing the last transaction",
-									 st->id);
-						st->state = CSTATE_ABORTED;
-						break;
-					}
-					else if (tstatus != TSTATUS_IDLE)
-					{
-						if (tstatus == TSTATUS_CONN_ERROR)
-							pg_log_error("perhaps the backend died while processing");
-
-						pg_log_error("client %d aborted while receiving the transaction status", st->id);
-						st->state = CSTATE_ABORTED;
-						break;
-					}
-
-					if (is_connect)
-					{
-						pg_time_usec_t start = now;
-
-						pg_time_now_lazy(&start);
-						finishCon(st);
-						now = pg_time_now();
-						thread->conn_duration += now - start;
-					}
-
-					if ((st->cnt >= nxacts && duration <= 0) || timer_exceeded)
-					{
-						/* script completed */
-						st->state = CSTATE_FINISHED;
-						break;
-					}
-
-					/* next transaction (script) */
-					st->state = CSTATE_CHOOSE_SCRIPT;
-
-					/*
-					 * Ensure that we always return on this point, so as to
-					 * avoid an infinite loop if the script only contains meta
-					 * commands.
-					 */
-					return;
-				}
-
-				/*
-				 * Final states.  Close the connection if it's still open.
-				 */
-			case CSTATE_ABORTED:
-			case CSTATE_FINISHED:
-
-				/*
-				 * Don't measure the disconnection delays here even if in
-				 * CSTATE_FINISHED and -C/--connect option is specified.
-				 * Because in this case all the connections that this thread
-				 * established are closed at the end of transactions and the
-				 * disconnection delays should have already been measured at
-				 * that moment.
-				 *
-				 * In CSTATE_ABORTED state, the measurement is no longer
-				 * necessary because we cannot report complete results anyways
-				 * in this case.
-				 */
-				finishCon(st);
-				return;
-		}
+		pg_log_error("Coroutine stack overflow");
+		return coro_abort(st);
 	}
+	Assert(!st->aborted);
+	st->coro_stack[st->coro_depth].func = func;
+	st->coro_stack[st->coro_depth].line = 0;
+	st->coro_depth++;
+	return CORO_CONTINUE;
+}
+
+static CoroResult
+coro_abort(CState *st)
+{
+	st->aborted = true;
+	st->coro_depth = 0;
+	return CORO_DONE;
+}
+
+static CoroResult
+coro_return(CState *st)
+{
+	if (st->coro_depth == 0)
+	{
+		pg_log_error("Coroutine stack exhausted");
+		return coro_abort(st);
+	}
+	Assert(!st->aborted);
+	st->coro_depth--;
+	if (st->coro_depth > 0)
+		return CORO_CONTINUE;
+	return CORO_DONE;
+}
+
+static CoroResult
+advanceConnectionState(RunState *run, CState *st)
+{
+	Assert(!(st->aborted || st->coro_depth == 0));
+	return st->coro_stack[st->coro_depth - 1].func(run, st);
 }
 
 /*
- * Subroutine for advanceConnectionState -- initiate or execute the current
- * meta command, and return the next state to set.
+ * Stackless coroutines: each CState has a stack of Coroutine frames, each
+ * remembering the function and the line to resume at.
  *
- * *now is updated to the current time, unless the command is expected to
- * take no time to execute.
+ * CORO_WAIT() and its variants save __LINE__ as the resume point and return
+ * CORO_YIELD to the scheduler, which goes on to advance other clients.  On
+ * re-entry CORO_DISPATCH() switches on the saved line.  CORO_CALL() pushes a
+ * nested coroutine, CORO_RETURN() pops frames; CORO_DONE from the outermost
+ * frame means the client is finished or aborted.
  */
-static ConnectionStateEnum
-executeMetaCommand(CState *st, pg_time_usec_t *now)
+#define CORO_LINE st->coro_stack[st->coro_depth-1].line
+
+#define CORO_DISPATCH() \
+	switch (CORO_LINE) \
+	{ \
+		case 0: do {} while(0)
+
+#define _CORO_WAIT() \
+	CORO_LINE = __LINE__; \
+	return CORO_YIELD; \
+	case __LINE__:
+
+#define CORO_WAIT() do {\
+	CORO_LINE = __LINE__; \
+	return CORO_YIELD; \
+	case __LINE__: ; \
+	} while (0)
+
+#define CORO_SCHED() do {\
+	ready_add(run, st); \
+	_CORO_WAIT(); \
+	} while (0)
+
+#define CORO_SLEEP_TILL(till) do { \
+	/* skip in the past: do not suspend if the deadline has already come */ \
+	if ((till) <= pg_time_now_lazy(run)) \
+		break; \
+	wakeup_heap_insert(run->wakeup_heap, st, (till)); \
+	remove_socket_from_set(run->sockets, st); \
+	_CORO_WAIT() \
+	add_socket_to_set(run->sockets, st); \
+	} while (0)
+
+#define CORO_CALL(func) do { \
+	CORO_LINE = __LINE__; \
+	return coro_invoke(st, func); \
+	case __LINE__: ; \
+	} while(0)
+
+#define CORO_RETURN() \
+	return coro_return(st)
+
+#define CORO_ABORT() \
+	return coro_abort(st)
+
+#define CORO_DISPATCH_END() \
+		break; \
+	default: \
+		pg_fatal("Coroutine line undefined %d", CORO_LINE); \
+	} \
+	return coro_return(st)
+
+static CoroResult waitBusyLoop(RunState *run, CState *st);
+static CoroResult waitForResults(RunState *run, CState *st);
+static CoroResult waitForAbort(RunState *run, CState *st);
+static CoroResult discardUntilSync(RunState *run, CState *st);
+static CoroResult prepareCommandHandling(RunState *run, CState *st);
+static CoroResult preparePipelineHandling(RunState *run, CState *st);
+static CoroResult metaCommandHandling(RunState *run, CState *st);
+static bool metaCommandAsync(CState *st);
+
+/*
+ * Return the per-attempt connect_timeout for a connection, in seconds,
+ * reading it from the connection's merged conninfo: libpq may receive the
+ * value from the environment or from a connection string passed as dbname,
+ * and PQconnectPoll() ignores it, as its handling is the application's
+ * responsibility.
+ *
+ * Returns 0 when no timeout is set, -1 with an error logged when the
+ * value is invalid; zero or negative means wait indefinitely.
+ */
+static int
+connect_timeout_seconds(PGconn *con)
+{
+	PQconninfoOption *opts = PQconninfo(con);
+	char	   *val = NULL;
+	char	   *end;
+	long		seconds;
+
+	for (PQconninfoOption *o = opts; o->keyword != NULL; o++)
+	{
+		if (strcmp(o->keyword, "connect_timeout") == 0)
+		{
+			/* NULL value means unset; copy it, the options are freed below */
+			if (o->val != NULL)
+				val = pg_strdup(o->val);
+			break;
+		}
+	}
+	PQconninfoFree(opts);
+
+	if (val == NULL)
+		return 0;
+
+	errno = 0;
+	seconds = strtol(val, &end, 10);
+
+	if (end == val || errno != 0 || seconds != (int) seconds)
+		goto error;
+
+	while (*end != '\0' && isspace((unsigned char) *end))
+		end++;
+
+	if (*end != '\0')
+		goto error;
+
+	pg_free(val);
+
+	return seconds > 0 ? (int) seconds : 0;
+
+error:
+	pg_log_error("connection to database \"%s\" failed: "
+				 "invalid integer value \"%s\" for connection "
+				 "option \"connect_timeout\"", dbName, val);
+	pg_free(val);
+	return -1;
+}
+
+/*
+ * Establish a connection to the backend asynchronously.
+ * This is a coroutine: the connection is started with PQconnectStartParams()
+ * and polled with PQconnectPoll(), suspending in the socket set while the
+ * socket is busy, until it is established.
+ */
+static CoroResult
+connectHandling(RunState *run, CState *st)
+{
+	PostgresPollingStatusType pollres;
+#define PARAMS_ARRAY_SIZE	7
+	const char *keywords[PARAMS_ARRAY_SIZE];
+	const char *values[PARAMS_ARRAY_SIZE];
+	int			seconds;
+
+	CORO_DISPATCH();
+
+	Assert(st->con == NULL);
+
+	/*
+	 * Start the connection.  Unlike doConnect(), this does not prompt for a
+	 * password, as that would block the thread: if the backend requests a
+	 * password that was not supplied -- the connection pgbench makes in
+	 * main() should have prompted for it -- the attempt just fails.
+	 */
+
+	keywords[0] = "host";
+	values[0] = pghost;
+	keywords[1] = "port";
+	values[1] = pgport;
+	keywords[2] = "user";
+	values[2] = username;
+	keywords[3] = "password";
+	values[3] = password;
+	keywords[4] = "dbname";
+	values[4] = dbName;
+	keywords[5] = "fallback_application_name";
+	values[5] = progname;
+	keywords[6] = NULL;
+	values[6] = NULL;
+
+	st->con = PQconnectStartParams(keywords, values, true);
+
+	if (!st->con)
+	{
+		pg_log_error("connection to database \"%s\" failed", dbName);
+		CORO_ABORT();
+	}
+
+	if (PQstatus(st->con) == CONNECTION_BAD)
+	{
+		pg_log_error("connection to database \"%s\" failed: %s",
+					 dbName, PQerrorMessage(st->con));
+		PQfinish(st->con);
+		st->con = NULL;
+		CORO_ABORT();
+	}
+
+	/*
+	 * Arm the per-attempt deadline for libpq's connect_timeout, which
+	 * PQconnectPoll() ignores.  Unlike the blocking path, the deadline is not
+	 * restarted when libpq moves to the next host or address, and its expiry
+	 * fails the whole connection attempt rather than rolling over to the next
+	 * one: libpq has no API to request the switch.
+	 */
+	seconds = connect_timeout_seconds(st->con);
+
+	if (seconds < 0)
+	{
+		PQfinish(st->con);
+		st->con = NULL;
+		CORO_ABORT();
+	}
+
+	if (seconds > 0)
+	{
+		st->con_deadline = pg_time_now_lazy(run) +
+			(pg_time_usec_t) seconds * 1000000;
+		wakeup_heap_insert(run->wakeup_heap, st, st->con_deadline);
+	}
+
+	add_socket_to_wset(run->sockets, st);
+	goto wait;
+
+	/*
+	 * Poll the connection until it is established, suspending in the socket
+	 * set while the socket is busy.  The wait direction asked by
+	 * PQconnectPoll() alternates, so the socket is registered in the
+	 * corresponding wait set on each suspension, and removed from the set
+	 * once the connection is established or failed.
+	 */
+	for (;;)
+	{
+		/*
+		 * The deadline may have expired while this client's socket was quiet,
+		 * or while it was waiting in the wakeup heap.
+		 */
+		if (st->con_deadline != 0 && pg_time_now_lazy(run) >= st->con_deadline)
+		{
+			wakeup_heap_remove(run->wakeup_heap, st);
+			pg_log_error("client %d aborted while establishing connection: "
+						 "timeout expired", st->id);
+			st->con_deadline = 0;
+			PQfinish(st->con);
+			st->con = NULL;
+			CORO_ABORT();
+		}
+
+		pollres = PQconnectPoll(st->con);
+
+		if (pollres == PGRES_POLLING_FAILED)
+		{
+			wakeup_heap_remove(run->wakeup_heap, st);
+			pg_log_error("client %d aborted while establishing connection: %s",
+						 st->id, PQerrorMessage(st->con));
+			st->con_deadline = 0;
+			PQfinish(st->con);
+			st->con = NULL;
+			CORO_ABORT();
+		}
+
+		if (pollres == PGRES_POLLING_OK)
+		{
+			wakeup_heap_remove(run->wakeup_heap, st);
+			st->con_deadline = 0;
+			CORO_RETURN();
+		}
+
+		/* the connection is still busy */
+		if (pollres == PGRES_POLLING_READING)
+			add_socket_to_set(run->sockets, st);
+		else if (pollres == PGRES_POLLING_WRITING)
+			add_socket_to_wset(run->sockets, st);
+		else
+			pg_fatal("client %d got unexpected connection state %d",
+					 st->id, PQstatus(st->con));
+
+wait:
+		CORO_WAIT();
+		remove_socket_from_set(run->sockets, st);
+	}
+
+	CORO_DISPATCH_END();
+}
+
+/*
+ * Run the transactions of one client: choose a script and execute its
+ * commands.
+ *
+ * Note: once a script is started, it will either error or run till its end,
+ * where it may be interrupted.  It is not interrupted while running, so
+ * pgbench --time is to be understood as tx are allowed to start in that
+ * time, and will finish when their work is completed.
+ */
+static CoroResult
+scriptHandling(RunState *run, CState *st)
+{
+	/*
+	 * gettimeofday() isn't free, so the current time lives in run->now (see
+	 * RunState) and is fetched lazily via pg_time_now_lazy().  Keeping the
+	 * same value for one transaction ensures that e.g. the calculated latency
+	 * reported in the log file and in the totals are the same.
+	 */
+	Command    *command;
+	TStatus		tstatus;
+
+	CORO_DISPATCH();
+
+l_restart:
+	if (timer_exceeded || (nxacts > 0 && st->cnt >= nxacts))
+		CORO_RETURN();
+
+	st->use_file = chooseScript(run->thread);
+	Assert(conditional_stack_empty(st->cstack));
+
+	/* reset transaction variables to default values */
+	st->estatus = ESTATUS_NO_ERROR;
+	st->tries = 1;
+
+	pg_log_debug("client %d executing script \"%s\"",
+				 st->id, sql_script[st->use_file].desc);
+
+	if (throttle_delay > 0)
+	{
+		/*
+		 * Generate a delay such that the series of delays will approximate a
+		 * Poisson distribution centered on the throttle_delay time.
+		 *
+		 * If transactions are too slow or a given wait is shorter than a
+		 * transaction, the next transaction will start right away.
+		 */
+
+l_recalc_throttle:
+		run->thread->throttle_trigger +=
+			getPoissonRand(&run->thread->ts_throttle_rs, throttle_delay);
+		st->txn_scheduled = run->thread->throttle_trigger;
+
+		/*
+		 * If --latency-limit is used, and this slot is already late so that
+		 * the transaction will miss the latency limit even if it completed
+		 * immediately, skip this time slot and loop to reschedule.
+		 */
+		if (latency_limit)
+		{
+			pg_time_usec_t now = pg_time_now_lazy(run);
+
+			if (run->thread->throttle_trigger < now - latency_limit)
+			{
+				processXactStats(run, st, true);
+
+				/*
+				 * Finish client if -T or -t was exceeded.
+				 *
+				 * Stop counting skipped transactions under -T as soon as the
+				 * timer is exceeded. Because otherwise it can take a very
+				 * long time to count all of them especially when quite a lot
+				 * of them happen with unrealistically high rate setting in
+				 * -R, which would prevent pgbench from ending immediately.
+				 * Because of this behavior, note that there is no guarantee
+				 * that all skipped transactions are counted under -T though
+				 * there is under -t. This is OK in practice because it's very
+				 * unlikely to happen with realistic setting.
+				 */
+				if (timer_exceeded || (nxacts > 0 && st->cnt >= nxacts))
+					CORO_RETURN();
+
+				goto l_recalc_throttle;
+			}
+		}
+
+		/*
+		 * stop client if next transaction is beyond pgbench end of execution;
+		 * otherwise, throttle it.
+		 */
+		if (end_time > 0 && st->txn_scheduled > end_time)
+			CORO_RETURN();
+
+		CORO_SLEEP_TILL(st->txn_scheduled);
+
+		if (timer_exceeded)
+			CORO_RETURN();
+	}
+
+	/* establish connection if needed, i.e. under --connect */
+	if (st->con == NULL)
+	{
+		st->con_begin = pg_time_now_lazy(run);
+
+		/*
+		 * The connection is established asynchronously; on a failure only
+		 * this client is aborted, not the whole process, as the bench is
+		 * already running.
+		 */
+		CORO_CALL(connectHandling);
+
+		/* reset now after connection */
+		run->thread->conn_duration += pg_time_now_lazy(run) - st->con_begin;
+	}
+
+	/*
+	 * It is the first try to run this transaction. Remember the random state:
+	 * maybe it will get an error and we will need to run it again.
+	 */
+	st->random_state = st->cs_func_rs;
+
+	/* record transaction start time */
+	st->txn_begin = pg_time_now_lazy(run);
+
+	/*
+	 * When not throttling, this is also the transaction's scheduled start
+	 * time.
+	 */
+	if (!throttle_delay)
+		st->txn_scheduled = st->txn_begin;
+
+	/* Begin with the first command */
+	st->command = 0;
+
+l_start_command:
+	if (st->sockidx < 0)
+		add_socket_to_set(run->sockets, st);
+	command = sql_script[st->use_file].commands[st->command];
+
+	/*
+	 * Transition to script end processing if done, but close up shop if a
+	 * pipeline is open at this point.
+	 */
+	if (command == NULL)
+	{
+		if (PQpipelineStatus(st->con) == PQ_PIPELINE_OFF)
+			goto l_end_tx;
+		else
+		{
+			pg_log_error("client %d aborted: end of script reached with pipeline open",
+						 st->id);
+			CORO_ABORT();
+		}
+	}
+
+	/* record begin time of next command, and initiate it */
+	if (report_per_command)
+	{
+		st->stmt_begin = pg_time_now_lazy(run);
+	}
+
+	/* Execute the command */
+	if (command->type == SQL_COMMAND)
+	{
+		/* disallow \aset and \gset in pipeline mode */
+		if (PQpipelineStatus(st->con) != PQ_PIPELINE_OFF)
+		{
+			if (command->meta == META_GSET)
+			{
+				commandFailed(st, "gset", "\\gset is not allowed in pipeline mode");
+				CORO_ABORT();
+			}
+			else if (command->meta == META_ASET)
+			{
+				commandFailed(st, "aset", "\\aset is not allowed in pipeline mode");
+				CORO_ABORT();
+			}
+		}
+
+		/* Wait until the command has been prepared, if needed */
+		if (querymode == QUERY_PREPARED && !commandIsPrepared(st))
+		{
+			st->prepare_num = st->command;
+			CORO_CALL(prepareCommandHandling);
+			command = sql_script[st->use_file].commands[st->command];
+		}
+
+		if (!sendCommand(st, command))
+		{
+			commandFailed(st, "SQL", "SQL command send failed");
+			CORO_ABORT();
+		}
+		else if (PQpipelineStatus(st->con) == PQ_PIPELINE_OFF)
+			CORO_CALL(waitForResults);
+	}
+	else if (command->type == META_COMMAND)
+	{
+		/*-----
+		 * \sleep, \startpipeline and \endpipeline may suspend, so they are
+		 * executed by metaCommandHandling(); other meta commands cannot.
+		 */
+		if (metaCommandAsync(st))
+			CORO_CALL(metaCommandHandling);
+		else if (executeMetaCommand(run, st) == META_RESULT_ABORTED)
+		{
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			CORO_ABORT();
+		}
+	}
+
+	if (st->estatus != ESTATUS_NO_ERROR)
+		goto l_error;
+
+	/*
+	 * command completed: accumulate per-command execution times in
+	 * thread-local data structure, if per-command latencies are requested.
+	 */
+	if (report_per_command)
+	{
+		pg_time_usec_t now = pg_time_now_lazy(run);
+
+		command = sql_script[st->use_file].commands[st->command];
+		/* XXX could use a mutex here, but we choose not to */
+		addToSimpleStats(&command->stats,
+						 PG_TIME_GET_DOUBLE(now - st->stmt_begin));
+	}
+
+	/* Go ahead with next command, to be executed or skipped */
+	st->command++;
+	if (!conditional_active(st->cstack))
+		skipFalseConditionBranch(st);
+	goto l_start_command;
+
+l_end_tx:
+	/* transaction finished: calculate latency and do log */
+	processXactStats(run, st, false);
+
+	/*
+	 * missing \endif... cannot happen if CheckConditional was okay
+	 */
+	Assert(conditional_stack_empty(st->cstack));
+
+	/*
+	 * We must complete all the transaction blocks that were started in this
+	 * script.
+	 */
+	tstatus = getTransactionStatus(st->con);
+	if (tstatus == TSTATUS_IN_BLOCK)
+	{
+		pg_log_error("client %d aborted: end of script reached without completing the last transaction",
+					 st->id);
+		CORO_ABORT();
+	}
+	else if (tstatus != TSTATUS_IDLE)
+	{
+		if (tstatus == TSTATUS_CONN_ERROR)
+			pg_log_error("perhaps the backend died while processing");
+
+		pg_log_error("client %d aborted while receiving the transaction status", st->id);
+		CORO_ABORT();
+	}
+
+	if (is_connect)
+	{
+		pg_time_usec_t start = pg_time_now_lazy(run);
+
+		finishCon(run->sockets, st);
+		run->now = pg_time_now();
+		run->thread->conn_duration += run->now - start;
+	}
+
+	/*
+	 * Next transaction (script).  In low-latency mode the sockets are checked
+	 * on every loop iteration, so for the batch wait backends (ppoll and
+	 * select), which hand their whole registration set to the kernel on every
+	 * wait, keep the client's socket out of the set while it is not waiting
+	 * for data; add_socket_to_set() puts it back when the next command
+	 * starts.  (epoll keeps registrations in the kernel and returns only
+	 * ready sockets, so they are left as is there.)
+	 */
+	if (low_latency && run->sockets->batch)
+		remove_socket_from_set(run->sockets, st);
+	CORO_SCHED();
+	goto l_restart;
+
+l_error:
+	Assert(st->estatus != ESTATUS_NO_ERROR);
+
+	/* Clear the conditional stack */
+	conditional_stack_reset(st->cstack);
+
+	/* Read and discard until a sync point in pipeline mode */
+	if (PQpipelineStatus(st->con) != PQ_PIPELINE_OFF)
+		CORO_CALL(discardUntilSync);
+
+	/*
+	 * Check if we have a (failed) transaction block or not, and roll it back
+	 * if any.
+	 */
+	tstatus = getTransactionStatus(st->con);
+	if (tstatus == TSTATUS_IDLE)
+		goto l_failure;
+	if (tstatus != TSTATUS_IN_BLOCK)
+	{
+		if (tstatus == TSTATUS_CONN_ERROR)
+			pg_log_error("perhaps the backend died while processing");
+
+		pg_log_error("client %d aborted while receiving the transaction status", st->id);
+		CORO_ABORT();
+	}
+
+	/* Try to rollback a (failed) transaction block. */
+	if (!PQsendQuery(st->con, "ROLLBACK"))
+	{
+		pg_log_error("client %d aborted: failed to send sql command for rolling back the failed transaction",
+					 st->id);
+		CORO_ABORT();
+	}
+
+	CORO_CALL(waitForAbort);
+
+l_failure:
+	if (timer_exceeded)
+		CORO_RETURN();
+	command = sql_script[st->use_file].commands[st->command];
+
+	if (doRetry(run, st))
+	{
+
+		/*
+		 * Inform that the transaction will be retried after the error.
+		 */
+		if (verbose_errors)
+			printVerboseErrorMessages(run, st, true);
+
+		/* Count tries and retries */
+		st->tries++;
+		command->retries++;
+
+		/*
+		 * Reset the random state as they were at the beginning of the
+		 * transaction.
+		 */
+		st->cs_func_rs = st->random_state;
+
+		/* Process the first transaction command. */
+		st->command = 0;
+		st->estatus = ESTATUS_NO_ERROR;
+		goto l_start_command;
+	}
+	else
+	{
+		/* Accumulate the failure. */
+		command->failures++;
+
+		/*
+		 * Inform that the failed transaction will not be retried.
+		 */
+		if (verbose_errors)
+			printVerboseErrorMessages(run, st, false);
+
+		/* End the failed transaction. */
+		goto l_end_tx;
+	}
+
+	CORO_DISPATCH_END();
+}
+
+static CoroResult
+waitBusyLoop(RunState *run, CState *st)
+{
+	st->waitBusyError = false;
+
+	CORO_DISPATCH();
+
+	while (PQisBusy(st->con))
+	{
+		pg_log_debug("client %d receiving", st->id);
+
+		/*
+		 * Only check for new network data if we processed all data fetched
+		 * prior. Otherwise we end up doing a syscall for each individual
+		 * pipelined query, which has a measurable performance impact.
+		 */
+		if (!PQconsumeInput(st->con))
+		{
+			/* there's something wrong */
+			st->waitBusyError = true;
+			CORO_RETURN();
+		}
+		if (PQisBusy(st->con))
+			CORO_WAIT();		/* don't have the whole result yet */
+	}
+
+	CORO_DISPATCH_END();
+}
+
+/*
+ * Read and discard all available results from the connection.
+ */
+static CoroResult
+discardAvailableResults(RunState *run, CState *st)
+{
+	PGresult   *res = NULL;
+	bool		hasres;
+
+	CORO_DISPATCH();
+
+	for (;;)
+	{
+		CORO_CALL(waitBusyLoop);
+
+		res = PQgetResult(st->con);
+		hasres = res != NULL;
+		PQclear(res);
+
+		/*
+		 * Read and discard results until PQgetResult() returns NULL (no more
+		 * results) or a connection failure is detected. If the pipeline
+		 * status is PQ_PIPELINE_ABORTED, more results may still be available
+		 * even after PQgetResult() returns NULL, so continue reading in that
+		 * case.
+		 */
+		if ((!hasres && PQpipelineStatus(st->con) != PQ_PIPELINE_ABORTED) ||
+			PQstatus(st->con) == CONNECTION_BAD)
+			break;
+	}
+
+	CORO_DISPATCH_END();
+}
+
+static CoroResult
+waitForResults(RunState *run, CState *st)
+{
+	PGresult   *res;
+	ExecStatusType restype;
+	MetaCommand meta;
+	char	   *varprefix;
+
+	CORO_DISPATCH();
+	st->qrynum = -1;
+	st->res = NULL;
+
+	for (;;)
+	{
+		if (st->res != NULL &&
+			sql_script[st->use_file].commands[st->command]->meta != META_GSET)
+		{
+			PQclear(st->res);
+			st->res = NULL;
+		}
+
+		CORO_CALL(waitBusyLoop);
+		if (st->waitBusyError)
+		{
+			/* there's something wrong */
+			commandFailed(st, "SQL", "perhaps the backend died while processing");
+			CORO_ABORT();
+		}
+
+		res = PQgetResult(st->con);
+		if (res == NULL)
+		{
+			/*
+			 * Outside of pipeline mode NULL means that the query is complete.
+			 * In pipeline mode it only terminates the results of the current
+			 * query in the pipeline, so keep reading until the pipeline is
+			 * exited, which happens when its last PGRES_PIPELINE_SYNC result
+			 * is received (see below).
+			 */
+			if (PQpipelineStatus(st->con) == PQ_PIPELINE_ON)
+			{
+				st->qrynum = -1;
+				continue;
+			}
+			break;
+		}
+
+		PQclear(st->res);
+		st->res = res;
+		st->qrynum++;
+
+		restype = PQresultStatus(res);
+		meta = sql_script[st->use_file].commands[st->command]->meta;
+		varprefix = sql_script[st->use_file].commands[st->command]->varprefix;
+		if (restype == PGRES_TUPLES_OK && meta == META_ASET)
+		{
+			if (!readCommandResponse(st, meta, varprefix))
+				goto error;
+		}
+		else if (restype == PGRES_TUPLES_OK || restype == PGRES_COMMAND_OK ||
+				 restype == PGRES_EMPTY_QUERY)
+		{
+			continue;
+		}
+		else if (restype == PGRES_PIPELINE_SYNC)
+		{
+			pg_log_debug("client %d pipeline ending, ongoing syncs: %d",
+						 st->id, st->num_syncs);
+			st->num_syncs--;
+			if (st->num_syncs == 0 && PQexitPipelineMode(st->con) != 1)
+			{
+				pg_log_error("client %d failed to exit pipeline mode: %s", st->id,
+							 PQresultErrorMessage(res));
+				goto error;
+			}
+		}
+		else if (restype == PGRES_COPY_IN || restype == PGRES_COPY_OUT ||
+				 restype == PGRES_COPY_BOTH)
+		{
+			pg_log_error("COPY is not supported in pgbench, aborting");
+
+			/*
+			 * We need to exit the copy state.  Otherwise, PQgetResult() will
+			 * always return an empty PGresult as an effect of
+			 * getCopyResult(), leading to an infinite loop in the error
+			 * cleanup done below.
+			 */
+			PQendcopy(st->con);
+			goto error;
+		}
+		else if (restype == PGRES_NONFATAL_ERROR || restype == PGRES_FATAL_ERROR)
+		{
+			CORO_CALL(discardAvailableResults);
+			st->estatus = getSQLErrorStatus(st, st->res);
+			if (canRetryError(st->estatus) || canContinueOnError(st->estatus))
+			{
+				if (verbose_errors)
+					commandError(st, PQresultErrorMessage(st->res));
+				goto error;
+			}
+			goto log_error;
+		}
+		else
+			/* anything else is unexpected */
+			goto log_error;
+	}
+
+	if (st->qrynum == -1)
+	{
+		pg_log_error("client %d command %d: no results", st->id, st->command);
+		goto error;
+	}
+
+	/* store or discard the query results */
+	meta = sql_script[st->use_file].commands[st->command]->meta;
+	varprefix = sql_script[st->use_file].commands[st->command]->varprefix;
+	restype = PQresultStatus(st->res);
+
+	if (meta == META_GSET)		/* META_ASET were read in the loop */
+	{
+		if (restype == PGRES_COMMAND_OK || restype == PGRES_EMPTY_QUERY)
+		{
+			pg_log_error("client %d script %d command %d query %d: expected one row, got %d",
+						 st->id, st->use_file, st->command, st->qrynum, 0);
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			goto error;
+		}
+		if (!readCommandResponse(st, meta, varprefix))
+			goto error;
+	}
+
+	PQclear(st->res);
+	st->res = NULL;
+
+	CORO_RETURN();
+
+log_error:
+	pg_log_error("client %d script %d aborted in command %d query %d: %s",
+				 st->id, st->use_file, st->command, st->qrynum,
+				 PQresultErrorMessage(st->res));
+error:
+	PQclear(st->res);
+	st->res = NULL;
+	CORO_CALL(discardAvailableResults);
+	if (canRetryError(st->estatus) || canContinueOnError(st->estatus))
+		CORO_RETURN();
+	CORO_ABORT();
+
+	CORO_DISPATCH_END();
+}
+
+static CoroResult
+waitForAbort(RunState *run, CState *st)
+{
+	PGresult   *res;
+
+	CORO_DISPATCH();
+
+	/*
+	 * Read and discard the ROLLBACK result, waiting asynchronously between
+	 * results; libpq hands out the terminating NULL only after ReadyForQuery
+	 * is processed.
+	 */
+	for (;;)
+	{
+		CORO_CALL(waitBusyLoop);
+		if (st->waitBusyError)
+		{
+			/* there's something wrong */
+			pg_log_error("client %d aborted while rolling back the transaction after an error; perhaps the backend died while processing",
+						 st->id);
+			CORO_ABORT();
+		}
+
+		res = PQgetResult(st->con);
+		if (res == NULL)
+		{
+			/* OK */
+			break;
+		}
+		if (PQresultStatus(res) != PGRES_COMMAND_OK)
+		{
+			pg_log_error("client %d aborted while rolling back the transaction after an error; %s",
+						 st->id, PQerrorMessage(st->con));
+			PQclear(res);
+			CORO_ABORT();
+		}
+		PQclear(res);
+	}
+
+	CORO_DISPATCH_END();
+}
+
+/*
+ * Read and discard results until the last sync point.
+ */
+static CoroResult
+discardUntilSync(RunState *run, CState *st)
+{
+	PGresult   *res;
+
+	CORO_DISPATCH();
+
+	st->received_sync = false;
+
+	/*
+	 * Send a Sync message to ensure at least one PGRES_PIPELINE_SYNC is
+	 * received and to avoid an infinite loop, since all earlier ones may have
+	 * already been received.
+	 */
+	if (!PQpipelineSync(st->con))
+	{
+		pg_log_error("client %d aborted: failed to send a pipeline sync",
+					 st->id);
+		CORO_ABORT();
+	}
+
+	/*
+	 * Continue reading results until the last sync point, i.e., until
+	 * reaching null just after PGRES_PIPELINE_SYNC.
+	 */
+	for (;;)
+	{
+		CORO_CALL(waitBusyLoop);
+		if (st->waitBusyError)
+		{
+			/* there's something wrong */
+			pg_log_error("client %d aborted while rolling back the transaction after an error; perhaps the backend died while processing",
+						 st->id);
+			CORO_ABORT();
+		}
+
+		if ((res = PQgetResult(st->con)) == NULL && st->received_sync)
+			break;
+
+		if (PQstatus(st->con) == CONNECTION_BAD)
+		{
+			pg_log_error("client %d aborted while rolling back the transaction after an error; perhaps the backend died while processing",
+						 st->id);
+			PQclear(res);
+			CORO_ABORT();
+		}
+
+		if (PQresultStatus(res) == PGRES_PIPELINE_SYNC)
+			st->received_sync = true;
+		else
+
+			/*
+			 * If a PGRES_PIPELINE_SYNC is followed by something other than
+			 * PGRES_PIPELINE_SYNC or NULL, another PGRES_PIPELINE_SYNC will
+			 * appear later. Reset received_sync to false to wait for it.
+			 */
+			st->received_sync = false;
+		PQclear(res);
+	}
+
+	/*
+	 * Reset ongoing sync count to 0 since all PGRES_PIPELINE_SYNC results
+	 * have been discarded.
+	 */
+	st->num_syncs = 0;
+
+	/* exit pipeline */
+	if (PQexitPipelineMode(st->con) != 1)
+	{
+		pg_log_error("client %d aborted: failed to exit pipeline mode for rolling back the failed transaction",
+					 st->id);
+		CORO_ABORT();
+	}
+
+	CORO_DISPATCH_END();
+}
+
+/*
+ * Coroutine preparing the SQL command of st->use_file at st->prepare_num:
+ * send PQsendPrepare() and suspend until the result arrives, then collect
+ * the results and record the command as prepared.
+ */
+static CoroResult
+prepareCommandHandling(RunState *run, CState *st)
+{
+	Command    *command = sql_script[st->use_file].commands[st->prepare_num];
+	PGresult   *res;
+
+	CORO_DISPATCH();
+
+	/* No prepare for non-SQL commands */
+	if (command->type != SQL_COMMAND)
+		CORO_RETURN();
+
+	if (!st->prepared)
+		allocCStatePrepared(st);
+
+	if (st->prepared[st->use_file][st->prepare_num])
+		CORO_RETURN();
+
+	if (PQpipelineStatus(st->con) != PQ_PIPELINE_OFF)
+	{
+		commandFailed(st, "Prepare", "prepare mistakenly called in pipeline mode");
+		CORO_ABORT();
+	}
+
+	pg_log_debug("client %d preparing %s", st->id, command->prepname);
+	if (!PQsendPrepare(st->con, command->prepname, command->argv[0],
+					   command->argc - 1, NULL))
+	{
+		commandFailed(st, "SQL", "sending prepare failed");
+		CORO_ABORT();
+	}
+
+	/*
+	 * Read results until the terminating NULL (libpq holds off parsing
+	 * ReadyForQuery until one PQgetResult() call per result is made).
+	 */
+	for (;;)
+	{
+		CORO_CALL(waitBusyLoop);
+		if (st->waitBusyError)
+		{
+			/* there's something wrong */
+			commandFailed(st, "Prepare", "perhaps the backend died while processing");
+			CORO_ABORT();
+		}
+
+		res = PQgetResult(st->con);
+		if (res == NULL)
+			break;
+		if (PQresultStatus(res) != PGRES_COMMAND_OK)
+			pg_log_error("%s", PQerrorMessage(st->con));
+		PQclear(res);
+	}
+
+	st->prepared[st->use_file][st->prepare_num] = true;
+
+	CORO_DISPATCH_END();
+}
+
+/*
+ * Coroutine preparing all the commands in the script that come after the
+ * \startpipeline that's at position st->command, until the first
+ * \endpipeline we find.
+ *
+ * This sets the ->prepared flag for each relevant command as well as the
+ * \startpipeline itself, but doesn't move the st->command counter.
+ */
+static CoroResult
+preparePipelineHandling(RunState *run, CState *st)
+{
+	Command   **commands = sql_script[st->use_file].commands;
+	Command    *command;
+
+	CORO_DISPATCH();
+
+	Assert(commands[st->command]->type == META_COMMAND &&
+		   commands[st->command]->meta == META_STARTPIPELINE);
+
+	if (!st->prepared)
+		allocCStatePrepared(st);
+
+	/*
+	 * We set the 'prepared' flag on the \startpipeline itself to flag that we
+	 * don't need to do this next time, even though we don't actually prepare
+	 * this command.
+	 */
+	if (st->prepared[st->use_file][st->command])
+		CORO_RETURN();
+
+	st->prepare_num = st->command;
+
+	for (;;)
+	{
+		st->prepare_num++;
+
+		command = commands[st->prepare_num];
+		if (command == NULL ||
+			(command->type == META_COMMAND &&
+			 command->meta == META_ENDPIPELINE))
+			break;
+
+		CORO_CALL(prepareCommandHandling);
+	}
+
+	st->prepared[st->use_file][st->command] = true;
+
+	CORO_DISPATCH_END();
+}
+
+/*
+ * Coroutine executing the "asynchronous" meta commands: \sleep, \startpipeline
+ * and \endpipeline. They are handled here rather than in executeMetaCommand()
+ * since they may suspend: \sleep waits in the wakeup heap, \startpipeline
+ * waits for the commands inside the pipeline to be prepared, and \endpipeline
+ * waits for the pipeline results.
+ */
+static CoroResult
+metaCommandHandling(RunState *run, CState *st)
 {
 	Command    *command = sql_script[st->use_file].commands[st->command];
 	int			argc;
 	char	  **argv;
+
+	CORO_DISPATCH();
 
 	Assert(command != NULL && command->type == META_COMMAND);
 
@@ -4408,21 +4686,133 @@ executeMetaCommand(CState *st, pg_time_usec_t *now)
 
 		/*
 		 * A \sleep doesn't execute anything, we just get the delay from the
-		 * argument, and enter the CSTATE_SLEEP state.  (The per-command
-		 * latency will be recorded in CSTATE_SLEEP state, not here, after the
-		 * delay has elapsed.)
+		 * argument, and wait in the wakeup heap.  (The per-command latency
+		 * will be recorded after the delay has elapsed.)
 		 */
 		if (!evaluateSleep(&st->variables, argc, argv, &usec))
 		{
 			commandFailed(st, "sleep", "execution of meta-command failed");
-			return CSTATE_ABORTED;
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			CORO_ABORT();
 		}
 
-		pg_time_now_lazy(now);
-		st->sleep_until = (*now) + usec;
-		return CSTATE_SLEEP;
+		st->sleep_until = pg_time_now_lazy(run) + usec;
+		CORO_SLEEP_TILL(st->sleep_until);
 	}
-	else if (command->meta == META_SET)
+	else if (command->meta == META_STARTPIPELINE)
+	{
+		/*
+		 * In pipeline mode, we use a workflow based on libpq pipeline
+		 * functions.
+		 */
+		if (querymode == QUERY_SIMPLE)
+		{
+			commandFailed(st, "startpipeline", "cannot use pipeline mode with the simple query protocol");
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			CORO_ABORT();
+		}
+
+		/*
+		 * If we're in prepared-query mode, we need to prepare all the
+		 * commands that are inside the pipeline before we actually start the
+		 * pipeline itself.  This solves the problem that running BEGIN
+		 * ISOLATION LEVEL SERIALIZABLE in a pipeline would fail due to a
+		 * snapshot having been acquired by the prepare within the pipeline.
+		 * Preparation waits for the backend reply, so it is carried out
+		 * asynchronously by a coroutine.
+		 */
+		if (querymode == QUERY_PREPARED)
+			CORO_CALL(preparePipelineHandling);
+
+		if (PQpipelineStatus(st->con) != PQ_PIPELINE_OFF)
+		{
+			commandFailed(st, "startpipeline", "already in pipeline mode");
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			CORO_ABORT();
+		}
+		if (PQenterPipelineMode(st->con) == 0)
+		{
+			commandFailed(st, "startpipeline", "failed to enter pipeline mode");
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			CORO_ABORT();
+		}
+	}
+	else if (command->meta == META_ENDPIPELINE)
+	{
+		if (PQpipelineStatus(st->con) != PQ_PIPELINE_ON)
+		{
+			commandFailed(st, "endpipeline", "not in pipeline mode");
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			CORO_ABORT();
+		}
+		if (!PQpipelineSync(st->con))
+		{
+			commandFailed(st, "endpipeline", "failed to send a pipeline sync");
+			st->estatus = ESTATUS_META_COMMAND_ERROR;
+			CORO_ABORT();
+		}
+		st->num_syncs++;
+		/* Now wait for the PGRES_PIPELINE_SYNC and exit pipeline mode there */
+		/* collect pending results before getting out of pipeline mode */
+		CORO_CALL(waitForResults);
+	}
+	else
+		Assert(false);
+
+	CORO_DISPATCH_END();
+}
+
+/*
+ * Report whether the current meta command is executed asynchronously by
+ * metaCommandHandling() (as opposed to executeMetaCommand()).
+ */
+static bool
+metaCommandAsync(CState *st)
+{
+	Command    *command = sql_script[st->use_file].commands[st->command];
+
+	return command->meta == META_SLEEP ||
+		command->meta == META_STARTPIPELINE ||
+		command->meta == META_ENDPIPELINE;
+}
+
+/*
+ * Execute the current meta command.  \sleep, \startpipeline and \endpipeline,
+ * which may suspend, are handled by metaCommandHandling() instead.
+ *
+ * Returns META_RESULT_END_COMMAND, or META_RESULT_ABORTED on error.
+ *
+ * run->now is updated to the current time, unless the command is expected
+ * to take no time to execute.
+ */
+static MetaCommandResult
+executeMetaCommand(RunState *run, CState *st)
+{
+	Command    *command = sql_script[st->use_file].commands[st->command];
+	int			argc;
+	char	  **argv;
+
+	Assert(command != NULL && command->type == META_COMMAND);
+
+	argc = command->argc;
+	argv = command->argv;
+
+	if (unlikely(__pg_log_level <= PG_LOG_DEBUG))
+	{
+		PQExpBufferData buf;
+
+		initPQExpBuffer(&buf);
+
+		printfPQExpBuffer(&buf, "client %d executing \\%s", st->id, argv[0]);
+		for (int i = 1; i < argc; i++)
+			appendPQExpBuffer(&buf, " %s", argv[i]);
+
+		pg_log_debug("%s", buf.data);
+
+		termPQExpBuffer(&buf);
+	}
+
+	if (command->meta == META_SET)
 	{
 		PgBenchExpr *expr = command->expr;
 		PgBenchValue result;
@@ -4430,13 +4820,13 @@ executeMetaCommand(CState *st, pg_time_usec_t *now)
 		if (!evaluateExpr(st, expr, &result))
 		{
 			commandFailed(st, argv[0], "evaluation of meta-command failed");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 
 		if (!putVariableValue(&st->variables, argv[0], argv[1], &result))
 		{
 			commandFailed(st, "set", "assignment of meta-command failed");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 	}
 	else if (command->meta == META_IF)
@@ -4449,7 +4839,7 @@ executeMetaCommand(CState *st, pg_time_usec_t *now)
 		if (!evaluateExpr(st, expr, &result))
 		{
 			commandFailed(st, argv[0], "evaluation of meta-command failed");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 
 		cond = valueTruth(&result);
@@ -4466,13 +4856,13 @@ executeMetaCommand(CState *st, pg_time_usec_t *now)
 		{
 			/* elif after executed block, skip eval and wait for endif. */
 			conditional_stack_poke(st->cstack, IFSTATE_IGNORED);
-			return CSTATE_END_COMMAND;
+			return META_RESULT_END_COMMAND;
 		}
 
 		if (!evaluateExpr(st, expr, &result))
 		{
 			commandFailed(st, argv[0], "evaluation of meta-command failed");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 
 		cond = valueTruth(&result);
@@ -4506,7 +4896,7 @@ executeMetaCommand(CState *st, pg_time_usec_t *now)
 		if (!runShellCommand(&st->variables, argv[1], argv + 2, argc - 2))
 		{
 			commandFailed(st, "setshell", "execution of meta-command failed");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 	}
 	else if (command->meta == META_SHELL)
@@ -4514,81 +4904,132 @@ executeMetaCommand(CState *st, pg_time_usec_t *now)
 		if (!runShellCommand(&st->variables, NULL, argv + 1, argc - 1))
 		{
 			commandFailed(st, "shell", "execution of meta-command failed");
-			return CSTATE_ABORTED;
-		}
-	}
-	else if (command->meta == META_STARTPIPELINE)
-	{
-		/*
-		 * In pipeline mode, we use a workflow based on libpq pipeline
-		 * functions.
-		 */
-		if (querymode == QUERY_SIMPLE)
-		{
-			commandFailed(st, "startpipeline", "cannot use pipeline mode with the simple query protocol");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 
-		/*
-		 * If we're in prepared-query mode, we need to prepare all the
-		 * commands that are inside the pipeline before we actually start the
-		 * pipeline itself.  This solves the problem that running BEGIN
-		 * ISOLATION LEVEL SERIALIZABLE in a pipeline would fail due to a
-		 * snapshot having been acquired by the prepare within the pipeline.
-		 */
-		if (querymode == QUERY_PREPARED)
-			prepareCommandsInPipeline(st);
-
-		if (PQpipelineStatus(st->con) != PQ_PIPELINE_OFF)
-		{
-			commandFailed(st, "startpipeline", "already in pipeline mode");
-			return CSTATE_ABORTED;
-		}
-		if (PQenterPipelineMode(st->con) == 0)
-		{
-			commandFailed(st, "startpipeline", "failed to enter pipeline mode");
-			return CSTATE_ABORTED;
-		}
 	}
 	else if (command->meta == META_SYNCPIPELINE)
 	{
 		if (PQpipelineStatus(st->con) != PQ_PIPELINE_ON)
 		{
 			commandFailed(st, "syncpipeline", "not in pipeline mode");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 		if (PQsendPipelineSync(st->con) == 0)
 		{
 			commandFailed(st, "syncpipeline", "failed to send a pipeline sync");
-			return CSTATE_ABORTED;
+			return META_RESULT_ABORTED;
 		}
 		st->num_syncs++;
 	}
-	else if (command->meta == META_ENDPIPELINE)
-	{
-		if (PQpipelineStatus(st->con) != PQ_PIPELINE_ON)
-		{
-			commandFailed(st, "endpipeline", "not in pipeline mode");
-			return CSTATE_ABORTED;
-		}
-		if (!PQpipelineSync(st->con))
-		{
-			commandFailed(st, "endpipeline", "failed to send a pipeline sync");
-			return CSTATE_ABORTED;
-		}
-		st->num_syncs++;
-		/* Now wait for the PGRES_PIPELINE_SYNC and exit pipeline mode there */
-		/* collect pending results before getting out of pipeline mode */
-		return CSTATE_WAIT_RESULT;
-	}
+	else
+		Assert(false);
 
 	/*
 	 * executing the expression or shell command might have taken a
 	 * non-negligible amount of time, so reset 'now'
 	 */
-	*now = 0;
+	run->now = 0;
 
-	return CSTATE_END_COMMAND;
+	return META_RESULT_END_COMMAND;
+}
+
+/*
+ * Skip commands in an inactive conditional branch.
+ *
+ * Fast-forwards st->command, updating the conditional stack, until the
+ * skip can end:
+ *
+ * - \elif after a false \if is met: the condition must be evaluated;
+ * - \else after a false \if is met: the else-branch becomes active;
+ * - \endif ends the inactive conditional and the enclosing conditional
+ *   (if any) is active.
+ *
+ * A nested \if inside a skipped branch is pushed as IFSTATE_IGNORED, so
+ * its body is skipped as well.
+ */
+static void
+skipFalseConditionBranch(CState *st)
+{
+	Command    *command;
+
+	while (!conditional_active(st->cstack))
+	{
+		command = sql_script[st->use_file].commands[st->command];
+
+		/* cannot reach end of script in that state */
+		Assert(command != NULL);
+
+		/*
+		 * if this is conditional related, update conditional state
+		 */
+		if (command->type != META_COMMAND ||
+			(command->meta != META_IF &&
+			 command->meta != META_ELIF &&
+			 command->meta != META_ELSE &&
+			 command->meta != META_ENDIF))
+		{
+			/* skip and consider next */
+			st->command++;
+			continue;
+		}
+
+		switch (conditional_stack_peek(st->cstack))
+		{
+			case IFSTATE_FALSE:
+				if (command->meta == META_IF)
+				{
+					/* nested if in skipped branch - ignore */
+					conditional_stack_push(st->cstack,
+										   IFSTATE_IGNORED);
+					st->command++;
+				}
+				else if (command->meta == META_ELIF)
+				{
+					/* we must evaluate the condition */
+					return;
+				}
+				else if (command->meta == META_ELSE)
+				{
+					/* we must execute next command */
+					conditional_stack_poke(st->cstack,
+										   IFSTATE_ELSE_TRUE);
+					st->command++;
+					return;
+				}
+				else if (command->meta == META_ENDIF)
+				{
+					Assert(!conditional_stack_empty(st->cstack));
+					conditional_stack_pop(st->cstack);
+					st->command++;
+				}
+				break;
+
+			case IFSTATE_IGNORED:
+			case IFSTATE_ELSE_FALSE:
+				if (command->meta == META_IF)
+					conditional_stack_push(st->cstack,
+										   IFSTATE_IGNORED);
+				else if (command->meta == META_ENDIF)
+				{
+					Assert(!conditional_stack_empty(st->cstack));
+					conditional_stack_pop(st->cstack);
+				}
+				/* could detect "else" & "elif" after "else" */
+				st->command++;
+				break;
+
+			case IFSTATE_NONE:
+			case IFSTATE_TRUE:
+			case IFSTATE_ELSE_TRUE:
+			default:
+
+				/*
+				 * inconsistent if inactive, unreachable dead code
+				 */
+				Assert(false);
+		}
+	}
 }
 
 /*
@@ -4640,10 +5081,11 @@ getResultString(bool tx_skipped, EStatus estatus)
  * avoid the cost of an extra call to pg_time_now().
  */
 static void
-doLog(TState *thread, CState *st,
-	  StatsData *agg, bool tx_skipped, double latency, double lag)
+doLog(RunState *run, CState *st,
+	  bool tx_skipped, double latency, double lag)
 {
-	FILE	   *logfile = thread->logfile;
+	FILE	   *logfile = run->thread->logfile;
+	StatsData  *agg = &run->aggs;
 	pg_time_usec_t now = pg_time_now() + epoch_shift;
 
 	Assert(use_log);
@@ -4653,7 +5095,7 @@ doLog(TState *thread, CState *st,
 	 * to the random sample.
 	 */
 	if (sample_rate != 0.0 &&
-		pg_prng_double(&thread->ts_sample_rs) > sample_rate)
+		pg_prng_double(&run->thread->ts_sample_rs) > sample_rate)
 		return;
 
 	/* should we aggregate the results or not? */
@@ -4763,8 +5205,7 @@ doLog(TState *thread, CState *st,
  * "cnt" field.)
  */
 static void
-processXactStats(TState *thread, CState *st, pg_time_usec_t *now,
-				 bool tx_skipped, StatsData *agg)
+processXactStats(RunState *run, CState *st, bool tx_skipped)
 {
 	double		latency = 0.0,
 				lag = 0.0;
@@ -4773,25 +5214,23 @@ processXactStats(TState *thread, CState *st, pg_time_usec_t *now,
 
 	if (detailed && !tx_skipped && st->estatus == ESTATUS_NO_ERROR)
 	{
-		pg_time_now_lazy(now);
-
 		/* compute latency & lag */
-		latency = (*now) - st->txn_scheduled;
+		latency = pg_time_now_lazy(run) - st->txn_scheduled;
 		lag = st->txn_begin - st->txn_scheduled;
 	}
 
 	/* keep detailed thread stats */
-	accumStats(&thread->stats, tx_skipped, latency, lag, st->estatus, st->tries);
+	accumStats(&run->thread->stats, tx_skipped, latency, lag, st->estatus, st->tries);
 
 	/* count transactions over the latency limit, if needed */
 	if (latency_limit && latency > latency_limit)
-		thread->latency_late++;
+		run->thread->latency_late++;
 
 	/* client stat is just counting */
 	st->cnt++;
 
 	if (use_log)
-		doLog(thread, st, agg, tx_skipped, latency, lag);
+		doLog(run, st, tx_skipped, latency, lag);
 
 	/* XXX could use a mutex here, but we choose not to */
 	if (per_script_stats)
@@ -4802,12 +5241,12 @@ processXactStats(TState *thread, CState *st, pg_time_usec_t *now,
 
 /* discard connections */
 static void
-disconnect_all(CState *state, int length)
+disconnect_all(socket_set *sockets, CState *state, int length)
 {
 	int			i;
 
 	for (i = 0; i < length; i++)
-		finishCon(&state[i]);
+		finishCon(sockets, &state[i]);
 }
 
 /*
@@ -6307,6 +6746,8 @@ addScript(const ParsedScript *script)
 
 	sql_script[num_scripts] = *script;
 	num_scripts++;
+	for (int i = 0; script->commands[i] != NULL; i++, num_commands++)
+		;
 }
 
 /*
@@ -6329,7 +6770,8 @@ printProgressReport(TState *threads, int64 test_start, pg_time_usec_t now,
 				latency,
 				sqlat,
 				lag,
-				stdev;
+				stdev,
+				intp;
 	char		tbuf[315];
 	StatsData	cur;
 
@@ -6380,6 +6822,11 @@ printProgressReport(TState *threads, int64 test_start, pg_time_usec_t now,
 	{
 		snprintf(tbuf, sizeof(tbuf), "%.3f s",
 				 PG_TIME_GET_DOUBLE(now + epoch_shift));
+	}
+	else if (modf(progress, &intp) != 0)
+	{
+		/* fractional progress interval: keep sub-second precision visible */
+		snprintf(tbuf, sizeof(tbuf), "%.3f s", total_run);
 	}
 	else
 	{
@@ -6734,6 +7181,71 @@ set_random_seed(const char *seed)
 	return true;
 }
 
+/*
+ * option_parse_double
+ *
+ * Parse double value for an option, in the same way option_parse_int() does
+ * for integers.  If the parsing is successful, returns true and stores the
+ * result in *result if that's given; if parsing fails, returns false.
+ */
+static bool
+option_parse_double(const char *optarg, const char *optname,
+					double min_range, double max_range,
+					double *result)
+{
+	char	   *endptr;
+	double		val;
+
+	errno = 0;
+	val = strtod(optarg, &endptr);
+
+	/*
+	 * Skip any trailing whitespace; if anything but whitespace remains before
+	 * the terminating character, fail.
+	 */
+	while (*endptr != '\0' && isspace((unsigned char) *endptr))
+		endptr++;
+
+	if (*endptr != '\0')
+	{
+		pg_log_error("invalid value \"%s\" for option %s",
+					 optarg, optname);
+		return false;
+	}
+
+	if (errno == ERANGE || isnan(val) || val < min_range || val > max_range)
+	{
+		pg_log_error("%s must be in range %.17g..%.17g",
+					 optname, min_range, max_range);
+		return false;
+	}
+
+	if (result)
+		*result = val;
+	return true;
+}
+
+/*
+ * Parse a boolean value of a PostgreSQL standard form, as accepted by the
+ * PGBENCH_LOW_LATENCY environment variable: "on"/"off", "true"/"false",
+ * "yes"/"no", "1"/"0" and the one-letter forms "t"/"f"/"y"/"n",
+ * case-insensitively.  This mirrors parse_bool_with_len(), which is not
+ * available to frontend programs.  Unrecognized values are rejected with a
+ * fatal error, like PGBENCH_RANDOM_SEED and PGBENCH_SOCKET_WAIT do.
+ */
+static bool
+parse_bool_env(const char *name, const char *value)
+{
+	if (pg_strcase_oneof(value, " true tru tr t yes ye y on 1") >= 0)
+		return true;
+
+	if (pg_strcase_oneof(value, " false fals fal fa f no n off of 0") >= 0)
+		return false;
+
+	pg_fatal("invalid value for %s environment variable: \"%s\"",
+			 name, value);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6785,6 +7297,8 @@ main(int argc, char **argv)
 		{"exit-on-abort", no_argument, NULL, 16},
 		{"debug", no_argument, NULL, 17},
 		{"continue-on-error", no_argument, NULL, 18},
+		{"socket-wait", required_argument, NULL, 19},
+		{"low-latency", no_argument, NULL, 256},
 		{NULL, 0, NULL, 0}
 	};
 
@@ -6883,30 +7397,6 @@ main(int argc, char **argv)
 				{
 					exit(1);
 				}
-#ifdef HAVE_GETRLIMIT
-				if (getrlimit(RLIMIT_NOFILE, &rlim) == -1)
-					pg_fatal("getrlimit failed: %m");
-
-				if (rlim.rlim_max < nclients + 3)
-				{
-					pg_log_error("need at least %d open files, but system limit is %ld",
-								 nclients + 3, (long) rlim.rlim_max);
-					pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
-					exit(1);
-				}
-
-				if (rlim.rlim_cur < nclients + 3)
-				{
-					rlim.rlim_cur = nclients + 3;
-					if (setrlimit(RLIMIT_NOFILE, &rlim) == -1)
-					{
-						pg_log_error("need at least %d open files, but couldn't raise the limit: %m",
-									 nclients + 3);
-						pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
-						exit(1);
-					}
-				}
-#endif							/* HAVE_GETRLIMIT */
 				break;
 			case 'C':
 				benchmarking_option_set = true;
@@ -6995,8 +7485,8 @@ main(int argc, char **argv)
 				break;
 			case 'P':
 				benchmarking_option_set = true;
-				if (!option_parse_int(optarg, "-P/--progress", 1, INT_MAX,
-									  &progress))
+				if (!option_parse_double(optarg, "-P/--progress", 0.001,
+										 (double) INT_MAX, &progress))
 					exit(1);
 				break;
 			case 'q':
@@ -7145,6 +7635,14 @@ main(int argc, char **argv)
 				benchmarking_option_set = true;
 				continue_on_error = true;
 				break;
+			case 19:			/* socket-wait */
+				benchmarking_option_set = true;
+				socket_wait_opt = pg_strdup(optarg);
+				break;
+			case 256:			/* low-latency */
+				benchmarking_option_set = true;
+				low_latency = true;
+				break;
 			default:
 				/* getopt_long already emitted a complaint */
 				pg_log_error_hint("Try \"%s --help\" for more information.", progname);
@@ -7261,6 +7759,53 @@ main(int argc, char **argv)
 	{
 		if (initialization_option_set)
 			pg_fatal("some of the specified options cannot be used in benchmarking mode");
+
+		socket_wait_engine = choose_socket_wait_backend();
+
+#ifdef HAVE_GETRLIMIT
+		{
+			int			need_fds = nclients + 3;
+
+			/* epoll needs file descriptor on its own */
+			if (socket_wait_engine == SOCKET_WAIT_EPOLL)
+				need_fds += nthreads;
+
+			if (getrlimit(RLIMIT_NOFILE, &rlim) == -1)
+				pg_fatal("getrlimit failed: %m");
+
+			if (rlim.rlim_max < need_fds)
+			{
+				pg_log_error("need at least %d open files, but system limit is %ld",
+							 need_fds, (long) rlim.rlim_max);
+				pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
+				exit(1);
+			}
+
+			if (rlim.rlim_cur < need_fds)
+			{
+				rlim.rlim_cur = need_fds;
+				if (setrlimit(RLIMIT_NOFILE, &rlim) == -1)
+				{
+					pg_log_error("need at least %d open files, but couldn't raise the limit: %m",
+								 need_fds);
+					pg_log_error_hint("Reduce number of clients, or use limit/ulimit to increase the system limit.");
+					exit(1);
+				}
+			}
+		}
+#endif							/* HAVE_GETRLIMIT */
+
+		/*
+		 * PGBENCH_LOW_LATENCY enables the mode like the --low-latency option.
+		 * The option takes precedence, so the variable is only consulted when
+		 * the option was not given, in which case low_latency is still false.
+		 */
+		{
+			char	   *low_lat = getenv("PGBENCH_LOW_LATENCY");
+
+			if (low_lat && low_lat[0] && !low_latency)
+				low_latency = parse_bool_env("PGBENCH_LOW_LATENCY", low_lat);
+		}
 	}
 
 	check_mut_excl_opts(nxacts > 0, "-t/--transactions",
@@ -7488,7 +8033,7 @@ main(int argc, char **argv)
 			THREAD_JOIN(thread->thread);
 
 		for (int j = 0; j < thread->nstate; j++)
-			if (thread->state[j].state != CSTATE_FINISHED)
+			if (!thread->state[j].finished)
 				exit_code = 2;
 
 		/* aggregate thread level stats */
@@ -7514,7 +8059,7 @@ main(int argc, char **argv)
 	 * disconnect_all() will be a no-op, but clean up the connections just to
 	 * be sure. We don't need to measure the disconnection delays here.
 	 */
-	disconnect_all(state, nclients);
+	disconnect_all(NULL, state, nclients);
 
 	/*
 	 * Beware that performance of short benchmarks with many threads and
@@ -7542,12 +8087,15 @@ threadRun(void *arg)
 	pg_time_usec_t start;
 	int			nstate = thread->nstate;
 	int			remains = nstate;	/* number of remaining clients */
-	socket_set *sockets = alloc_socket_set(nstate);
 	int64		thread_start,
 				last_report,
 				next_report;
-	StatsData	last,
-				aggs;
+	StatsData	last;
+	RunState	run;
+
+	run.thread = thread;
+	run.sockets = alloc_socket_set(nstate);
+	run.wakeup_heap = binaryheap_allocate(nstate, wakeup_heap_compare, NULL);
 
 	/* open log file if requested */
 	if (use_log)
@@ -7566,9 +8114,9 @@ threadRun(void *arg)
 			pg_fatal("could not open logfile \"%s\": %m", logpath);
 	}
 
-	/* explicitly initialize the state machines */
+	run.ready = NULL;
 	for (int i = 0; i < nstate; i++)
-		state[i].state = CSTATE_CHOOSE_SCRIPT;
+		state[i].sockidx = -1;
 
 	/* READY */
 	THREAD_BARRIER_WAIT(&barrier);
@@ -7577,27 +8125,131 @@ threadRun(void *arg)
 	thread->started_time = thread_start;
 	thread->conn_duration = 0;
 	last_report = thread_start;
-	next_report = last_report + (int64) 1000000 * progress;
+	next_report = last_report + (int64) (1000000.0 * progress);
 
 	/* STEADY */
 	if (!is_connect)
 	{
-		/* make connections to the database before starting */
-		for (int i = 0; i < nstate; i++)
+		/*
+		 * Make connections to the database before starting.  The connections
+		 * are established asynchronously, through the same event loop as the
+		 * benchmark itself, so clients of a thread connect in parallel:
+		 * connectHandling() does not block the thread.
+		 *
+		 * The number of connections being established at the same time is
+		 * limited: if too many clients start their connections at once, the
+		 * server cannot accept them fast enough and some of the attempts
+		 * fail.  A thread establishes at most max(1, min(1000 / nthreads,
+		 * 10)) connections simultaneously, so the total over the threads
+		 * stays within the order of 1000 while a small thread setup keeps a
+		 * wider parallelism per thread.
+		 */
+		int			max_connects = Max(1, Min(1000 / nthreads, 10));
+		int			nconnects = 0;	/* connections being established */
+		int			inext = 0;	/* next state to start connecting */
+
+		while (remains > 0)
 		{
-			if ((state[i].con = doConnect()) == NULL)
+			CState	   *ready;
+
+			/*
+			 * Start the connections of as many clients as the limit allows,
+			 * going on with the next ones as established connections free up
+			 * slots (nconnects-- below).
+			 */
+			for (; nconnects < max_connects && inext < nstate; inext++)
 			{
-				/* coldly abort on initial connection failure */
-				pg_fatal("could not create connection for client %d",
-						 state[i].id);
+				Assert(state[inext].con == NULL);
+				nconnects++;
+				coro_invoke(&state[inext], connectHandling);
+				ready_add(&run, &state[inext]);
+			}
+
+			if (run.sockets->curfds > 0)
+			{
+				int64		timeout;
+				int			rc;
+
+				if (run.ready != NULL)
+					timeout = 0;
+				else
+				{
+					pg_time_usec_t wakeup = wakeup_heap_peek_min(run.wakeup_heap);
+
+					timeout = PG_INT64_MAX;
+					if (wakeup != PG_INT64_MAX)
+					{
+						timeout = wakeup - pg_time_now_lazy(&run);
+						if (timeout < 0)
+							timeout = 0;
+					}
+				}
+
+				rc = wait_on_socket_set(&run, timeout);
+
+				if (rc < 0)
+				{
+					if (errno == EINTR)
+					{
+						run.now = pg_time_now();
+						continue;
+					}
+
+					/* must be something wrong */
+					pg_fatal("%s() failed: %m",
+							 socket_wait_backend_name(run.sockets->method));
+				}
+			}
+
+			/* wake up connections with expired deadlines */
+			run.now = pg_time_now();
+			while (wakeup_heap_peek_min(run.wakeup_heap) <= run.now)
+				ready_add(&run, binaryheap_remove_first(run.wakeup_heap));
+
+			ready = run.ready;
+			run.ready = NULL;
+
+			while (ready != NULL)
+			{
+				CState	   *next = ready->next_ready;
+				CoroResult	res;
+
+				ready->is_ready = false;
+
+				do
+					res = advanceConnectionState(&run, ready);
+				while (res == CORO_CONTINUE);
+
+				if (ready->aborted)
+				{
+					/* coldly abort on initial connection failure */
+					pg_fatal("could not create connection for client %d",
+							 ready->id);
+				}
+
+				if (res == CORO_DONE)
+				{
+					/* the connection is established */
+					nconnects--;
+					remains--;
+				}
+
+				ready = next;
 			}
 		}
+	}
+
+	remains = nstate;
+	for (int i = 0; i < nstate; i++)
+	{
+		coro_invoke(&state[i], scriptHandling);
+		ready_add(&run, &state[i]);
 	}
 
 	/* GO */
 	THREAD_BARRIER_WAIT(&barrier);
 
-	start = pg_time_now();
+	run.now = start = pg_time_now();
 	thread->bench_start = start;
 	thread->throttle_trigger = start;
 
@@ -7608,103 +8260,65 @@ threadRun(void *arg)
 	 * fraction of a second later, but later aggregates are measured from the
 	 * whole number time that is actually logged).
 	 */
-	initStats(&aggs, (start + epoch_shift) / 1000000 * 1000000);
-	last = aggs;
+	initStats(&run.aggs, (start + epoch_shift) / 1000000 * 1000000);
+	last = run.aggs;
 
 	/* loop till all clients have terminated */
 	while (remains > 0)
 	{
-		int			nsocks;		/* number of sockets to be waited for */
 		pg_time_usec_t min_usec;
-		pg_time_usec_t now = 0; /* set this only if needed */
+		CState	   *ready;
 
 		/*
-		 * identify which client sockets should be checked for input, and
-		 * compute the nearest time (if any) at which we need to wake up.
+		 * Compute the nearest time (if any) at which we need to wake up. The
+		 * socket set is maintained by advanceConnectionState, so we only need
+		 * to consider sleep/throttle timers here.
+		 *
+		 * If any client is ready to run (in the ready list), we must not
+		 * sleep; in low-latency mode the wait below still peeks at the
+		 * sockets.
 		 */
-		clear_socket_set(sockets);
-		nsocks = 0;
-		min_usec = PG_INT64_MAX;
-		for (int i = 0; i < nstate; i++)
+		if (run.ready != NULL)
+			min_usec = 0;
+		else if (!binaryheap_empty(run.wakeup_heap))
 		{
-			CState	   *st = &state[i];
+			pg_time_usec_t heap_min = wakeup_heap_peek_min(run.wakeup_heap);
 
-			if (st->state == CSTATE_SLEEP || st->state == CSTATE_THROTTLE)
-			{
-				/* a nap from the script, or under throttling */
-				pg_time_usec_t this_usec;
-
-				/* get current time if needed */
-				pg_time_now_lazy(&now);
-
-				/* min_usec should be the minimum delay across all clients */
-				this_usec = (st->state == CSTATE_SLEEP ?
-							 st->sleep_until : st->txn_scheduled) - now;
-				if (min_usec > this_usec)
-					min_usec = this_usec;
-			}
-			else if (st->state == CSTATE_WAIT_RESULT ||
-					 st->state == CSTATE_WAIT_ROLLBACK_RESULT)
-			{
-				/*
-				 * waiting for result from server - nothing to do unless the
-				 * socket is readable
-				 */
-				int			sock = PQsocket(st->con);
-
-				if (sock < 0)
-				{
-					pg_log_error("invalid socket: %s", PQerrorMessage(st->con));
-					goto done;
-				}
-
-				add_socket_to_set(sockets, sock, nsocks++);
-			}
-			else if (st->state != CSTATE_ABORTED &&
-					 st->state != CSTATE_FINISHED)
-			{
-				/*
-				 * This client thread is ready to do something, so we don't
-				 * want to wait.  No need to examine additional clients.
-				 */
+			min_usec = heap_min - run.now;
+			if (min_usec < 0)
 				min_usec = 0;
-				break;
-			}
 		}
+		else
+			min_usec = PG_INT64_MAX;
 
 		/* also wake up to print the next progress report on time */
 		if (progress && min_usec > 0 && thread->tid == 0)
 		{
-			pg_time_now_lazy(&now);
-
-			if (now >= next_report)
+			if (run.now >= next_report)
 				min_usec = 0;
-			else if ((next_report - now) < min_usec)
-				min_usec = next_report - now;
+			else if ((next_report - run.now) < min_usec)
+				min_usec = next_report - run.now;
 		}
 
 		/*
-		 * If no clients are ready to execute actions, sleep until we receive
-		 * data on some client socket or the timeout (if any) elapses.
+		 * If there is nothing to run yet, wait until we receive data on some
+		 * client socket or the timeout (if any) elapses.  In low-latency
+		 * mode, also check the sockets without blocking whenever any are
+		 * registered, so responses that arrived while we were busy with other
+		 * clients are picked up now instead of after the next blocking wait.
 		 */
-		if (min_usec > 0)
+		if (min_usec > 0 ||
+			(low_latency && run.sockets->curfds > 0))
 		{
 			int			rc = 0;
 
-			if (min_usec != PG_INT64_MAX)
+			if (run.sockets->curfds > 0)
 			{
-				if (nsocks > 0)
-				{
-					rc = wait_on_socket_set(sockets, min_usec);
-				}
-				else			/* nothing active, simple sleep */
-				{
-					pg_usleep(min_usec);
-				}
+				rc = wait_on_socket_set(&run, min_usec);
 			}
-			else				/* no explicit delay, wait without timeout */
+			else				/* nothing active, simple sleep */
 			{
-				rc = wait_on_socket_set(sockets, 0);
+				pg_usleep(min_usec);
 			}
 
 			if (rc < 0)
@@ -7712,73 +8326,81 @@ threadRun(void *arg)
 				if (errno == EINTR)
 				{
 					/* On EINTR, go back to top of loop */
+					run.now = pg_time_now();
 					continue;
 				}
 				/* must be something wrong */
-				pg_log_error("%s() failed: %m", SOCKET_WAIT_METHOD);
+				pg_log_error("%s() failed: %m",
+							 socket_wait_backend_name(run.sockets->method));
 				goto done;
 			}
-		}
-		else
-		{
-			/* min_usec <= 0, i.e. something needs to be executed now */
 
-			/* If we didn't wait, don't try to read any data */
-			clear_socket_set(sockets);
+			run.now = pg_time_now();
 		}
 
-		/* ok, advance the state machine of each connection */
-		nsocks = 0;
-		for (int i = 0; i < nstate; i++)
+		/*
+		 * Move any clients whose wakeup time has arrived from the wakeup heap
+		 * to the ready list.
+		 */
+		while (!binaryheap_empty(run.wakeup_heap))
 		{
-			CState	   *st = &state[i];
+			pg_time_usec_t heap_min = wakeup_heap_peek_min(run.wakeup_heap);
 
-			if (st->state == CSTATE_WAIT_RESULT ||
-				st->state == CSTATE_WAIT_ROLLBACK_RESULT)
+			if (heap_min > run.now)
+				break;
+
+			/* pop the client and add to ready list */
+			ready_add(&run, binaryheap_remove_first(run.wakeup_heap));
+		}
+
+		/*
+		 * Process all clients that are ready to run.  We detach the ready
+		 * list from the thread and walk it.  While advancing clients, new
+		 * clients may be added to run.ready; those will be processed in the
+		 * next iteration of the threadRun loop.
+		 */
+		ready = run.ready;
+		run.ready = NULL;
+
+		while (ready != NULL)
+		{
+			CState	   *next = ready->next_ready;
+			CoroResult	res;
+
+			ready->is_ready = false;
+
+			do
+				res = advanceConnectionState(&run, ready);
+			while (res == CORO_CONTINUE);
+
+			/*
+			 * If the client's coroutine is done (finished or aborted), that's
+			 * one fewer client that remains.
+			 */
+			if (res == CORO_DONE)
 			{
-				/* don't call advanceConnectionState unless data is available */
-				int			sock = PQsocket(st->con);
-
-				if (sock < 0)
-				{
-					pg_log_error("invalid socket: %s", PQerrorMessage(st->con));
+				/*
+				 * If --exit-on-abort is used, the program is going to exit
+				 * when any client is aborted.
+				 */
+				if (exit_on_abort && ready->aborted)
 					goto done;
-				}
-
-				if (!socket_has_input(sockets, sock, nsocks++))
-					continue;
-			}
-			else if (st->state == CSTATE_FINISHED ||
-					 st->state == CSTATE_ABORTED)
-			{
-				/* this client is done, no need to consider it anymore */
-				continue;
-			}
-
-			advanceConnectionState(thread, st, &aggs);
-
-			/*
-			 * If --exit-on-abort is used, the program is going to exit when
-			 * any client is aborted.
-			 */
-			if (exit_on_abort && st->state == CSTATE_ABORTED)
-				goto done;
-
-			/*
-			 * If advanceConnectionState changed client to finished state,
-			 * that's one fewer client that remains.
-			 */
-			else if (st->state == CSTATE_FINISHED ||
-					 st->state == CSTATE_ABORTED)
+				if (!ready->aborted)
+					ready->finished = true;
+				finishCon(run.sockets, ready);
 				remains--;
+			}
+
+			ready = next;
 		}
+
+		run.now = pg_time_now();
 
 		/* progress report is made by thread 0 for all threads */
 		if (progress && thread->tid == 0)
 		{
-			pg_time_usec_t now2 = pg_time_now();
 
-			if (now2 >= next_report)
+			if (run.now >= next_report)
 			{
 				/*
 				 * Horrible hack: this relies on the thread pointer we are
@@ -7786,7 +8408,7 @@ threadRun(void *arg)
 				 * entry of the threads array.  That is why this MUST be done
 				 * by thread 0 and not any other.
 				 */
-				printProgressReport(thread, thread_start, now2,
+				printProgressReport(thread, thread_start, run.now,
 									&last, &last_report);
 
 				/*
@@ -7795,8 +8417,8 @@ threadRun(void *arg)
 				 */
 				do
 				{
-					next_report += (int64) 1000000 * progress;
-				} while (now2 >= next_report);
+					next_report += (int64) (1000000.0 * progress);
+				} while (run.now >= next_report);
 			}
 		}
 	}
@@ -7809,7 +8431,7 @@ done:
 		 */
 		for (int i = 0; i < nstate; i++)
 		{
-			if (state[i].state != CSTATE_FINISHED)
+			if (!state[i].finished)
 			{
 				pg_log_error("Run was aborted due to an error in thread %d",
 							 thread->tid);
@@ -7818,29 +8440,99 @@ done:
 		}
 	}
 
-	disconnect_all(state, nstate);
+	disconnect_all(run.sockets, state, nstate);
 
 	if (thread->logfile)
 	{
 		if (agg_interval > 0)
 		{
 			/* log aggregated but not yet reported transactions */
-			doLog(thread, state, &aggs, false, 0, 0);
+			doLog(&run, state, false, 0, 0);
 		}
 		fclose(thread->logfile);
 		thread->logfile = NULL;
 	}
-	free_socket_set(sockets);
+	free_socket_set(run.sockets);
+	binaryheap_free(run.wakeup_heap);
 	THREAD_FUNC_RETURN;
 }
 
 static void
-finishCon(CState *st)
+finishCon(socket_set *sockets, CState *st)
 {
+	if (st->prepared)
+	{
+		pg_free(st->prepared);
+		st->prepared = NULL;
+	}
+	if (st->res != NULL)
+	{
+		PQclear(st->res);
+		st->res = NULL;
+	}
 	if (st->con != NULL)
 	{
+		if (sockets)
+			remove_socket_from_set(sockets, st);
 		PQfinish(st->con);
 		st->con = NULL;
+	}
+}
+
+/*
+ * Comparison function for the wakeup heap.  We want a min-heap on the
+ * wakeup time (when).
+ */
+static int
+wakeup_heap_compare(bh_node_type a, bh_node_type b, void *arg)
+{
+	const CState *ca = (const CState *) a;
+	const CState *cb = (const CState *) b;
+
+	return ca->when > cb->when ? -1 : ca->when < cb->when;
+}
+
+/*
+ * Insert a client into the wakeup heap.  st must not already be in the heap.
+ */
+static void
+wakeup_heap_insert(binaryheap *heap, CState *st, pg_time_usec_t when)
+{
+	st->when = when;
+	binaryheap_add(heap, st);
+}
+
+/*
+ * Peek at the minimum wakeup time without removing it.
+ * Returns PG_INT64_MAX if the heap is empty.
+ */
+static pg_time_usec_t
+wakeup_heap_peek_min(binaryheap *heap)
+{
+	if (heap == NULL || binaryheap_empty(heap))
+		return PG_INT64_MAX;
+
+	return ((const CState *) binaryheap_first(heap))->when;
+}
+
+/*
+ * Remove a client from the wakeup heap, if it is in the heap.  The heap
+ * holds at most one node per client, so the node is found with a linear
+ * scan; the heap is typically very small.
+ */
+static void
+wakeup_heap_remove(binaryheap *heap, CState *st)
+{
+	if (heap == NULL || binaryheap_empty(heap))
+		return;
+
+	for (int i = 0; i < binaryheap_size(heap); i++)
+	{
+		if ((CState *) binaryheap_get_node(heap, i) == st)
+		{
+			binaryheap_remove_node(heap, i);
+			break;
+		}
 	}
 }
 
@@ -7893,7 +8585,8 @@ setalarm(int seconds)
  * These functions provide an abstraction layer that hides the syscall
  * we use to wait for input on a set of sockets.
  *
- * Currently there are two implementations, based on ppoll(2) and select(2).
+ * Currently there are three implementations, based on ppoll(2), select(2)
+ * and epoll(7).
  * ppoll() is preferred where available due to its typically higher ceiling
  * on the number of usable sockets.  We do not use the more-widely-available
  * poll(2) because it only offers millisecond timeout resolution, which could
@@ -7906,164 +8599,465 @@ setalarm(int seconds)
  *
  * free_socket_set: deallocate a socket set.
  *
- * clear_socket_set: reset a socket set to empty.
+ * add_socket_to_set: add the client's socket to the set, placing it in
+ *		slot sa->curfds; sets st->sockidx to that slot.
  *
- * add_socket_to_set: add socket with indicated FD to slot "idx" in the
- *		socket set.  Slots must be filled in order, starting with 0.
+ * remove_socket_from_set: remove the client and its socket from the set;
+ *		sets st->sockidx to -1.
  *
  * wait_on_socket_set: wait for input on any socket in set, or for timeout
- *		to expire.  timeout is measured in microseconds; 0 means wait forever.
+ *		to expire.  The timeout is measured in microseconds; PG_INT64_MAX
+ *		waits forever, 0 just checks the sockets without blocking.  When no
+ *		sockets are registered, sleeps the timeout out instead, so an
+ *		infinite wait requires at least one registered socket.
  *		Returns result code of underlying syscall (>=0 if OK, else see errno).
+ *		Calls ready_add for each socket that is ready.
  *
- * socket_has_input: after waiting, call this to see if given socket has
- *		input.  fd and idx parameters should match some previous call to
- *		add_socket_to_set.
- *
- * Note that wait_on_socket_set destructively modifies the state of the
- * socket set.  After checking for input, caller must apply clear_socket_set
- * and add_socket_to_set again before waiting again.
+ * The socket set is maintained incrementally by advanceConnectionState.
+ * A CState's sockidx field holds its slot index while it is registered
+ * in the set, and -1 otherwise.
  */
 
+/*
+ * Runtime selection of the socket-wait backend.  The chosen backend is
+ * stored in each socket_set.  The --socket-wait option and the
+ * PGBENCH_SOCKET_WAIT environment variable override the default chosen
+ * below, which never selects a backend that is not compiled in.
+ */
+
+static socket_wait_method
+choose_socket_wait_backend(void)
+{
+	const char *sel;
+
+	/* the --socket-wait option takes priority over the environment variable */
+	if (socket_wait_opt != NULL)
+		sel = socket_wait_opt;
+	else
+		sel = getenv("PGBENCH_SOCKET_WAIT");
+
+	if (sel != NULL)
+	{
+		if (strcmp(sel, "epoll") == 0)
+		{
+#ifdef POLL_USING_EPOLL
+			return SOCKET_WAIT_EPOLL;
+#else
+			pg_fatal("epoll wait backend is not available in this build");
+#endif
+		}
+		else if (strcmp(sel, "ppoll") == 0)
+		{
 #ifdef POLL_USING_PPOLL
+			return SOCKET_WAIT_PPOLL;
+#else
+			pg_fatal("ppoll wait backend is not available in this build");
+#endif
+		}
+		else if (strcmp(sel, "select") == 0)
+		{
+#ifdef POLL_USING_SELECT
+			return SOCKET_WAIT_SELECT;
+#else
+			pg_fatal("select wait backend is not available in this build");
+#endif
+		}
+		else
+			pg_fatal("invalid socket wait method: \"%s\" "
+					 "(expected \"epoll\", \"ppoll\", or \"select\")",
+					 sel);
+	}
+
+	/* prefer ppoll, then epoll, then select */
+#if defined(POLL_USING_PPOLL)
+	return SOCKET_WAIT_PPOLL;
+#elif defined(POLL_USING_EPOLL)
+	return SOCKET_WAIT_EPOLL;
+#else
+	return SOCKET_WAIT_SELECT;
+#endif
+}
+
+static const char *
+socket_wait_backend_name(socket_wait_method method)
+{
+	switch (method)
+	{
+		case SOCKET_WAIT_EPOLL:
+			return "epoll";
+		case SOCKET_WAIT_PPOLL:
+			return "ppoll";
+		case SOCKET_WAIT_SELECT:
+			return "select";
+	}
+
+	return "unknown";
+}
 
 static socket_set *
 alloc_socket_set(int count)
 {
 	socket_set *sa;
 
-	sa = (socket_set *) pg_malloc0(offsetof(socket_set, pollfds) +
-								   sizeof(struct pollfd) * count);
+	sa = pg_malloc0_object(socket_set);
 	sa->maxfds = count;
 	sa->curfds = 0;
+	sa->method = socket_wait_engine;
+	sa->states = pg_malloc0_array(CState *, count);
+	sa->read = (bool *) pg_malloc0(sizeof(bool) * count);
+
+	if (sa->method == SOCKET_WAIT_EPOLL)
+	{
+#ifdef POLL_USING_EPOLL
+		sa->u.epoll.epfd = epoll_create1(EPOLL_CLOEXEC);
+		if (sa->u.epoll.epfd < 0)
+			pg_fatal("could not create epoll set: %m");
+		sa->u.epoll.revents = pg_malloc0_array(struct epoll_event, count);
+		sa->batch = false;
+#else
+		pg_fatal("epoll wait backend is not available in this build");
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		sa->u.ppoll.pollfds = pg_malloc0_array(struct pollfd, count);
+		sa->batch = true;
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
+	}
+	else
+	{
+#ifdef POLL_USING_SELECT
+		sa->u.select.maxfd = -1;
+		sa->u.select.state_fds = pg_malloc0_array(int, count);
+		sa->batch = true;
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
+	}
+
 	return sa;
 }
 
 static void
 free_socket_set(socket_set *sa)
 {
+	if (sa->method == SOCKET_WAIT_EPOLL)
+	{
+#ifdef POLL_USING_EPOLL
+		close(sa->u.epoll.epfd);
+		pg_free(sa->u.epoll.revents);
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		pg_free(sa->u.ppoll.pollfds);
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_SELECT)
+	{
+#ifdef POLL_USING_SELECT
+		pg_free(sa->u.select.state_fds);
+#endif
+	}
+
+
+	pg_free(sa->states);
+	pg_free(sa->read);
 	pg_free(sa);
 }
 
 static void
-clear_socket_set(socket_set *sa)
+add_socket_to_set_impl(socket_set *sa, CState *st, bool read)
 {
-	sa->curfds = 0;
-}
+	int			fd;
 
-static void
-add_socket_to_set(socket_set *sa, int fd, int idx)
-{
-	Assert(idx < sa->maxfds && idx == sa->curfds);
-	sa->pollfds[idx].fd = fd;
-	sa->pollfds[idx].events = POLLIN;
-	sa->pollfds[idx].revents = 0;
+	if (st->sockidx >= 0)
+	{
+		Assert(st->sockidx < sa->curfds &&
+			   sa->states[st->sockidx] == st &&
+			   sa->read[st->sockidx] == read);
+		Assert(PQsocket(st->con) >= 0);
+		return;
+	}
+
+	Assert(sa->curfds < sa->maxfds);
+
+	fd = PQsocket(st->con);
+	if (fd < 0)
+		return;
+
+	if (sa->method == SOCKET_WAIT_EPOLL)
+	{
+#ifdef POLL_USING_EPOLL
+		struct epoll_event ev;
+
+		ev.events = read ? EPOLLIN : EPOLLOUT;
+		ev.data.ptr = st;
+		if (epoll_ctl(sa->u.epoll.epfd, EPOLL_CTL_ADD, fd, &ev) < 0)
+			pg_fatal("epoll_ctl(EPOLL_CTL_ADD) failed: %m");
+#else
+		pg_fatal("epoll wait backend is not available in this build");
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		sa->u.ppoll.pollfds[sa->curfds].fd = fd;
+		sa->u.ppoll.pollfds[sa->curfds].events = read ? POLLIN : POLLOUT;
+		sa->u.ppoll.pollfds[sa->curfds].revents = 0;
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
+	}
+	else
+	{
+#ifdef POLL_USING_SELECT
+		fd_set	   *target = read ? &sa->u.select.fds : &sa->u.select.wfds;
+
+#ifdef WIN32
+		if (target->fd_count + 1 >= FD_SETSIZE)
+		{
+			pg_log_error("too many concurrent database clients for this platform: %d",
+						 target->fd_count + 1);
+			exit(1);
+		}
+#else
+		if (fd < 0 || fd >= FD_SETSIZE)
+		{
+			pg_log_error("socket file descriptor out of range for select(): %d",
+						 fd);
+			pg_log_error_hint("Try fewer concurrent database clients.");
+			exit(1);
+		}
+#endif
+
+		FD_SET(fd, target);
+		sa->u.select.state_fds[sa->curfds] = fd;
+		if (fd > sa->u.select.maxfd)
+			sa->u.select.maxfd = fd;
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
+	}
+
+	sa->states[sa->curfds] = st;
+	sa->read[sa->curfds] = read;
+	st->sockidx = sa->curfds;
 	sa->curfds++;
 }
 
-static int
-wait_on_socket_set(socket_set *sa, int64 usecs)
+/*
+ * The two entry points, for sockets waiting for input and for output
+ * respectively.  Which set was chosen for a socket is remembered in
+ * sa->read[], so that a no-op re-add can be asserted.
+ */
+static void
+add_socket_to_set(socket_set *sa, CState *st)
 {
-	if (usecs > 0)
-	{
-		struct timespec timeout;
-
-		timeout.tv_sec = usecs / 1000000;
-		timeout.tv_nsec = (usecs % 1000000) * 1000;
-		return ppoll(sa->pollfds, sa->curfds, &timeout, NULL);
-	}
-	else
-	{
-		return ppoll(sa->pollfds, sa->curfds, NULL, NULL);
-	}
+	add_socket_to_set_impl(sa, st, true);
 }
 
-static bool
-socket_has_input(socket_set *sa, int fd, int idx)
+static void
+add_socket_to_wset(socket_set *sa, CState *st)
 {
+	add_socket_to_set_impl(sa, st, false);
+}
+
+static void
+remove_socket_from_set(socket_set *sa, CState *st)
+{
+	int			idx = st->sockidx;
+
 	/*
-	 * In some cases, threadRun will apply clear_socket_set and then try to
-	 * apply socket_has_input anyway with arguments that it used before that,
-	 * or might've used before that except that it exited its setup loop
-	 * early.  Hence, if the socket set is empty, silently return false
-	 * regardless of the parameters.  If it's not empty, we can Assert that
-	 * the parameters match a previous call.
+	 * Removing a client that is not in the set (sockidx == -1) is a no-op, so
+	 * callers can invoke it unconditionally.
 	 */
-	if (sa->curfds == 0)
-		return false;
+	if (idx < 0)
+		return;
 
-	Assert(idx < sa->curfds && sa->pollfds[idx].fd == fd);
-	return (sa->pollfds[idx].revents & POLLIN) != 0;
-}
+	Assert(idx < sa->curfds);
+	st->sockidx = -1;
 
-#endif							/* POLL_USING_PPOLL */
-
-#ifdef POLL_USING_SELECT
-
-static socket_set *
-alloc_socket_set(int count)
-{
-	return pg_malloc0_object(socket_set);
-}
-
-static void
-free_socket_set(socket_set *sa)
-{
-	pg_free(sa);
-}
-
-static void
-clear_socket_set(socket_set *sa)
-{
-	FD_ZERO(&sa->fds);
-	sa->maxfd = -1;
-}
-
-static void
-add_socket_to_set(socket_set *sa, int fd, int idx)
-{
-	/* See connect_slot() for background on this code. */
-#ifdef WIN32
-	if (sa->fds.fd_count + 1 >= FD_SETSIZE)
+	if (sa->method == SOCKET_WAIT_EPOLL)
 	{
-		pg_log_error("too many concurrent database clients for this platform: %d",
-					 sa->fds.fd_count + 1);
-		exit(1);
-	}
+#ifdef POLL_USING_EPOLL
+		int			fd = PQsocket(st->con);
+
+		if (fd >= 0 &&
+			epoll_ctl(sa->u.epoll.epfd, EPOLL_CTL_DEL, fd, NULL) < 0)
+			pg_fatal("epoll_ctl(EPOLL_CTL_DEL) failed: %m");
 #else
-	if (fd < 0 || fd >= FD_SETSIZE)
-	{
-		pg_log_error("socket file descriptor out of range for select(): %d",
-					 fd);
-		pg_log_error_hint("Try fewer concurrent database clients.");
-		exit(1);
-	}
+		pg_fatal("epoll wait backend is not available in this build");
 #endif
-	FD_SET(fd, &sa->fds);
-	if (fd > sa->maxfd)
-		sa->maxfd = fd;
-}
-
-static int
-wait_on_socket_set(socket_set *sa, int64 usecs)
-{
-	if (usecs > 0)
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
 	{
-		struct timeval timeout;
-
-		timeout.tv_sec = usecs / 1000000;
-		timeout.tv_usec = usecs % 1000000;
-		return select(sa->maxfd + 1, &sa->fds, NULL, NULL, &timeout);
+#ifdef POLL_USING_PPOLL
+		/* Compact the pollfds by swapping with the last element */
+		if (idx != sa->curfds - 1)
+			sa->u.ppoll.pollfds[idx] = sa->u.ppoll.pollfds[sa->curfds - 1];
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
 	}
 	else
 	{
-		return select(sa->maxfd + 1, &sa->fds, NULL, NULL, NULL);
+#ifdef POLL_USING_SELECT
+		FD_CLR(sa->u.select.state_fds[idx], &sa->u.select.fds);
+		FD_CLR(sa->u.select.state_fds[idx], &sa->u.select.wfds);
+		sa->u.select.state_fds[idx] = sa->u.select.state_fds[sa->curfds - 1];
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
 	}
+
+	/* Compact the states array by swapping with the last element */
+	if (idx != sa->curfds - 1)
+	{
+		sa->read[idx] = sa->read[sa->curfds - 1];
+		sa->states[idx] = sa->states[sa->curfds - 1];
+		sa->states[idx]->sockidx = idx;
+	}
+	sa->curfds--;
 }
 
-static bool
-socket_has_input(socket_set *sa, int fd, int idx)
+static int
+wait_on_socket_set(RunState *run, int64 usecs)
 {
-	return (FD_ISSET(fd, &sa->fds) != 0);
-}
+	socket_set *sa = run->sockets;
+	int			n;
 
-#endif							/* POLL_USING_SELECT */
+	if (sa->curfds == 0)
+	{
+		Assert(usecs != PG_INT64_MAX);
+		pg_usleep(usecs);
+		return 0;
+	}
+
+	if (sa->method == SOCKET_WAIT_EPOLL)
+	{
+#ifdef POLL_USING_EPOLL
+		struct epoll_event *events = sa->u.epoll.revents;
+
+		if (usecs != PG_INT64_MAX)
+		{
+			struct timespec timeout;
+
+			timeout.tv_sec = usecs / 1000000;
+			timeout.tv_nsec = (usecs % 1000000) * 1000;
+			n = epoll_pwait2(sa->u.epoll.epfd, events, sa->curfds,
+							 &timeout, NULL);
+		}
+		else
+		{
+			n = epoll_pwait2(sa->u.epoll.epfd, events, sa->curfds,
+							 NULL, NULL);
+		}
+
+		if (n <= 0)
+			return n;
+
+		for (int i = 0; i < n; i++)
+		{
+			CState	   *st = (CState *) events[i].data.ptr;
+
+			if (st != NULL)
+				ready_add(run, st);
+		}
+#else
+		pg_fatal("epoll wait backend is not available in this build");
+#endif
+	}
+	else if (sa->method == SOCKET_WAIT_PPOLL)
+	{
+#ifdef POLL_USING_PPOLL
+		if (usecs != PG_INT64_MAX)
+		{
+			struct timespec timeout;
+
+			timeout.tv_sec = usecs / 1000000;
+			timeout.tv_nsec = (usecs % 1000000) * 1000;
+			n = ppoll(sa->u.ppoll.pollfds, sa->curfds, &timeout, NULL);
+		}
+		else
+		{
+			n = ppoll(sa->u.ppoll.pollfds, sa->curfds, NULL, NULL);
+		}
+
+		if (n <= 0)
+			return n;
+
+		for (int i = 0; i < sa->curfds; i++)
+		{
+			if ((sa->u.ppoll.pollfds[i].revents & (POLLIN | POLLOUT)) != 0)
+				ready_add(run, sa->states[i]);
+		}
+#else
+		pg_fatal("ppoll wait backend is not available in this build");
+#endif
+	}
+	else
+	{
+#ifdef POLL_USING_SELECT
+		fd_set		rfds;
+		fd_set		wfds;
+#ifdef WIN32
+		fd_set		efds;
+#define efdsp &efds
+#else
+#define efdsp NULL
+#endif
+
+		/*
+		 * select() destructively modifies its input sets, clearing bits for
+		 * sockets that are not ready.  So we pass copies of our registration
+		 * sets as the input.
+		 */
+		memcpy(&rfds, &sa->u.select.fds, sizeof(fd_set));
+		memcpy(&wfds, &sa->u.select.wfds, sizeof(fd_set));
+#ifdef WIN32
+		/* Windows reports connection errors in exceptfds */
+		memcpy(&efds, &sa->u.select.wfds, sizeof(fd_set));
+#endif
+		if (usecs != PG_INT64_MAX)
+		{
+			struct timeval timeout;
+
+			timeout.tv_sec = usecs / 1000000;
+			timeout.tv_usec = usecs % 1000000;
+
+			n = select(sa->u.select.maxfd + 1, &rfds, &wfds, efdsp,
+					   &timeout);
+		}
+		else
+		{
+			n = select(sa->u.select.maxfd + 1, &rfds, &wfds, efdsp,
+					   NULL);
+		}
+
+		if (n <= 0)
+			return n;
+
+		for (int i = 0; i < sa->curfds; i++)
+		{
+			int			fd = sa->u.select.state_fds[i];
+
+#ifndef WIN32
+			if (FD_ISSET(fd, &rfds) || FD_ISSET(fd, &wfds))
+#else
+			if (FD_ISSET(fd, &rfds) || FD_ISSET(fd, &wfds) || FD_ISSET(fd, &efds))
+#endif
+				ready_add(run, sa->states[i]);
+		}
+#undef efdsp
+#else
+		pg_fatal("select wait backend is not available in this build");
+#endif
+	}
+
+	return n;
+}
