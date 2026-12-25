@@ -3717,6 +3717,16 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
   </para>
 
   <para>
+   For a large transaction streamed while in progress, the Origin message, if
+   any, is sent with its first stream and is based on the first change in that
+   stream.  It can therefore be missing, or name a different origin than the
+   one the transaction would be sent with when not streamed, if that first
+   change has no origin, for example a catalog change made by
+   <command>TRUNCATE</command> or a transactional logical decoding message, or
+   if the session's replication origin changes within the transaction.
+  </para>
+
+  <para>
    Every DML message contains a relation OID, identifying the publisher's
    relation that was acted on.  Before the first DML message for a given
    relation OID, a Relation message will be sent, describing the schema of
