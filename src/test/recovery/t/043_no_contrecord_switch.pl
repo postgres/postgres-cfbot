@@ -64,6 +64,7 @@ $primary->append_conf(
 autovacuum = off
 checkpoint_timeout = '30min'
 wal_keep_size = 1GB
+wal_retrieve_retry_interval = '100ms'
 ));
 
 $primary->start;
@@ -150,5 +151,64 @@ $standby1->wait_for_replay_catchup($standby2);
 my $result = $standby2->safe_psql('postgres', "SELECT count(*) FROM t");
 print "standby2: $result\n";
 is($result, qq(1001), 'check streamed content on standby2');
+
+# Now a record that crosses a segment boundary, where only the segment with
+# the start of the record gets archived.  standby2 is promoted there, and the
+# other standbys have to give up on the record to follow it.
+
+# Let standby2 read only from the archive.
+$standby2->adjust_conf('postgresql.conf', 'primary_conninfo', "''");
+$standby2->restart;
+
+# Start the record early in a segment, so that standby2 has room for new WAL
+# before the segment boundary.
+$standby1->safe_psql('postgres', 'SELECT pg_switch_wal()');
+($segment, $offset) = lsn_to_segment_and_offset($standby1->emit_wal(0));
+my $start_lsn = $standby1->lsn('insert');
+$standby1->emit_wal($WAL_SEGMENT_SIZE - $offset);
+$segment_name = wal_segment_name($TLI + 1, $segment);
+$standby1->poll_query_until('postgres',
+	"SELECT last_archived_wal = '$segment_name' FROM pg_stat_archiver")
+  or die "timed out waiting for $segment_name to be archived";
+$standby1->stop('immediate');
+
+# Both standbys get the start of the record from the archive.  standby4 then
+# asks standby3 for the rest.
+my $standby3 = PostgreSQL::Test::Cluster->new('standby3');
+my $standby4 = PostgreSQL::Test::Cluster->new('standby4');
+foreach my $node ($standby3, $standby4)
+{
+	$node->init_from_backup(
+		$primary, 'backup',
+		standby => 1,
+		has_restoring => 1);
+	$node->enable_streaming($standby3) if $node eq $standby4;
+	$node->start;
+	$node->poll_query_until('postgres',
+		"SELECT pg_last_wal_replay_lsn() >= '$start_lsn'")
+	  or die "timed out waiting for " . $node->name . " to reach $start_lsn";
+}
+
+$standby2->promote;
+$standby2->safe_psql('postgres',
+	'INSERT INTO t SELECT * FROM generate_series(1, 1000)');
+
+# Move standby4 to standby2 once the archive has the history file, which is
+# the first file that standby2 archives.
+$standby2->poll_query_until('postgres',
+	"SELECT archived_count > 0 FROM pg_stat_archiver")
+  or die "timed out waiting for the history file to be archived";
+$standby4->enable_streaming($standby2);
+$standby4->reload;
+$standby2->wait_for_replay_catchup($standby4);
+
+$result = $standby4->safe_psql('postgres', "SELECT count(*) FROM t");
+is($result, qq(2001), 'check streamed content on standby4');
+
+# standby3 needs only the segment where the new timeline starts.
+$standby2->safe_psql('postgres', 'SELECT pg_switch_wal()');
+ok( $standby3->poll_query_until(
+		'postgres', "SELECT count(*) = 2001 FROM t"),
+	'check archived content on standby3');
 
 done_testing();
