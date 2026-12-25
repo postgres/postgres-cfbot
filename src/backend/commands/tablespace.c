@@ -1555,6 +1555,9 @@ tblspc_redo(XLogReaderState *record)
 		/* Close all smgr fds in all backends. */
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
 
+		/* Update minimum recovery point first, as in dbase_redo() */
+		XLogFlush(record->EndRecPtr);
+
 		/*
 		 * Update minimum recovery point to cover this WAL record, before
 		 * removing the directories of the tablespace.
