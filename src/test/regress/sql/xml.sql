@@ -724,3 +724,26 @@ SELECT xmltext('  ');
 SELECT xmltext('foo `$_-+?=*^%!|/\()[]{}');
 SELECT xmltext('foo & <"bar">');
 SELECT xmltext('x'|| '<P>73</P>'::xml || .42 || true || 'j'::char);
+
+-- Test XMLTABLE() column alias list deparsing, and the alias of an
+-- XMLTABLE() that is renamed to avoid a conflict with another one in an
+-- outer query level; leave the views around for the pg_upgrade test
+CREATE VIEW xmltableview_alias AS
+SELECT t.p
+FROM xmldata, XMLTABLE('/ROWS/ROW' PASSING data
+	COLUMNS a int PATH '@id') AS t(p);
+\sv xmltableview_alias
+CREATE VIEW xmltableview_conflict AS
+SELECT a, (SELECT max(b) FROM XMLTABLE('/ROWS/ROW' PASSING data
+	COLUMNS b int PATH '@id')) AS m
+FROM xmldata, XMLTABLE('/ROWS/ROW' PASSING data COLUMNS a int PATH '@id');
+\sv xmltableview_conflict
+-- The deparser can rename a column without a user-written alias list
+CREATE VIEW xmltableview_rename AS
+SELECT t1.b, t3.a AS a3
+FROM xmldata, XMLTABLE('/ROWS/ROW' PASSING data
+	COLUMNS a int PATH '@id', b text PATH 'COUNTRY_ID') t1
+FULL JOIN XMLTABLE('/ROWS/ROW' PASSING data
+	COLUMNS a int PATH '@id') t2 USING (a),
+XMLTABLE('/ROWS/ROW' PASSING data COLUMNS a int PATH '@id') t3;
+\sv xmltableview_rename
