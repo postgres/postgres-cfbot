@@ -961,6 +961,19 @@ ReadBufferWithoutRelcache(RelFileLocator rlocator, ForkNumber forkNum,
 {
 	SMgrRelation smgr = smgropen(rlocator, INVALID_PROC_NUMBER);
 
+	return ReadBufferWithoutRelcacheSmgr(smgr, forkNum, blockNum,
+										 mode, strategy, permanent);
+}
+
+/*
+ * ReadBufferWithoutRelcacheSmgr -- like ReadBufferWithoutRelcache, but
+ *		save smgropen() hash lookup.
+ */
+Buffer
+ReadBufferWithoutRelcacheSmgr(SMgrRelation smgr, ForkNumber forkNum,
+							  BlockNumber blockNum, ReadBufferMode mode,
+							  BufferAccessStrategy strategy, bool permanent)
+{
 	return ReadBuffer_common(NULL, smgr,
 							 permanent ? RELPERSISTENCE_PERMANENT : RELPERSISTENCE_UNLOGGED,
 							 forkNum, blockNum,
