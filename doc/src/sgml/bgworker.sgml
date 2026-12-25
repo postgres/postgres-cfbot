@@ -9,7 +9,7 @@
 
  <para>
   PostgreSQL can be extended to run user-supplied code in separate processes.
-  Such processes are started, stopped and monitored by <command>postgres</command>,
+  Such processes are started, stopped and monitored by <application>postgres</application>,
   which permits them to have a lifetime closely linked to the server's status.
   These processes are attached to <productname>PostgreSQL</productname>'s
   shared memory area and have the option to connect to databases internally; they can also run
@@ -139,9 +139,9 @@ typedef struct BackgroundWorker
 
   <para>
    <structfield>bgw_start_time</structfield> is the server state during which
-   <command>postgres</command> should start the process; it can be one of
+   <application>postgres</application> should start the process; it can be one of
    <literal>BgWorkerStart_PostmasterStart</literal> (start as soon as
-   <command>postgres</command> itself has finished its own initialization; processes
+   <application>postgres</application> itself has finished its own initialization; processes
    requesting this are not eligible for database connections),
    <literal>BgWorkerStart_ConsistentState</literal> (start as soon as a consistent state
    has been reached in a hot standby, allowing processes to connect to
@@ -155,7 +155,7 @@ typedef struct BackgroundWorker
 
   <para>
    <structfield>bgw_restart_time</structfield> is the interval, in seconds, that
-   <command>postgres</command> should wait before restarting the process in
+   <application>postgres</application> should wait before restarting the process in
    the event that it crashes.  It can be any positive value,
    or <literal>BGW_NEVER_RESTART</literal>, indicating not to restart the
    process in case of a crash.
@@ -223,7 +223,7 @@ typedef struct BackgroundWorker
    to any particular database, but shared catalogs can be accessed.
    If <varname>username</varname> is NULL or <varname>useroid</varname> is
    <literal>InvalidOid</literal>, the process will run as the superuser created
-   during <command>initdb</command>. If <literal>BGWORKER_BYPASS_ALLOWCONN</literal>
+   during <application>initdb</application>. If <literal>BGWORKER_BYPASS_ALLOWCONN</literal>
    is specified as <varname>flags</varname> it is possible to bypass the restriction
    to connect to databases not allowing user connections.
    If <literal>BGWORKER_BYPASS_ROLELOGINCHECK</literal> is specified as
@@ -265,7 +265,7 @@ typedef struct BackgroundWorker
    <function>WaitLatch()</function>. Make sure the
    <literal>WL_POSTMASTER_DEATH</literal> flag is set when calling that function, and
    verify the return code for a prompt exit in the emergency case that
-   <command>postgres</command> itself has terminated.
+   <application>postgres</application> itself has terminated.
   </para>
 
   <para>

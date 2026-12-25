@@ -280,7 +280,7 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
      <listitem>
       <para>
        Runs additional tests for enabling data checksums which inject faults
-       to cause re-tries in the processing, as well as tests that run pgbench
+       to cause re-tries in the processing, as well as tests that run <application>pgbench</application>
        concurrently and randomly restarts the cluster.  Some of these test
        suites require injection points enabled in the installation.
        <literal>checksum_extended</literal> is an extended version with
@@ -349,8 +349,8 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
       <para>
        Runs an additional test suite in
        <filename>src/bin/pg_upgrade/t/002_pg_upgrade.pl</filename> which
-       cycles the regression database through <command>pg_dump</command>/
-       <command>pg_restore</command>.  Not enabled by default because it
+       cycles the regression database through <application>pg_dump</application>/
+       <application>pg_restore</application>.  Not enabled by default because it
        is resource-intensive.
       </para>
      </listitem>
@@ -431,7 +431,7 @@ make check-world PG_TEST_EXTRA='kerberos ldap ssl load_balance libpq_encryption'
    <para>
     By default, tests using a temporary installation use the
     locale defined in the current environment and the corresponding
-    database encoding as determined by <command>initdb</command>.  It
+    database encoding as determined by <application>initdb</application>.  It
     can be useful to test different locales by setting the appropriate
     environment variables, for example:
 <screen>
@@ -544,7 +544,7 @@ make check LANG=C ENCODING=EUC_JP
    </para>
 
    <para>
-    Extra options can be passed to the various <command>initdb</command>
+    Extra options can be passed to the various <application>initdb</application>
     commands that are run internally during test setup using the environment
     variable <envar>PG_TEST_INITDB_EXTRA_OPTS</envar>.  For example, to run a
     test with checksums enabled and a custom WAL segment size and
@@ -699,7 +699,7 @@ make check NO_LOCALE=1
      locale setup is determined by the existing installation.  To
      change it, initialize the database cluster with a different
      locale by passing the appropriate options
-     to <command>initdb</command>.
+     to <application>initdb</application>.
     </para>
 
     <para>

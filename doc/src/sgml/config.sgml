@@ -335,7 +335,7 @@ UPDATE pg_settings SET setting = reset_val WHERE name = 'configuration_parameter
       <listitem>
       <para>
        During server startup, parameter settings can be
-       passed to the <command>postgres</command> command via the
+       passed to the <application>postgres</application> command via the
        <option>-c name=value</option> command-line parameter, or its equivalent
        <option>--name=value</option> variation.  For example,
 <programlisting>
@@ -355,7 +355,7 @@ postgres -c log_connections=all --log-destination='syslog'
       Settings established in this way constitute defaults for the life
       of the session, but do not affect other sessions.
       For historical reasons, the format of <envar>PGOPTIONS</envar> is
-      similar to that used when launching the <command>postgres</command>
+      similar to that used when launching the <application>postgres</application>
       command; specifically, the <option>-c</option>, or prepended
       <literal>--</literal>, before the name must be specified. For example,
 <programlisting>
@@ -544,7 +544,7 @@ include_dir 'conf.d'
        <para>
          Specifies the main server configuration file
          (customarily called <filename>postgresql.conf</filename>).
-         This parameter can only be set on the <command>postgres</command> command line.
+         This parameter can only be set on the <application>postgres</application> command line.
        </para>
       </listitem>
      </varlistentry>
@@ -622,7 +622,7 @@ include_dir 'conf.d'
 
      <para>
       If you wish to keep the configuration files elsewhere than the
-      data directory, the <command>postgres</command> <option>-D</option>
+      data directory, the <application>postgres</application> <option>-D</option>
       command-line option or <envar>PGDATA</envar> environment variable
       must point to the directory containing the configuration files,
       and the <varname>data_directory</varname> parameter must be set in
@@ -640,7 +640,7 @@ include_dir 'conf.d'
       <varname>hba_file</varname>, <varname>ident_file</varname> and/or
       <varname>hosts_file</varname>.
       <varname>config_file</varname> can only be specified on the
-      <command>postgres</command> command line, but the others can be
+      <application>postgres</application> command line, but the others can be
       set within the main configuration file.  If all four parameters plus
       <varname>data_directory</varname> are explicitly set, then it is not necessary
       to specify <option>-D</option> or <envar>PGDATA</envar>.
@@ -648,7 +648,7 @@ include_dir 'conf.d'
 
      <para>
       When setting any of these parameters, a relative path will be interpreted
-      with respect to the directory in which <command>postgres</command>
+      with respect to the directory in which <application>postgres</application>
       is started.
      </para>
    </sect1>
@@ -9510,7 +9510,7 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
         <para>
          Specifies the number of backend slots to reserve for autovacuum worker
          processes.  The default is typically 16 slots, but might be less if
-         your kernel settings will not support it (as determined during initdb).
+         your kernel settings will not support it (as determined during <application>initdb</application>).
          This parameter can only be set at server start.
         </para>
         <para>

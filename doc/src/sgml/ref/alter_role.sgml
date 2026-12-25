@@ -109,7 +109,7 @@ ALTER ROLE { <replaceable class="parameter">role_specification</replaceable> | A
    Whenever the role subsequently
    starts a new session, the specified value becomes the session
    default, overriding whatever setting is present in
-   <filename>postgresql.conf</filename> or has been received from the <command>postgres</command>
+   <filename>postgresql.conf</filename> or has been received from the <application>postgres</application>
    command line. This only happens at login time; executing
    <link linkend="sql-set-role"><command>SET ROLE</command></link> or
    <link linkend="sql-set-session-authorization"><command>SET SESSION AUTHORIZATION</command></link> does not cause new

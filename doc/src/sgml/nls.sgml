@@ -73,7 +73,7 @@
     name is either the name of the program it accompanies, or the
     language the file is for, depending on the situation.  This is a
     bit confusing.  Examples are <filename>psql.po</filename> (PO file
-    for psql) or <filename>fr.mo</filename> (MO file in French).
+    for <application>psql</application>) or <filename>fr.mo</filename> (MO file in French).
    </para>
 
    <para>

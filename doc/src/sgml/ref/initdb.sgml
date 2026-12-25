@@ -36,7 +36,7 @@ PostgreSQL documentation
  <refsect1 id="r1-app-initdb-1">
   <title>Description</title>
   <para>
-   <command>initdb</command> creates a new
+   <application>initdb</application> creates a new
    <productname>PostgreSQL</productname> <glossterm linkend="glossary-db-cluster">database cluster</glossterm>.
   </para>
 
@@ -58,26 +58,26 @@ PostgreSQL documentation
   </para>
 
   <para>
-   Although <command>initdb</command> will attempt to create the
+   Although <application>initdb</application> will attempt to create the
    specified data directory, it might not have permission if the parent
    directory of the desired data directory is root-owned. To initialize
    in such a setup, create an empty data directory as root, then use
    <command>chown</command> to assign ownership of that directory to the
    database user account, then <command>su</command> to become the
-   database user to run <command>initdb</command>.
+   database user to run <application>initdb</application>.
   </para>
 
   <para>
-   <command>initdb</command> must be run as the user that will own the
+   <application>initdb</application> must be run as the user that will own the
    server process, because the server needs to have access to the
-   files and directories that <command>initdb</command> creates.
+   files and directories that <application>initdb</application> creates.
    Since the server cannot be run as root, you must not run
-   <command>initdb</command> as root either.  (It will in fact refuse
+   <application>initdb</application> as root either.  (It will in fact refuse
    to do so.)
   </para>
 
   <para>
-    For security reasons the new cluster created by <command>initdb</command>
+    For security reasons the new cluster created by <application>initdb</application>
     will only be accessible by the cluster owner by default.  The
     <option>--allow-group-access</option> option allows any user in the same
     group as the cluster owner to read files in the cluster.  This is useful
@@ -85,15 +85,15 @@ PostgreSQL documentation
   </para>
 
   <para>
-   <command>initdb</command> initializes the database cluster's default locale
+   <application>initdb</application> initializes the database cluster's default locale
    and character set encoding. These can also be set separately for each
-   database when it is created. <command>initdb</command> determines those
+   database when it is created. <application>initdb</application> determines those
    settings for the template databases, which will serve as the default for
    all other databases.
   </para>
 
   <para>
-   By default, <command>initdb</command> uses the locale provider
+   By default, <application>initdb</application> uses the locale provider
    <literal>libc</literal> (see <xref linkend="locale-providers"/>). The
    <literal>libc</literal> locale provider takes the locale settings from the
    environment, and determines the encoding from the locale settings.
@@ -109,17 +109,17 @@ PostgreSQL documentation
   </para>
 
   <para>
-   Alternatively, <command>initdb</command> can use the ICU library to provide
+   Alternatively, <application>initdb</application> can use the ICU library to provide
    locale services by specifying <literal>--locale-provider=icu</literal>. The
    server must be built with ICU support. To choose the specific ICU locale ID
    to apply, use the option <option>--icu-locale</option>.  Note that for
    implementation reasons and to support legacy code,
-   <command>initdb</command> will still select and initialize libc locale
+   <application>initdb</application> will still select and initialize libc locale
    settings when the ICU locale provider is used.
   </para>
 
   <para>
-   When <command>initdb</command> runs, it will print out the locale settings
+   When <application>initdb</application> runs, it will print out the locale settings
    it has chosen.  If you have complex requirements or specified multiple
    options, it is advisable to check that the result matches what was
    intended.
@@ -154,7 +154,7 @@ PostgreSQL documentation
        </para>
 
        <para>
-        <command>initdb</command> will
+        <application>initdb</application> will
         prepopulate <filename>pg_hba.conf</filename> entries using the
         specified authentication method for non-replication as well as
         replication connections.
@@ -196,10 +196,10 @@ PostgreSQL documentation
        <para>
         This option specifies the directory where the database cluster
         should be stored. This is the only information required by
-        <command>initdb</command>, but you can avoid writing it by
+        <application>initdb</application>, but you can avoid writing it by
         setting the <envar>PGDATA</envar> environment variable, which
         can be convenient since the database server
-        (<command>postgres</command>) can find the data
+        (<application>postgres</application>) can find the data
         directory later by the same variable.
        </para>
       </listitem>
@@ -233,7 +233,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         Allows users in the same group as the cluster owner to read all cluster
-        files created by <command>initdb</command>.  This option is ignored
+        files created by <application>initdb</application>.  This option is ignored
         on <productname>Windows</productname> as it does not support
         <acronym>POSIX</acronym>-style group permissions.
        </para>
@@ -289,7 +289,7 @@ PostgreSQL documentation
        <para>
         Sets the default locale for the database cluster.  If this
         option is not specified, the locale is inherited from the
-        environment that <command>initdb</command> runs in. Locale
+        environment that <application>initdb</application> runs in. Locale
         support is described in <xref linkend="locale"/>.
        </para>
        <para>
@@ -362,7 +362,7 @@ PostgreSQL documentation
       <term><option>--pwfile=<replaceable>filename</replaceable></option></term>
       <listitem>
        <para>
-        Makes <command>initdb</command> read the bootstrap superuser's password
+        Makes <application>initdb</application> read the bootstrap superuser's password
         from a file.  The first line of the file is taken as the password.
        </para>
       </listitem>
@@ -387,7 +387,7 @@ PostgreSQL documentation
         Sets the user name of the
         <glossterm linkend="glossary-bootstrap-superuser">bootstrap superuser</glossterm>.
         This defaults to the name of the operating-system user running
-        <command>initdb</command>.
+        <application>initdb</application>.
        </para>
       </listitem>
      </varlistentry>
@@ -397,7 +397,7 @@ PostgreSQL documentation
       <term><option>--pwprompt</option></term>
       <listitem>
        <para>
-        Makes <command>initdb</command> prompt for a password
+        Makes <application>initdb</application> prompt for a password
         to give the bootstrap superuser. If you don't plan on using password
         authentication, this is not important.  Otherwise you won't be
         able to use password authentication until you have a password
@@ -450,7 +450,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         Forcibly set the server parameter <replaceable>name</replaceable>
-        to <replaceable>value</replaceable> during <command>initdb</command>,
+        to <replaceable>value</replaceable> during <application>initdb</application>,
         and also install that setting in the
         generated <filename>postgresql.conf</filename> file,
         so that it will apply during future server runs.
@@ -468,7 +468,7 @@ PostgreSQL documentation
        <para>
         Print debugging output from the bootstrap backend and a few other
         messages of lesser interest for the general public.
-        The bootstrap backend is the program <command>initdb</command>
+        The bootstrap backend is the program <application>initdb</application>
         uses to create the catalog tables.  This option generates a tremendous
         amount of extremely boring output.
        </para>
@@ -490,7 +490,7 @@ PostgreSQL documentation
       <term><option>-L <replaceable class="parameter">directory</replaceable></option></term>
       <listitem>
        <para>
-        Specifies where <command>initdb</command> should find
+        Specifies where <application>initdb</application> should find
         its input files to initialize the database cluster.  This is
         normally not necessary.  You will be told if you need to
         specify their location explicitly.
@@ -503,7 +503,7 @@ PostgreSQL documentation
       <term><option>--no-clean</option></term>
       <listitem>
        <para>
-        By default, when <command>initdb</command>
+        By default, when <application>initdb</application>
         determines that an error prevented it from completely creating the database
         cluster, it removes any files it might have created before discovering
         that it cannot finish the job. This option inhibits tidying-up and is
@@ -517,8 +517,8 @@ PostgreSQL documentation
       <term><option>--no-sync</option></term>
       <listitem>
        <para>
-        By default, <command>initdb</command> will wait for all files to be
-        written safely to disk.  This option causes <command>initdb</command>
+        By default, <application>initdb</application> will wait for all files to be
+        written safely to disk.  This option causes <application>initdb</application>
         to return without waiting, which is faster, but means that a
         subsequent operating system crash can leave the data directory
         corrupt.  Generally, this option is useful for testing, but should not
@@ -531,8 +531,8 @@ PostgreSQL documentation
       <term><option>--no-sync-data-files</option></term>
       <listitem>
        <para>
-        By default, <command>initdb</command> safely writes all database files
-        to disk.  This option instructs <command>initdb</command> to skip
+        By default, <application>initdb</application> safely writes all database files
+        to disk.  This option instructs <application>initdb</application> to skip
         synchronizing all files in the individual database directories, the
         database directories themselves, and the tablespace directories, i.e.,
         everything in the <filename>base</filename> subdirectory and any other
@@ -558,10 +558,10 @@ PostgreSQL documentation
       <term><option>--no-instructions</option></term>
       <listitem>
        <para>
-        By default, <command>initdb</command> will write instructions for how
+        By default, <application>initdb</application> will write instructions for how
         to start the cluster at the end of its output. This option causes
         those instructions to be left out. This is primarily intended for use
-        by tools that wrap <command>initdb</command> in platform-specific
+        by tools that wrap <application>initdb</application> in platform-specific
         behavior, where those instructions are likely to be incorrect.
        </para>
       </listitem>
@@ -584,7 +584,7 @@ PostgreSQL documentation
       <listitem>
        <para>
         When set to <literal>fsync</literal>, which is the default,
-        <command>initdb</command> will recursively open and synchronize all
+        <application>initdb</application> will recursively open and synchronize all
         files in the data directory.  The search for files will follow symbolic
         links for the WAL directory and each configured tablespace.
        </para>
@@ -692,7 +692,7 @@ PostgreSQL documentation
   <title>Notes</title>
 
   <para>
-   <command>initdb</command> can also be invoked via
+   <application>initdb</application> can also be invoked via
    <command>pg_ctl initdb</command>.
   </para>
  </refsect1>

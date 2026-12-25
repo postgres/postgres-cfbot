@@ -127,7 +127,7 @@ CREATE DATABASE <replaceable>name</replaceable>;
    execute the <command>CREATE DATABASE</command> command, the
    question remains how the <emphasis>first</emphasis> database at any given
    site can be created. The first database is always created by the
-   <command>initdb</command> command when the data storage area is
+   <application>initdb</application> command when the data storage area is
    initialized. (See <xref linkend="creating-cluster"/>.)  This
    database is called
    <literal>postgres</literal>.<indexterm><primary>postgres</primary></indexterm> So to
@@ -157,17 +157,17 @@ CREATE DATABASE <replaceable>name</replaceable>;
   <para>
    As a convenience, there is a program you can
    execute from the shell to create new databases,
-   <command>createdb</command>.<indexterm><primary>createdb</primary></indexterm>
+   <application>createdb</application>.<indexterm><primary>createdb</primary></indexterm>
 
 <synopsis>
 createdb <replaceable class="parameter">dbname</replaceable>
 </synopsis>
 
-   <command>createdb</command> does no magic. It connects to the <literal>postgres</literal>
+   <application>createdb</application> does no magic. It connects to the <literal>postgres</literal>
    database and issues the <command>CREATE DATABASE</command> command,
    exactly as described above.
    The <xref linkend="app-createdb"/> reference page contains the invocation
-   details. Note that <command>createdb</command> without any arguments will create
+   details. Note that <application>createdb</application> without any arguments will create
    a database with the current user name.
   </para>
 
@@ -233,7 +233,7 @@ createdb -O <replaceable>rolename</replaceable> <replaceable>dbname</replaceable
    database (one where no user-defined objects exist and where the system
    objects have not been altered) that contains none of the site-local additions in
    <literal>template1</literal>.  This is particularly handy when restoring a
-   <literal>pg_dump</literal> dump: the dump script should be restored in a
+   <application>pg_dump</application> dump: the dump script should be restored in a
    pristine database to ensure that one recreates the correct contents
    of the dumped database, without conflicting with objects that
    might have been added to <literal>template1</literal> later on.
@@ -372,7 +372,7 @@ DROP DATABASE <replaceable>name</replaceable>;
 <synopsis>
 dropdb <replaceable class="parameter">dbname</replaceable>
 </synopsis>
-   (Unlike <command>createdb</command>, it is not the default action to drop
+   (Unlike <application>createdb</application>, it is not the default action to drop
    the database with the current user name.)
   </para>
  </sect1>

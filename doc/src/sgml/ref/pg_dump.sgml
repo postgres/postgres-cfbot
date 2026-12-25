@@ -200,7 +200,7 @@ PostgreSQL documentation
        <para>
         This option is ignored when emitting an archive (non-text) output
         file.  For the archive formats, you can specify the option when you
-        call <command>pg_restore</command>.
+        call <application>pg_restore</application>.
        </para>
       </listitem>
      </varlistentry>
@@ -232,7 +232,7 @@ PostgreSQL documentation
        <para>
         This option is ignored when emitting an archive (non-text) output
         file.  For the archive formats, you can specify the option when you
-        call <command>pg_restore</command>.
+        call <application>pg_restore</application>.
        </para>
       </listitem>
      </varlistentry>
@@ -296,7 +296,7 @@ PostgreSQL documentation
         file based output formats, in which case the standard output is used.
         It must be given for the directory output format however, where it
         specifies the target directory instead of a file. In this case the
-        directory is created by <command>pg_dump</command> unless the directory
+        directory is created by <application>pg_dump</application> unless the directory
         exists and is empty.
        </para>
       </listitem>
@@ -486,7 +486,7 @@ PostgreSQL documentation
        <para>
         This option is ignored when emitting an archive (non-text) output
         file.  For the archive formats, you can specify the option when you
-        call <command>pg_restore</command>.
+        call <application>pg_restore</application>.
        </para>
       </listitem>
      </varlistentry>
@@ -742,7 +742,7 @@ PostgreSQL documentation
        <para>
         This option is ignored when emitting an archive (non-text) output
         file.  For the archive formats, you can specify the option when you
-        call <command>pg_restore</command>.
+        call <application>pg_restore</application>.
        </para>
       </listitem>
      </varlistentry>
@@ -1131,9 +1131,9 @@ PostgreSQL documentation
       <term><option>--no-sync</option></term>
       <listitem>
        <para>
-        By default, <command>pg_dump</command> will wait for all files
+        By default, <application>pg_dump</application> will wait for all files
         to be written safely to disk.  This option causes
-        <command>pg_dump</command> to return without waiting, which is
+        <application>pg_dump</application> to return without waiting, which is
         faster, but means that a subsequent operating system crash can leave
         the dump corrupt.  Generally, this option is useful for testing
         but should not be used when dumping data from production installation.
@@ -1153,7 +1153,7 @@ PostgreSQL documentation
        <para>
         This option is ignored when emitting an archive (non-text) output
         file.  For the archive formats, you can specify the option when you
-        call <command>pg_restore</command>.
+        call <application>pg_restore</application>.
        </para>
       </listitem>
      </varlistentry>
@@ -1170,7 +1170,7 @@ PostgreSQL documentation
        <para>
         This option is ignored when emitting an archive (non-text) output
         file.  For the archive formats, you can specify the option when you
-        call <command>pg_restore</command>.
+        call <application>pg_restore</application>.
        </para>
       </listitem>
      </varlistentry>
@@ -1325,7 +1325,7 @@ PostgreSQL documentation
 
        <para>
         This option will make no difference if there are no read-write
-        transactions active when pg_dump is started.  If read-write
+        transactions active when <application>pg_dump</application> is started.  If read-write
         transactions are active, the start of the dump may be delayed for an
         indeterminate length of time.  Once running, performance with or
         without the switch is the same.
@@ -1688,7 +1688,7 @@ CREATE DATABASE foo WITH TEMPLATE template0;
 
   <para>
    When <option>--statistics</option> is specified,
-   <command>pg_dump</command> will include most optimizer statistics in the
+   <application>pg_dump</application> will include most optimizer statistics in the
    resulting dump file.  This does not include all statistics, such as
    custom statistics added by an extension, or statistics collected by the
    cumulative statistics system. Therefore, it may still be useful to
