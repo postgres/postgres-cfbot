@@ -145,6 +145,37 @@
 #define PROGRESS_CREATEIDX_COMMAND_REINDEX		3
 #define PROGRESS_CREATEIDX_COMMAND_REINDEX_CONCURRENTLY	4
 
+/* Progress parameters for REINDEX TABLE */
+/* 3, 4 and 5 reserved for "waitfor" metrics */
+#define PROGRESS_REINDEXTBL_COMMAND				0
+#define PROGRESS_REINDEXTBL_PHASE			    6
+#define PROGRESS_REINDEXTBL_INDEXES_TOTAL		7
+#define PROGRESS_REINDEXTBL_INDEXES_CREATED		8
+#define PROGRESS_REINDEXTBL_INDEXES_BUILT		9
+#define PROGRESS_REINDEXTBL_INDEXES_VALIDATED	10
+
+/* Values of PROGRESS_REINDEXTBL_COMMAND */
+#define PROGRESS_REINDEXTBL_COMMAND_REINDEX		1
+#define PROGRESS_REINDEXTBL_COMMAND_REINDEX_CONCURRENTLY	2
+
+/*
+ * Phases of PROGRESS_REINDEXTBL
+ *
+ * If CREATE, BUILD or VALIDATE is reported, the progress of an individual
+ * index is being reported via PROGRESS_COMMAND_CREATE_INDEX command. Besides
+ * that, we only reuse values WAIT_1, WAIT_2, WAIT_4 and WAIT_5 of
+ * PROGRESS_CREATEIDX_PHASE parameter, which are not index specific.
+ *
+ * XXX Do we need a separate phase for other index specific activities that
+ * are not reported by PROGRESS_CREATEIDX, e.g. index_concurrently_set_dead()?
+ * Not sure.
+ */
+/* WAIT_1 */
+#define PROGRESS_REINDEXTBL_PHASE_CREATE		2
+/* WAIT_2 */
+#define PROGRESS_REINDEXTBL_PHASE_BUILD			4
+#define PROGRESS_REINDEXTBL_PHASE_VALIDATE		5
+
 /* Lock holder wait counts */
 #define PROGRESS_WAITFOR_TOTAL					3
 #define PROGRESS_WAITFOR_DONE					4
