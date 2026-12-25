@@ -190,6 +190,22 @@ int128_sub_int64(INT128 *i128, int64 v)
 }
 
 /*
+ * Negate an INT128 variable.  The caller must ensure that the value is not
+ * the minimum signed 128-bit integer, whose negation is not representable.
+ */
+static inline void
+int128_negate(INT128 *i128)
+{
+#if USE_NATIVE_INT128
+	*i128 = -*i128;
+#else
+	i128->hi = ~i128->hi;
+	i128->lo = ~i128->lo;
+	int128_add_int64(i128, 1);
+#endif
+}
+
+/*
  * INT64_HI_INT32 extracts the most significant 32 bits of int64 as int32.
  * INT64_LO_UINT32 extracts the least significant 32 bits as uint32.
  */
