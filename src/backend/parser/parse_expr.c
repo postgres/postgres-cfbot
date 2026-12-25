@@ -2704,7 +2704,8 @@ transformWholeRowRef(ParseState *pstate, ParseNamespaceItem *nsitem,
 		rowexpr = makeNode(RowExpr);
 		rowexpr->args = fields;
 		rowexpr->row_typeid = RECORDOID;
-		rowexpr->row_format = COERCE_IMPLICIT_CAST;
+		/* show a cast, as a bare ROW() reads back as a row comparison */
+		rowexpr->row_format = COERCE_EXPLICIT_CAST;
 		rowexpr->colnames = copyObject(nsitem->p_names->colnames);
 		rowexpr->location = location;
 
