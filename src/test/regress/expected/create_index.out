@@ -2905,8 +2905,9 @@ ERROR:  relation "concur_reindex_ddl_ind2" does not exist
 DROP TABLE concur_reindex_ddl_tab;
 DROP FUNCTION concur_reindex_ddl_im(int);
 DROP FUNCTION concur_reindex_ddl_f();
--- Same, with the function called when the index definitions are created.
--- This involves phase 1 of REINDEX CONCURRENTLY.
+-- Same, with the function called with a constant argument.  Phase 1 of
+-- REINDEX CONCURRENTLY does not const-simplify index expressions, so the
+-- function is only called in phase 2, leaving invalid indexes behind.
 CREATE TABLE concur_reindex_ddl_tab (i int);
 INSERT INTO concur_reindex_ddl_tab VALUES (1);
 CREATE FUNCTION concur_reindex_ddl_f() RETURNS void LANGUAGE plpgsql AS
@@ -2930,15 +2931,28 @@ SELECT c.relname, i.indisvalid FROM pg_index i
   JOIN pg_class c ON c.oid = i.indexrelid
   WHERE i.indrelid = 'concur_reindex_ddl_tab'::regclass
   ORDER BY c.relname COLLATE "C";
-         relname         | indisvalid 
--------------------------+------------
- concur_reindex_ddl_ind1 | t
- concur_reindex_ddl_ind2 | t
-(2 rows)
+            relname            | indisvalid 
+-------------------------------+------------
+ concur_reindex_ddl_ind1       | t
+ concur_reindex_ddl_ind1_ccnew | f
+ concur_reindex_ddl_ind2       | t
+ concur_reindex_ddl_ind2_ccnew | f
+(4 rows)
 
 DROP TABLE concur_reindex_ddl_tab;
 DROP FUNCTION concur_reindex_ddl_im(int);
 DROP FUNCTION concur_reindex_ddl_f();
+-- REINDEX CONCURRENTLY keeps a predicate that simplifies to true
+CREATE TABLE concur_reindex_pred_tab (a int);
+CREATE INDEX concur_reindex_pred_ind ON concur_reindex_pred_tab (a) WHERE 1 = 1;
+REINDEX INDEX CONCURRENTLY concur_reindex_pred_ind;
+SELECT pg_get_indexdef('concur_reindex_pred_ind'::regclass);
+                                           pg_get_indexdef                                            
+------------------------------------------------------------------------------------------------------
+ CREATE INDEX concur_reindex_pred_ind ON public.concur_reindex_pred_tab USING btree (a) WHERE (1 = 1)
+(1 row)
+
+DROP TABLE concur_reindex_pred_tab;
 -- Partitions
 -- Create some partitioned tables
 CREATE TABLE concur_reindex_part (c1 int, c2 int) PARTITION BY RANGE (c1);

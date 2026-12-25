@@ -2868,6 +2868,26 @@ eval_const_expressions(PlannerInfo *root, Node *node)
 	return eval_const_expressions_mutator(node, &context);
 }
 
+/*
+ * simplify_index_predicate
+ *
+ * Const-simplify and canonicalize an implicit-AND index predicate, in the
+ * same way that preprocess_expression() processes qual clauses.  The result
+ * is NIL if the predicate simplifies to true.
+ *
+ * "root" can be passed as NULL, as for eval_const_expressions.
+ */
+List *
+simplify_index_predicate(PlannerInfo *root, List *predicate)
+{
+	Expr	   *pred = make_ands_explicit(predicate);
+
+	pred = (Expr *) eval_const_expressions(root, (Node *) pred);
+	pred = canonicalize_qual(pred, false);
+
+	return make_ands_implicit(pred);
+}
+
 #define MIN_ARRAY_SIZE_FOR_HASHED_SAOP 9
 /*--------------------
  * convert_saop_to_hashed_saop
@@ -4450,7 +4470,7 @@ eval_const_expressions_mutator(Node *node,
 
 						case IS_FALSE:
 						case IS_NOT_TRUE:
-							return (Node *) make_notclause((Expr *) arg);
+							return negate_clause(arg);
 
 						case IS_UNKNOWN:
 							return makeBoolConst(false, false);

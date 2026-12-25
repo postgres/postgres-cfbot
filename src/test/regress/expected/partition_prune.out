@@ -5145,3 +5145,30 @@ select * from (select a, b from phv_boolpart) t
 (2 rows)
 
 drop table phv_boolpart;
+--
+-- Check that partition key expressions and partition constraints are
+-- simplified using NOT NULL constraints, as query expressions are
+--
+create table coalesce_part (a int not null) partition by range ((coalesce(a, 0)));
+create table coalesce_part1 partition of coalesce_part for values from (0) to (10);
+create table coalesce_part2 partition of coalesce_part for values from (10) to (20);
+-- partition pruning
+explain (costs off) select * from coalesce_part where coalesce(a, 0) = 5;
+                QUERY PLAN                
+------------------------------------------
+ Seq Scan on coalesce_part1 coalesce_part
+   Filter: (a = 5)
+(2 rows)
+
+-- constraint exclusion
+set constraint_exclusion to 'on';
+explain (costs off) select * from coalesce_part1 where coalesce(a, 0) = 15;
+             QUERY PLAN             
+------------------------------------
+ Result
+   Replaces: Scan on coalesce_part1
+   One-Time Filter: false
+(3 rows)
+
+reset constraint_exclusion;
+drop table coalesce_part;
