@@ -345,3 +345,34 @@ insert into big5_inputs  values
 select description, inbytes, (test_conv(inbytes, 'big5', 'big5')).* from big5_inputs;
 -- Test conversions from Big5
 select description, inbytes, (test_conv(inbytes, 'big5', 'utf8')).* from big5_inputs;
+
+--
+-- UHC
+--
+CREATE TABLE uhc_inputs (inbytes bytea, description text);
+insert into uhc_inputs  values
+  ('\x666f6f',		'valid, pure ASCII'),
+  ('\x666f6fb0a1',	'valid'),
+  ('\x8141',		'valid, trail byte 0x41'),
+  ('\x815a',		'valid, trail byte 0x5a'),
+  ('\x8161',		'valid, trail byte 0x61'),
+  ('\x817a',		'valid, trail byte 0x7a'),
+  ('\x8181',		'valid, trail byte 0x81'),
+  ('\x81fe',		'valid, trail byte 0xfe'),
+  ('\xfea1',		'valid, lead byte 0xfe'),
+  ('\x8041',		'invalid, lead byte 0x80'),
+  ('\xff41',		'invalid, lead byte 0xff'),
+  ('\x8140',		'invalid, trail byte 0x40'),
+  ('\x815b',		'invalid, trail byte 0x5b'),
+  ('\x8160',		'invalid, trail byte 0x60'),
+  ('\x817b',		'invalid, trail byte 0x7b'),
+  ('\x8180',		'invalid, trail byte 0x80'),
+  ('\x81ff',		'invalid, trail byte 0xff'),
+  ('\x8d20',		'invalid, trail byte 0x20'),
+  ('\x666f6f8100',	'invalid, NUL byte'),
+  ('\x666f6f81',	'incomplete char at end');
+
+-- Test UHC verification
+select description, inbytes, (test_conv(inbytes, 'uhc', 'uhc')).* from uhc_inputs;
+-- Test conversions from UHC
+select description, inbytes, (test_conv(inbytes, 'uhc', 'utf8')).* from uhc_inputs;
