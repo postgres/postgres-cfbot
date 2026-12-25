@@ -1106,17 +1106,11 @@ appendReloptionsArray(PQExpBuffer buffer, const char *reloptions,
 		appendPQExpBuffer(buffer, "%s%s=", prefix, fmtId(name));
 
 		/*
-		 * In general we need to quote the value; but to avoid unnecessary
-		 * clutter, do not quote if it is an identifier that would not need
-		 * quoting.  (We could also allow numbers, but that is a bit trickier
-		 * than it looks --- for example, are leading zeroes significant?  We
-		 * don't want to assume very much here about what custom reloptions
-		 * might mean.)
+		 * Always quote the value.  Unquoted, it would be parsed as an
+		 * identifier and truncated to the NAMEDATALEN of the server reading
+		 * it.
 		 */
-		if (strcmp(fmtId(value), value) == 0)
-			appendPQExpBufferStr(buffer, value);
-		else
-			appendStringLiteral(buffer, value, encoding, std_strings);
+		appendStringLiteral(buffer, value, encoding, std_strings);
 	}
 
 	free(options);

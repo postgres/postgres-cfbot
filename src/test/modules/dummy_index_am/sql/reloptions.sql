@@ -49,6 +49,13 @@ ALTER INDEX dummy_test_idx RESET (option_string_val);
 ALTER INDEX dummy_test_idx RESET (option_string_null);
 SELECT unnest(reloptions) FROM pg_class WHERE relname = 'dummy_test_idx';
 
+-- Values are quoted when deparsed, so long ones survive an index rebuild
+ALTER INDEX dummy_test_idx SET (option_string_null = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+SELECT pg_get_indexdef('dummy_test_idx'::regclass);
+ALTER TABLE dummy_test_tab ALTER COLUMN i TYPE int4 USING i + 0;
+SELECT unnest(reloptions) FROM pg_class WHERE relname = 'dummy_test_idx';
+ALTER INDEX dummy_test_idx RESET (option_string_null);
+
 -- Cross-type checks for reloption values
 -- Integer
 ALTER INDEX dummy_test_idx SET (option_int = 3.3); -- ok
