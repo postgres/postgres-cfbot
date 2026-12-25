@@ -2328,8 +2328,10 @@ PgStat_Counter
 PgStat_EntryRef
 PgStat_EntryRefHashEntry
 PgStat_FetchConsistency
+PgStat_FlushResult
 PgStat_FunctionCallUsage
 PgStat_FunctionCounts
+PgStat_FunctionStatus
 PgStat_HashKey
 PgStat_IO
 PgStat_IndexCounts
@@ -2346,6 +2348,8 @@ PgStat_ShmemControl
 PgStat_Snapshot
 PgStat_SnapshotEntry
 PgStat_StatCustomFixedEntry
+PgStat_StatCustomVarCountsNonTxn
+PgStat_StatCustomVarCountsTxn
 PgStat_StatCustomVarEntry
 PgStat_StatDBEntry
 PgStat_StatFuncEntry
@@ -4131,10 +4135,13 @@ pgsa_stash_name_table_hash
 pgsa_writer_context
 pgsocket
 pgsql_thing_t
+pgssDeallocEntry
 pgssEntry
 pgssGlobalStats
 pgssHashKey
+pgssPendingEntry
 pgssQueryState
+pgssSharedEntry
 pgssSharedState
 pgssStoreKind
 pgssVersion
