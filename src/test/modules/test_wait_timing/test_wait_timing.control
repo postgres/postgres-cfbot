@@ -1,0 +1,4 @@
+comment = 'Tests for the local wait event buffer'
+default_version = '1.0'
+module_pathname = '$libdir/test_wait_timing'
+relocatable = true

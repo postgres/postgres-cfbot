@@ -23,6 +23,7 @@
 #include "storage/procsignal.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
+#include "utils/wait_event.h"
 
 volatile sig_atomic_t ConfigReloadPending = false;
 volatile sig_atomic_t ShutdownRequestPending = false;
@@ -48,6 +49,13 @@ ProcessMainLoopInterrupts(void)
 	/* Perform logging of memory contexts of this process */
 	if (LogMemoryContextPending)
 		ProcessLogMemoryContextInterrupt();
+
+	/*
+	 * Deliver buffered wait event records, if a drain was requested.  Done
+	 * last, so that a consumer error cannot cause other pending interrupts to
+	 * be missed.
+	 */
+	pgstat_drain_wait_events_if_pending();
 }
 
 /*
