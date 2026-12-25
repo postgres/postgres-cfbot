@@ -1253,9 +1253,14 @@ if not pamopt.disabled()
 
     if pam_header_found
       cdata.set('USE_PAM', 1)
+      if cc.has_function('pam_start_confdir', dependencies: pam,
+              args: test_c_args, include_directories: postgres_inc)
+        cdata.set('HAVE_PAM_START_CONFDIR', 1)
+      endif
     else
       pam = not_found_dep
     endif
+
   endif
 else
   pam = not_found_dep

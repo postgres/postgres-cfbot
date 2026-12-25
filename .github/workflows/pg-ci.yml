@@ -59,7 +59,7 @@ env:
 
   PGCTLTIMEOUT: 120  # avoids spurious failures during parallel tests
   TEMP_CONFIG: ${{ github.workspace }}/src/tools/ci/pg_ci_base.conf
-  PG_TEST_EXTRA: kerberos ldap ssl libpq_encryption load_balance oauth
+  PG_TEST_EXTRA: kerberos ldap ssl libpq_encryption load_balance oauth pam
 
   # Postgres config args for the meson builds, shared between all meson tasks
   # except the 'SanityCheck' task
@@ -620,6 +620,8 @@ jobs:
         env:
           PYTHONCOERCECLOCALE: 0
           LANG: C
+          # Don't test PAM
+          PG_TEST_EXTRA: kerberos ldap ssl libpq_encryption load_balance oauth
         run: *meson_test_world_cmd
 
       # Test running against existing PG instance.
