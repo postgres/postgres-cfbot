@@ -1535,7 +1535,7 @@ pg_get_indexdef_worker(Oid indexrelid, int colno,
 			Oid			tblspc;
 
 			tblspc = get_rel_tablespace(indexrelid);
-			if (OidIsValid(tblspc))
+			if (OidIsValid(tblspc) && tblspc != MyDatabaseTableSpace)
 			{
 				if (isConstraint)
 					appendStringInfoString(&buf, " USING INDEX");
@@ -2469,7 +2469,7 @@ pg_get_constraintdef_worker(Oid constraintId, bool fullCommand,
 					 * state.
 					 */
 					tblspc = get_rel_tablespace(indexId);
-					if (OidIsValid(tblspc))
+					if (OidIsValid(tblspc) && tblspc != MyDatabaseTableSpace)
 						appendStringInfo(&buf, " USING INDEX TABLESPACE %s",
 										 quote_identifier(get_tablespace_name(tblspc)));
 				}
@@ -2577,14 +2577,13 @@ pg_get_constraintdef_worker(Oid constraintId, bool fullCommand,
 					operators[i] = DatumGetObjectId(elems[i]);
 
 				/* pg_get_indexdef_worker does the rest */
-				/* suppress tablespace because pg_dump wants it that way */
 				appendStringInfoString(&buf,
 									   pg_get_indexdef_worker(indexOid,
 															  0,
 															  operators,
 															  false,
 															  false,
-															  false,
+															  fullCommand,
 															  false,
 															  prettyFlags,
 															  false));
