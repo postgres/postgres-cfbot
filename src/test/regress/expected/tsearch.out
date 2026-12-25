@@ -1686,6 +1686,31 @@ SELECT phraseto_tsquery('english', 'PostgreSQL can be extended by the user in ma
  'postgresql' <3> 'extend' <3> 'user' <2> 'mani' <-> 'way'
 (1 row)
 
+-- Distances summed when a stopword is removed must not wrap around
+SELECT to_tsquery('english', 'foo <8192> the <8192> bar');
+     to_tsquery      
+---------------------
+ 'foo' <16384> 'bar'
+(1 row)
+
+SELECT to_tsquery('english', 'foo <16384> the <16384> bar');
+     to_tsquery      
+---------------------
+ 'foo' <16384> 'bar'
+(1 row)
+
+SELECT to_tsquery('english', 'foo <16384> the <16384> the <16384> bar');
+     to_tsquery      
+---------------------
+ 'foo' <16384> 'bar'
+(1 row)
+
+SELECT to_tsquery('english', 'foo <16384> the <16384> bar')::text::tsquery;
+     to_tsquery      
+---------------------
+ 'foo' <16384> 'bar'
+(1 row)
+
 SELECT ts_rank_cd(to_tsvector('english', '
 Day after day, day after day,
   We stuck, nor breath nor motion,
