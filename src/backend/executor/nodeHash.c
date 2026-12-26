@@ -45,6 +45,12 @@
 
 static void ExecHashIncreaseNumBatches(HashJoinTable hashtable);
 static void ExecHashIncreaseNumBuckets(HashJoinTable hashtable);
+static void ExecHashStartDeferring(HashJoinTable hashtable);
+static inline void ExecHashLinkTuple(HashJoinTable hashtable,
+									 HashJoinTuple hashTuple, int bucketno,
+									 Size size);
+static void ExecHashLinkChunk(HashJoinTable hashtable, HashMemoryChunk chunk,
+							  size_t idx);
 static void ExecParallelHashIncreaseNumBatches(HashJoinTable hashtable);
 static void ExecParallelHashIncreaseNumBuckets(HashJoinTable hashtable);
 static void ExecHashBuildSkewHash(HashState *hashstate,
@@ -212,6 +218,8 @@ MultiExecPrivateHash(HashState *node)
 	/* resize the hash table if needed (NTUP_PER_BUCKET exceeded) */
 	if (hashtable->nbuckets != hashtable->nbuckets_optimal)
 		ExecHashIncreaseNumBuckets(hashtable);
+	else
+		ExecHashFinishLinks(hashtable);
 
 	/* Account for the buckets in spaceUsed (reported in EXPLAIN ANALYZE) */
 	hashtable->spaceUsed += hashtable->nbuckets * sizeof(HashJoinTuple);
@@ -516,6 +524,9 @@ ExecHashTableCreate(HashState *state)
 	 * subsidiary hashCxt, batchCxt or spillCxt.
 	 */
 	hashtable = palloc_object(HashJoinTableData);
+	hashtable->link_deferred = false;
+	hashtable->link_switch_left = HJ_LINK_SWITCH_BUCKETS;
+	hashtable->link_from_used = 0;
 	hashtable->nbuckets = nbuckets;
 	hashtable->nbuckets_original = nbuckets;
 	hashtable->nbuckets_optimal = nbuckets;
@@ -1132,6 +1143,7 @@ ExecHashIncreaseNumBatches(HashJoinTable hashtable)
 		   sizeof(HashJoinTuple) * hashtable->nbuckets);
 	oldchunks = hashtable->chunks;
 	hashtable->chunks = NULL;
+	hashtable->link_deferred = false;
 
 	/* so, let's scan through the old chunks, and all tuples in each chunk */
 	while (oldchunks != NULL)
@@ -1163,8 +1175,8 @@ ExecHashIncreaseNumBatches(HashJoinTable hashtable)
 				memcpy(copyTuple, hashTuple, hashTupleSize);
 
 				/* and add it back to the appropriate bucket */
-				copyTuple->next.unshared = hashtable->buckets.unshared[bucketno];
-				hashtable->buckets.unshared[bucketno] = copyTuple;
+				ExecHashLinkTuple(hashtable, copyTuple, bucketno,
+								  hashTupleSize);
 			}
 			else
 			{
@@ -1645,30 +1657,12 @@ ExecHashIncreaseNumBuckets(HashJoinTable hashtable)
 	/* scan through all tuples in all chunks to rebuild the hash table */
 	for (chunk = hashtable->chunks; chunk != NULL; chunk = chunk->next.unshared)
 	{
-		/* process all tuples stored in this chunk */
-		size_t		idx = 0;
-
-		while (idx < chunk->used)
-		{
-			HashJoinTuple hashTuple = (HashJoinTuple) (HASH_CHUNK_DATA(chunk) + idx);
-			int			bucketno;
-			int			batchno;
-
-			ExecHashGetBucketAndBatch(hashtable, hashTuple->hashvalue,
-									  &bucketno, &batchno);
-
-			/* add the tuple to the proper bucket */
-			hashTuple->next.unshared = hashtable->buckets.unshared[bucketno];
-			hashtable->buckets.unshared[bucketno] = hashTuple;
-
-			/* advance index past the tuple */
-			idx += MAXALIGN(HJTUPLE_OVERHEAD +
-							HJTUPLE_MINTUPLE(hashTuple)->t_len);
-		}
+		ExecHashLinkChunk(hashtable, chunk, 0);
 
 		/* allow this loop to be cancellable */
 		CHECK_FOR_INTERRUPTS();
 	}
+	hashtable->link_deferred = false;
 }
 
 static void
@@ -1760,6 +1754,92 @@ ExecParallelHashIncreaseNumBuckets(HashJoinTable hashtable)
 }
 
 /*
+ * ExecHashLinkTuple
+ *		push a tuple just copied into a chunk onto its bucket, or leave it to
+ *		ExecHashFinishLinks()
+ *
+ * Linking tuples one at a time as they arrive stalls on a cache miss for
+ * each bucket once the buckets in use no longer fit in the cache, whereas a
+ * tight loop over a chunk lets the CPU overlap those misses.  So once
+ * HJ_LINK_SWITCH_BUCKETS buckets are in use, link the tuples of each chunk
+ * when the next one is started, while the chunk is still in the cache.  With
+ * few distinct keys the buckets stay cached and the second pass would not
+ * pay off.  A tuple with its own chunk is always linked here.
+ */
+static pg_always_inline void
+ExecHashLinkTuple(HashJoinTable hashtable, HashJoinTuple hashTuple,
+				  int bucketno, Size size)
+{
+	HashJoinTuple *buckets = hashtable->buckets.unshared;
+	HashJoinTuple head;
+
+	if (hashtable->link_deferred && MAXALIGN(size) <= HASH_CHUNK_THRESHOLD)
+		return;
+
+	head = buckets[bucketno];
+	hashTuple->next.unshared = head;
+	buckets[bucketno] = hashTuple;
+
+	if (unlikely(head == NULL) && !hashtable->link_deferred &&
+		--hashtable->link_switch_left <= 0)
+		ExecHashStartDeferring(hashtable);
+}
+
+/*
+ * ExecHashStartDeferring
+ *		stop linking tuples as they are copied into the chunks
+ *
+ * Kept out of line so that ExecHashLinkTuple() adds little to the insert
+ * path while tuples are linked one at a time.
+ */
+static pg_noinline void
+ExecHashStartDeferring(HashJoinTable hashtable)
+{
+	hashtable->link_deferred = true;
+	hashtable->link_from_used = hashtable->chunks->used;
+}
+
+/*
+ * ExecHashFinishLinks
+ *		link the tuples left by ExecHashLinkTuple()
+ *
+ * Must be called before the private bucket array is read.
+ */
+void
+ExecHashFinishLinks(HashJoinTable hashtable)
+{
+	if (hashtable->link_deferred)
+	{
+		ExecHashLinkChunk(hashtable, hashtable->chunks,
+						  hashtable->link_from_used);
+		hashtable->link_deferred = false;
+	}
+}
+
+/*
+ * ExecHashLinkChunk
+ *		push the tuples of a chunk from offset idx on onto their buckets
+ */
+static void
+ExecHashLinkChunk(HashJoinTable hashtable, HashMemoryChunk chunk, size_t idx)
+{
+	HashJoinTuple *buckets = hashtable->buckets.unshared;
+	uint32		mask = hashtable->nbuckets - 1;
+
+	while (idx < chunk->used)
+	{
+		HashJoinTuple hashTuple = (HashJoinTuple) (HASH_CHUNK_DATA(chunk) + idx);
+		uint32		bucketno = hashTuple->hashvalue & mask;
+
+		hashTuple->next.unshared = buckets[bucketno];
+		buckets[bucketno] = hashTuple;
+
+		idx += MAXALIGN(HJTUPLE_OVERHEAD +
+						HJTUPLE_MINTUPLE(hashTuple)->t_len);
+	}
+}
+
+/*
  * ExecHashTableInsert
  *		insert a tuple into the hash table depending on the hash value
  *		it may just go to a temp file for later batches
@@ -1810,8 +1890,7 @@ ExecHashTableInsert(HashJoinTable hashtable,
 		HeapTupleHeaderClearMatch(HJTUPLE_MINTUPLE(hashTuple));
 
 		/* Push it onto the front of the bucket's list */
-		hashTuple->next.unshared = hashtable->buckets.unshared[bucketno];
-		hashtable->buckets.unshared[bucketno] = hashTuple;
+		ExecHashLinkTuple(hashtable, hashTuple, bucketno, hashTupleSize);
 
 		/*
 		 * Increase the (optimal) number of buckets if we just exceeded the
@@ -2723,8 +2802,7 @@ ExecHashRemoveNextSkewBucket(HashJoinTable hashtable)
 			memcpy(copyTuple, hashTuple, tupleSize);
 			pfree(hashTuple);
 
-			copyTuple->next.unshared = hashtable->buckets.unshared[bucketno];
-			hashtable->buckets.unshared[bucketno] = copyTuple;
+			ExecHashLinkTuple(hashtable, copyTuple, bucketno, tupleSize);
 
 			/* We have reduced skew space, but overall space doesn't change */
 			hashtable->spaceUsedSkew -= tupleSize;
@@ -2996,6 +3074,9 @@ dense_alloc(HashJoinTable hashtable, Size size)
 	if ((hashtable->chunks == NULL) ||
 		(hashtable->chunks->maxlen - hashtable->chunks->used) < size)
 	{
+		/* link the full chunk while it is still cached */
+		ExecHashFinishLinks(hashtable);
+
 		/* allocate new chunk and put it at the beginning of the list */
 		newChunk = (HashMemoryChunk) MemoryContextAlloc(hashtable->batchCxt,
 														HASH_CHUNK_HEADER_SIZE + HASH_CHUNK_SIZE);
@@ -3006,6 +3087,10 @@ dense_alloc(HashJoinTable hashtable, Size size)
 
 		newChunk->next.unshared = hashtable->chunks;
 		hashtable->chunks = newChunk;
+
+		/* past the switch, leave this chunk's tuples unlinked until then */
+		hashtable->link_deferred = (hashtable->link_switch_left <= 0);
+		hashtable->link_from_used = 0;
 
 		return HASH_CHUNK_DATA(newChunk);
 	}
