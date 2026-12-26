@@ -61,6 +61,8 @@ static bool pgpa_walker_contains_feature(pgpa_plan_walker_context *walker,
 static bool pgpa_walker_contains_join(pgpa_plan_walker_context *walker,
 									  pgpa_join_strategy strategy,
 									  Bitmapset *relids);
+static bool pgpa_walker_contains_join_any(pgpa_plan_walker_context *walker,
+										  Bitmapset *relids);
 static bool pgpa_walker_contains_no_gather(pgpa_plan_walker_context *walker,
 										   Bitmapset *relids);
 static void pgpa_classify_alternative_subplans(pgpa_plan_walker_context *walker,
@@ -921,6 +923,13 @@ pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_HASH_JOIN,
 											 relids);
+		case PGPA_TAG_MERGE_JOIN:
+			return pgpa_walker_contains_join(walker,
+											 JSTRAT_MERGE_JOIN_PLAIN,
+											 relids) ||
+				pgpa_walker_contains_join(walker,
+										  JSTRAT_MERGE_JOIN_MATERIALIZE,
+										  relids);
 		case PGPA_TAG_MERGE_JOIN_MATERIALIZE:
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_MERGE_JOIN_MATERIALIZE,
@@ -929,6 +938,16 @@ pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_MERGE_JOIN_PLAIN,
 											 relids);
+		case PGPA_TAG_NESTED_LOOP:
+			return pgpa_walker_contains_join(walker,
+											 JSTRAT_NESTED_LOOP_PLAIN,
+											 relids) ||
+				pgpa_walker_contains_join(walker,
+										  JSTRAT_NESTED_LOOP_MATERIALIZE,
+										  relids) ||
+				pgpa_walker_contains_join(walker,
+										  JSTRAT_NESTED_LOOP_MEMOIZE,
+										  relids);
 		case PGPA_TAG_NESTED_LOOP_MATERIALIZE:
 			return pgpa_walker_contains_join(walker,
 											 JSTRAT_NESTED_LOOP_MATERIALIZE,
@@ -943,6 +962,88 @@ pgpa_walker_would_advise(pgpa_plan_walker_context *walker,
 											 relids);
 		case PGPA_TAG_NO_GATHER:
 			return pgpa_walker_contains_no_gather(walker, relids);
+
+			/*
+			 * For NO_ scan tags, the advice is satisfied when the plan does
+			 * NOT use the forbidden scan strategy.
+			 */
+		case PGPA_TAG_NO_SEQ_SCAN:
+			return pgpa_walker_find_scan(walker,
+										 PGPA_SCAN_SEQ,
+										 relids) == NULL;
+		case PGPA_TAG_NO_BITMAP_HEAP_SCAN:
+			return pgpa_walker_find_scan(walker,
+										 PGPA_SCAN_BITMAP_HEAP,
+										 relids) == NULL;
+		case PGPA_TAG_NO_INDEX_SCAN:
+			return pgpa_walker_find_scan(walker,
+										 PGPA_SCAN_INDEX,
+										 relids) == NULL;
+		case PGPA_TAG_NO_INDEX_ONLY_SCAN:
+			return pgpa_walker_find_scan(walker,
+										 PGPA_SCAN_INDEX_ONLY,
+										 relids) == NULL;
+		case PGPA_TAG_NO_TID_SCAN:
+			return pgpa_walker_find_scan(walker,
+										 PGPA_SCAN_TID,
+										 relids) == NULL;
+
+			/*
+			 * For NO_ join tags, the advice is satisfied when the target
+			 * appears on the inner side of some join and the plan does NOT
+			 * use any of the forbidden join strategies there.  The target
+			 * must be the inner side, because NO_ join tags impose the same
+			 * join-order constraint as their positive counterparts.
+			 */
+		case PGPA_TAG_NO_HASH_JOIN:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_HASH_JOIN,
+										   relids);
+		case PGPA_TAG_NO_MERGE_JOIN:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_MERGE_JOIN_PLAIN,
+										   relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_MERGE_JOIN_MATERIALIZE,
+										   relids);
+		case PGPA_TAG_NO_MERGE_JOIN_MATERIALIZE:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_MERGE_JOIN_MATERIALIZE,
+										   relids);
+		case PGPA_TAG_NO_MERGE_JOIN_PLAIN:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_MERGE_JOIN_PLAIN,
+										   relids);
+		case PGPA_TAG_NO_NESTED_LOOP:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_NESTED_LOOP_PLAIN,
+										   relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_NESTED_LOOP_MATERIALIZE,
+										   relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_NESTED_LOOP_MEMOIZE,
+										   relids);
+		case PGPA_TAG_NO_NESTED_LOOP_MATERIALIZE:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_NESTED_LOOP_MATERIALIZE,
+										   relids);
+		case PGPA_TAG_NO_NESTED_LOOP_MEMOIZE:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_NESTED_LOOP_MEMOIZE,
+										   relids);
+		case PGPA_TAG_NO_NESTED_LOOP_PLAIN:
+			return pgpa_walker_contains_join_any(walker, relids) &&
+				!pgpa_walker_contains_join(walker,
+										   JSTRAT_NESTED_LOOP_PLAIN,
+										   relids);
 	}
 
 	/* should not get here */
@@ -1313,6 +1414,23 @@ pgpa_walker_contains_join(pgpa_plan_walker_context *walker,
 	foreach_ptr(Bitmapset, jsrelids, join_strategies)
 	{
 		if (bms_equal(jsrelids, relids))
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Does the walker say that the given relid set is the inner side of some
+ * join, regardless of the join strategy?
+ */
+static bool
+pgpa_walker_contains_join_any(pgpa_plan_walker_context *walker,
+							  Bitmapset *relids)
+{
+	for (int strategy = 0; strategy < NUM_PGPA_JOIN_STRATEGY; ++strategy)
+	{
+		if (pgpa_walker_contains_join(walker, strategy, relids))
 			return true;
 	}
 
