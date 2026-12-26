@@ -120,3 +120,6 @@ interval_copy[4]: @ 1 day 1 hour 1 min 1 sec
 interval[5]: @ 1 year 59 mins
 interval_copy[5]: @ 1 year 59 mins
 Error parsing interval 6
+julian[0]: 1999-01-08 16:48:00
+julian[1]: 1999-01-08 08:24:00
+julian[2]: 1999-01-09 00:00:00

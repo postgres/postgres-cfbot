@@ -55,6 +55,12 @@ char *intervals[] = { "1 minute",
 					  "1 year 59 mins foobar",
 					  NULL };
 
+/* fractional Julian days are rounded to the nearest microsecond */
+static char *julians[] = { "J2451187.7",
+				  "J2451187.35",
+				  "J2451187.999999999999",
+				  NULL };
+
 int
 main(void)
 {
@@ -145,6 +151,15 @@ main(void)
 		PGTYPESchar_free(text);
 		PGTYPESinterval_free(ic);
 		PGTYPESinterval_free(i1);
+	}
+
+	for (i = 0; julians[i]; i++)
+	{
+		errno = 0;
+		ts1 = PGTYPEStimestamp_from_asc(julians[i], NULL);
+		text = PGTYPEStimestamp_to_asc(ts1);
+		printf("julian[%d]: %s\n", i, errno ? "-" : text);
+		PGTYPESchar_free(text);
 	}
 
 	return 0;
