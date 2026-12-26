@@ -1201,9 +1201,21 @@ insert into upsert values(8, 'blue') on conflict (key) do select for update wher
 
 select * from upsert;
 
+-- EXPLAIN ANALYZE shouldn't count a row skipped by a trigger as inserted
+alter table upsert disable trigger user;
+create function upsert_skip_func()
+  returns trigger language plpgsql as
+$$ begin return null; end; $$;
+create trigger upsert_skip_trig before insert on upsert
+  for each row when (new.color = 'skip') execute procedure upsert_skip_func();
+explain (analyze, costs off, summary off, timing off, buffers off)
+insert into upsert values (1, 'conflict'), (10, 'skip'), (11, 'new')
+  on conflict (key) do nothing;
+
 drop table upsert;
 drop function upsert_before_func();
 drop function upsert_after_func();
+drop function upsert_skip_func();
 
 --
 -- Verify that triggers with transition tables are not allowed on

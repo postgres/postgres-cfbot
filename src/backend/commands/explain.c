@@ -5019,21 +5019,25 @@ show_modifytable_info(ModifyTableState *mtstate, List *ancestors,
 		/* EXPLAIN ANALYZE display of actual outcome for each tuple proposed */
 		if (es->analyze && mtstate->ps.instrument)
 		{
-			double		total;
-			double		insert_path;
-			double		other_path;
+			double		inserted = mtstate->mt_inserted;
 
-			InstrEndLoop(outerPlanState(mtstate)->instrument);
+			/*
+			 * A direct modification doesn't go through ExecInsert(), so rely
+			 * on the row count that the FDW reported for the subplan.
+			 */
+			if (mtstate->resultRelInfo->ri_usesFdwDirectModify)
+			{
+				InstrEndLoop(outerPlanState(mtstate)->instrument);
+				inserted = outerPlanState(mtstate)->instrument->ntuples;
+			}
 
-			/* count the number of source rows */
-			total = outerPlanState(mtstate)->instrument->ntuples;
-			other_path = mtstate->ps.instrument->ntuples2;
-			insert_path = total - other_path;
-
-			ExplainPropertyFloat("Tuples Inserted", NULL,
-								 insert_path, 0, es);
+			/*
+			 * These needn't add up to the number of source rows, since a
+			 * trigger or FDW can skip a row without reporting a conflict.
+			 */
+			ExplainPropertyFloat("Tuples Inserted", NULL, inserted, 0, es);
 			ExplainPropertyFloat("Conflicting Tuples", NULL,
-								 other_path, 0, es);
+								 mtstate->ps.instrument->ntuples2, 0, es);
 		}
 	}
 	else if (node->operation == CMD_MERGE)
