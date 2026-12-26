@@ -266,6 +266,7 @@ typedef struct ParallelHashJoinState
 	int			old_nbatch;		/* previous number of batches */
 	int			nbuckets;		/* number of buckets */
 	ParallelHashGrowth growth;	/* control batch/bucket growth */
+	bool		link_switched;	/* link tuples a chunk at a time? */
 	dsa_pointer chunk_work_queue;	/* chunk work queue */
 	int			nparticipants;
 	size_t		space_allowed;
