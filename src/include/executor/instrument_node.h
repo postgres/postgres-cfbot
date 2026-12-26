@@ -33,6 +33,8 @@
  */
 typedef struct AggregateInstrumentation
 {
+	uint64		hash_buckets;	/* total buckets across grouping sets */
+	uint64		hash_buckets_original;	/* total before any growth */
 	Size		hash_mem_peak;	/* peak hash table memory usage */
 	uint64		hash_disk_used; /* kB of disk space used */
 	int			hash_batches_used;	/* batches used during entire execution */

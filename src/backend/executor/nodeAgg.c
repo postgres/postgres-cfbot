@@ -1509,6 +1509,8 @@ build_hash_tables(AggState *aggstate)
 #endif
 
 		build_hash_table(aggstate, setno, nbuckets);
+
+		aggstate->hash_buckets_original += perhash->hashtable->hashtab->size;
 	}
 
 	aggstate->hash_ngroups_current = 0;
@@ -1965,6 +1967,10 @@ hash_agg_update_metrics(AggState *aggstate, bool from_tape, int npartitions)
 	if (aggstate->aggstrategy != AGG_MIXED &&
 		aggstate->aggstrategy != AGG_HASHED)
 		return;
+
+	aggstate->hash_buckets = 0;
+	for (int i = 0; i < aggstate->num_hashes; i++)
+		aggstate->hash_buckets += aggstate->perhash[i].hashtable->hashtab->size;
 
 	/* memory for the hash table itself */
 	meta_mem = MemoryContextMemAllocated(aggstate->hash_metacxt, true);
@@ -4439,6 +4445,8 @@ ExecEndAgg(AggState *node)
 		si = &node->shared_info->sinstrument[ParallelWorkerNumber];
 		si->hash_batches_used = node->hash_batches_used;
 		si->hash_disk_used = node->hash_disk_used;
+		si->hash_buckets = node->hash_buckets;
+		si->hash_buckets_original = node->hash_buckets_original;
 		si->hash_mem_peak = node->hash_mem_peak;
 	}
 
