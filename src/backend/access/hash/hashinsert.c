@@ -40,13 +40,13 @@ _hash_doinsert(Relation rel, IndexTuple itup, Relation heapRel, bool sorted)
 	Buffer		buf = InvalidBuffer;
 	Buffer		bucket_buf;
 	Buffer		metabuf;
-	HashMetaPage metap;
 	HashMetaPage usedmetap = NULL;
 	Page		metapage;
 	Page		page;
 	HashPageOpaque pageopaque;
 	Size		itemsz;
-	bool		do_expand;
+	bool		do_expand = false;
+	bool		added_ovfl = false;
 	uint32		hashkey;
 	Bucket		bucket;
 	OffsetNumber itup_off;
@@ -181,6 +181,7 @@ restart_insert:
 			/* chain to a new overflow page */
 			buf = _hash_addovflpage(rel, metabuf, buf, (buf == bucket_buf));
 			page = BufferGetPage(buf);
+			added_ovfl = true;
 
 			/* should fit now, given test above */
 			Assert(PageGetFreeSpace(page) >= itemsz);
@@ -191,10 +192,28 @@ restart_insert:
 	}
 
 	/*
-	 * Write-lock the metapage so we can increment the tuple count. After
-	 * incrementing it, check to see if it's time for a split.
+	 * We no longer touch the metapage on the common insert path.  The tuple
+	 * count that used to be bumped here, under the metapage's exclusive lock,
+	 * only timed bucket splits; taking that lock on every insert serialized
+	 * concurrent inserters on one buffer.
+	 *
+	 * Treat allocating a new overflow page as the signal that the index wants
+	 * more buckets.  Under uniform hashing every bucket fills at about the
+	 * same rate, so a bucket needing a fresh overflow page means the average
+	 * load has crossed the fill factor.  That event is local to the bucket
+	 * page this backend already holds, so it costs no metapage traffic.  A
+	 * bucket whose overflow comes from duplicate keys cannot be relieved by a
+	 * split, so once a split of it moved no tuples it carries
+	 * LH_BUCKET_UNSPLITTABLE and stops signaling (see _hash_splitbucket(),
+	 * and hashbucketcleanup() which clears the mark when deletes may have
+	 * made the bucket splittable again).
 	 */
-	LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
+	if (added_ovfl)
+	{
+		HashPageOpaque bktopaque = HashPageGetOpaque(BufferGetPage(bucket_buf));
+
+		do_expand = !H_BUCKET_UNSPLITTABLE(bktopaque);
+	}
 
 	/* Do the update.  No ereport(ERROR) until changes are logged */
 	START_CRIT_SECTION();
@@ -202,16 +221,6 @@ restart_insert:
 	/* found page with enough space, so add the item here */
 	itup_off = _hash_pgaddtup(rel, buf, itemsz, itup, sorted);
 	MarkBufferDirty(buf);
-
-	/* metapage operations */
-	metap = HashPageGetMeta(metapage);
-	metap->hashm_ntuples += 1;
-
-	/* Make sure this stays in sync with _hash_expandtable() */
-	do_expand = metap->hashm_ntuples >
-		(double) metap->hashm_ffactor * (metap->hashm_maxbucket + 1);
-
-	MarkBufferDirty(metabuf);
 
 	/* XLOG stuff */
 	if (RelationNeedsWAL(rel))
@@ -223,8 +232,6 @@ restart_insert:
 		XLogBeginInsert();
 		XLogRegisterData(&xlrec, SizeOfHashInsert);
 
-		XLogRegisterBuffer(1, metabuf, REGBUF_STANDARD);
-
 		XLogRegisterBuffer(0, buf, REGBUF_STANDARD);
 		XLogRegisterBufData(0, itup, IndexTupleSize(itup));
 
@@ -234,12 +241,8 @@ restart_insert:
 		recptr = XLogGetFakeLSN(rel);
 
 	PageSetLSN(BufferGetPage(buf), recptr);
-	PageSetLSN(BufferGetPage(metabuf), recptr);
 
 	END_CRIT_SECTION();
-
-	/* drop lock on metapage, but keep pin */
-	LockBuffer(metabuf, BUFFER_LOCK_UNLOCK);
 
 	/*
 	 * Release the modified page and ensure to release the pin on primary
