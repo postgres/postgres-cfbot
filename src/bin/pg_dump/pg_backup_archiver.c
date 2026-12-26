@@ -4905,6 +4905,7 @@ mark_restore_job_done(ArchiveHandle *AH,
 static void
 fix_dependencies(ArchiveHandle *AH)
 {
+	RestoreOptions *ropt = AH->public.ropt;
 	TocEntry   *te;
 	int			i;
 
@@ -4927,6 +4928,36 @@ fix_dependencies(ArchiveHandle *AH)
 	 * won't get scheduled until the data has been loaded.
 	 */
 	repoint_table_dependencies(AH);
+
+	/*
+	 * A TABLE DATA item can depend on other TABLE DATA items, besides its
+	 * table, so that the data of tables referenced by a foreign key is loaded
+	 * first.  In a restore without schema with --disable-triggers, the
+	 * triggers that check foreign keys are disabled while each table is
+	 * loaded, so this ordering is not needed; drop these dependencies to
+	 * allow more parallelism.  The first dependency, on the table, stays.
+	 */
+	if (!ropt->dumpSchema && ropt->disable_triggers)
+	{
+		for (te = AH->toc->next; te != AH->toc; te = te->next)
+		{
+			int			nDeps = 1;
+
+			if (strcmp(te->desc, "TABLE DATA") != 0 || te->nDeps <= 1)
+				continue;
+			for (i = 1; i < te->nDeps; i++)
+			{
+				DumpId		depid = te->dependencies[i];
+
+				if (depid <= AH->maxDumpId && AH->tocsByDumpId[depid] != NULL &&
+					strcmp(AH->tocsByDumpId[depid]->desc, "TABLE DATA") == 0)
+					continue;
+				te->dependencies[nDeps++] = depid;
+			}
+			te->depCount -= te->nDeps - nDeps;
+			te->nDeps = nDeps;
+		}
+	}
 
 	/*
 	 * Pre-8.4 versions of pg_dump neglected to set up a dependency from BLOB

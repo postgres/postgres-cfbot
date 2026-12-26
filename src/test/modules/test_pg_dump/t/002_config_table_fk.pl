@@ -19,6 +19,7 @@ my $tempdir = PostgreSQL::Test::Utils::tempdir;
 
 my $node = PostgreSQL::Test::Cluster->new('main');
 $node->init;
+$node->append_conf('postgresql.conf', 'max_prepared_transactions = 1');
 $node->start;
 
 $node->safe_psql(
@@ -94,7 +95,7 @@ my $restore_db = 0;
 
 sub check_parallel_restore
 {
-	my ($archive, $label, $template, @children) = @_;
+	my ($archive, $label, $template, $options, @children) = @_;
 
 	foreach my $run (1 .. 3)
 	{
@@ -107,6 +108,7 @@ sub check_parallel_restore
 			[
 				'pg_restore',
 				'--jobs' => 4,
+				@$options,
 				'--dbname' => $node->connstr($dbname),
 				$archive,
 			],
@@ -140,7 +142,13 @@ foreach my $format ('custom', 'directory')
 		"pg_dump --format=$format");
 	check_dependencies($archive, $format,
 		[ 'regress_fk_parent_dumpable', 'regress_fk_child_dumpable' ]);
-	check_parallel_restore($archive, $format, undef,
+	check_parallel_restore($archive, $format, undef, [],
+		'regress_fk_child_dumpable', 'regress_fk_child');
+
+	# --disable-triggers does nothing when the schema is restored, so the
+	# dependency is still needed.
+	check_parallel_restore($archive, "$format --disable-triggers",
+		undef, ['--disable-triggers'],
 		'regress_fk_child_dumpable', 'regress_fk_child');
 }
 
@@ -185,8 +193,48 @@ foreach my $format ('custom', 'directory')
 		[ 'regress_fk_parent_dumpable', 'regress_fk_child_dumpable' ],
 		[ 'regress_fk_parent', 'regress_fk_child' ]);
 	check_parallel_restore($archive, "data-only $format", 'regress_schema',
+		[], 'regress_fk_child_dumpable', 'regress_fk_child');
+
+	# With --disable-triggers, pg_restore ignores the dependency, since the
+	# foreign keys are not checked while the data is loaded.
+	check_parallel_restore(
+		$archive, "data-only $format --disable-triggers",
+		'regress_schema', ['--disable-triggers'],
 		'regress_fk_child_dumpable', 'regress_fk_child');
 }
+
+# Check that --disable-triggers really lets the referencing table be loaded
+# first: while a prepared transaction keeps the referenced table locked, the
+# referencing one must get its rows.
+$node->safe_psql('postgres',
+	'CREATE DATABASE regress_locked TEMPLATE regress_schema');
+$node->safe_psql(
+	'regress_locked', qq(
+	BEGIN;
+	LOCK TABLE regress_fk_parent;
+	PREPARE TRANSACTION 'regress_lock';
+));
+my ($restore_out, $restore_err) = ('', '');
+my $restore = IPC::Run::start(
+	[
+		'pg_restore',
+		'--jobs' => 4,
+		'--disable-triggers',
+		'--dbname' => $node->connstr('regress_locked'),
+		"$tempdir/data_only_custom",
+	],
+	'>' => \$restore_out,
+	'2>' => \$restore_err);
+ok( $node->poll_query_until(
+		'regress_locked', 'SELECT count(*) = 1000 FROM regress_fk_child'),
+	'--disable-triggers: referencing table loaded before the referenced one');
+$node->safe_psql('regress_locked', "ROLLBACK PREPARED 'regress_lock'");
+ok($restore->finish, '--disable-triggers: restore completes')
+  or diag($restore_err);
+is( $node->safe_psql(
+		'regress_locked', 'SELECT count(*) FROM regress_fk_parent'),
+	'100000',
+	'--disable-triggers: referenced table loaded');
 
 $node->stop;
 
