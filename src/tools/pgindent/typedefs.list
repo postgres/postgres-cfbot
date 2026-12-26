@@ -262,6 +262,7 @@ BaseBackupTargetHandle
 BaseBackupTargetType
 BatchMVCCState
 BatchMatchingItem
+BatchPosAdvanceResult
 BatchRingBuffer
 BatchRingItemPos
 BeginDirectModify_function
@@ -2552,6 +2553,7 @@ ReadNodeContext
 ReadReplicationSlotCmd
 ReadStream
 ReadStreamBlockNumberCB
+ReadStreamRepeat
 ReassignOwnedStmt
 RecheckForeignScan_function
 RecordCacheArrayEntry

@@ -225,11 +225,14 @@ typedef struct IndexScanBatchData *IndexScanBatch;
  * current read position by _multiple_ batches/index pages.  The further out
  * the table AM reads ahead like this, the further it can see into the future.
  * That way the table AM is able to reorder work as aggressively as desired.
+ * Index scans sometimes need to readahead by several dozen batches in order
+ * to maintain an optimal I/O prefetch distance (for reading table blocks).
  */
 typedef struct BatchRingBuffer
 {
 	/* current positions in IndexScanDescData.batchbuf[] for scan */
 	BatchRingItemPos scanPos;	/* scan's read position */
+	BatchRingItemPos prefetchPos;	/* prefetching position */
 	BatchRingItemPos markPos;	/* mark/restore position */
 
 	/* markPos's batch (not in ring buffer when markBatch != scanBatch) */
@@ -271,14 +274,12 @@ struct IndexScanInstrumentation;
  * caches up to INDEX_SCAN_CACHE_BATCHES of them.
  *
  * The ring buffer used by amgetbatch scans is stored here as a fixed array of
- * pointers to batches.  We need a minimum of two ring buffer batches, since
- * table AMs only remove a batch after they've already called amgetbatch again
- * and appended the returned batch.  INDEX_SCAN_MAX_BATCHES is left at that
- * minimum for now.  It will be useful to increase it once table AMs have a
- * reason to read further ahead in the index (e.g., to prefetch table blocks).
+ * pointers to batches.  We need a minimum of two ring buffer batches (but use
+ * INDEX_SCAN_MAX_BATCHES), since table AMs only remove a batch after they've
+ * already called amgetbatch again and appended the returned batch.
  */
 #define INDEX_SCAN_CACHE_BATCHES	2
-#define INDEX_SCAN_MAX_BATCHES		2
+#define INDEX_SCAN_MAX_BATCHES		64
 
 typedef struct IndexScanDescData
 {
