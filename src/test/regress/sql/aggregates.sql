@@ -1159,6 +1159,31 @@ from tenk1;
 select percentile_cont(array[0,1,0.25,0.75,0.5,1,0.3,0.32,0.35,0.38,0.4]) within group (order by x)
 from generate_series(1,6) x;
 
+-- check interpolation with overflowing differences and infinities
+select percentile_cont(array[0.25,0.5]) within group (order by x)
+from (values (float8 '-1e308'), ('1e308')) v(x);
+select lo, hi,
+  percentile_cont(0.5) within group (order by x) as p,
+  percentile_cont(0.5) within group (order by x desc) as p_desc
+from (values (1, float8 '-infinity', float8 '-infinity'),
+             (2, '-infinity', '1'),
+             (3, '1', 'infinity'),
+             (4, 'infinity', 'infinity'),
+             (5, '-infinity', 'infinity')) v(id, lo, hi),
+     lateral (values (lo), (hi)) u(x)
+group by id, lo, hi order by id;
+select lo, hi,
+  percentile_cont(0.5) within group (order by x) as p,
+  percentile_cont(0.5) within group (order by x desc) as p_desc
+from (values (1, interval '-infinity', interval '-infinity'),
+             (2, '-infinity', '1 day'),
+             (3, '1 day', 'infinity'),
+             (4, 'infinity', 'infinity')) v(id, lo, hi),
+     lateral (values (lo), (hi)) u(x)
+group by id, lo, hi order by id;
+select percentile_cont(0.5) within group (order by x)
+from (values (interval '-infinity'), ('infinity')) v(x);  -- error
+
 select ten, mode() within group (order by string4) from tenk1 group by ten;
 
 select percentile_disc(array[0.25,0.5,0.75]) within group (order by x)
