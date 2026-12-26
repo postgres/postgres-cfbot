@@ -772,6 +772,10 @@ static List *GetParentedForeignKeyRefs(Relation partition);
 static void ATDetachCheckNoForeignKeyRefs(Relation partition);
 static char GetAttributeCompression(Oid atttypid, const char *compression);
 static char GetAttributeStorage(Oid atttypid, const char *storagemode);
+static void ATPrepSetExpression(List **wqueue, AlteredTableInfo *tab, Relation rel,
+								AlterTableCmd *cmd, bool recurse, bool recursing,
+								LOCKMODE lockmode);
+static void QueueConstraintsForValidation(AlteredTableInfo *tab);
 
 
 /* ----------------------------------------------------------------
@@ -5098,6 +5102,7 @@ ATPrepCmd(List **wqueue, Relation rel, AlterTableCmd *cmd,
 			ATSimplePermissions(cmd->subtype, rel,
 								ATT_TABLE | ATT_PARTITIONED_TABLE | ATT_FOREIGN_TABLE);
 			ATSimpleRecursion(wqueue, rel, cmd, recurse, lockmode, context);
+			ATPrepSetExpression(wqueue, tab, rel, cmd, recurse, recursing, lockmode);
 			pass = AT_PASS_SET_EXPRESSION;
 			break;
 		case AT_DropExpression: /* ALTER COLUMN DROP EXPRESSION */
@@ -9420,6 +9425,309 @@ ATExecSetExpression(AlteredTableInfo *tab, Relation rel, const char *colName,
 	ObjectAddressSubSet(address, RelationRelationId,
 						RelationGetRelid(rel), attnum);
 	return address;
+}
+
+/*
+ * ALTER TABLE ALTER COLUMN SET EXPRESSION
+ */
+static void
+ATPrepSetExpression(List **wqueue, AlteredTableInfo *tab, Relation rel,
+					AlterTableCmd *cmd, bool recurse, bool recursing,
+					LOCKMODE lockmode)
+{
+	char	   *colName = cmd->name;
+	Form_pg_attribute attTup;
+	AttrNumber	attnum;
+	HeapTuple	tuple;
+
+	tuple = SearchSysCacheAttName(RelationGetRelid(rel),
+								  colName);
+	if (!HeapTupleIsValid(tuple))
+	{
+		/*
+		 * If a newly added generated column has its generation expression set
+		 * in the same command, the column has not been installed yet, so the
+		 * attribute lookup will return false.
+		 */
+		return;
+	}
+	attTup = (Form_pg_attribute) GETSTRUCT(tuple);
+	attnum = attTup->attnum;
+
+	ReleaseSysCache(tuple);
+
+	if (recursing)
+		return;
+
+	RememberAllDependentForRebuilding(tab, AT_SetExpression, rel, attnum, colName);
+
+	RememberWholeRowDependentForRebuilding(tab, AT_SetExpression, rel);
+
+	if (tab->changedConstraintOids != NIL || tab->changedIndexOids != NIL)
+	{
+		bool		has_children = has_subclass(RelationGetRelid(rel));
+		bool		has_parent = has_superclass(RelationGetRelid(rel));
+
+		if (!recurse && (has_children || has_parent))
+		{
+			/*
+			 * With ONLY, dependent objects can't be rebuilt anywhere in an
+			 * inheritance hierarchy: on a parent table the rebuild would have
+			 * to cascade to its children, and on a child they may be
+			 * inherited from its parent.
+			 *
+			 * The exception is a partition without children whose dependent
+			 * objects are all constraints, since those are revalidated rather
+			 * than rebuilt (see QueueConstraintsForValidation()).
+			 */
+			if (tab->changedIndexOids != NIL ||
+				((has_children || !rel->rd_rel->relispartition) && tab->changedConstraintOids != NIL))
+				ereport(ERROR,
+						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("ALTER TABLE ONLY ... SET EXPRESSION is not supported for generated columns with dependent objects in an inheritance hierarchy"),
+						errdetail("Dependent objects, such as constraints and indexes, would also need to be rebuilt on related parent or child tables."));
+		}
+		else if (has_parent)
+		{
+			/*
+			 * A partition's index may be attached to a partitioned index on
+			 * its parent, in which case it can't be dropped and recreated on
+			 * its own, so reject any dependent index for now.
+			 *
+			 * TODO: Rebuilding an index that is local to the partition, i.e.
+			 * not part of a partitioned index hierarchy, is doable and could
+			 * be supported later.
+			 */
+			if (rel->rd_rel->relispartition && tab->changedIndexOids != NIL)
+				ereport(ERROR,
+						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot directly use ALTER TABLE ... SET EXPRESSION on a generated column with dependent objects"),
+						errdetail("Dependent objects, such as indexes, cannot be rebuilt independently for a partition."));
+
+			/*
+			 * For a table inheritance child, rebuilding dependent constraints
+			 * or indexes isn't supported.
+			 *
+			 * TODO: if they are all local to the child, dropping and
+			 * recreating them should be safe.
+			 */
+			if (!rel->rd_rel->relispartition)
+				ereport(ERROR,
+						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("cannot use ALTER TABLE ... SET EXPRESSION on a child table with dependent objects"),
+						errdetail("Dependent objects, such as constraints and indexes, cannot be rebuilt on a child table independently of its parent."));
+		}
+	}
+
+	/*
+	 * This is phase 1, so it's fine to set these to NULL; they are looked up
+	 * again later.
+	 */
+	tab->changedConstraintOids = NIL;
+	tab->changedConstraintDefs = NIL;
+	tab->changedIndexOids = NIL;
+	tab->changedIndexDefs = NIL;
+	tab->replicaIdentityIndex = NULL;
+	tab->clusterOnIndex = NULL;
+	tab->changedStatisticsOids = NIL;
+	tab->changedStatisticsDefs = NIL;
+	tab->changedStatisticsOwners = NIL;
+	tab->changedConstraintOids = NIL;
+	tab->changedIndexOids = NIL;
+}
+
+/*
+ * This function currently applies only to ALTER COLUMN SET EXPRESSION.
+ *
+ * For ALTER COLUMN SET EXPRESSION, we can take a shortcut and avoid dropping
+ * and recreating constraint dependencies:
+ *
+ * SET EXPRESSION changes only the column's values, not its data type, so the
+ * definitions of existing dependent NOT NULL, CHECK and FOREIGN KEY
+ * constraints remain valid.  Instead of dropping and recreating them, keep
+ * them and queue them for validation against the new values in phase 3.  If
+ * the same command also has ALTER TYPE, the definitions may change, so leave
+ * everything to the usual rebuild.
+ *
+ * This is also OK for a partitioned table.  It has no storage, so phase 3
+ * ignores the checks queued for it.  The rows live in its partitions, and
+ * SET EXPRESSION recurses to them (ONLY is rejected when there are dependent
+ * constraints), so each partition validates its own copies of the
+ * constraints.
+ */
+static void
+QueueConstraintsForValidation(AlteredTableInfo *tab)
+{
+	ListCell   *def_item;
+	ListCell   *oid_item;
+	List	   *changedConstraintOids = NIL;
+	List	   *changedConstraintDefs = NIL;
+
+	if (tab->subcmds[AT_PASS_ALTER_TYPE] != NIL ||
+		tab->subcmds[AT_PASS_SET_EXPRESSION] == NIL)
+		return;
+
+	/*
+	 * If any index has to be rebuilt, rebuild everything as usual: a
+	 * constraint depending on it, such as a foreign key referencing a unique
+	 * index, must be dropped and recreated along with it.
+	 */
+	if (tab->changedIndexOids != NIL)
+		return;
+
+	forboth(oid_item, tab->changedConstraintOids,
+			def_item, tab->changedConstraintDefs)
+	{
+		Form_pg_constraint con;
+		HeapTuple	contuple;
+
+		Oid			oldconstrOid = lfirst_oid(oid_item);
+		char	   *defstring = (char *) lfirst(def_item);
+
+		contuple = SearchSysCache1(CONSTROID, ObjectIdGetDatum(oldconstrOid));
+		if (!HeapTupleIsValid(contuple))
+			elog(ERROR, "cache lookup failed for constraint %u", oldconstrOid);
+
+		con = (Form_pg_constraint) GETSTRUCT(contuple);
+
+		/*
+		 * A self-referencing FK depends on the unique index it references,
+		 * which may be rebuilt along with this column.  That index can't be
+		 * dropped while the FK still depends on it, so rebuild the FK too.
+		 */
+		if (con->conrelid == con->confrelid &&
+			con->contype == CONSTRAINT_FOREIGN)
+		{
+			changedConstraintOids = lappend_oid(changedConstraintOids, oldconstrOid);
+			changedConstraintDefs = lappend(changedConstraintDefs, defstring);
+			ReleaseSysCache(contuple);
+			continue;
+		}
+
+		/*
+		 * Only this table's NOT NULL, CHECK and FOREIGN KEY constraints can
+		 * be checked in place.  Rebuild everything else as usual: other
+		 * constraint types, and any constraint of another table (such as a FK
+		 * referencing this table), since phase 3 for this table only scans
+		 * this table's rows.
+		 */
+		if ((con->contype != CONSTRAINT_NOTNULL &&
+			 con->contype != CONSTRAINT_CHECK &&
+			 con->contype != CONSTRAINT_FOREIGN) ||
+			con->conrelid != tab->relid)
+		{
+			changedConstraintOids = lappend_oid(changedConstraintOids, oldconstrOid);
+			changedConstraintDefs = lappend(changedConstraintDefs, defstring);
+			ReleaseSysCache(contuple);
+			continue;
+		}
+
+		/*
+		 * A NOT VALID or NOT ENFORCED constraint needs no check; keep it as
+		 * is
+		 */
+		if (!con->convalidated || !con->conenforced)
+		{
+			ReleaseSysCache(contuple);
+			continue;
+		}
+
+		if (con->contype == CONSTRAINT_NOTNULL)
+			tab->verify_new_notnull = true;
+		else if (con->contype == CONSTRAINT_CHECK)
+		{
+			NewConstraint *newcon;
+			Datum		val;
+			char	   *conbin;
+
+			newcon = palloc0_object(NewConstraint);
+			newcon->name = pstrdup(NameStr(con->conname));
+			newcon->contype = CONSTR_CHECK;
+
+			val = SysCacheGetAttrNotNull(CONSTROID, contuple,
+										 Anum_pg_constraint_conbin);
+			conbin = TextDatumGetCString(val);
+
+			/*
+			 * Phase3 will call expand_generated_columns_in_expr, no need do
+			 * it here
+			 */
+			newcon->qual = stringToNode(conbin);
+
+			tab->constraints = lappend(tab->constraints, newcon);
+		}
+		else
+		{
+			NewConstraint *newcon;
+			Constraint *fkconstraint;
+			bool		trigger_only = false;
+
+			Assert(con->contype == CONSTRAINT_FOREIGN);
+
+			/*
+			 * If the referenced table is partitioned, the FK also has one
+			 * pg_constraint row on this table per referenced partition, which
+			 * exists only for the action triggers.  The check against the
+			 * top-level referenced table already covers every partition, and
+			 * checking against a single partition would report bogus
+			 * violations, so skip those rows.  See also
+			 * QueueFKConstraintValidation().
+			 */
+			if (OidIsValid(con->conparentid))
+			{
+				HeapTuple	partup;
+
+				partup = SearchSysCache1(CONSTROID,
+										 ObjectIdGetDatum(con->conparentid));
+				if (!HeapTupleIsValid(partup))
+					elog(ERROR, "cache lookup failed for constraint %u",
+						 con->conparentid);
+				trigger_only = ((Form_pg_constraint) GETSTRUCT(partup))->conrelid == con->conrelid;
+				ReleaseSysCache(partup);
+			}
+
+			if (!trigger_only)
+			{
+				fkconstraint = makeNode(Constraint);
+				fkconstraint->contype = CONSTRAINT_FOREIGN;
+				fkconstraint->conname = pstrdup(NameStr(con->conname));
+				fkconstraint->deferrable = con->condeferrable;
+				fkconstraint->initdeferred = con->condeferred;
+				fkconstraint->location = -1;
+				fkconstraint->pktable = NULL;
+				fkconstraint->pk_attrs = NIL;
+				fkconstraint->fk_matchtype = con->confmatchtype;
+				fkconstraint->fk_upd_action = con->confupdtype;
+				fkconstraint->fk_del_action = con->confdeltype;
+				fkconstraint->fk_del_set_cols = NIL;
+				fkconstraint->old_conpfeqop = NIL;
+				fkconstraint->old_pktable_oid = InvalidOid;
+				fkconstraint->is_enforced = con->conenforced;
+				fkconstraint->skip_validation = false;
+				fkconstraint->initially_valid = con->convalidated;
+				fkconstraint->fk_with_period = con->conperiod;
+
+				/*
+				 * Tell Phase 3 to check that the constraint is satisfied by
+				 * existing rows.
+				 */
+				newcon = palloc0_object(NewConstraint);
+				newcon->name = pstrdup(NameStr(con->conname));
+				newcon->contype = CONSTR_FOREIGN;
+				newcon->refrelid = con->confrelid;
+				newcon->refindid = con->conindid;
+				newcon->conid = con->oid;
+				newcon->conwithperiod = fkconstraint->fk_with_period;
+				newcon->qual = (Node *) fkconstraint;
+
+				tab->constraints = lappend(tab->constraints, newcon);
+			}
+		}
+		ReleaseSysCache(contuple);
+	}
+
+	tab->changedConstraintOids = changedConstraintOids;
+	tab->changedConstraintDefs = changedConstraintDefs;
 }
 
 /*
@@ -16825,6 +17133,8 @@ ATPostAlterTypeCleanup(List **wqueue, AlteredTableInfo *tab, LOCKMODE lockmode)
 	ListCell   *oid_item;
 	ListCell   *owner_item;
 	ListCell   *target_item;
+
+	QueueConstraintsForValidation(tab);
 
 	/*
 	 * Collect all the constraints and indexes to drop so we can process them
