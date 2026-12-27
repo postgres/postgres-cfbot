@@ -3565,8 +3565,12 @@ XLogSendPhysical(void)
 		return;
 	}
 
-	/* Do we have any work to do? */
-	Assert(sentPtr <= SendRqstPtr);
+	/*
+	 * Do we have any work to do?  On a cascading standby, SendRqstPtr moves
+	 * back to the replay position when WAL of a new timeline arrives, until
+	 * the first record of it is replayed.
+	 */
+	Assert(sentPtr <= SendRqstPtr || am_cascading_walsender);
 	if (SendRqstPtr <= sentPtr)
 	{
 		WalSndCaughtUp = true;

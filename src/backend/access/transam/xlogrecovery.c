@@ -384,6 +384,7 @@ static int	emode_for_corrupt_record(int emode, XLogRecPtr RecPtr);
 static XLogRecord *ReadCheckpointRecord(XLogPrefetcher *xlogprefetcher,
 										XLogRecPtr RecPtr, TimeLineID replayTLI);
 static bool rescanLatestTimeLine(TimeLineID replayTLI, XLogRecPtr replayLSN);
+static bool AbandonPartialRecord(XLogRecPtr recPtr, XLogRecPtr readPtr);
 static int	XLogFileRead(XLogSegNo segno, TimeLineID tli,
 						 XLogSource source, bool notfoundOk);
 static int	XLogFileReadAnyTLI(XLogSegNo segno, XLogSource source);
@@ -3211,8 +3212,9 @@ ReadRecord(XLogPrefetcher *xlogprefetcher, int emode,
 			/*
 			 * We only end up here without a message when XLogPageRead()
 			 * failed - in that case we already logged something. In
-			 * StandbyMode that only happens if we have been triggered, so we
-			 * shouldn't loop anymore in that case.
+			 * StandbyMode that only happens if we have been triggered, in
+			 * which case we shouldn't loop anymore, or if the record was cut
+			 * off by a timeline switch, in which case we read it again.
 			 */
 			if (errormsg)
 				ereport(emode_for_corrupt_record(emode, xlogreader->EndRecPtr),
@@ -3580,7 +3582,9 @@ next_record_is_invalid:
  * When the requested record becomes available, the function opens the file
  * containing it (if not open already), and returns XLREAD_SUCCESS. When end
  * of standby mode is triggered by the user, and there is no more WAL
- * available, returns XLREAD_FAIL.
+ * available, returns XLREAD_FAIL.  Also returns XLREAD_FAIL if the record at
+ * 'tliRecPtr' was cut off by a timeline switch, so that the caller reads it
+ * again from the start.
  *
  * If nonblocking is true, then give up immediately if we can't satisfy the
  * request, returning XLREAD_WOULDBLOCK instead of waiting.
@@ -3830,6 +3834,10 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 				if (randAccess)
 					curFileTLI = 0;
 
+				/* Don't look for the rest of a record that was cut off. */
+				if (StandbyMode && AbandonPartialRecord(tliRecPtr, RecPtr))
+					return XLREAD_FAIL;
+
 				/*
 				 * Try to restore the file from archive, or read an existing
 				 * file from pg_wal.
@@ -3899,6 +3907,10 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 						}
 						else
 						{
+							/* Don't ask the primary for it, either. */
+							if (AbandonPartialRecord(tliRecPtr, RecPtr))
+								return XLREAD_FAIL;
+
 							ptr = RecPtr;
 
 							/*
@@ -4243,6 +4255,36 @@ rescanLatestTimeLine(TimeLineID replayTLI, XLogRecPtr replayLSN)
 			(errmsg("new target timeline is %u",
 					recoveryTargetTLI)));
 
+	return true;
+}
+
+/*
+ * Give up on the record at 'recPtr' if it was cut off by a timeline switch.
+ *
+ * Returns true if we have already read a part of it that is not in the next
+ * timeline, so that the caller must start over from 'recPtr'.  'readPtr' is
+ * how far we need to read now.
+ */
+static bool
+AbandonPartialRecord(XLogRecPtr recPtr, XLogRecPtr readPtr)
+{
+	TimeLineID	tli;
+
+	/* Nothing to do unless we have already read the start of the record. */
+	if (curFileTLI == 0 ||
+		recPtr / XLOG_BLCKSZ >= (readPtr - 1) / XLOG_BLCKSZ)
+		return false;
+
+	tli = tliOfPointInHistory(recPtr, expectedTLEs);
+	if (tli <= curFileTLI)
+		return false;
+
+	ereport(LOG,
+			(errmsg("ignoring WAL record at %X/%08X on timeline %u, continuing on timeline %u",
+					LSN_FORMAT_ARGS(recPtr), curFileTLI, tli)));
+
+	/* Don't pick up the file of the old timeline again. */
+	curFileTLI = tli;
 	return true;
 }
 
