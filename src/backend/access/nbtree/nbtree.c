@@ -262,17 +262,19 @@ btgetbatch(IndexScanDesc scan, IndexScanBatch priorbatch, ScanDirection dir)
 
 	/*
 	 * When the just-read page already ended the scan in either/both scan
-	 * directions, mark its batch accordingly.  A scheduled primitive index
-	 * scan only continues the scan in the current scan direction.
+	 * directions, mark its batch accordingly.  A page without a sibling in
+	 * some direction always ends the scan in that direction.  A scheduled
+	 * primitive index scan only continues the scan in the current scan
+	 * direction.
 	 */
 	if (batch)
 	{
 		BTBatchData *btbatch = BTBatchGetData(scan, batch);
 
-		if (!btbatch->moreRight &&
+		if ((!btbatch->moreRight || btbatch->nextPage == P_NONE) &&
 			!(so->needPrimScan && ScanDirectionIsForward(dir)))
 			batch->knownEndForward = true;
-		if (!btbatch->moreLeft &&
+		if ((!btbatch->moreLeft || btbatch->prevPage == P_NONE) &&
 			!(so->needPrimScan && ScanDirectionIsBackward(dir)))
 			batch->knownEndBackward = true;
 
