@@ -1739,15 +1739,25 @@ try_partitionwise_join(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 			child_rel2 = rel2->part_rels[cnt_parts];
 		}
 
-		rel1_empty = (child_rel1 == NULL || IS_DUMMY_REL(child_rel1));
-		rel2_empty = (child_rel2 == NULL || IS_DUMMY_REL(child_rel2));
+		/*
+		 * A child that was pruned entirely can't be joined, and neither can a
+		 * leaf relation that was excluded by constraints before we set up its
+		 * tlist expressions and EC members.  Any other child is joined even
+		 * if it's empty, because other join orders might not know that, but
+		 * rely on us building the same child-joins.
+		 */
+		rel1_empty = (child_rel1 == NULL ||
+					  (rel1_is_simple &&
+					   !child_rel1->consider_partitionwise_join));
+		rel2_empty = (child_rel2 == NULL ||
+					  (rel2_is_simple &&
+					   !child_rel2->consider_partitionwise_join));
 
 		/*
 		 * Check for cases where we can prove that this segment of the join
-		 * returns no rows, due to one or both inputs being empty (including
-		 * inputs that have been pruned away entirely).  If so just ignore it.
-		 * These rules are equivalent to populate_joinrel_with_paths's rules
-		 * for dummy input relations.
+		 * returns no rows, due to one or both inputs being empty.  If so just
+		 * ignore it.  These rules are equivalent to
+		 * populate_joinrel_with_paths's rules for dummy input relations.
 		 */
 		switch (parent_sjinfo->jointype)
 		{
@@ -1773,37 +1783,16 @@ try_partitionwise_join(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 		}
 
 		/*
-		 * If a child has been pruned entirely then we can't generate paths
-		 * for it, so we have to reject partitionwise joining unless we were
-		 * able to eliminate this partition above.
+		 * We can't generate paths for such a child, so we have to reject
+		 * partitionwise joining unless we were able to eliminate this
+		 * partition above.
 		 */
-		if (child_rel1 == NULL || child_rel2 == NULL)
+		if (rel1_empty || rel2_empty)
 		{
 			/*
 			 * Mark the joinrel as unpartitioned so that later functions treat
 			 * it correctly.
 			 */
-			joinrel->nparts = 0;
-			return;
-		}
-
-		/*
-		 * If a leaf relation has consider_partitionwise_join=false, it means
-		 * that it's a dummy relation for which we skipped setting up tlist
-		 * expressions and adding EC members in set_append_rel_size(), so
-		 * again we have to fail here.
-		 */
-		if (rel1_is_simple && !child_rel1->consider_partitionwise_join)
-		{
-			Assert(child_rel1->reloptkind == RELOPT_OTHER_MEMBER_REL);
-			Assert(IS_DUMMY_REL(child_rel1));
-			joinrel->nparts = 0;
-			return;
-		}
-		if (rel2_is_simple && !child_rel2->consider_partitionwise_join)
-		{
-			Assert(child_rel2->reloptkind == RELOPT_OTHER_MEMBER_REL);
-			Assert(IS_DUMMY_REL(child_rel2));
 			joinrel->nparts = 0;
 			return;
 		}

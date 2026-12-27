@@ -5461,6 +5461,91 @@ SELECT t1.*, t2.* FROM alpha t1 INNER JOIN beta t2 ON (t1.a = t2.a AND t1.b = t2
   1 | 209 | 0009 |  1 | 209 | 0009
 (8 rows)
 
+-- Test that an empty child-join doesn't change which partitions are matched.
+-- The join of the alpha_neg partitions of t1 and t2 is only proven empty after
+-- considering their own partitions.
+EXPLAIN (COSTS OFF)
+SELECT t1.a, t1.b FROM alpha t1 JOIN alpha t2 ON (t1.a = t2.a AND t1.b = t2.b) JOIN alpha t3 ON (t1.a = t3.a) JOIN beta t4 ON (t1.a = t4.a) WHERE t1.b < 200 AND t2.b >= 200 AND t1.c = '0004' AND t2.c = '0004' AND t3.c = '0004' AND t4.c = '0004';
+                                 QUERY PLAN                                 
+----------------------------------------------------------------------------
+ Merge Join
+   Merge Cond: (t1.a = t4.a)
+   ->  Merge Join
+         Merge Cond: (t1.a = t3.a)
+         ->  Sort
+               Sort Key: t1.a
+               ->  Hash Join
+                     Hash Cond: ((t2.a = t1.a) AND (t2.b = t1.b))
+                     ->  Seq Scan on alpha_pos_p2 t2
+                           Filter: ((b >= 200) AND (c = '0004'::text))
+                     ->  Hash
+                           ->  Seq Scan on alpha_pos_p2 t1
+                                 Filter: ((b < 200) AND (c = '0004'::text))
+         ->  Sort
+               Sort Key: t3.a
+               ->  Append
+                     ->  Seq Scan on alpha_neg_p1 t3_1
+                           Filter: (c = '0004'::text)
+                     ->  Seq Scan on alpha_neg_p2 t3_2
+                           Filter: (c = '0004'::text)
+                     ->  Seq Scan on alpha_neg_p3 t3_3
+                           Filter: (c = '0004'::text)
+                     ->  Seq Scan on alpha_pos_p2 t3_4
+                           Filter: (c = '0004'::text)
+   ->  Sort
+         Sort Key: t4.a
+         ->  Append
+               ->  Seq Scan on beta_neg_p1 t4_1
+                     Filter: (c = '0004'::text)
+               ->  Seq Scan on beta_neg_p2 t4_2
+                     Filter: (c = '0004'::text)
+               ->  Seq Scan on beta_neg_p3 t4_3
+                     Filter: (c = '0004'::text)
+               ->  Seq Scan on beta_pos_p2 t4_4
+                     Filter: (c = '0004'::text)
+(35 rows)
+
+-- Here all the partitions of alpha_neg are pruned for t2
+EXPLAIN (COSTS OFF)
+SELECT t1.a, t1.b, t2.b, t3.b FROM alpha t1 LEFT JOIN alpha t2 ON (t1.a = t2.a AND t2.b < 100 AND t2.c = '0004') LEFT JOIN beta t3 ON (t2.a = t3.a AND t3.c = '0004') WHERE t1.b < 110 AND t1.c = '0004' ORDER BY t1.a;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Merge Append
+   Sort Key: t1.a
+   ->  Merge Left Join
+         Merge Cond: (t1_1.a = t2_1.a)
+         ->  Sort
+               Sort Key: t1_1.a
+               ->  Seq Scan on alpha_neg_p1 t1_1
+                     Filter: ((b < 110) AND (c = '0004'::text))
+         ->  Sort
+               Sort Key: t2_1.a
+               ->  Result
+                     Replaces: Join on t2_1, t3_1
+                     One-Time Filter: false
+   ->  Nested Loop Left Join
+         Join Filter: (t2_2.a = t3_2.a)
+         ->  Merge Left Join
+               Merge Cond: (t1_2.a = t2_2.a)
+               ->  Sort
+                     Sort Key: t1_2.a
+                     ->  Seq Scan on alpha_pos_p2 t1_2
+                           Filter: ((b < 110) AND (c = '0004'::text))
+               ->  Sort
+                     Sort Key: t2_2.a
+                     ->  Seq Scan on alpha_pos_p2 t2_2
+                           Filter: ((b < 100) AND (c = '0004'::text))
+         ->  Seq Scan on beta_pos_p2 t3_2
+               Filter: (c = '0004'::text)
+(27 rows)
+
+SELECT t1.a, t1.b, t2.b, t3.b FROM alpha t1 LEFT JOIN alpha t2 ON (t1.a = t2.a AND t2.b < 100 AND t2.c = '0004') LEFT JOIN beta t3 ON (t2.a = t3.a AND t3.c = '0004') WHERE t1.b < 110 AND t1.c = '0004' ORDER BY t1.a;
+ a  |  b  | b | b 
+----+-----+---+---
+ -1 | 104 |   |  
+  1 | 104 |   |  
+(2 rows)
+
 -- partitionwise join with fractional paths
 CREATE TABLE fract_t (id BIGINT, PRIMARY KEY (id)) PARTITION BY RANGE (id);
 CREATE TABLE fract_t0 PARTITION OF fract_t FOR VALUES FROM ('0') TO ('1000');

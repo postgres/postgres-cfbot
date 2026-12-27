@@ -453,6 +453,23 @@ SELECT t3.y, sum(t2.y + t3.y), count(*)
   JOIN eager_agg_tab_ml t3 ON t2.x = t3.x
 GROUP BY t3.y ORDER BY t3.y;
 
+-- The join of the p3 partitions of t1 and t2 is empty, but is still an input of
+-- the join with t3
+EXPLAIN (COSTS OFF)
+SELECT t1.x, sum(t1.y), count(*)
+  FROM eager_agg_tab_ml t1
+  JOIN eager_agg_tab_ml t2 ON t1.x = t2.x
+  JOIN eager_agg_tab_ml t3 ON t2.x = t3.x
+WHERE t1.x < 25 AND (t2.x < 10 OR t2.x >= 25)
+GROUP BY t1.x ORDER BY t1.x;
+
+SELECT t1.x, sum(t1.y), count(*)
+  FROM eager_agg_tab_ml t1
+  JOIN eager_agg_tab_ml t2 ON t1.x = t2.x
+  JOIN eager_agg_tab_ml t3 ON t2.x = t3.x
+WHERE t1.x < 25 AND (t2.x < 10 OR t2.x >= 25)
+GROUP BY t1.x ORDER BY t1.x;
+
 -- try that with GEQO too
 SET geqo = on;
 SET geqo_threshold = 2;

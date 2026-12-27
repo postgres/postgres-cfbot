@@ -1826,7 +1826,13 @@ free_partition_map(PartitionMap *map)
 }
 
 /*
- * is_dummy_partition --- has partition been proven empty?
+ * is_dummy_partition --- has partition been pruned or excluded by constraints?
+ *
+ * Every join order has to match the same partitions, so this must only look at
+ * what is known before we start joining.  It returns false for a partition
+ * proven empty later, such as a child-join whose own child-joins all turned
+ * out to be empty: other join orders might not have that child-join, and so
+ * couldn't know.
  */
 static bool
 is_dummy_partition(RelOptInfo *rel, int part_index)
@@ -1835,9 +1841,9 @@ is_dummy_partition(RelOptInfo *rel, int part_index)
 
 	Assert(part_index >= 0);
 	part_rel = rel->part_rels[part_index];
-	if (part_rel == NULL || IS_DUMMY_REL(part_rel))
+	if (part_rel == NULL)
 		return true;
-	return false;
+	return IS_SIMPLE_REL(part_rel) && !part_rel->consider_partitionwise_join;
 }
 
 /*

@@ -1291,6 +1291,17 @@ EXPLAIN (COSTS OFF)
 SELECT t1.*, t2.* FROM alpha t1 INNER JOIN beta t2 ON (t1.a = t2.a AND t1.b = t2.b AND t1.c = t2.c) WHERE ((t1.b >= 100 AND t1.b < 110) OR (t1.b >= 200 AND t1.b < 210)) AND ((t2.b >= 100 AND t2.b < 110) OR (t2.b >= 200 AND t2.b < 210)) AND t1.c IN ('0004', '0009') ORDER BY t1.a, t1.b;
 SELECT t1.*, t2.* FROM alpha t1 INNER JOIN beta t2 ON (t1.a = t2.a AND t1.b = t2.b AND t1.c = t2.c) WHERE ((t1.b >= 100 AND t1.b < 110) OR (t1.b >= 200 AND t1.b < 210)) AND ((t2.b >= 100 AND t2.b < 110) OR (t2.b >= 200 AND t2.b < 210)) AND t1.c IN ('0004', '0009') ORDER BY t1.a, t1.b;
 
+-- Test that an empty child-join doesn't change which partitions are matched.
+-- The join of the alpha_neg partitions of t1 and t2 is only proven empty after
+-- considering their own partitions.
+EXPLAIN (COSTS OFF)
+SELECT t1.a, t1.b FROM alpha t1 JOIN alpha t2 ON (t1.a = t2.a AND t1.b = t2.b) JOIN alpha t3 ON (t1.a = t3.a) JOIN beta t4 ON (t1.a = t4.a) WHERE t1.b < 200 AND t2.b >= 200 AND t1.c = '0004' AND t2.c = '0004' AND t3.c = '0004' AND t4.c = '0004';
+
+-- Here all the partitions of alpha_neg are pruned for t2
+EXPLAIN (COSTS OFF)
+SELECT t1.a, t1.b, t2.b, t3.b FROM alpha t1 LEFT JOIN alpha t2 ON (t1.a = t2.a AND t2.b < 100 AND t2.c = '0004') LEFT JOIN beta t3 ON (t2.a = t3.a AND t3.c = '0004') WHERE t1.b < 110 AND t1.c = '0004' ORDER BY t1.a;
+SELECT t1.a, t1.b, t2.b, t3.b FROM alpha t1 LEFT JOIN alpha t2 ON (t1.a = t2.a AND t2.b < 100 AND t2.c = '0004') LEFT JOIN beta t3 ON (t2.a = t3.a AND t3.c = '0004') WHERE t1.b < 110 AND t1.c = '0004' ORDER BY t1.a;
+
 -- partitionwise join with fractional paths
 CREATE TABLE fract_t (id BIGINT, PRIMARY KEY (id)) PARTITION BY RANGE (id);
 CREATE TABLE fract_t0 PARTITION OF fract_t FOR VALUES FROM ('0') TO ('1000');
