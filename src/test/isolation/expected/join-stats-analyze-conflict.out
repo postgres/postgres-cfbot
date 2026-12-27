@@ -1,0 +1,41 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_analyze s2_auth s2_analyze s1_commit s2_reset
+step s1_begin: BEGIN;
+step s1_analyze: ANALYZE STATISTICS join_stat;
+step s2_auth: SET ROLE regress_join_stats_analyze;
+s2: WARNING:  permission denied to analyze statistics object "public.join_stat", skipping it
+DETAIL:  The current user must have the MAINTAIN privilege on table "public.dim".
+step s2_analyze: ANALYZE STATISTICS join_stat;
+step s1_commit: COMMIT;
+step s2_reset: RESET ROLE;
+
+starting permutation: s2_auth s2_begin s2_analyze s1_drop s2_commit s2_reset
+step s2_auth: SET ROLE regress_join_stats_analyze;
+step s2_begin: BEGIN;
+s2: WARNING:  permission denied to analyze statistics object "public.join_stat", skipping it
+DETAIL:  The current user must have the MAINTAIN privilege on table "public.dim".
+step s2_analyze: ANALYZE STATISTICS join_stat;
+step s1_drop: DROP STATISTICS join_stat;
+step s2_commit: COMMIT;
+step s2_reset: RESET ROLE;
+
+starting permutation: s2_grant s1_begin s1_analyze s2_auth s2_analyze s1_commit s2_reset
+step s2_grant: GRANT MAINTAIN ON dim TO regress_join_stats_analyze;
+step s1_begin: BEGIN;
+step s1_analyze: ANALYZE STATISTICS join_stat;
+step s2_auth: SET ROLE regress_join_stats_analyze;
+step s2_analyze: ANALYZE STATISTICS join_stat; <waiting ...>
+step s1_commit: COMMIT;
+step s2_analyze: <... completed>
+step s2_reset: RESET ROLE;
+
+starting permutation: s2_grant s2_auth s2_begin s2_analyze s1_drop s2_commit s2_reset
+step s2_grant: GRANT MAINTAIN ON dim TO regress_join_stats_analyze;
+step s2_auth: SET ROLE regress_join_stats_analyze;
+step s2_begin: BEGIN;
+step s2_analyze: ANALYZE STATISTICS join_stat;
+step s1_drop: DROP STATISTICS join_stat; <waiting ...>
+step s2_commit: COMMIT;
+step s1_drop: <... completed>
+step s2_reset: RESET ROLE;

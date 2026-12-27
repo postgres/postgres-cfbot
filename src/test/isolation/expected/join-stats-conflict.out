@@ -1,0 +1,12 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_lock_share_update s2_auth s2_create s1_commit s2_reset
+step s1_begin: BEGIN;
+step s1_lock_share_update: LOCK dim IN SHARE UPDATE EXCLUSIVE MODE;
+step s2_auth: SET ROLE regress_join_stats_conflict;
+step s2_create: 
+	CREATE STATISTICS join_stat (mcv) ON dim.label
+		FROM fact JOIN dim ON (fact.dim_id = dim.id);
+
+step s1_commit: COMMIT;
+step s2_reset: RESET ROLE;

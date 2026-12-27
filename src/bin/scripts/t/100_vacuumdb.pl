@@ -381,4 +381,63 @@ $node->issues_sql_unlike(
 	qr/statement:\ VACUUM/sx,
 	'--analyze-only does not run vacuum');
 
+# Join statistics are built by ANALYZE of the whole database, so vacuumdb
+# builds them when it analyzes the whole database.
+$node->safe_psql(
+	'postgres', q|
+  CREATE SCHEMA js;
+  CREATE TABLE js.f (id int, fk int, s int);
+  CREATE TABLE js.d (id int PRIMARY KEY, cat int);
+  INSERT INTO js.d SELECT i, i % 10 FROM generate_series(1, 100) i;
+  INSERT INTO js.f SELECT i, i % 100 + 1, i % 5 FROM generate_series(1, 1000) i;
+  CREATE STATISTICS js.fd_stat (mcv) ON d.cat, f.s
+    FROM js.f f JOIN js.d d ON f.fk = d.id;
+|);
+$node->issues_sql_like(
+	[ 'vacuumdb', '--analyze-only', '--missing-stats-only', 'postgres' ],
+	qr/statement: ANALYZE STATISTICS js.fd_stat;/,
+	'--missing-stats-only with missing join stats');
+$node->issues_sql_unlike(
+	[ 'vacuumdb', '--analyze-only', '--missing-stats-only', 'postgres' ],
+	qr/statement:\ ANALYZE\ STATISTICS/sx,
+	'--missing-stats-only with no missing join stats');
+$node->issues_sql_like(
+	[ 'vacuumdb', '--analyze-only', 'postgres' ],
+	qr/statement:\ ANALYZE\ js.f;
+		.*statement:\ ANALYZE\ STATISTICS\ js.fd_stat;
+	/sx,
+	'--analyze-only builds join stats after the tables');
+$node->issues_sql_like(
+	[ 'vacuumdb', '--analyze-in-stages', 'postgres' ],
+	qr/statement: ANALYZE STATISTICS js.fd_stat;/,
+	'--analyze-in-stages builds join stats');
+$node->issues_sql_like(
+	[ 'vacuumdb', '--analyze', 'postgres' ],
+	qr/statement: ANALYZE STATISTICS js.fd_stat;/,
+	'--analyze builds join stats');
+$node->issues_sql_like(
+	[ 'vacuumdb', '--analyze-only', '--skip-locked', 'postgres' ],
+	qr/statement: ANALYZE \(SKIP_LOCKED\) STATISTICS js.fd_stat;/,
+	'--analyze-only --skip-locked builds join stats');
+$node->issues_sql_unlike(
+	[ 'vacuumdb', 'postgres' ],
+	qr/statement:\ ANALYZE\ STATISTICS/sx,
+	'vacuum without analyze does not build join stats');
+$node->issues_sql_unlike(
+	[ 'vacuumdb', '--analyze-only', '--table' => 'js.f', 'postgres' ],
+	qr/statement:\ ANALYZE\ STATISTICS/sx,
+	'--table does not build join stats');
+$node->issues_sql_unlike(
+	[ 'vacuumdb', '--analyze', '--min-xid-age' => 1, 'postgres' ],
+	qr/statement:\ ANALYZE\ STATISTICS/sx,
+	'--min-xid-age does not build join stats');
+$node->issues_sql_like(
+	[ 'vacuumdb', '--analyze-only', '--schema' => 'js', 'postgres' ],
+	qr/statement: ANALYZE STATISTICS js.fd_stat;/,
+	'--schema builds the join stats in the schema');
+$node->issues_sql_unlike(
+	[ 'vacuumdb', '--analyze-only', '--exclude-schema' => 'js', 'postgres' ],
+	qr/statement:\ ANALYZE\ STATISTICS/sx,
+	'--exclude-schema does not build join stats in the schema');
+
 done_testing();

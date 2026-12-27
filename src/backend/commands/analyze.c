@@ -28,7 +28,10 @@
 #include "access/xact.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_statistic_ext.h"
+#include "commands/defrem.h"
 #include "commands/progress.h"
 #include "commands/tablecmds.h"
 #include "commands/vacuum.h"
@@ -44,10 +47,13 @@
 #include "statistics/extended_stats_internal.h"
 #include "statistics/statistics.h"
 #include "storage/bufmgr.h"
+#include "storage/lmgr.h"
 #include "storage/procarray.h"
+#include "utils/acl.h"
 #include "utils/attoptcache.h"
 #include "utils/datum.h"
 #include "utils/guc.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/pg_rusage.h"
@@ -316,6 +322,256 @@ analyze_rel(Oid relid, RangeVar *relation,
 
 out:
 	pgstat_progress_end_command();
+}
+
+/*
+ *	analyze_join_statistics() -- analyze one join statistics object
+ *
+ * stxoid identifies the statistics object.  If stxname is supplied, use it
+ * for reporting failure to lock the object, as analyze_rel() uses its
+ * relation.
+ *
+ * The rows of one table are sampled, and the rows of each other table they
+ * join to are looked up through an index, one table after another.  This
+ * runs as the owner of the statistics object, as analyze_rel() runs as the
+ * owner of the table.
+ */
+void
+analyze_join_statistics(Oid stxoid, List *stxname,
+						const VacuumParams *params,
+						BufferAccessStrategy bstrategy)
+{
+	int			elevel;
+	HeapTuple	tuple;
+	Form_pg_statistic_ext stxform;
+	char	   *schema;
+	char	   *name;
+	Oid			stxowner;
+	List	   *relids;
+	ListCell   *lc;
+	Oid			denied_relid;
+	Oid			sampled_relid;
+	JoinStatsOrder *order = NULL;
+	Relation	onerel = NULL;
+	AcquireSampleRowsFunc acquirefunc = NULL;
+	BlockNumber relpages = 0;
+	Oid			save_userid;
+	int			save_sec_context;
+	int			save_nestlevel;
+	MemoryContext caller_context;
+	int			targrows;
+	HeapTuple  *rows;
+	int			numrows;
+	double		totalrows;
+	double		totaldeadrows;
+
+	/* Select logging level */
+	if (params->options & VACOPT_VERBOSE)
+		elevel = INFO;
+	else
+		elevel = DEBUG2;
+
+	/* Set up static variables */
+	vac_strategy = bstrategy;
+
+	/*
+	 * Check for user-requested abort.
+	 */
+	CHECK_FOR_INTERRUPTS();
+
+	/*
+	 * Lock the tables before the object, since DDL on a table locks the table
+	 * before the objects that depend on it, and we risk deadlock if we do it
+	 * the other way around.  The tables of an object never change, so they
+	 * can be read before it is locked.
+	 */
+	relids = StatisticsGetJoinRelations(stxoid);
+	foreach(lc, relids)
+	{
+		Oid			relid = lfirst_oid(lc);
+
+		if (!(params->options & VACOPT_SKIP_LOCKED))
+			LockRelationOid(relid, AccessShareLock);
+		else if (!ConditionalLockRelationOid(relid, AccessShareLock))
+		{
+			if (stxname != NIL)
+				ereport(WARNING,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("skipping analyze of statistics object \"%s\" --- lock not available",
+								NameListToString(stxname))));
+			return;
+		}
+	}
+
+	/*
+	 * Lock the object with ShareUpdateExclusiveLock, as analyze_rel() locks
+	 * its table, so that two ANALYZEs don't build it concurrently, and it is
+	 * not dropped or altered meanwhile.
+	 */
+	if (!(params->options & VACOPT_SKIP_LOCKED))
+		LockDatabaseObject(StatisticExtRelationId, stxoid, 0,
+						   ShareUpdateExclusiveLock);
+	else if (!ConditionalLockDatabaseObject(StatisticExtRelationId, stxoid, 0,
+											ShareUpdateExclusiveLock))
+	{
+		if (stxname != NIL)
+			ereport(WARNING,
+					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+					 errmsg("skipping analyze of statistics object \"%s\" --- lock not available",
+							NameListToString(stxname))));
+		return;
+	}
+
+	/* If the object has been dropped since we last saw it, skip it */
+	tuple = SearchSysCache1(STATEXTOID, ObjectIdGetDatum(stxoid));
+	if (!HeapTupleIsValid(tuple))
+	{
+		if (stxname != NIL)
+			ereport(WARNING,
+					(errcode(ERRCODE_UNDEFINED_OBJECT),
+					 errmsg("skipping analyze of statistics object \"%s\" --- statistics object no longer exists",
+							NameListToString(stxname))));
+		return;
+	}
+	stxform = (Form_pg_statistic_ext) GETSTRUCT(tuple);
+	schema = get_namespace_name(stxform->stxnamespace);
+	name = pstrdup(NameStr(stxform->stxname));
+	stxowner = stxform->stxowner;
+	ReleaseSysCache(tuple);
+	Assert(equal(relids, StatisticsGetJoinRelations(stxoid)));
+
+	/*
+	 * Check if the object needs to be skipped based on privileges.  This
+	 * check happens also when building the list of objects to analyze, before
+	 * the object is locked, and needs to be done additionally here as ANALYZE
+	 * could happen across multiple transactions where privileges could have
+	 * changed in-between.
+	 */
+	if (!vacuum_is_permitted_for_statistics(stxoid))
+		return;
+
+	/*
+	 * The sampling runs as the owner, so build the statistics only if the
+	 * owner still has the privileges CREATE STATISTICS required, and
+	 * otherwise keep any existing data.
+	 */
+	denied_relid = join_stats_check_privileges(stxowner, relids);
+	if (OidIsValid(denied_relid))
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("statistics object \"%s.%s\" could not be computed",
+						schema, name),
+				 errdetail("The owner of the statistics object must have the %s privilege on table \"%s.%s\".",
+						   pg_class_aclcheck(denied_relid, stxowner,
+											 ACL_MAINTAIN) == ACLCHECK_OK ?
+						   "SELECT" : "MAINTAIN",
+						   get_namespace_name(get_rel_namespace(denied_relid)),
+						   get_rel_name(denied_relid))));
+		return;
+	}
+
+	ereport(elevel,
+			(errmsg("analyzing statistics object \"%s.%s\"", schema, name)));
+
+	anl_context = AllocSetContextCreate(CurrentMemoryContext,
+										"Analyze",
+										ALLOCSET_DEFAULT_SIZES);
+	caller_context = MemoryContextSwitchTo(anl_context);
+
+	/*
+	 * Choose the table to sample.  This reads only catalogs and opens
+	 * indexes, running no function of the owner's, so it does not need to run
+	 * as the owner.
+	 */
+	targrows = ComputeJoinExtStatisticsRows(stxoid, &sampled_relid, &order);
+	if (targrows > 0)
+	{
+		onerel = relation_open(sampled_relid, NoLock);
+
+		/* as analyze_rel() does, before switching to the owner's userid */
+		if (onerel->rd_rel->relkind == RELKIND_FOREIGN_TABLE)
+		{
+			FdwRoutine *fdwroutine = GetFdwRoutineForRelation(onerel, false);
+			bool		ok = false;
+
+			if (fdwroutine->AnalyzeForeignTable != NULL)
+				ok = fdwroutine->AnalyzeForeignTable(onerel, &acquirefunc,
+													 &relpages);
+
+			if (!ok)
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("statistics object \"%s.%s\" could not be computed",
+								schema, name),
+						 errdetail("Foreign table \"%s.%s\" cannot be analyzed.",
+								   get_namespace_name(RelationGetNamespace(onerel)),
+								   RelationGetRelationName(onerel))));
+				targrows = 0;
+			}
+		}
+	}
+
+	/* Nothing to build: keep any existing data */
+	if (targrows == 0)
+	{
+		if (onerel != NULL)
+			relation_close(onerel, NoLock);
+		MemoryContextSwitchTo(caller_context);
+		MemoryContextDelete(anl_context);
+		anl_context = NULL;
+		return;
+	}
+
+	/*
+	 * Switch to the owner's userid, so that any index functions are run as
+	 * that user, as do_analyze_rel() switches to the table owner's.  Also
+	 * lock down security-restricted operations and arrange to make GUC
+	 * variable changes local to this command.
+	 */
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(stxowner,
+						   save_sec_context | SECURITY_RESTRICTED_OPERATION);
+	save_nestlevel = NewGUCNestLevel();
+	RestrictSearchPath();
+
+	rows = palloc_array(HeapTuple, targrows);
+	if (onerel->rd_rel->relkind != RELKIND_FOREIGN_TABLE)
+		numrows = acquire_sample_rows(onerel, elevel, rows, targrows,
+									  &totalrows, &totaldeadrows, NULL);
+	else
+		numrows = acquirefunc(onerel, elevel, rows, targrows,
+							  &totalrows, &totaldeadrows);
+
+	/*
+	 * As do_analyze_rel() does, record nothing from an empty sample, keeping
+	 * any existing data.
+	 */
+	if (numrows > 0)
+		BuildJoinExtStatistics(stxoid, order, onerel, totalrows, numrows,
+							   rows);
+
+	/*
+	 * Nothing else about the tables changes, such as their pg_class rows,
+	 * whose update would invalidate plans cached on them.  Invalidate their
+	 * relcache entries, so that those plans see the new data.
+	 */
+	foreach(lc, relids)
+		CacheInvalidateRelcacheByRelid(lfirst_oid(lc));
+
+	MemoryContextSwitchTo(caller_context);
+	MemoryContextDelete(anl_context);
+	anl_context = NULL;
+
+	/* Roll back any GUC changes executed by index functions */
+	AtEOXact_GUC(false, save_nestlevel);
+
+	/* Restore userid and security context */
+	SetUserIdAndSecContext(save_userid, save_sec_context);
+
+	/* keep the locks until commit */
+	relation_close(onerel, NoLock);
 }
 
 /*

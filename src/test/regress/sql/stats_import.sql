@@ -2900,6 +2900,108 @@ SELECT statname, (stats).*
 FROM stats_import.pg_stats_ext_exprs_get_difference('test_mr_stat', 'test_mr_stat_clone')
 \gx
 
+-- import of extended statistics that include a virtual generated column
+CREATE TABLE stats_import.test_virtual_gen(
+    a int,
+    b int,
+    c int GENERATED ALWAYS AS (a + b) VIRTUAL
+);
+INSERT INTO stats_import.test_virtual_gen(a, b)
+    SELECT mod(i, 10), mod(i, 7) FROM generate_series(1, 1000) s(i);
+CREATE STATISTICS stats_import.test_virtual_gen_stat ON a, c
+    FROM stats_import.test_virtual_gen;
+ANALYZE stats_import.test_virtual_gen;
+CREATE TABLE stats_import.test_virtual_gen_clone(
+    a int,
+    b int,
+    c int GENERATED ALWAYS AS (a + b) VIRTUAL
+);
+CREATE STATISTICS stats_import.test_virtual_gen_stat_clone ON a, c
+    FROM stats_import.test_virtual_gen_clone;
+-- Import stats from test_virtual_gen_stat to test_virtual_gen_stat_clone
+SELECT e.statistics_name,
+  pg_catalog.pg_restore_extended_stats(
+    'schemaname', e.statistics_schemaname::text,
+    'relname', 'test_virtual_gen_clone',
+    'statistics_schemaname', e.statistics_schemaname::text,
+    'statistics_name', 'test_virtual_gen_stat_clone',
+    'inherited', e.inherited,
+    'n_distinct', e.n_distinct,
+    'dependencies', e.dependencies,
+    'most_common_vals', e.most_common_vals,
+    'most_common_freqs', e.most_common_freqs,
+    'most_common_base_freqs', e.most_common_base_freqs,
+    'exprs', x.exprs)
+FROM pg_stats_ext AS e
+CROSS JOIN LATERAL (
+  SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+            'null_frac', ee.null_frac::text,
+            'avg_width', ee.avg_width::text,
+            'n_distinct', ee.n_distinct::text,
+            'most_common_vals', ee.most_common_vals::text,
+            'most_common_freqs', ee.most_common_freqs::text,
+            'histogram_bounds', ee.histogram_bounds::text,
+            'correlation', ee.correlation::text)))
+    FROM pg_stats_ext_exprs AS ee
+    WHERE ee.statistics_schemaname = e.statistics_schemaname AND
+      ee.statistics_name = e.statistics_name AND
+      ee.inherited = e.inherited
+    ) AS x(exprs)
+WHERE e.statistics_schemaname = 'stats_import'
+AND e.statistics_name = 'test_virtual_gen_stat';
+
+SELECT statname, (stats).*
+FROM stats_import.pg_stats_ext_get_difference('test_virtual_gen_stat', 'test_virtual_gen_stat_clone')
+\gx
+
+SELECT statname, (stats).*
+FROM stats_import.pg_stats_ext_exprs_get_difference('test_virtual_gen_stat', 'test_virtual_gen_stat_clone')
+\gx
+
+-- round-trip an MCV that interleaves a column and an expression of different types
+CREATE STATISTICS stats_import.test_stat_interleave (mcv)
+  ON name, lower(arange), comp
+  FROM stats_import.test;
+CREATE STATISTICS stats_import.test_stat_interleave_clone (mcv)
+  ON name, lower(arange), comp
+  FROM stats_import.test_clone;
+ANALYZE stats_import.test;
+-- Copy stats from test_stat_interleave to test_stat_interleave_clone
+SELECT e.statistics_name,
+  pg_catalog.pg_restore_extended_stats(
+    'schemaname', e.statistics_schemaname::text,
+    'relname', 'test_clone',
+    'statistics_schemaname', e.statistics_schemaname::text,
+    'statistics_name', 'test_stat_interleave_clone',
+    'inherited', e.inherited,
+    'n_distinct', e.n_distinct,
+    'dependencies', e.dependencies,
+    'most_common_vals', e.most_common_vals,
+    'most_common_freqs', e.most_common_freqs,
+    'most_common_base_freqs', e.most_common_base_freqs,
+    'exprs', x.exprs)
+FROM pg_stats_ext AS e
+CROSS JOIN LATERAL (
+  SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+            'null_frac', ee.null_frac::text,
+            'avg_width', ee.avg_width::text,
+            'n_distinct', ee.n_distinct::text,
+            'most_common_vals', ee.most_common_vals::text,
+            'most_common_freqs', ee.most_common_freqs::text,
+            'histogram_bounds', ee.histogram_bounds::text,
+            'correlation', ee.correlation::text)))
+    FROM pg_stats_ext_exprs AS ee
+    WHERE ee.statistics_schemaname = e.statistics_schemaname AND
+      ee.statistics_name = e.statistics_name AND
+      ee.inherited = e.inherited
+    ) AS x(exprs)
+WHERE e.statistics_schemaname = 'stats_import'
+AND e.statistics_name = 'test_stat_interleave';
+
+SELECT statname, (stats).*
+FROM stats_import.pg_stats_ext_get_difference('test_stat_interleave', 'test_stat_interleave_clone')
+\gx
+
 -- range_length_histogram, range_empty_frac, and range_bounds_histogram
 -- have been added to pg_stats_ext_exprs in PostgreSQL 19.  When dumping
 -- expression statistics in a cluster with an older version, these fields
@@ -3163,5 +3265,167 @@ SELECT pg_catalog.pg_restore_attribute_stats(
     'inherited', false::boolean,
     'most_common_elems', '{{one},{two}}'::text,
     'most_common_elem_freqs', '{0.1,0.1,0.1,0.1,0}'::real[]);
+-- Statistics data from a server before version 20, for an object with an
+-- entry that const-folds to a plain column.  Those versions number such an
+-- entry among the expressions, here as -2, with its own element in "exprs".
+CREATE TABLE stats_import.test_fold (a int, b int);
+CREATE STATISTICS stats_import.test_fold_stat
+  ON (a + b), (CASE WHEN true THEN a ELSE b END) FROM stats_import.test_fold;
+SELECT pg_catalog.pg_restore_extended_stats(
+  'schemaname', 'stats_import',
+  'relname', 'test_fold',
+  'statistics_schemaname', 'stats_import',
+  'statistics_name', 'test_fold_stat',
+  'inherited', false,
+  'version', 190000::integer,
+  'n_distinct', '[{"attributes": [-1, -2], "ndistinct": 4}]'::pg_ndistinct,
+  'exprs', '[{"null_frac": "0", "avg_width": "4", "n_distinct": "3"},
+             {"null_frac": "0", "avg_width": "4", "n_distinct": "2"}]'::jsonb);
+SELECT n_distinct FROM pg_stats_ext
+WHERE statistics_schemaname = 'stats_import' AND statistics_name = 'test_fold_stat';
+SELECT expr, n_distinct FROM pg_stats_ext_exprs
+WHERE statistics_schemaname = 'stats_import' AND statistics_name = 'test_fold_stat'
+ORDER BY expr;
+
+-- Join statistics: copy their statistics to a clone and compare, like for
+-- test_stat above.  The columns of join statistics can come from any of
+-- their tables.
+CREATE TABLE stats_import.test_orders (id int, test_id int, qty int)
+  WITH (autovacuum_enabled = false);
+INSERT INTO stats_import.test_orders
+  SELECT g, g % 4 + 1, g % 2 FROM generate_series(1, 80) g;
+-- Columns from both tables; test.name is column 2, which in test_orders is
+-- the integer test_id
+CREATE STATISTICS stats_import.test_orders_stat (mcv) ON o.qty, t.name
+FROM stats_import.test_orders o JOIN stats_import.test t ON (o.test_id = t.id);
+ANALYZE STATISTICS stats_import.test_orders_stat;
+
+CREATE TABLE stats_import.test_orders_clone (LIKE stats_import.test_orders)
+  WITH (autovacuum_enabled = false);
+-- Without an index on the join column, CREATE STATISTICS warns that ANALYZE
+-- would skip them
+CREATE INDEX ON stats_import.test_clone (id);
+CREATE STATISTICS stats_import.test_orders_stat_clone (mcv) ON o.qty, t.name
+FROM stats_import.test_orders_clone o JOIN stats_import.test_clone t
+  ON (o.test_id = t.id);
+
+-- The statistics to copy
+SELECT statistics_name, most_common_vals, most_common_freqs FROM pg_stats_ext
+WHERE statistics_schemaname = 'stats_import'
+  AND statistics_name = 'test_orders_stat';
+
+-- Join statistics belong to none of their tables, so they are restored
+-- without a table name
+SELECT pg_catalog.pg_restore_extended_stats(
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'test_orders_stat_clone',
+    'inherited', e.inherited,
+    'most_common_vals', e.most_common_vals,
+    'most_common_freqs', e.most_common_freqs,
+    'most_common_base_freqs', e.most_common_base_freqs)
+FROM pg_stats_ext AS e
+WHERE e.statistics_schemaname = 'stats_import'
+  AND e.statistics_name = 'test_orders_stat';
+
+-- The clone has the same statistics: no differences
+SELECT statname, (stats).*
+FROM stats_import.pg_stats_ext_get_difference('test_orders_stat',
+                                              'test_orders_stat_clone')
+\gx
+
+-- A table of the join statistics is refused
+SELECT pg_catalog.pg_restore_extended_stats(
+    'schemaname', 'stats_import',
+    'relname', 'test_orders_clone',
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'test_orders_stat_clone',
+    'inherited', false,
+    'most_common_vals', '{{0,one}}'::text[],
+    'most_common_freqs', '{1}'::double precision[],
+    'most_common_base_freqs', '{1}'::double precision[]);
+SELECT pg_catalog.pg_clear_extended_stats('stats_import', 'test_orders_clone',
+    'stats_import', 'test_orders_stat_clone', false);
+-- Statistics on one table still need their table
+SELECT pg_catalog.pg_restore_extended_stats(
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'test_stat_clone',
+    'inherited', false);
+SELECT pg_catalog.pg_restore_extended_stats(
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'jstats_missing',
+    'inherited', false);
+
+-- Restoring and clearing join statistics need MAINTAIN on every table of the
+-- join, as ANALYZE STATISTICS does
+CREATE ROLE regress_test_join_restore;
+GRANT USAGE ON SCHEMA stats_import TO regress_test_join_restore;
+GRANT MAINTAIN ON stats_import.test_orders_clone TO regress_test_join_restore;
+SET ROLE regress_test_join_restore;
+SELECT pg_catalog.pg_restore_extended_stats(
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'test_orders_stat_clone',
+    'inherited', false,
+    'most_common_vals', '{{0,one}}'::text[],
+    'most_common_freqs', '{1}'::double precision[],
+    'most_common_base_freqs', '{1}'::double precision[]);
+SELECT pg_catalog.pg_clear_extended_stats(NULL, NULL,
+    'stats_import', 'test_orders_stat_clone', false);
+RESET ROLE;
+GRANT MAINTAIN ON stats_import.test_clone TO regress_test_join_restore;
+SET ROLE regress_test_join_restore;
+SELECT pg_catalog.pg_restore_extended_stats(
+    'statistics_schemaname', 'stats_import',
+    'statistics_name', 'test_orders_stat_clone',
+    'inherited', false,
+    'most_common_vals', '{{0,one}}'::text[],
+    'most_common_freqs', '{1}'::double precision[],
+    'most_common_base_freqs', '{1}'::double precision[]);
+RESET ROLE;
+SELECT most_common_vals FROM pg_stats_ext
+WHERE statistics_schemaname = 'stats_import'
+  AND statistics_name = 'test_orders_stat_clone';
+SET ROLE regress_test_join_restore;
+SELECT pg_catalog.pg_clear_extended_stats(NULL, NULL,
+    'stats_import', 'test_orders_stat_clone', false);
+RESET ROLE;
+SELECT most_common_vals FROM pg_stats_ext
+WHERE statistics_schemaname = 'stats_import'
+  AND statistics_name = 'test_orders_stat_clone';
+REVOKE MAINTAIN ON stats_import.test_orders_clone, stats_import.test_clone
+  FROM regress_test_join_restore;
+REVOKE USAGE ON SCHEMA stats_import FROM regress_test_join_restore;
+DROP ROLE regress_test_join_restore;
+
+-- A function invoked while importing join statistics must not be able to
+-- alter any of their tables underneath the import, here the second one
+CREATE TABLE stats_import.reentrant_join_fact (dim_id int);
+CREATE TABLE stats_import.reentrant_join_dim (id int PRIMARY KEY, val uuid);
+CREATE FUNCTION stats_import.alter_during_join_import(uuid) RETURNS boolean
+  LANGUAGE plpgsql AS $$
+BEGIN
+  ALTER TABLE stats_import.reentrant_join_dim
+    ALTER COLUMN val TYPE int4range USING int4range(1, 2);
+  RETURN true;
+END;
+$$;
+CREATE DOMAIN stats_import.reentrant_join_dom AS uuid
+  CHECK (stats_import.alter_during_join_import(VALUE));
+ALTER TABLE stats_import.reentrant_join_dim
+  ALTER COLUMN val TYPE stats_import.reentrant_join_dom;
+CREATE STATISTICS stats_import.reentrant_join_stat (mcv) ON d.val
+FROM stats_import.reentrant_join_fact f
+JOIN stats_import.reentrant_join_dim d ON (f.dim_id = d.id);
+SELECT pg_catalog.pg_restore_extended_stats(
+  'statistics_schemaname', 'stats_import',
+  'statistics_name', 'reentrant_join_stat',
+  'inherited', false,
+  'most_common_vals', '{{00000000-0000-0000-0000-000000000000}}'::text[],
+  'most_common_freqs', '{1}'::double precision[],
+  'most_common_base_freqs', '{1}'::double precision[]);
+-- No statistics should have been stored, neither for the statistics nor for
+-- those ALTER TABLE would have replaced
+SELECT count(*) FROM pg_statistic_ext_data d
+  LEFT JOIN pg_statistic_ext s ON s.oid = d.stxoid
+  WHERE s.oid IS NULL OR s.stxname = 'reentrant_join_stat';
 
 DROP SCHEMA stats_import CASCADE;

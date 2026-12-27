@@ -469,6 +469,8 @@ typedef struct _statsExtInfo
 	DumpableObject dobj;
 	const char *rolname;		/* owner */
 	TableInfo  *stattable;		/* link to table the stats are for */
+	int			njointables;	/* number of tables of join statistics */
+	TableInfo **jointables;		/* links to tables of join statistics */
 	int			stattarget;		/* statistics target */
 } StatsExtInfo;
 

@@ -292,7 +292,8 @@ PostgreSQL documentation
       <listitem>
        <para>
         Only analyze relations that are missing statistics for a column, index
-        expression, or extended statistics object.  When used with
+        expression, or extended statistics object, and join statistics objects
+        that have no data.  When used with
         <option>--analyze-in-stages</option>, this option prevents
         <application>vacuumdb</application> from temporarily replacing existing
         statistics with ones generated with lower statistics targets, thus
@@ -319,7 +320,9 @@ PostgreSQL documentation
       <listitem>
        <para>
         Clean or analyze all tables in
-        <replaceable class="parameter">schema</replaceable> only.  Multiple
+        <replaceable class="parameter">schema</replaceable> only.  When
+        analyzing, also analyze the join statistics objects in
+        <replaceable class="parameter">schema</replaceable>.  Multiple
         schemas can be vacuumed by writing multiple <option>-n</option> switches.
        </para>
       </listitem>
@@ -330,7 +333,7 @@ PostgreSQL documentation
       <term><option>--exclude-schema=<replaceable class="parameter">schema</replaceable></option></term>
       <listitem>
        <para>
-        Do not clean or analyze any tables in
+        Do not clean or analyze any tables or join statistics objects in
         <replaceable class="parameter">schema</replaceable>.  Multiple schemas
         can be excluded by writing multiple <option>-N</option> switches.
        </para>
@@ -458,7 +461,9 @@ PostgreSQL documentation
       <term><option>--analyze</option></term>
       <listitem>
        <para>
-        Also calculate statistics for use by the optimizer.
+        Also calculate statistics for use by the optimizer.  As with
+        <option>--analyze-only</option>, the join statistics objects are
+        analyzed too.
        </para>
       </listitem>
      </varlistentry>
@@ -469,6 +474,13 @@ PostgreSQL documentation
       <listitem>
        <para>
         Only calculate statistics for use by the optimizer (no vacuum).
+       </para>
+       <para>
+        Unless <option>--table</option>, <option>--min-xid-age</option> or
+        <option>--min-mxid-age</option> is given, the join statistics objects
+        are analyzed too, after the tables, as by
+        <link linkend="sql-analyze"><command>ANALYZE</command></link> without a
+        list of tables.
        </para>
       </listitem>
      </varlistentry>
