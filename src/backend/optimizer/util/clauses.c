@@ -71,6 +71,7 @@ typedef struct
 	List	   *active_fns;
 	Node	   *case_val;
 	bool		estimate;
+	ErrorSaveContext *escontext;
 } eval_const_expressions_context;
 
 typedef struct
@@ -1202,6 +1203,8 @@ contain_nonstrict_functions_walker(Node *node, void *context)
 		return true;
 	else if (IsA(node, JsonConstructorExpr))
 		return true;
+	else if (IsA(node, SafeTypeCastExpr))
+		return true;
 	else
 	{
 		/* Check other function-containing nodes */
@@ -1396,6 +1399,8 @@ full_join_expr_nonstrict_walker(Node *node, bool *found_nullable)
 		return true;
 	else if (IsA(node, JsonConstructorExpr))
 		return true;
+	else if (IsA(node, SafeTypeCastExpr))
+		return true;
 	else
 	{
 		/* Check other function-containing nodes */
@@ -1544,6 +1549,41 @@ contain_context_dependent_node_walker(Node *node, int *flags)
 		save_flags = *flags;
 		*flags |= CCDN_CASETESTEXPR_OK;
 		res = contain_context_dependent_node_walker((Node *) jce->coercion,
+													flags);
+		*flags = save_flags;
+		return res;
+	}
+	else if (IsA(node, SafeTypeCastExpr))
+	{
+		SafeTypeCastExpr *stc = (SafeTypeCastExpr *) node;
+		int			save_flags;
+		bool		res;
+
+		if (contain_context_dependent_node_walker((Node *) stc->arg, flags) ||
+			contain_context_dependent_node_walker((Node *) stc->defexpr, flags))
+			return true;
+
+		/* castexpr is built over its own CaseTestExpr placeholder */
+		save_flags = *flags;
+		*flags |= CCDN_CASETESTEXPR_OK;
+		res = contain_context_dependent_node_walker((Node *) stc->castexpr,
+													flags);
+		*flags = save_flags;
+		return res;
+	}
+	else if (IsA(node, SafeCastElement))
+	{
+		SafeCastElement *elem = (SafeCastElement *) node;
+		int			save_flags;
+		bool		res;
+
+		if (contain_context_dependent_node_walker((Node *) elem->arg, flags))
+			return true;
+
+		/* castexpr is built over its own CaseTestExpr placeholder */
+		save_flags = *flags;
+		*flags |= CCDN_CASETESTEXPR_OK;
+		res = contain_context_dependent_node_walker((Node *) elem->castexpr,
 													flags);
 		*flags = save_flags;
 		return res;
@@ -2850,6 +2890,12 @@ rowtype_field_matches(Oid rowtypeid, int fieldnum,
  * NOTE: another critical effect is that any function calls that require
  * default arguments will be expanded, and named-argument calls will be
  * converted to positional notation.  The executor won't handle either.
+ *
+ * NOTE: eval_const_expressions_context->escontext, when set, makes the
+ * evaluation of constant subexpressions report errors softly instead of
+ * throwing them.  Currently only the SafeTypeCastExpr case sets it, but
+ * any other node type wanting the same behavior can do so.
+ *
  *--------------------
  */
 Node *
@@ -2865,6 +2911,7 @@ eval_const_expressions(PlannerInfo *root, Node *node)
 	context.active_fns = NIL;	/* nothing being recursively simplified */
 	context.case_val = NULL;	/* no CASE being examined */
 	context.estimate = false;	/* safe transformations only */
+	context.escontext = NULL;	/* for error-safe expression evaluation */
 	return eval_const_expressions_mutator(node, &context);
 }
 
@@ -3007,6 +3054,7 @@ estimate_expression_value(PlannerInfo *root, Node *node)
 	context.active_fns = NIL;	/* nothing being recursively simplified */
 	context.case_val = NULL;	/* no CASE being examined */
 	context.estimate = true;	/* unsafe transformations OK */
+	context.escontext = NULL;	/* for error-safe expression evaluation */
 	return eval_const_expressions_mutator(node, &context);
 }
 
@@ -3036,7 +3084,8 @@ estimate_expression_value(PlannerInfo *root, Node *node)
 	((Node *) evaluate_expr((Expr *) (node), \
 							exprType((Node *) (node)), \
 							exprTypmod((Node *) (node)), \
-							exprCollation((Node *) (node))))
+							exprCollation((Node *) (node)), \
+							(Node *) context->escontext))
 
 /*
  * Recursive guts of eval_const_expressions/estimate_expression_value
@@ -3697,6 +3746,114 @@ eval_const_expressions_mutator(Node *node,
 
 				return (Node *) newjce;
 			}
+		case T_SafeTypeCastExpr:
+			{
+				SafeTypeCastExpr *stc = castNode(SafeTypeCastExpr, node);
+				SafeTypeCastExpr *newexpr;
+				Node	   *arg;
+				Node	   *castexpr = NULL;
+				Node	   *defexpr;
+				ErrorSaveContext *save_escontext = context->escontext;
+				Node	   *save_case_val = context->case_val;
+				ErrorSaveContext *escontext = makeNode(ErrorSaveContext);
+
+				if (stc->castexpr == NULL)
+					return eval_const_expressions_mutator((Node *) stc->defexpr,
+														  context);
+
+				defexpr = eval_const_expressions_mutator((Node *) stc->defexpr,
+														 context);
+
+				/*
+				 * arg is normally evaluated under the caller's context.  If
+				 * arg_errorsafe, it is evaluated under ours, since its
+				 * SafeCastElement nodes report conversion errors into it.
+				 */
+				if (stc->arg_errorsafe)
+					context->escontext = escontext;
+
+				arg = eval_const_expressions_mutator((Node *) stc->arg, context);
+				context->escontext = save_escontext;
+
+				/*
+				 * A SafeCastElement failed to convert its constant element,
+				 * so the conversion is known to fail: the result is defexpr.
+				 */
+				if (escontext->error_occurred)
+					return defexpr;
+
+				context->escontext = escontext;
+				context->case_val = IsA(arg, Const) ? arg : NULL;
+				castexpr = eval_const_expressions_mutator((Node *) stc->castexpr,
+														  context);
+				context->case_val = save_case_val;
+				context->escontext = save_escontext;
+
+				/*
+				 * A constant conversion that failed softly would fail the
+				 * same way at runtime.
+				 */
+				if (escontext->error_occurred)
+					return defexpr;
+				if (IsA(castexpr, Const))
+					return castexpr;
+
+				newexpr = makeNode(SafeTypeCastExpr);
+				newexpr->arg = (Expr *) arg;
+				newexpr->arg_errorsafe = stc->arg_errorsafe;
+				newexpr->castexpr = (Expr *) castexpr;
+				newexpr->defexpr = (Expr *) defexpr;
+				newexpr->resulttype = stc->resulttype;
+				newexpr->resulttypmod = stc->resulttypmod;
+				newexpr->resultcollid = stc->resultcollid;
+				newexpr->location = stc->location;
+
+				return (Node *) newexpr;
+			}
+		case T_SafeCastElement:
+			{
+				SafeCastElement *elem = castNode(SafeCastElement, node);
+				SafeCastElement *newelem;
+				ErrorSaveContext *save_escontext = context->escontext;
+				Node	   *save_case_val = context->case_val;
+
+				Assert(save_escontext != NULL);
+
+				/*
+				 * Once an element has failed, the enclosing SafeTypeCastExpr
+				 * returns its DEFAULT and discards the array, so the
+				 * remaining elements need not be processed.
+				 */
+				if (SOFT_ERROR_OCCURRED(save_escontext))
+					return node;
+
+				/*
+				 * An element without a conversion makes the whole cast fail
+				 * at parse time, and the SafeTypeCastExpr case then never
+				 * gets here.
+				 */
+				Assert(elem->castexpr != NULL);
+
+				newelem = makeNode(SafeCastElement);
+				memcpy(newelem, elem, sizeof(SafeCastElement));
+
+				/* the element expression itself raises its own errors */
+				context->escontext = NULL;
+				newelem->arg = (Expr *)
+					eval_const_expressions_mutator((Node *) elem->arg, context);
+				context->escontext = save_escontext;
+
+				/* its conversion reports into the enclosing cast's context */
+				context->case_val = IsA(newelem->arg, Const) ? (Node *) newelem->arg : NULL;
+				newelem->castexpr = (Expr *)
+					eval_const_expressions_mutator((Node *) elem->castexpr, context);
+				context->case_val = save_case_val;
+
+				if (IsA(newelem->castexpr, Const))
+					return (Node *) newelem->castexpr;
+
+				return (Node *) newelem;
+			}
 		case T_SubPlan:
 		case T_AlternativeSubPlan:
 
@@ -4135,7 +4292,8 @@ eval_const_expressions_mutator(Node *node,
 					return (Node *) evaluate_expr((Expr *) svf,
 												  svf->type,
 												  svf->typmod,
-												  InvalidOid);
+												  InvalidOid,
+												  NULL);
 				else
 					return copyObject((Node *) svf);
 			}
@@ -5648,6 +5806,7 @@ evaluate_function(Oid funcid, Oid result_type, int32 result_typmod,
 	bool		has_null_input = false;
 	ListCell   *arg;
 	FuncExpr   *newexpr;
+	Node	   *result;
 
 	/*
 	 * Can't simplify if it returns a set.
@@ -5727,8 +5886,12 @@ evaluate_function(Oid funcid, Oid result_type, int32 result_typmod,
 	newexpr->args = args;
 	newexpr->location = -1;
 
-	return evaluate_expr((Expr *) newexpr, result_type, result_typmod,
-						 result_collid);
+	result = (Node *) evaluate_expr((Expr *) newexpr, result_type, result_typmod,
+									result_collid, (Node *) context->escontext);
+	if (result == (Node *) newexpr)
+		return NULL;
+
+	return (Expr *) result;
 }
 
 /*
@@ -6182,10 +6345,17 @@ sql_inline_error_callback(void *arg)
  *
  * We use the executor's routine ExecEvalExpr() to avoid duplication of
  * code and ensure we get the same result as the executor would get.
+ *
+ * If escontext is non-NULL, errors raised while evaluating the expression are
+ * reported to it softly instead of being thrown.  In that case, or if
+ * escontext already holds an error from an earlier call, the expression is
+ * returned unchanged rather than as a Const.  This is always safe: the caller
+ * just keeps the unsimplified expression, which the executor evaluates the
+ * same way at run time.
  */
 Expr *
 evaluate_expr(Expr *expr, Oid result_type, int32 result_typmod,
-			  Oid result_collation)
+			  Oid result_collation, Node *escontext)
 {
 	EState	   *estate;
 	ExprState  *exprstate;
@@ -6194,6 +6364,9 @@ evaluate_expr(Expr *expr, Oid result_type, int32 result_typmod,
 	bool		const_is_null;
 	int16		resultTypLen;
 	bool		resultTypByVal;
+
+	if (SOFT_ERROR_OCCURRED(escontext))
+		return expr;
 
 	/*
 	 * To use the executor, we need an EState.
@@ -6210,7 +6383,7 @@ evaluate_expr(Expr *expr, Oid result_type, int32 result_typmod,
 	 * Prepare expr for execution.  (Note: we can't use ExecPrepareExpr
 	 * because it'd result in recursively invoking eval_const_expressions.)
 	 */
-	exprstate = ExecInitExpr(expr, NULL);
+	exprstate = ExecInitExprWithContext(expr, NULL, escontext);
 
 	/*
 	 * And evaluate it.
@@ -6229,6 +6402,12 @@ evaluate_expr(Expr *expr, Oid result_type, int32 result_typmod,
 
 	/* Get back to outer memory context */
 	MemoryContextSwitchTo(oldcontext);
+
+	if (SOFT_ERROR_OCCURRED(exprstate->escontext))
+	{
+		FreeExecutorState(estate);
+		return expr;
+	}
 
 	/*
 	 * Must copy result out of sub-context used by expression eval.
@@ -6796,8 +6975,9 @@ expression_has_grouping_conflict(Node *expr,
  * conditions are walked and each CaseTestExpr is resolved to it, so the Var
  * is checked exactly as each WHEN uses it.  Any other arg is walked once as
  * a non-operand and its CaseTestExprs are ignored, as are those in an
- * ArrayCoerceExpr's elemexpr and a JsonConstructorExpr's coercion, which
- * stand for something else.
+ * ArrayCoerceExpr's elemexpr, a JsonConstructorExpr's coercion, and the
+ * castexpr of a SafeTypeCastExpr or SafeCastElement, which stand for
+ * something else.
  */
 static bool
 grouping_conflict_walker(Node *node, grouping_walker_ctx *ctx)
@@ -6902,6 +7082,38 @@ grouping_conflict_walker(Node *node, grouping_walker_ctx *ctx)
 		/* The CaseTestExpr in coercion is the JSON result, not case_var. */
 		ctx->case_var = NULL;
 		result = grouping_conflict_walker((Node *) ctor->coercion, ctx);
+		ctx->case_var = save_case_var;
+		return result;
+	}
+	else if (IsA(node, SafeTypeCastExpr))
+	{
+		SafeTypeCastExpr *stc = (SafeTypeCastExpr *) node;
+		Var		   *save_case_var = ctx->case_var;
+		bool		result;
+
+		if (grouping_conflict_walker((Node *) stc->arg, ctx))
+			return true;
+		if (grouping_conflict_walker((Node *) stc->defexpr, ctx))
+			return true;
+
+		/* The CaseTestExpr in castexpr is the cast's argument, not case_var. */
+		ctx->case_var = NULL;
+		result = grouping_conflict_walker((Node *) stc->castexpr, ctx);
+		ctx->case_var = save_case_var;
+		return result;
+	}
+	else if (IsA(node, SafeCastElement))
+	{
+		SafeCastElement *elem = (SafeCastElement *) node;
+		Var		   *save_case_var = ctx->case_var;
+		bool		result;
+
+		if (grouping_conflict_walker((Node *) elem->arg, ctx))
+			return true;
+
+		/* The CaseTestExpr in castexpr is the element, not case_var. */
+		ctx->case_var = NULL;
+		result = grouping_conflict_walker((Node *) elem->castexpr, ctx);
 		ctx->case_var = save_case_var;
 		return result;
 	}
