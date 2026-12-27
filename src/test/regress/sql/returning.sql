@@ -630,3 +630,18 @@ INSERT INTO v(a) VALUES (1) RETURNING (SELECT old.sub IN (SELECT 1));
 INSERT INTO v(a) VALUES (1) RETURNING (SELECT new.sub IN (SELECT 1));
 UPDATE v SET a = 2 RETURNING (SELECT old.sub IN (SELECT 1));
 DELETE FROM v RETURNING (SELECT new.sub IN (SELECT 1));
+
+-- test OLD/NEW view columns in the result of a SQL function (bug #20101)
+CREATE TEMP TABLE t2 (a int, b text);
+CREATE TEMP VIEW v2 AS
+  SELECT a, b, a + 1 AS a1, b COLLATE "C" AS bc, b COLLATE "POSIX" AS bp
+  FROM t2;
+
+CREATE FUNCTION pg_temp.ins_v2(int, text)
+  RETURNS TABLE (old_a1 int, new_a1 numeric, new_bc text, new_bcp text)
+LANGUAGE sql AS
+$$
+  INSERT INTO v2 (a, b) VALUES ($1, $2)
+    RETURNING old.a1, new.a1, new.bc, new.bc || new.bp;
+$$;
+SELECT * FROM pg_temp.ins_v2(1, 'x');

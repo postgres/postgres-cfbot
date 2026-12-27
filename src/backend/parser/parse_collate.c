@@ -546,12 +546,20 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 		case T_CaseTestExpr:
 		case T_SetToDefault:
 		case T_CurrentOfExpr:
+		case T_ReturningExpr:
 
 			/*
 			 * General case for childless expression nodes.  These should
 			 * already have a collation assigned; it is not this function's
 			 * responsibility to look into the catalogs for base-case
 			 * information.
+			 *
+			 * ReturningExpr is not childless, but we treat it as if it were.
+			 * The parser never generates it, but we can see one when a SQL
+			 * function's result is coerced after rewriting.  It stands for an
+			 * OLD/NEW Var referencing a view column, so it should act like
+			 * one, and the expression within it already has its collations
+			 * assigned.
 			 */
 			collation = exprCollation(node);
 
