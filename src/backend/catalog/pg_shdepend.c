@@ -364,10 +364,10 @@ changeDependencyOnOwner(Oid classId, Oid objectId, Oid newOwnerId)
  *
  * Drop any SHARED_DEPENDENCY_ACL entries for newOwnerId on an object (and
  * its sub-objects).  This is for objects that record no
- * SHARED_DEPENDENCY_OWNER entry of their own, such as conflict log tables,
- * where calling changeDependencyOnOwner() would add an unwanted one.  We
- * still must remove any prior ACL dependencies for the new owner for the
- * reasons explained in changeDependencyOnOwner().
+ * SHARED_DEPENDENCY_OWNER entry of their own, such as conflict log tables
+ * and table row types, where calling changeDependencyOnOwner() would add an
+ * unwanted one.  We still must remove any prior ACL dependencies for the new
+ * owner for the reasons explained in changeDependencyOnOwner().
  */
 void
 deleteOwnerAclDependencies(Oid classId, Oid objectId, Oid newOwnerId)

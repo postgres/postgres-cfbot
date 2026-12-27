@@ -17663,7 +17663,20 @@ ATExecChangeOwner(Oid relationOid, Oid newOwnerId, bool recursing, LOCKMODE lock
 		 * Also change the ownership of the table's row type, if it has one
 		 */
 		if (OidIsValid(tuple_class->reltype))
+		{
 			AlterTypeOwnerInternal(tuple_class->reltype, newOwnerId);
+
+			/*
+			 * A table's row type has no owner dependency of its own, but it
+			 * can carry explicit ACL grants, so drop any ACL dependency for
+			 * the new owner.  For a composite type, our caller does that with
+			 * changeDependencyOnOwner().
+			 */
+			if (tuple_class->relkind != RELKIND_COMPOSITE_TYPE)
+				deleteOwnerAclDependencies(TypeRelationId,
+										   tuple_class->reltype,
+										   newOwnerId);
+		}
 
 		/*
 		 * If we are operating on a table or materialized view, also change
