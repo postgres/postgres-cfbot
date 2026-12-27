@@ -380,6 +380,10 @@ extern ParamPathInfo *get_wrapper_parampathinfo(Path *subpath);
 extern ParamPathInfo *find_param_path_info(RelOptInfo *rel,
 										   Relids required_outer);
 extern Bitmapset *get_param_path_clause_serials(Path *path);
+extern bool have_partkey_equi_join(PlannerInfo *root, RelOptInfo *joinrel,
+								   RelOptInfo *rel1, RelOptInfo *rel2,
+								   JoinType jointype, List *restrictlist,
+								   bool exact);
 extern RelOptInfo *build_child_join_rel(PlannerInfo *root,
 										RelOptInfo *outer_rel, RelOptInfo *inner_rel,
 										RelOptInfo *parent_joinrel, List *restrictlist,

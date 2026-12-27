@@ -1699,6 +1699,19 @@ try_partitionwise_join(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 
 	Assert(!(joinrel->partbounds_merged && (joinrel->nparts <= 0)));
 
+	/*
+	 * The first pair of inputs decides which partitions join each other, and
+	 * the other join orders have to agree with that.  If this pair is joined
+	 * on a nullable key that the bounds are too wide for, it might match
+	 * another partition than they would, so don't let it decide.
+	 */
+	if (joinrel->nparts == -1 &&
+		(rel1->partbounds_lossy || rel2->partbounds_lossy) &&
+		!have_partkey_equi_join(root, joinrel, rel1, rel2,
+								parent_sjinfo->jointype, parent_restrictlist,
+								true))
+		return;
+
 	compute_partition_bounds(root, rel1, rel2, joinrel, parent_sjinfo,
 							 &parts1, &parts2);
 
@@ -2022,6 +2035,36 @@ compute_partition_bounds(PlannerInfo *root, RelOptInfo *rel1,
 			}
 			nparts = list_length(*parts1);
 			joinrel->partbounds_merged = true;
+
+			/*
+			 * The merged bounds of a left join are those of its outer side.
+			 * If the bounds of an inner join would be narrower, they are too
+			 * wide for the inner side's keys.  No need to care about a full
+			 * join, because other joins can't be reordered with it.
+			 */
+			if (parent_sjinfo->jointype != JOIN_FULL)
+				joinrel->partbounds_lossy = rel1->partbounds_lossy ||
+					rel2->partbounds_lossy;
+			if (parent_sjinfo->jointype == JOIN_LEFT &&
+				!joinrel->partbounds_lossy)
+			{
+				PartitionBoundInfo inner_bounds;
+				List	   *inner_parts1 = NIL;
+				List	   *inner_parts2 = NIL;
+
+				inner_bounds = partition_bounds_merge(part_scheme->partnatts,
+													  part_scheme->partsupfunc,
+													  part_scheme->partcollation,
+													  rel1, rel2, JOIN_INNER,
+													  &inner_parts1,
+													  &inner_parts2);
+				if (inner_bounds == NULL ||
+					!partition_bounds_equal(part_scheme->partnatts,
+											part_scheme->parttyplen,
+											part_scheme->parttypbyval,
+											boundinfo, inner_bounds))
+					joinrel->partbounds_lossy = true;
+			}
 		}
 
 		Assert(nparts > 0);
