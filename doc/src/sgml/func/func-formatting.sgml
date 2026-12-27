@@ -573,6 +573,11 @@
        <literal>to_timestamp('2000 -10', 'YYYY&nbsp;&nbsp;TZH')</literal>
        matches <literal>10</literal> to <literal>TZH</literal>.
       </para>
+      <para>
+       A minus sign before <literal>SSSS</literal> or <literal>SSSSS</literal>
+       is recognized in the same way and causes an error, unless the template
+       pattern has <literal>-</literal> immediately before the field.
+      </para>
      </listitem>
 
      <listitem>

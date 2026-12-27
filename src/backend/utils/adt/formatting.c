@@ -1093,6 +1093,13 @@ static bool from_char_set_mode(TmFromChar *tmfc, const FromCharDateMode mode,
 							   Node *escontext);
 static bool from_char_set_int(int *dest, const int value, const FormatNode *node,
 							  Node *escontext);
+static bool from_char_in_range(int value, int min, int max, const char *in,
+							   Node *escontext);
+static bool from_char_consumes_next(const FormatNode *node, const char *src,
+									bool fx_mode);
+static bool from_char_literal_follows(const FormatNode *node, const char *src);
+static bool from_char_roman_month(int *dest, const char **src, FormatNode *node,
+								  const char *in, bool fx_mode, Node *escontext);
 static int	from_char_parse_int_len(int *dest, const char **src, const size_t len,
 									FormatNode *node, Node *escontext);
 static int	from_char_parse_int(int *dest, const char **src, FormatNode *node,
@@ -2157,6 +2164,73 @@ from_char_set_int(int *dest, const int value, const FormatNode *node,
 }
 
 /*
+ * Check that 'value' lies in [min, max].
+ *
+ * Puke if it does not.  This must run at parse time: a later 0 means
+ * the field was unset.
+ *
+ * Returns true on success, false on failure (if escontext points to an
+ * ErrorSaveContext; otherwise errors are thrown).
+ */
+static bool
+from_char_in_range(int value, int min, int max, const char *in,
+				   Node *escontext)
+{
+	if (value < min || value > max)
+		ereturn(escontext, false,
+				(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
+				 errmsg("date/time field value out of range: \"%s\"", in)));
+	return true;
+}
+
+/*
+ * True when a node after 'node' consumes the character at 'src'.
+ *
+ * seq_search stops at the first roman month, so XII matches the front of
+ * XIII.  The extra digit is out of range when the template ends here.
+ * A later literal or field owns that character.  to_char with FMRM"X"
+ * writes XIIX for December, and the X is the quoted literal.
+ *
+ * In non-FX mode a space or separator matches nothing unless the input
+ * character is one.  FX mode always takes one character.
+ */
+static bool
+from_char_consumes_next(const FormatNode *node, const char *src, bool fx_mode)
+{
+	for (const FormatNode *n = node + 1; n->type != NODE_TYPE_END; n++)
+	{
+		if (n->type == NODE_TYPE_ACTION)
+			return true;
+
+		if (!fx_mode &&
+			(n->type == NODE_TYPE_SPACE || n->type == NODE_TYPE_SEPARATOR) &&
+			!(isspace((unsigned char) *src) || is_separator_char(src)))
+			continue;
+
+		return true;
+	}
+	return false;
+}
+
+/*
+ * True when 'src' starts with the literal text that follows 'node' in the
+ * template.  Also true when no literal text follows.
+ */
+static bool
+from_char_literal_follows(const FormatNode *node, const char *src)
+{
+	for (const FormatNode *n = node + 1; n->type == NODE_TYPE_CHAR; n++)
+	{
+		size_t		len = strlen(n->character);
+
+		if (strncmp(src, n->character, len) != 0)
+			return false;
+		src += len;
+	}
+	return true;
+}
+
+/*
  * Read a single integer from the source string, into the int pointed to by
  * 'dest'. If 'dest' is NULL, the result is discarded.
  *
@@ -2578,6 +2652,59 @@ from_char_seq_search(int *dest, const char **src, const char *const *array,
 				 errdetail("The given value did not match any of the allowed values for this field.")));
 	}
 	*src += len;
+	return true;
+}
+
+/*
+ * Read a roman-numeral month from the source string.
+ *
+ * *dest is set to the index in rm_months_lower, and *src is advanced past
+ * the numeral.  'in' is the whole input, for the error message.
+ *
+ * Returns true on success, false on failure (if escontext points to an
+ * ErrorSaveContext; otherwise errors are thrown).
+ */
+static bool
+from_char_roman_month(int *dest, const char **src, FormatNode *node,
+					  const char *in, bool fx_mode, Node *escontext)
+{
+	const char *start = *src;
+	unsigned char c;
+
+	if (!from_char_seq_search(dest, src, rm_months_lower,
+							  NULL, InvalidOid,
+							  node, escontext))
+		return false;
+
+	/*
+	 * With FM there is no padding between the numeral and a literal, so
+	 * FMRM"I" writes II for January.  Take the longest numeral that leaves
+	 * the literal in place.  If there is none, keep the longest numeral.
+	 */
+	if (IS_SUFFIX_FM(node->suffix))
+	{
+		for (int i = *dest; rm_months_lower[i] != NULL; i++)
+		{
+			size_t		len = strlen(rm_months_lower[i]);
+
+			if (pg_strncasecmp(start, rm_months_lower[i], len) == 0 &&
+				from_char_literal_follows(node, start + len))
+			{
+				*dest = i;
+				*src = start + len;
+				break;
+			}
+		}
+	}
+
+	/* XIII matches as XII unless the template consumes the tail. */
+	c = pg_ascii_toupper((unsigned char) **src);
+	if ((c == 'I' || c == 'V' || c == 'X') &&
+		!from_char_consumes_next(node, *src, fx_mode))
+		ereturn(escontext, false,
+				(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
+				 errmsg("date/time field value out of range: \"%s\"", in)));
+
 	return true;
 }
 
@@ -3293,6 +3420,19 @@ DCH_from_char(FormatNode *node, const char *in, TmFromChar *out,
 				SKIP_THth(s, n->suffix);
 				break;
 			case DCH_SSSS:
+
+				/*
+				 * As for TZH, a minus may have been swallowed as a separator.
+				 * But a '-' in the template just before this field is the
+				 * separator, even if padding was skipped in front of it.
+				 */
+				if (!fx_mode && extra_skip > 0 && *(s - 1) == '-' &&
+					!(n > node && n[-1].type == NODE_TYPE_SEPARATOR &&
+					  n[-1].character[0] == '-'))
+					ereturn(escontext,,
+							(errcode(ERRCODE_DATETIME_FIELD_OVERFLOW),
+							 errmsg("date/time field value out of range: \"%s\"",
+									in)));
 				if (from_char_parse_int(&out->ssss, &s, n, escontext) < 0)
 					return;
 				SKIP_THth(s, n->suffix);
@@ -3464,10 +3604,16 @@ DCH_from_char(FormatNode *node, const char *in, TmFromChar *out,
 			case DCH_DDD:
 				if (from_char_parse_int(&out->ddd, &s, n, escontext) < 0)
 					return;
+				/* DDD is documented as day 001 to 366 of Gregorian year. */
+				if (!from_char_in_range(out->ddd, 1, 366, in, escontext))
+					return;
 				SKIP_THth(s, n->suffix);
 				break;
 			case DCH_IDDD:
 				if (from_char_parse_int_len(&out->ddd, &s, 3, n, escontext) < 0)
+					return;
+				/* IDDD is documented as day 001 to 371 of ISO year. */
+				if (!from_char_in_range(out->ddd, 1, 371, in, escontext))
 					return;
 				SKIP_THth(s, n->suffix);
 				break;
@@ -3484,14 +3630,19 @@ DCH_from_char(FormatNode *node, const char *in, TmFromChar *out,
 			case DCH_ID:
 				if (from_char_parse_int_len(&out->d, &s, 1, n, escontext) < 0)
 					return;
+				if (!from_char_in_range(out->d, 1, DAYS_PER_WEEK, in, escontext))
+					return;
 				/* Shift numbering to match Gregorian where Sunday = 1 */
-				if (++out->d > 7)
+				if (++out->d > DAYS_PER_WEEK)
 					out->d = 1;
 				SKIP_THth(s, n->suffix);
 				break;
 			case DCH_WW:
 			case DCH_IW:
 				if (from_char_parse_int(&out->ww, &s, n, escontext) < 0)
+					return;
+				/* IW/WW are documented as week 01 to 53. */
+				if (!from_char_in_range(out->ww, 1, 53, in, escontext))
 					return;
 				SKIP_THth(s, n->suffix);
 				break;
@@ -3582,9 +3733,7 @@ DCH_from_char(FormatNode *node, const char *in, TmFromChar *out,
 				break;
 			case DCH_RM:
 			case DCH_rm:
-				if (!from_char_seq_search(&value, &s, rm_months_lower,
-										  NULL, InvalidOid,
-										  n, escontext))
+				if (!from_char_roman_month(&value, &s, n, in, fx_mode, escontext))
 					return;
 				if (!from_char_set_int(&out->mm, MONTHS_PER_YEAR - value, n,
 									   escontext))
