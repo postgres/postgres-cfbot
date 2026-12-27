@@ -148,7 +148,6 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 	{
 		INSTR_TIME_SET_CURRENT(start_time);
 		Assert(timeout >= 0 && timeout <= INT_MAX);
-		cur_timeout = timeout;
 		wait_events = WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH;
 	}
 	else
@@ -159,13 +158,22 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 		bool		done = false;
 
 		/*
-		 * Wait for latch to be set.  (If we're awakened for some other
-		 * reason, the code below will cope anyway.)
+		 * Check for interrupts, and return spuriously if that caused the
+		 * current sleep target to change (meaning that interrupt handler code
+		 * used a condition variable itself, which canceled our sleep).
+		 *
+		 * This has to happen before we examine the wait list, not between
+		 * that and WaitLatch(), because interrupt handler code is allowed to
+		 * reset our latch, as pq_check_connection() does.  If we're signaled
+		 * at about the same time, our removal from the wait list might be the
+		 * only remaining evidence of it.  It also has to happen before we
+		 * sleep for the first time, because the latch might have been reset
+		 * since a still-pending interrupt arrived, for example by an earlier
+		 * wait with interrupts held off.
 		 */
-		(void) WaitLatch(MyLatch, wait_events, cur_timeout, wait_event_info);
-
-		/* Reset latch before examining the state of the wait list. */
-		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		if (cv != cv_sleep_target)
+			return false;
 
 		/*
 		 * If this process has been taken out of the wait list, then we know
@@ -178,9 +186,10 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 		 * the wait list only when the caller calls
 		 * ConditionVariableCancelSleep.
 		 *
-		 * If we're still in the wait list, then the latch must have been set
-		 * by something other than ConditionVariableSignal; though we don't
-		 * guarantee not to return spuriously, we'll avoid this obvious case.
+		 * If we're still in the wait list, then we haven't been signaled, and
+		 * if we were awakened at all, it was for some other reason; though we
+		 * don't guarantee not to return spuriously, we'll avoid this obvious
+		 * case.
 		 */
 		SpinLockAcquire(&cv->mutex);
 		if (!proclist_contains(&cv->wakeup, MyProcNumber, cvWaitLink))
@@ -190,20 +199,11 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 		}
 		SpinLockRelease(&cv->mutex);
 
-		/*
-		 * Check for interrupts, and return spuriously if that caused the
-		 * current sleep target to change (meaning that interrupt handler code
-		 * waited for a different condition variable).
-		 */
-		CHECK_FOR_INTERRUPTS();
-		if (cv != cv_sleep_target)
-			done = true;
-
 		/* We were signaled, so return */
 		if (done)
 			return false;
 
-		/* If we're not done, update cur_timeout for next iteration */
+		/* If we're not done, update cur_timeout for the wait below */
 		if (timeout >= 0)
 		{
 			INSTR_TIME_SET_CURRENT(cur_time);
@@ -214,6 +214,15 @@ ConditionVariableTimedSleep(ConditionVariable *cv, long timeout,
 			if (cur_timeout <= 0)
 				return true;
 		}
+
+		/*
+		 * Wait for latch to be set.  (If we're awakened for some other
+		 * reason, the code above will cope anyway.)
+		 */
+		(void) WaitLatch(MyLatch, wait_events, cur_timeout, wait_event_info);
+
+		/* Reset latch before examining the state of the wait list again. */
+		ResetLatch(MyLatch);
 	}
 }
 

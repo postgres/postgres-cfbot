@@ -1,0 +1,8 @@
+-- Tests for condition variables
+-- Checking for closed client connections isn't supported on all platforms.
+-- Use a long interval, so that later checks can't hide a lost wakeup.
+SET client_connection_check_interval = '1h';
+ERROR:  invalid value for parameter "client_connection_check_interval": 3600000
+DETAIL:  "client_connection_check_interval" must be set to 0 on this platform.
+\if :ERROR
+\quit

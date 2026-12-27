@@ -105,6 +105,11 @@ LANGUAGE C STRICT VOLATILE PARALLEL RESTRICTED;
 --
 -- regress_injection.c functions
 --
+CREATE FUNCTION cv_sleep_interrupted(pending bool)
+RETURNS void
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
 CREATE FUNCTION removable_cutoff(rel regclass)
 RETURNS xid8
 AS 'MODULE_PATHNAME'

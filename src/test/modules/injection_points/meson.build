@@ -63,6 +63,7 @@ tests += {
   'regress': {
     'sql': [
       'injection_points',
+      'condition_variable',
       'hashagg',
       'portal_bind',
       'reindex_conc',

@@ -3558,6 +3558,7 @@ ProcessInterrupts(void)
 		 */
 		if (!DoingCommandRead && client_connection_check_interval > 0)
 		{
+			INJECTION_POINT("client-connection-check", NULL);
 			if (!pq_check_connection())
 				ClientConnectionLost = true;
 			else
