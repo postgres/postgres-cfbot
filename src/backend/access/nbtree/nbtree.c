@@ -275,6 +275,17 @@ btgetbatch(IndexScanDesc scan, IndexScanBatch priorbatch, ScanDirection dir)
 		if (!btbatch->moreLeft &&
 			!(so->needPrimScan && ScanDirectionIsBackward(dir)))
 			batch->knownEndBackward = true;
+
+		/*
+		 * The table AM won't call here again when batch is known to be the
+		 * last one in the current scan direction, so _bt_next won't get the
+		 * chance to end a parallel scan.  Do so now, to keep other workers
+		 * from reading pages past the end of the scan.
+		 */
+		if (scan->parallel_scan != NULL &&
+			(ScanDirectionIsForward(dir) ?
+			 batch->knownEndForward : batch->knownEndBackward))
+			_bt_parallel_done(scan);
 	}
 
 	return batch;
