@@ -59,6 +59,9 @@ typedef struct QueryDesc
 	/* Private state of extensions; see GetQueryDescExtensionId() */
 	void	  **extension_state;
 	int			extension_state_allocated;
+
+	/* Precomputed initial partition pruning results from parallel leader */
+	List	   *part_prune_results;
 } QueryDesc;
 
 /* in pquery.c */

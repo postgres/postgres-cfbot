@@ -105,6 +105,9 @@ CreateQueryDesc(PlannedStmt *plannedstmt,
 	qd->extension_state = NULL;
 	qd->extension_state_allocated = 0;
 
+	/* no precomputed initial partition pruning results yet */
+	qd->part_prune_results = NIL;
+
 	return qd;
 }
 

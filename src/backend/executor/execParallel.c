@@ -69,6 +69,7 @@
 #define PARALLEL_KEY_QUERY_TEXT		UINT64CONST(0xE000000000000008)
 #define PARALLEL_KEY_JIT_INSTRUMENTATION UINT64CONST(0xE000000000000009)
 #define PARALLEL_KEY_WAL_USAGE			UINT64CONST(0xE00000000000000A)
+#define PARALLEL_KEY_PART_PRUNE_RESULTS UINT64CONST(0xE00000000000000B)
 
 #define PARALLEL_TUPLE_QUEUE_SIZE		65536
 
@@ -679,12 +680,15 @@ ExecInitParallelPlan(PlanState *planstate, EState *estate,
 	FixedParallelExecutorState *fpes;
 	char	   *pstmt_data;
 	char	   *pstmt_space;
+	char	   *part_prune_results_data;
+	char	   *part_prune_results_space;
 	char	   *paramlistinfo_space;
 	BufferUsage *bufusage_space;
 	WalUsage   *walusage_space;
 	SharedExecutorInstrumentation *instrumentation = NULL;
 	SharedJitInstrumentation *jit_instrumentation = NULL;
 	int			pstmt_len;
+	int			part_prune_results_len;
 	int			paramlistinfo_len;
 	int			instrumentation_len = 0;
 	int			jit_instrumentation_len = 0;
@@ -714,6 +718,9 @@ ExecInitParallelPlan(PlanState *planstate, EState *estate,
 	/* Fix up and serialize plan to be sent to workers. */
 	pstmt_data = ExecSerializePlan(planstate->plan, estate);
 
+	/* Serialize initial partition pruning results to be sent to workers. */
+	part_prune_results_data = nodeToString(estate->es_part_prune_results);
+
 	/* Create a parallel context. */
 	pcxt = CreateParallelContext("postgres", "ParallelQueryMain", nworkers);
 	pei->pcxt = pcxt;
@@ -737,6 +744,11 @@ ExecInitParallelPlan(PlanState *planstate, EState *estate,
 	/* Estimate space for serialized PlannedStmt. */
 	pstmt_len = strlen(pstmt_data) + 1;
 	shm_toc_estimate_chunk(&pcxt->estimator, pstmt_len);
+	shm_toc_estimate_keys(&pcxt->estimator, 1);
+
+	/* Estimate space for serialized initial partition pruning results. */
+	part_prune_results_len = strlen(part_prune_results_data) + 1;
+	shm_toc_estimate_chunk(&pcxt->estimator, part_prune_results_len);
 	shm_toc_estimate_keys(&pcxt->estimator, 1);
 
 	/* Estimate space for serialized ParamListInfo. */
@@ -839,6 +851,14 @@ ExecInitParallelPlan(PlanState *planstate, EState *estate,
 	pstmt_space = shm_toc_allocate(pcxt->toc, pstmt_len);
 	memcpy(pstmt_space, pstmt_data, pstmt_len);
 	shm_toc_insert(pcxt->toc, PARALLEL_KEY_PLANNEDSTMT, pstmt_space);
+
+	/* Store serialized initial partition pruning results. */
+	part_prune_results_space = shm_toc_allocate(pcxt->toc,
+												part_prune_results_len);
+	memcpy(part_prune_results_space, part_prune_results_data,
+		   part_prune_results_len);
+	shm_toc_insert(pcxt->toc, PARALLEL_KEY_PART_PRUNE_RESULTS,
+				   part_prune_results_space);
 
 	/* Store serialized ParamListInfo. */
 	paramlistinfo_space = shm_toc_allocate(pcxt->toc, paramlistinfo_len);
@@ -1353,9 +1373,11 @@ ExecParallelGetQueryDesc(shm_toc *toc, DestReceiver *receiver,
 {
 	char	   *pstmtspace;
 	char	   *paramspace;
+	char	   *part_prune_results_space;
 	PlannedStmt *pstmt;
 	ParamListInfo paramLI;
 	char	   *queryString;
+	QueryDesc  *qd;
 
 	/* Get the query string from shared memory */
 	queryString = shm_toc_lookup(toc, PARALLEL_KEY_QUERY_TEXT, false);
@@ -1369,10 +1391,17 @@ ExecParallelGetQueryDesc(shm_toc *toc, DestReceiver *receiver,
 	paramLI = RestoreParamList(&paramspace);
 
 	/* Create a QueryDesc for the query. */
-	return CreateQueryDesc(pstmt,
-						   queryString,
-						   GetActiveSnapshot(), InvalidSnapshot,
-						   receiver, paramLI, NULL, instrument_options);
+	qd = CreateQueryDesc(pstmt,
+						 queryString,
+						 GetActiveSnapshot(), InvalidSnapshot,
+						 receiver, paramLI, NULL, instrument_options);
+
+	/* Reconstruct leader-supplied initial partition pruning results. */
+	part_prune_results_space =
+		shm_toc_lookup(toc, PARALLEL_KEY_PART_PRUNE_RESULTS, false);
+	qd->part_prune_results = (List *) stringToNode(part_prune_results_space);
+
+	return qd;
 }
 
 /*

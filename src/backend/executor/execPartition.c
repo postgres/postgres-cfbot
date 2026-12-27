@@ -1971,9 +1971,9 @@ ExecDoInitialPruning(EState *estate)
  *		estate->es_part_prune_infos, without performing initial pruning.
  *
  * This is for an EState that must reuse the initial pruning results of
- * another EState, such as an EPQ recheck's EState, for which the caller must
- * have set es_part_prune_results.  The PartitionPruneStates can't be shared
- * with the other EState, since exec pruning must evaluate PARAM_EXEC Params
+ * another EState, such as in an EPQ recheck or a parallel worker, for which
+ * the caller must have set es_part_prune_results. Each EState needs its own
+ * PartitionPruneStates, since exec pruning must evaluate PARAM_EXEC Params
  * using this EState's es_param_exec_vals.
  */
 void
