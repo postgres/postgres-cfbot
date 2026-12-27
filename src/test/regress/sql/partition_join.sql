@@ -1247,6 +1247,66 @@ DROP TABLE plt1_adv;
 DROP TABLE plt2_adv;
 DROP TABLE plt3_adv;
 
+-- Test that a partition proven empty isn't ignored when matching partitions
+-- if its relation has a default partition, since the default partition
+-- doesn't accept its values
+CREATE TABLE plt1_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt1_adv_p1 PARTITION OF plt1_adv FOR VALUES IN (1);
+CREATE TABLE plt1_adv_p2 PARTITION OF plt1_adv FOR VALUES IN (2);
+CREATE TABLE plt1_adv_def PARTITION OF plt1_adv DEFAULT;
+CREATE TABLE plt2_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt2_adv_p1 PARTITION OF plt2_adv FOR VALUES IN (1);
+CREATE TABLE plt2_adv_p2 PARTITION OF plt2_adv FOR VALUES IN (2);
+
+-- inner join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM plt2_adv t2 JOIN plt1_adv t3 ON t2.a = t3.a WHERE t3.a < 2;
+-- the partitions of the join rel must not depend on the join order
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM plt1_adv t1 JOIN plt2_adv t2 ON t1.a = t2.a WHERE t2.a IN (SELECT a FROM plt1_adv t3 WHERE t3.a < 2);
+
+DROP TABLE plt1_adv;
+DROP TABLE plt2_adv;
+
+-- Same for range partitioning
+CREATE TABLE prt1_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt1_adv_p1 PARTITION OF prt1_adv FOR VALUES FROM (1) TO (2);
+CREATE TABLE prt1_adv_p2 PARTITION OF prt1_adv FOR VALUES FROM (2) TO (3);
+CREATE TABLE prt1_adv_def PARTITION OF prt1_adv DEFAULT;
+CREATE TABLE prt2_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt2_adv_p1 PARTITION OF prt2_adv FOR VALUES FROM (1) TO (2);
+CREATE TABLE prt2_adv_p2 PARTITION OF prt2_adv FOR VALUES FROM (2) TO (3);
+
+-- inner join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM prt2_adv t2 JOIN prt1_adv t3 ON t2.a = t3.a WHERE t3.a < 2;
+-- the partitions of the join rel must not depend on the join order
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM prt1_adv t1 JOIN prt2_adv t2 ON t1.a = t2.a WHERE t2.a IN (SELECT a FROM prt1_adv t3 WHERE t3.a < 2);
+
+DROP TABLE prt1_adv;
+DROP TABLE prt2_adv;
+
+-- Test a range that only partly overlaps a partition proven empty
+CREATE TABLE prt1_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt1_adv_p1 PARTITION OF prt1_adv FOR VALUES FROM (0) TO (5);
+CREATE TABLE prt1_adv_p2 PARTITION OF prt1_adv FOR VALUES FROM (5) TO (6);
+CREATE TABLE prt1_adv_p3 PARTITION OF prt1_adv FOR VALUES FROM (8) TO (9);
+CREATE TABLE prt2_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt2_adv_p1 PARTITION OF prt2_adv FOR VALUES FROM (8) TO (10);
+CREATE TABLE prt3_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt3_adv_p1 PARTITION OF prt3_adv FOR VALUES FROM (1) TO (2);
+CREATE TABLE prt3_adv_p2 PARTITION OF prt3_adv FOR VALUES FROM (2) TO (8);
+CREATE TABLE prt3_adv_p3 PARTITION OF prt3_adv FOR VALUES FROM (8) TO (9);
+CREATE TABLE prt3_adv_def PARTITION OF prt3_adv DEFAULT;
+
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM (SELECT a FROM prt1_adv WHERE a < 1) t1 JOIN (SELECT a FROM prt2_adv WHERE a <> 3) t2 ON t1.a = t2.a JOIN (SELECT a FROM prt3_adv WHERE a < 8) t3 ON t1.a = t3.a WHERE t2.a IN (SELECT a FROM prt3_adv t4 WHERE t4.a IN (5, 8));
+
+DROP TABLE prt1_adv;
+DROP TABLE prt2_adv;
+DROP TABLE prt3_adv;
+
 
 -- Tests for multi-level partitioned tables
 CREATE TABLE alpha (a double precision, b int, c text) PARTITION BY RANGE (a);
