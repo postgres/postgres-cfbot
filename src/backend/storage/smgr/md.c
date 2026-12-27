@@ -355,7 +355,9 @@ do_truncate(const char *path)
 	int			save_errno;
 	int			ret;
 
+	pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_TRUNCATE);
 	ret = pg_truncate(path, 0);
+	pgstat_report_wait_end();
 
 	/* Log a warning here to avoid repetition in callers. */
 	if (ret < 0 && errno != ENOENT)
