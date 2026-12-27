@@ -420,6 +420,20 @@ REINDEX (TABLESPACE regress_tblspace) TABLE tablespace_table; -- fail
 REINDEX (TABLESPACE regress_tblspace, CONCURRENTLY) TABLE tablespace_table; -- fail
 RESET ROLE;
 
+-- moving a partitioned table to the default tablespace must remove only
+-- its dependency on the old tablespace, not those on roles
+CREATE TABLE testschema.part_dep (a int) PARTITION BY LIST (a)
+  TABLESPACE regress_tblspace;
+ALTER TABLE testschema.part_dep OWNER TO regress_tablespace_user2;
+GRANT SELECT ON testschema.part_dep TO regress_tablespace_user1;
+ALTER TABLE testschema.part_dep SET TABLESPACE pg_default;
+SELECT deptype, refobjid::regrole FROM pg_shdepend
+  WHERE classid = 'pg_class'::regclass AND
+    objid = 'testschema.part_dep'::regclass AND
+    dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  ORDER BY deptype;
+DROP TABLE testschema.part_dep;
+
 ALTER TABLESPACE regress_tblspace RENAME TO regress_tblspace_renamed;
 
 ALTER TABLE ALL IN TABLESPACE regress_tblspace_renamed SET TABLESPACE pg_default;
