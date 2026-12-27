@@ -62,6 +62,15 @@ typedef struct SMgrRelationData
 	struct _MdfdVec *md_seg_fds[MAX_FORKNUM + 1];
 
 	/*
+	 * for md.c; per-fork sets of segments that are open without the segments
+	 * before them being open, or NULL.  See the comments in md.c.
+	 */
+	struct mdds_hash *md_detached_segs[MAX_FORKNUM + 1];
+
+	/* highest segment in md_detached_segs; valid only if it has members */
+	BlockNumber md_detached_max[MAX_FORKNUM + 1];
+
+	/*
 	 * Pinning support.  If unpinned (ie. pincount == 0), 'node' is a list
 	 * link in list of all unpinned SMgrRelations.
 	 */
@@ -111,6 +120,7 @@ extern void smgrwritev(SMgrRelation reln, ForkNumber forknum,
 extern void smgrwriteback(SMgrRelation reln, ForkNumber forknum,
 						  BlockNumber blocknum, BlockNumber nblocks);
 extern BlockNumber smgrnblocks(SMgrRelation reln, ForkNumber forknum);
+extern BlockNumber smgrextendpos(SMgrRelation reln, ForkNumber forknum);
 extern BlockNumber smgrnblocks_cached(SMgrRelation reln, ForkNumber forknum);
 extern void smgrtruncate(SMgrRelation reln, ForkNumber *forknum, int nforks,
 						 BlockNumber *old_nblocks,

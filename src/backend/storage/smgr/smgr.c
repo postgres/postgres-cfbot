@@ -118,6 +118,7 @@ typedef struct f_smgr
 	void		(*smgr_writeback) (SMgrRelation reln, ForkNumber forknum,
 								   BlockNumber blocknum, BlockNumber nblocks);
 	BlockNumber (*smgr_nblocks) (SMgrRelation reln, ForkNumber forknum);
+	BlockNumber (*smgr_extendpos) (SMgrRelation reln, ForkNumber forknum);
 	void		(*smgr_truncate) (SMgrRelation reln, ForkNumber forknum,
 								  BlockNumber old_blocks, BlockNumber nblocks);
 	void		(*smgr_immedsync) (SMgrRelation reln, ForkNumber forknum);
@@ -144,6 +145,7 @@ static const f_smgr smgrsw[] = {
 		.smgr_writev = mdwritev,
 		.smgr_writeback = mdwriteback,
 		.smgr_nblocks = mdnblocks,
+		.smgr_extendpos = mdextendpos,
 		.smgr_truncate = mdtruncate,
 		.smgr_immedsync = mdimmedsync,
 		.smgr_registersync = mdregistersync,
@@ -828,6 +830,36 @@ smgrnblocks(SMgrRelation reln, ForkNumber forknum)
 	HOLD_INTERRUPTS();
 
 	result = smgrsw[reln->smgr_which].smgr_nblocks(reln, forknum);
+
+	reln->smgr_cached_nblocks[forknum] = result;
+
+	RESUME_INTERRUPTS();
+
+	return result;
+}
+
+/*
+ * smgrextendpos() -- Calculate the block number at which to extend the
+ *					  supplied relation.
+ *
+ * This returns what smgrnblocks() would, but the storage manager need not
+ * open all of the relation's segments, so it is cheaper to call with the
+ * relation extension lock held.  It does not do as preparation for
+ * smgrtruncate().
+ */
+BlockNumber
+smgrextendpos(SMgrRelation reln, ForkNumber forknum)
+{
+	BlockNumber result;
+
+	/* Check and return if we get the cached value for the number of blocks. */
+	result = smgrnblocks_cached(reln, forknum);
+	if (result != InvalidBlockNumber)
+		return result;
+
+	HOLD_INTERRUPTS();
+
+	result = smgrsw[reln->smgr_which].smgr_extendpos(reln, forknum);
 
 	reln->smgr_cached_nblocks[forknum] = result;
 

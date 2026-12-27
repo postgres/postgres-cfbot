@@ -4,6 +4,7 @@ TAP_TESTS = 1
 
 EXTRA_INSTALL=src/test/modules/injection_points \
 	contrib/pageinspect \
+	contrib/pg_buffercache \
 	contrib/test_decoding
 
 # The injection points are cluster-wide, so disable installcheck
