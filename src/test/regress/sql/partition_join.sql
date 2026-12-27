@@ -1319,9 +1319,21 @@ CREATE TABLE plt3_adv_p2 PARTITION OF plt3_adv FOR VALUES IN (2);
 EXPLAIN (COSTS OFF)
 SELECT 1 FROM plt1_adv t1 LEFT JOIN plt2_adv t2 ON (t1.a = t2.a) LEFT JOIN plt3_adv t3 ON (t2.a = t3.a);
 
+-- Here t1 matches plt3_adv_p2 after joining t2, and plt3_adv_p1 after joining
+-- t4, but only the value 3 is left after joining both
+CREATE TABLE plt4_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt4_adv_p1 PARTITION OF plt4_adv FOR VALUES IN (1, 2, 3);
+-- left join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM plt4_adv t1 JOIN plt1_adv t2 ON (t1.a = t2.a) LEFT JOIN plt3_adv t3 ON (t1.a = t3.a) JOIN plt2_adv t4 ON (t1.a = t4.a);
+-- anti join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM (SELECT t1.a FROM plt4_adv t1 JOIN plt1_adv t2 ON (t1.a = t2.a) WHERE NOT EXISTS (SELECT 1 FROM plt3_adv t3 WHERE t1.a = t3.a)) ss JOIN plt2_adv t4 ON (ss.a = t4.a);
+
 DROP TABLE plt1_adv;
 DROP TABLE plt2_adv;
 DROP TABLE plt3_adv;
+DROP TABLE plt4_adv;
 
 
 -- Tests for multi-level partitioned tables

@@ -2033,19 +2033,42 @@ compute_partition_bounds(PlannerInfo *root, RelOptInfo *rel1,
 				joinrel->nparts = 0;
 				return;
 			}
+
+			/*
+			 * If an inner join narrows bounds that were already too wide for
+			 * the nullable side of an input, the partition matched there may
+			 * have nothing in common with the new bounds.  Join orders that
+			 * apply this join first might then match another one, so don't
+			 * let this pair decide.
+			 */
+			if ((parent_sjinfo->jointype == JOIN_INNER ||
+				 parent_sjinfo->jointype == JOIN_SEMI) &&
+				((rel1->partbounds_lossy &&
+				  !partition_bounds_equal(part_scheme->partnatts,
+										  part_scheme->parttyplen,
+										  part_scheme->parttypbyval,
+										  boundinfo, rel1->boundinfo)) ||
+				 (rel2->partbounds_lossy &&
+				  !partition_bounds_equal(part_scheme->partnatts,
+										  part_scheme->parttyplen,
+										  part_scheme->parttypbyval,
+										  boundinfo, rel2->boundinfo))))
+				return;
+
 			nparts = list_length(*parts1);
 			joinrel->partbounds_merged = true;
 
 			/*
-			 * The merged bounds of a left join are those of its outer side.
-			 * If the bounds of an inner join would be narrower, they are too
-			 * wide for the inner side's keys.  No need to care about a full
+			 * The merged bounds of a left or anti join are those of its outer
+			 * side.  If the bounds of an inner join would be narrower, they
+			 * are too wide for the inner side.  No need to care about a full
 			 * join, because other joins can't be reordered with it.
 			 */
 			if (parent_sjinfo->jointype != JOIN_FULL)
 				joinrel->partbounds_lossy = rel1->partbounds_lossy ||
 					rel2->partbounds_lossy;
-			if (parent_sjinfo->jointype == JOIN_LEFT &&
+			if ((parent_sjinfo->jointype == JOIN_LEFT ||
+				 parent_sjinfo->jointype == JOIN_ANTI) &&
 				!joinrel->partbounds_lossy)
 			{
 				PartitionBoundInfo inner_bounds;
