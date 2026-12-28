@@ -3396,9 +3396,10 @@ lib_install_rpaths = []
 mod_install_rpaths = []
 
 
-# Don't add rpaths on darwin for now - as long as only absolute references to
-# libraries are needed, absolute LC_ID_DYLIB ensures libraries can be found in
-# their final destination.
+# Don't add absolute rpaths on darwin - absolute LC_ID_DYLIB ensures
+# libraries can be found in their final destination.  Instead, our own
+# binaries get relative rpaths added at install time, see
+# darwin_relative_dylibs below.
 if host_system != 'darwin'
   # Add absolute path to libdir to rpath. This ensures installed binaries /
   # libraries find our libraries (mainly libpq).
@@ -3692,6 +3693,7 @@ backend_code = declare_dependency(
 # install these files only during test, not main install
 test_install_data = []
 test_install_libs = []
+test_install_bins = []
 
 # src/backend/meson.build defines backend_mod_code used for extension
 # libraries.
@@ -3715,6 +3717,7 @@ generated_sources_ac += {'': ['GNUmakefile']}
 # After processing src/test, add test_install_libs to the testprep_targets
 # to build them
 testprep_targets += test_install_libs
+testprep_targets += test_install_bins
 
 
 # If there are any files in the source directory that we also generate in the
@@ -3796,6 +3799,67 @@ if libintl.found() and meson.version().version_compare('>=0.60')
     nls_mo_targets += nls_targets[off][0]
   endforeach
   alias_target('nls', nls_mo_targets)
+endif
+
+
+if get_option('rpath') and host_system == 'darwin'
+  # On macOS, point our own binaries at our libraries via @rpath
+  # instead of the absolute paths meson bakes in, so that a
+  # tmp_install doesn't need DYLD_LIBRARY_PATH to find them.  See the
+  # script for details.
+  #
+  # This depends on the rpath option because it embeds a library
+  # search path (an LC_RPATH entry) in each of those files, which is
+  # exactly what rpath=false asks us not to do, for example to satisfy
+  # a packaging policy against rpaths.  The two halves can't be
+  # separated: an @rpath reference without an LC_RPATH entry to
+  # resolve it would not load at all.  With rpath=false, the
+  # installation therefore keeps the absolute references set up by
+  # meson.  That works at the configured location, but it is not
+  # relocatable, and testing against tmp_install needs
+  # DYLD_LIBRARY_PATH again, so it doesn't work with SIP enabled.
+
+  darwin_relative_dylibs_script = files('src/tools/darwin_relative_dylibs.py')
+  darwin_relative_dylibs = [
+    python, darwin_relative_dylibs_script,
+    '--libdir', dir_lib,
+  ]
+
+  # All programs and modules linked against one of our shared
+  # libraries need to be handled in one of the calls below.
+
+  meson.add_install_script(darwin_relative_dylibs,
+                           '--dir', dir_bin, '--lib', 'libpq',
+                           initdb, oid2name, pg_amcheck, pg_basebackup, pg_createsubscriber,
+                           pg_ctl, pg_dump, pg_dumpall, pg_receivewal, pg_recvlogical,
+                           pg_restore, pg_rewind, pg_upgrade, pg_verifybackup,
+                           pg_waldump, pgbench, psql, vacuumlo, bin_scripts_targets)
+
+  meson.add_install_script(darwin_relative_dylibs,
+                           '--dir', dir_pgxs / 'src/test/regress', '--lib', 'libpq',
+                           pg_regress)
+
+  meson.add_install_script(darwin_relative_dylibs,
+                           '--dir', dir_pgxs / 'src/test/isolation', '--lib', 'libpq',
+                           pg_isolation_regress, isolationtester)
+
+  meson.add_install_script(darwin_relative_dylibs,
+                           '--dir', dir_lib_pkg, '--lib', 'libpq',
+                           dblink, libpqwalreceiver, postgres_fdw)
+
+  if build_shared_lib
+    meson.add_install_script(darwin_relative_dylibs,
+                             '--dir', dir_lib, '--lib', 'libpq', '--lib', 'libpgtypes',
+                             ecpglib_so)
+    meson.add_install_script(darwin_relative_dylibs,
+                             '--dir', dir_lib, '--lib', 'libecpg', '--lib', 'libpgtypes',
+                             ecpg_compat_so)
+    if oauth_flow_supported
+      meson.add_install_script(darwin_relative_dylibs,
+                               '--dir', dir_lib, '--lib', 'libpq',
+                               libpq_oauth_so)
+    endif
+  endif
 endif
 
 
@@ -3899,10 +3963,35 @@ test('tmp_install',
 
 test('install_test_files',
     python,
-    args: install_test_files_args + ['--destdir', test_install_destdir],
+    args: install_test_files_args + [
+      # only needed by tests using the temporary installation
+      '--install', dir_bin, test_install_bins,
+      '--destdir', test_install_destdir,
+    ],
     priority: setup_tests_priority,
     is_parallel: false,
     suite: ['setup'])
+
+# The programs in test_install_bins are copied from the build tree, so
+# they don't get the treatment from the install scripts above.  They
+# already reference our libraries via @rpath (the build tree uses
+# that), but they need an rpath that finds them in the temporary
+# installation.
+if get_option('rpath') and host_system == 'darwin'
+  test('install_test_files_darwin_rpath',
+      python,
+      args: [
+        darwin_relative_dylibs_script,
+        '--libdir', dir_lib,
+        '--prefix', dir_prefix,
+        '--dir', dir_bin, '--lib', 'libpq',
+        test_install_bins,
+      ],
+      env: {'DESTDIR': test_install_destdir},
+      priority: setup_tests_priority - 1,
+      is_parallel: false,
+      suite: ['setup'])
+endif
 
 test_result_dir = meson.project_build_root() / 'testrun'
 
@@ -3925,7 +4014,13 @@ test_env.set('top_builddir', meson.project_build_root())
 # Add the temporary installation to the library search path on platforms where
 # that works (everything but windows, basically). On windows everything
 # library-like gets installed into bindir, solving that issue.
-if library_path_var != ''
+#
+# On darwin with rpath enabled, the installation finds its own libraries
+# via @rpath (see darwin_relative_dylibs above), so we don't set
+# DYLD_LIBRARY_PATH.  This makes sure that this works, and that the
+# tests don't behave differently depending on whether SIP removes
+# DYLD_LIBRARY_PATH along the way.
+if library_path_var != '' and not (host_system == 'darwin' and get_option('rpath'))
   test_env.prepend(library_path_var, temp_install_libdir)
 endif
 
@@ -3985,6 +4080,15 @@ foreach test_dir : tests
     # run time value, if any.
     '--pg-test-extra', get_option('PG_TEST_EXTRA'),
   ]
+
+  # Meson itself sets DYLD_LIBRARY_PATH for tests whose dependencies
+  # link against shared libraries in the build tree, which would make
+  # the binaries in the temporary installation use the libraries from
+  # the build tree.  Remove that, for the same reasons as test_env
+  # above.
+  if host_system == 'darwin' and get_option('rpath')
+    testwrap_base += ['--unset-env', 'DYLD_LIBRARY_PATH']
+  endif
 
   foreach kind, v : test_dir
     if kind in ['sd', 'bd', 'name']

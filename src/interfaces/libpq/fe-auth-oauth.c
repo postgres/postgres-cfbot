@@ -27,7 +27,6 @@
 #include "fe-auth-oauth.h"
 #include "mb/pg_wchar.h"
 #include "oauth-debug.h"
-#include "pg_config_paths.h"
 #include "utils/memdebug.h"
 
 static PostgresPollingStatusType do_async(fe_oauth_state *state,
@@ -876,17 +875,21 @@ use_builtin_flow(PGconn *conn, fe_oauth_state *state, PGoauthBearerRequestV2 *re
 	int			(*start_flow) (PGconn *conn, PGoauthBearerRequestV2 *request);
 
 	/*
-	 * On macOS only, load the module using its absolute install path; the
-	 * standard search behavior is not very helpful for this use case. Unlike
-	 * on other platforms, DYLD_LIBRARY_PATH is used as a fallback even with
-	 * absolute paths (modulo SIP effects), so tests can continue to work.
+	 * On macOS only, load the module from the directory that libpq itself
+	 * was loaded from (@loader_path refers to the image calling dlopen(),
+	 * which is libpq); the standard search behavior is not very helpful for
+	 * this use case.  The module is installed next to libpq, so in a normal
+	 * installation this is the library directory.  But it also works for a
+	 * relocated installation or a temporary installation used for testing,
+	 * without relying on DYLD_LIBRARY_PATH, which SIP can prevent from
+	 * being passed through.
 	 *
 	 * On the other platforms, load the module using only the basename, to
 	 * rely on the runtime linker's standard search behavior.
 	 */
 	const char *const module_name =
 #if defined(__darwin__)
-		LIBDIR "/libpq-oauth" DLSUFFIX;
+		"@loader_path/libpq-oauth" DLSUFFIX;
 #else
 		"libpq-oauth" DLSUFFIX;
 #endif
