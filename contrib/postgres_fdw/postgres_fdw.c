@@ -4060,10 +4060,6 @@ create_cursor(ForeignScanState *node)
 	StringInfoData buf;
 	PGresult   *res;
 
-	/* First, process a pending asynchronous request, if any. */
-	if (fsstate->conn_state->pendingAreq)
-		process_pending_request(fsstate->conn_state->pendingAreq);
-
 	/*
 	 * Construct array of query parameter values in text format.  We do the
 	 * conversions in the short-lived per-tuple context, so as not to cause a
@@ -4082,6 +4078,14 @@ create_cursor(ForeignScanState *node)
 
 		MemoryContextSwitchTo(oldcontext);
 	}
+
+	/*
+	 * Process a pending asynchronous request, if any.  This must come after
+	 * process_query_params(), because evaluating the parameters may execute
+	 * an InitPlan that leaves one on this connection.
+	 */
+	if (fsstate->conn_state->pendingAreq)
+		process_pending_request(fsstate->conn_state->pendingAreq);
 
 	/* Construct the DECLARE CURSOR command */
 	initStringInfo(&buf);
@@ -4847,10 +4851,6 @@ execute_dml_stmt(ForeignScanState *node)
 	int			numParams = dmstate->numParams;
 	const char **values = dmstate->param_values;
 
-	/* First, process a pending asynchronous request, if any. */
-	if (dmstate->conn_state->pendingAreq)
-		process_pending_request(dmstate->conn_state->pendingAreq);
-
 	/*
 	 * Construct array of query parameter values in text format.
 	 */
@@ -4859,6 +4859,14 @@ execute_dml_stmt(ForeignScanState *node)
 							 dmstate->param_flinfo,
 							 dmstate->param_exprs,
 							 values);
+
+	/*
+	 * Process a pending asynchronous request, if any.  This must come after
+	 * process_query_params(), because evaluating the parameters may execute
+	 * an InitPlan that leaves one on this connection.
+	 */
+	if (dmstate->conn_state->pendingAreq)
+		process_pending_request(dmstate->conn_state->pendingAreq);
 
 	/*
 	 * Notice that we pass NULL for paramTypes, thus forcing the remote server
@@ -8741,7 +8749,7 @@ postgresForeignAsyncConfigureWait(AsyncRequest *areq)
 {
 	ForeignScanState *node = (ForeignScanState *) areq->requestee;
 	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
-	AsyncRequest *pendingAreq = fsstate->conn_state->pendingAreq;
+	AsyncRequest *pendingAreq;
 	PlanState  *requestor = areq->requestor;
 	WaitEventSet *set = ExecAsyncGetRequestorEventSet(requestor);
 
@@ -8768,6 +8776,12 @@ postgresForeignAsyncConfigureWait(AsyncRequest *areq)
 
 	/* The core code would have registered postmaster death event */
 	Assert(GetNumRegisteredWaitEvents(set) >= 1);
+
+	/*
+	 * Look at the connection's pending request only now, because a SubPlan
+	 * executed by complete_pending_request() may have changed it.
+	 */
+	pendingAreq = fsstate->conn_state->pendingAreq;
 
 	/* Begin an asynchronous data fetch if appropriate */
 	if (!pendingAreq)
@@ -8869,11 +8883,10 @@ produce_tuple_asynchronously(AsyncRequest *areq, bool fetch)
 {
 	ForeignScanState *node = (ForeignScanState *) areq->requestee;
 	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
-	AsyncRequest *pendingAreq = fsstate->conn_state->pendingAreq;
 	TupleTableSlot *result;
 
 	/* This should not be called if the request is currently in-process */
-	Assert(areq != pendingAreq);
+	Assert(areq != fsstate->conn_state->pendingAreq);
 
 	/* Fetch some more tuples, if we've run out */
 	if (fsstate->next_tuple >= fsstate->num_tuples)
@@ -8884,7 +8897,7 @@ produce_tuple_asynchronously(AsyncRequest *areq, bool fetch)
 			/* Mark the request as pending for a callback */
 			ExecAsyncRequestPending(areq);
 			/* Begin another fetch if requested and if no pending request */
-			if (fetch && !pendingAreq)
+			if (fetch && !fsstate->conn_state->pendingAreq)
 				fetch_more_data_begin(areq);
 		}
 		else
@@ -8914,8 +8927,12 @@ produce_tuple_asynchronously(AsyncRequest *areq, bool fetch)
 	{
 		/* Mark the request as pending for a callback */
 		ExecAsyncRequestPending(areq);
-		/* Begin another fetch if requested and if no pending request */
-		if (fetch && !pendingAreq)
+
+		/*
+		 * Begin another fetch if requested and if no pending request.  Note
+		 * that a SubPlan executed above may have left one.
+		 */
+		if (fetch && !fsstate->conn_state->pendingAreq)
 			fetch_more_data_begin(areq);
 	}
 	else
