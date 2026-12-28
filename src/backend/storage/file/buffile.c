@@ -52,6 +52,7 @@
 #include "storage/buffile.h"
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
+#include "storage/relreclaim.h"
 #include "utils/resowner.h"
 #include "utils/wait_event.h"
 
@@ -533,21 +534,34 @@ BufFileDumpBuffer(BufFile *file)
 
 		thisfile = file->files[file->curFile];
 
-		if (track_io_timing)
-			INSTR_TIME_SET_CURRENT(io_start);
-		else
-			INSTR_TIME_SET_ZERO(io_start);
+		{
+			int			reclaim_attempts = 0;
 
-		rc = FileWrite(thisfile,
-					   file->buffer.data + wpos,
-					   bytestowrite,
-					   file->curOffset,
-					   WAIT_EVENT_BUFFILE_WRITE);
-		if (rc <= 0)
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("could not write to file \"%s\": %m",
-							FilePathName(thisfile))));
+	retry_write:
+			if (track_io_timing)
+				INSTR_TIME_SET_CURRENT(io_start);
+			else
+				INSTR_TIME_SET_ZERO(io_start);
+
+			rc = FileWrite(thisfile,
+						   file->buffer.data + wpos,
+						   bytestowrite,
+						   file->curOffset,
+						   WAIT_EVENT_BUFFILE_WRITE);
+			if (rc <= 0)
+			{
+				if ((errno == ENOSPC || rc == 0) &&
+					RelReclaimTryFreeSpace(InvalidOid, FilePathName(thisfile),
+										   (int64) bytestowrite,
+										   &reclaim_attempts))
+					goto retry_write;
+
+				ereport(ERROR,
+						(errcode_for_file_access(),
+						 errmsg("could not write to file \"%s\": %m",
+								FilePathName(thisfile))));
+			}
+		}
 
 		if (track_io_timing)
 		{

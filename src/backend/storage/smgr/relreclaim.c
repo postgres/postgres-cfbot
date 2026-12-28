@@ -26,15 +26,18 @@
  */
 #include "postgres.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "access/xlog_internal.h"
 #include "catalog/pg_tablespace_d.h"
 #include "common/file_utils.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "pgstat.h"
+#include "port/atomics.h"
 #include "postmaster/auxprocess.h"
 #include "postmaster/interrupt.h"
 #include "postmaster/startup.h"
@@ -59,12 +62,15 @@ bool		defer_relation_unlink = true;
 
 #define RELRECLAIM_RETRY_INTERVAL_MS	60000L
 #define RELRECLAIM_CHUNK_BYTES			((pgoff_t) 64 * 1024 * 1024)
+#define RELRECLAIM_ENOSPC_MAX_ATTEMPTS	8
+#define RELRECLAIM_RECENT_WINDOW_MS		5000
 
 typedef struct RelReclaimCtlData
 {
 	slock_t		mutex;			/* protects worker_procno and work_pending */
 	ProcNumber	worker_procno;
 	bool		work_pending;
+	pg_atomic_uint64 last_reclaim_ts;	/* last TimestampTz a file was freed */
 } RelReclaimCtlData;
 
 static RelReclaimCtlData *RelReclaimCtl = NULL;
@@ -92,6 +98,7 @@ RelReclaimShmemInit(void *arg)
 	SpinLockInit(&RelReclaimCtl->mutex);
 	RelReclaimCtl->worker_procno = INVALID_PROC_NUMBER;
 	RelReclaimCtl->work_pending = false;
+	pg_atomic_init_u64(&RelReclaimCtl->last_reclaim_ts, 0);
 }
 
 static inline bool
@@ -279,13 +286,19 @@ relreclaim_reclaim_file(const char *path, int elevel)
 		}
 	}
 
-	if (unlink(path) < 0 && errno != ENOENT)
+	if (unlink(path) < 0)
 	{
-		ereport(elevel,
-				errcode_for_file_access(),
-				errmsg("could not remove file \"%s\": %m", path));
-		return false;
+		if (errno != ENOENT)
+		{
+			ereport(elevel,
+					errcode_for_file_access(),
+					errmsg("could not remove file \"%s\": %m", path));
+			return false;
+		}
 	}
+	else if (RelReclaimCtl != NULL)
+		pg_atomic_write_u64(&RelReclaimCtl->last_reclaim_ts,
+							(uint64) GetCurrentTimestamp());
 
 	return true;
 }
@@ -428,6 +441,294 @@ relreclaim_drain_all(int elevel)
 
 	list_free(spc_oids);
 	return ok;
+}
+
+/*
+ * Lock-free, allocation-free helper for RelReclaimTryFreeSpace().
+ *
+ * Uses raw POSIX opendir/readdir/closedir (and raw open/ftruncate/close on
+ * Windows rather than pg_truncate(), which goes through OpenTransientFile())
+ * with no palloc, no LWLocks, no ereport, and no CHECK_FOR_INTERRUPTS so it
+ * is safe inside critical sections (XLogWrite, XLogFileInitInternal) and
+ * while relation segment pointers or buffer locks are held in md.c.
+ */
+static void
+relreclaim_free_space_in_dir(const char *tmpdir, int64 needed_bytes,
+							 int64 *freed_bytes, int *removed_files,
+							 bool *saw_enoent)
+{
+	int			removed;
+
+	do
+	{
+		DIR		   *dir;
+		struct dirent *de;
+
+		removed = 0;
+		dir = opendir(tmpdir);
+		if (dir == NULL)
+			return;
+
+		while (*freed_bytes < needed_bytes && (de = readdir(dir)) != NULL)
+		{
+			char		path[MAXPGPATH * 2];
+			struct stat st;
+			int64		size = 0;
+			bool		truncated = false;
+
+			if (!relreclaim_is_reclaim_filename(de->d_name))
+				continue;
+
+			snprintf(path, sizeof(path), "%s/%s", tmpdir, de->d_name);
+
+			if (lstat(path, &st) != 0)
+			{
+				if (errno == ENOENT)
+					*saw_enoent = true;
+				continue;
+			}
+
+			if (S_ISREG(st.st_mode) && st.st_size > 0)
+			{
+				size = (int64) st.st_size;
+				pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_TRUNCATE);
+#ifdef WIN32
+				{
+					int			fd = open(path, O_RDWR | PG_BINARY, 0);
+
+					if (fd >= 0)
+					{
+						if (ftruncate(fd, 0) == 0)
+							truncated = true;
+						close(fd);
+					}
+					else if (errno == ENOENT)
+						*saw_enoent = true;
+				}
+#else
+				if (pg_truncate(path, 0) == 0)
+					truncated = true;
+				else if (errno == ENOENT)
+					*saw_enoent = true;
+#endif
+				pgstat_report_wait_end();
+			}
+
+			/*
+			 * Always unlink even if truncate failed (e.g. COW ENOSPC).  Count
+			 * bytes toward needed_bytes only when truncate succeeded, because
+			 * unlink alone cannot free space if another backend still holds
+			 * the file open.
+			 */
+			if (unlink(path) == 0)
+				removed++;
+			else if (errno == ENOENT)
+				*saw_enoent = true;
+
+			if (truncated)
+				*freed_bytes += size;
+		}
+
+		closedir(dir);
+		*removed_files += removed;
+	} while (*freed_bytes < needed_bytes && removed > 0);
+}
+
+#ifndef WIN32
+static bool
+relreclaim_same_device(const char *path, dev_t target_dev)
+{
+	struct stat st;
+
+	return (stat(path, &st) == 0 && st.st_dev == target_dev);
+}
+#endif
+
+/*
+ * Synchronously reclaim up to at least needed_bytes of deferred relation
+ * segments on the same filesystem after an ENOSPC error.  Tries spcOid first
+ * (when valid), then falls back to base/pgsql_tmp and other tablespaces on
+ * the same device (including pg_wal or temp_tablespaces via target_path).
+ *
+ * Returns true if the caller should retry the failing operation.  On POSIX
+ * where st_dev confirms same-filesystem progress, retries continue while
+ * files are actually freed (avoiding false ENOSPC under heavy writer
+ * contention).  When 0 bytes are freed on the first attempt, grants one retry
+ * only if an ENOENT race was observed or another process reclaimed a deferred
+ * file within RELRECLAIM_RECENT_WINDOW_MS.  Preserves errno.
+ */
+bool
+RelReclaimTryFreeSpace(Oid spcOid, const char *target_path,
+					   int64 needed_bytes, int *attempts)
+{
+	int			save_errno = errno;
+	char		tmpdir[MAXPGPATH];
+	int64		freed = 0;
+	int			removed_files = 0;
+	bool		saw_enoent = false;
+	bool		have_dev = false;
+	bool		should_retry = false;
+	DIR		   *tblspc_dir;
+	struct dirent *de;
+#ifndef WIN32
+	dev_t		target_dev = 0;
+	struct stat tst;
+#endif
+
+	if (*attempts < 0)
+		return false;
+
+	if (needed_bytes <= 0)
+		needed_bytes = BLCKSZ;
+
+#ifndef WIN32
+	if (target_path != NULL)
+	{
+		if (stat(target_path, &tst) == 0)
+		{
+			target_dev = tst.st_dev;
+			have_dev = true;
+		}
+	}
+	else if (OidIsValid(spcOid) && spcOid != GLOBALTABLESPACE_OID)
+	{
+		char		spc_dir[MAXPGPATH];
+
+		if (spcOid == DEFAULTTABLESPACE_OID)
+			strlcpy(spc_dir, "base", sizeof(spc_dir));
+		else
+			snprintf(spc_dir, sizeof(spc_dir), "%s/%u/%s",
+					 PG_TBLSPC_DIR, spcOid, TABLESPACE_VERSION_DIRECTORY);
+
+		if (stat(spc_dir, &tst) == 0)
+		{
+			target_dev = tst.st_dev;
+			have_dev = true;
+		}
+	}
+#endif
+
+	if (OidIsValid(spcOid) && spcOid != GLOBALTABLESPACE_OID)
+	{
+		TempTablespacePath(tmpdir, spcOid);
+#ifndef WIN32
+		if (!have_dev || relreclaim_same_device(tmpdir, target_dev))
+#endif
+			relreclaim_free_space_in_dir(tmpdir, needed_bytes, &freed,
+										 &removed_files, &saw_enoent);
+	}
+
+	if (freed < needed_bytes && spcOid != DEFAULTTABLESPACE_OID)
+	{
+		TempTablespacePath(tmpdir, DEFAULTTABLESPACE_OID);
+#ifndef WIN32
+		if (!have_dev || relreclaim_same_device(tmpdir, target_dev))
+#endif
+			relreclaim_free_space_in_dir(tmpdir, needed_bytes, &freed,
+										 &removed_files, &saw_enoent);
+	}
+
+	if (freed < needed_bytes)
+	{
+		tblspc_dir = opendir(PG_TBLSPC_DIR);
+		if (tblspc_dir != NULL)
+		{
+			while (freed < needed_bytes && (de = readdir(tblspc_dir)) != NULL)
+			{
+				Oid			other_spc = relreclaim_parse_tblspc_oid(de->d_name);
+
+				if (!OidIsValid(other_spc) || other_spc == spcOid)
+					continue;
+
+				TempTablespacePath(tmpdir, other_spc);
+#ifndef WIN32
+				if (have_dev && !relreclaim_same_device(tmpdir, target_dev))
+					continue;
+#endif
+				relreclaim_free_space_in_dir(tmpdir, needed_bytes, &freed,
+											 &removed_files, &saw_enoent);
+			}
+			closedir(tblspc_dir);
+		}
+	}
+
+#ifndef WIN32
+
+	/*
+	 * Separate volumes in a shared storage pool (ZFS datasets, btrfs
+	 * subvolumes, APFS volumes) share free space but differ in st_dev.  WAL
+	 * ENOSPC causes a PANIC, so before giving up there, try pending files on
+	 * other devices once.
+	 */
+	if (have_dev && freed == 0 && removed_files == 0 && *attempts == 0 &&
+		target_path != NULL && strcmp(target_path, XLOGDIR) == 0)
+	{
+		TempTablespacePath(tmpdir, DEFAULTTABLESPACE_OID);
+		relreclaim_free_space_in_dir(tmpdir, needed_bytes, &freed,
+									 &removed_files, &saw_enoent);
+		if (freed < needed_bytes &&
+			(tblspc_dir = opendir(PG_TBLSPC_DIR)) != NULL)
+		{
+			while (freed < needed_bytes && (de = readdir(tblspc_dir)) != NULL)
+			{
+				Oid			other_spc = relreclaim_parse_tblspc_oid(de->d_name);
+
+				if (!OidIsValid(other_spc))
+					continue;
+
+				TempTablespacePath(tmpdir, other_spc);
+				relreclaim_free_space_in_dir(tmpdir, needed_bytes, &freed,
+											 &removed_files, &saw_enoent);
+			}
+			closedir(tblspc_dir);
+		}
+		if (freed > 0 || removed_files > 0)
+		{
+			if (RelReclaimCtl != NULL)
+				pg_atomic_write_u64(&RelReclaimCtl->last_reclaim_ts,
+									(uint64) GetCurrentTimestamp());
+			*attempts = -1;
+			errno = save_errno;
+			return true;
+		}
+	}
+#endif
+
+	if (freed > 0 || removed_files > 0)
+	{
+		if (RelReclaimCtl != NULL)
+			pg_atomic_write_u64(&RelReclaimCtl->last_reclaim_ts,
+								(uint64) GetCurrentTimestamp());
+		if (have_dev || *attempts < RELRECLAIM_ENOSPC_MAX_ATTEMPTS)
+		{
+			(*attempts)++;
+			should_retry = true;
+		}
+	}
+	else
+	{
+		bool		recent = false;
+
+		if (RelReclaimCtl != NULL)
+		{
+			uint64		last_ts = pg_atomic_read_u64(&RelReclaimCtl->last_reclaim_ts);
+
+			if (last_ts != 0 &&
+				!TimestampDifferenceExceeds((TimestampTz) last_ts,
+											GetCurrentTimestamp(),
+											RELRECLAIM_RECENT_WINDOW_MS))
+				recent = true;
+		}
+
+		if (saw_enoent || recent)
+		{
+			*attempts = -1;
+			should_retry = true;
+		}
+	}
+
+	errno = save_errno;
+	return should_retry;
 }
 
 static void

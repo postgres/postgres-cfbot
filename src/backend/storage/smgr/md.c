@@ -41,6 +41,7 @@
 #include "storage/relreclaim.h"
 #include "storage/smgr.h"
 #include "storage/sync.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
@@ -247,7 +248,16 @@ mdcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
 
 	path = relpath(reln->smgr_rlocator, forknum);
 
-	fd = PathNameOpenFile(path.str, _mdfd_open_flags() | O_CREAT | O_EXCL);
+	{
+		int			reclaim_attempts = 0;
+
+		fd = PathNameOpenFile(path.str, _mdfd_open_flags() | O_CREAT | O_EXCL);
+		while (fd < 0 && errno == ENOSPC &&
+			   RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+									  NULL, BLCKSZ, &reclaim_attempts))
+			fd = PathNameOpenFile(path.str,
+								  _mdfd_open_flags() | O_CREAT | O_EXCL);
+	}
 
 	if (fd < 0)
 	{
@@ -613,6 +623,7 @@ mdextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 	pgoff_t		seekpos;
 	ssize_t		nbytes;
 	MdfdVec    *v;
+	int			reclaim_attempts = 0;
 
 	/* If this build supports direct I/O, the buffer must be I/O aligned. */
 	if (PG_O_DIRECT != 0 && PG_IO_ALIGN_SIZE <= BLCKSZ)
@@ -636,6 +647,7 @@ mdextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 						relpath(reln->smgr_rlocator, forknum).str,
 						InvalidBlockNumber)));
 
+retry:
 	v = _mdfd_getseg(reln, forknum, blocknum, skipFsync, EXTENSION_CREATE);
 
 	seekpos = (pgoff_t) BLCKSZ * (blocknum % ((BlockNumber) RELSEG_SIZE));
@@ -644,6 +656,11 @@ mdextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 
 	if ((nbytes = FileWrite(v->mdfd_vfd, buffer, BLCKSZ, seekpos, WAIT_EVENT_DATA_FILE_EXTEND)) != BLCKSZ)
 	{
+		if ((nbytes >= 0 || errno == ENOSPC) &&
+			RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+								   NULL, BLCKSZ, &reclaim_attempts))
+			goto retry;
+
 		if (nbytes < 0)
 			ereport(ERROR,
 					(errcode_for_file_access(),
@@ -703,12 +720,14 @@ mdzeroextend(SMgrRelation reln, ForkNumber forknum,
 		BlockNumber segstartblock = curblocknum % ((BlockNumber) RELSEG_SIZE);
 		pgoff_t		seekpos = (pgoff_t) BLCKSZ * segstartblock;
 		int			numblocks;
+		int			reclaim_attempts = 0;
 
 		if (segstartblock + remblocks > RELSEG_SIZE)
 			numblocks = RELSEG_SIZE - segstartblock;
 		else
 			numblocks = remblocks;
 
+retry:
 		v = _mdfd_getseg(reln, forknum, curblocknum, skipFsync, EXTENSION_CREATE);
 
 		Assert(segstartblock < RELSEG_SIZE);
@@ -745,6 +764,12 @@ mdzeroextend(SMgrRelation reln, ForkNumber forknum,
 			}
 			if (ret != 0)
 			{
+				if (errno == ENOSPC &&
+					RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+										   NULL, (int64) BLCKSZ * numblocks,
+										   &reclaim_attempts))
+					goto retry;
+
 				ereport(ERROR,
 						errcode_for_file_access(),
 						errmsg("could not extend file \"%s\" with FileFallocate(): %m",
@@ -763,15 +788,30 @@ mdzeroextend(SMgrRelation reln, ForkNumber forknum,
 			 * to avoid multiple writes or needing a zeroed buffer for the
 			 * whole length of the extension.
 			 */
-			ret = FileZero(v->mdfd_vfd,
-						   seekpos, (pgoff_t) BLCKSZ * numblocks,
-						   WAIT_EVENT_DATA_FILE_EXTEND);
+			if (CritSectionCount == 0 && reclaim_attempts == 0 &&
+				IS_INJECTION_POINT_ATTACHED("relreclaim-mdzeroextend-enospc"))
+			{
+				ret = -1;
+				errno = ENOSPC;
+			}
+			else
+				ret = FileZero(v->mdfd_vfd,
+							   seekpos, (pgoff_t) BLCKSZ * numblocks,
+							   WAIT_EVENT_DATA_FILE_EXTEND);
 			if (ret < 0)
+			{
+				if (errno == ENOSPC &&
+					RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+										   NULL, (int64) BLCKSZ * numblocks,
+										   &reclaim_attempts))
+					goto retry;
+
 				ereport(ERROR,
 						errcode_for_file_access(),
 						errmsg("could not extend file \"%s\": %m",
 							   FilePathName(v->mdfd_vfd)),
 						errhint("Check free disk space."));
+			}
 		}
 
 		if (!skipFsync && !SmgrIsTemp(reln))
@@ -1981,7 +2021,15 @@ _mdfd_getseg(SMgrRelation reln, ForkNumber forknum, BlockNumber blkno,
 							blkno, nblocks)));
 		}
 
-		v = _mdfd_openseg(reln, forknum, nextsegno, flags);
+		{
+			int			reclaim_attempts = 0;
+
+			v = _mdfd_openseg(reln, forknum, nextsegno, flags);
+			while (v == NULL && (flags & O_CREAT) && errno == ENOSPC &&
+				   RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+										  NULL, BLCKSZ, &reclaim_attempts))
+				v = _mdfd_openseg(reln, forknum, nextsegno, flags);
+		}
 
 		if (v == NULL)
 		{

@@ -3108,9 +3108,19 @@ include_dir 'conf.d'
          segment 0 of eligible forks is also deferred; WAL replay follows the
          standby's own server-level setting.
          If a tablespace's <filename>pgsql_tmp</filename> directory resides on
-         a different filesystem (<literal>EXDEV</literal>) or the
-         filesystem is full (<literal>ENOSPC</literal>), detachment silently
-         falls back to synchronous truncation and unlinking.
+         a different filesystem (<literal>EXDEV</literal>) or the filesystem is
+         full (<literal>ENOSPC</literal>), detachment silently falls back to
+         synchronous truncation and unlinking.
+         If relation creation or extension, WAL segment initialization or
+         writes (including standby WAL reception), or temporary sort/hash spill
+         writes encounter <literal>ENOSPC</literal>,
+         <productname>PostgreSQL</productname> synchronously reclaims enough
+         pending deferred segments on the same filesystem to satisfy the write
+         and retries (for WAL, falling back once across other devices in case
+         <filename>pg_wal</filename> and data share a storage pool such as ZFS
+         or APFS); other disk consumers (such as SLRU segments), cross-volume
+         relation or temp-file storage pools, and quota errors
+         (<literal>EDQUOT</literal>) do not trigger inline reclamation.
          <command>DROP DATABASE</command> and <command>VACUUM</command> tail
          truncation remain synchronous.
          The default is <literal>on</literal>.  Only superusers and users with

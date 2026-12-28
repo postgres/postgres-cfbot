@@ -265,6 +265,7 @@ if ($segsize <= 1048576 && $have_inj)
 	pass('primary detaches multi-segment MAIN_FORKNUM segments >= 1');
 
 	release_reclaim_wait($primary, 'relreclaim-before-file');
+	$primary->reload;
 	poll_reclaim_empty($primary);
 }
 
@@ -380,6 +381,50 @@ if (!$windows_os && $> != 0)
 	$primary->reload;
 	poll_reclaim_empty($primary, $ro_oid);
 	$primary->safe_psql('postgres', 'DROP TABLESPACE ts_ro');
+}
+
+# 9. Bounded ENOSPC rescue in mdzeroextend(): with the worker paused and 3
+#    pending files in base/pgsql_tmp, a local ENOSPC injection on an 8 kB
+#    INSERT reclaims only 1 file inline and succeeds without touching the
+#    remaining 2 files.
+if ($have_inj)
+{
+	$primary->safe_psql('postgres', 'CREATE TABLE t_enospc (a int)');
+	$primary->safe_psql('postgres',
+		"SELECT injection_points_attach('relreclaim-before-file', 'wait')");
+	plant_dummy_dropfile($primary->data_dir . '/base/pgsql_tmp',
+		'pgsql_tmpdrop.5.22220_main.1.1.1.1', 16384);
+	$primary->reload;
+	$primary->poll_query_until(
+		'postgres',
+		q{SELECT wait_event = 'relreclaim-before-file' FROM pg_stat_activity WHERE backend_type = 'relation reclaimer'}
+	) or die 'worker did not park on relreclaim-before-file';
+
+	for my $i (1 .. 3)
+	{
+		plant_dummy_dropfile($primary->data_dir . '/base/pgsql_tmp',
+			"pgsql_tmpdrop.5.2222$i" . "_main.1.1.1.$i", 131072);
+	}
+
+	$primary->safe_psql(
+		'postgres', q{
+		SELECT injection_points_set_local();
+		SELECT injection_points_attach('relreclaim-mdzeroextend-enospc', 'notice');
+		INSERT INTO t_enospc VALUES (1);
+	});
+
+	is($primary->safe_psql('postgres', 'SELECT count(*) FROM t_enospc'),
+		'1', 'ENOSPC rescue in mdzeroextend retries and succeeds');
+	is( $primary->safe_psql(
+			'postgres',
+			q{SELECT count(*) FROM pg_ls_tmpdir() WHERE name LIKE 'pgsql\_tmpdrop.5.2222%'}
+		),
+		'3',
+		'ENOSPC rescue is bounded: reclaims 1 of 4 pending files for an 8 kB extend');
+
+	release_reclaim_wait($primary, 'relreclaim-before-file');
+	$primary->reload;
+	poll_reclaim_empty($primary);
 }
 
 $standby->stop;

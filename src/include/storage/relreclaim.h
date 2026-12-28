@@ -35,7 +35,9 @@ extern bool RelReclaimDetachSegment(RelFileLocatorBackend rlocator,
 									BlockNumber segno,
 									const char *src_path);
 
-/* Inline drain for DROP TABLESPACE and tblspc_redo() */
+/* Inline drain for DROP TABLESPACE, tblspc_redo(), and ENOSPC rescue */
 extern bool RelReclaimDrainTablespace(Oid spcOid, int elevel);
+extern bool RelReclaimTryFreeSpace(Oid spcOid, const char *target_path,
+								   int64 needed_bytes, int *attempts);
 
 #endif							/* RELRECLAIM_H */

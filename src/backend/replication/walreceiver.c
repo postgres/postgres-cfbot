@@ -73,6 +73,7 @@
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
+#include "storage/relreclaim.h"
 #include "tcop/tcopprot.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -999,6 +1000,7 @@ XLogWalRcvWrite(char *buf, Size nbytes, XLogRecPtr recptr, TimeLineID tli)
 	while (nbytes > 0)
 	{
 		int			segbytes;
+		int			reclaim_attempts = 0;
 
 		/* Close the current segment if it's completed */
 		if (recvFile >= 0 && !XLByteInSeg(recptr, recvSegNo, wal_segment_size))
@@ -1020,6 +1022,7 @@ XLogWalRcvWrite(char *buf, Size nbytes, XLogRecPtr recptr, TimeLineID tli)
 		else
 			segbytes = nbytes;
 
+retry_write:
 		/* OK to write the logs */
 		errno = 0;
 
@@ -1040,6 +1043,11 @@ XLogWalRcvWrite(char *buf, Size nbytes, XLogRecPtr recptr, TimeLineID tli)
 			/* if write didn't set errno, assume no disk space */
 			if (errno == 0)
 				errno = ENOSPC;
+
+			if (errno == ENOSPC &&
+				RelReclaimTryFreeSpace(InvalidOid, XLOGDIR,
+									   (int64) segbytes, &reclaim_attempts))
+				goto retry_write;
 
 			save_errno = errno;
 			XLogFileName(xlogfname, recvFileTLI, recvSegNo, wal_segment_size);
