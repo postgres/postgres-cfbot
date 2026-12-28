@@ -44,6 +44,7 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/typcache.h"
 
 
 /* We use a list of these to detect recursion in RewriteQuery */
@@ -1338,6 +1339,38 @@ build_column_default(Relation rel, int attrno)
 						format_type_be(atttype),
 						format_type_be(exprtype)),
 				 errhint("You will need to rewrite or cast the expression.")));
+
+	return expr;
+}
+
+
+/*
+ * Make a default expression for an omitted, non-generated, non-dropped
+ * column.  In the absence of a column or type default, an implicit NULL
+ * still needs to pass any domain constraints when a row is inserted.
+ *
+ * If requested, report whether this is an implicit NULL with nonvolatile
+ * constraints, so the caller can check it just once per statement.
+ */
+Node *
+build_column_default_or_domain_null(Relation rel, int attrno, bool *check_once)
+{
+	Node	   *expr = build_column_default(rel, attrno);
+	Form_pg_attribute att = TupleDescAttr(RelationGetDescr(rel), attrno - 1);
+	bool		has_volatile;
+
+	if (check_once)
+		*check_once = false;
+
+	if (expr == NULL &&
+		DomainHasConstraints(att->atttypid, check_once ? &has_volatile : NULL))
+	{
+		expr = coerce_null_to_domain(att->atttypid, att->atttypmod,
+									 att->attcollation, att->attlen,
+									 att->attbyval);
+		if (check_once)
+			*check_once = !has_volatile;
+	}
 
 	return expr;
 }

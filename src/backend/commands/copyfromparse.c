@@ -969,6 +969,24 @@ NextCopyFrom(CopyFromState cstate, ExprContext *econtext,
 										 &nulls[defmap[i]]);
 	}
 
+	/*
+	 * We now know which nonvolatile domain checks accept an implicit NULL.
+	 * Drop them from the map for subsequent rows, which start out NULL
+	 * anyway.  Waiting until here preserves the order of evaluation and
+	 * avoids checking anything for empty input or rows skipped by ON_ERROR.
+	 */
+	if (unlikely(cstate->check_null_once != NULL))
+	{
+		int			n = 0;
+
+		for (i = 0; i < num_defaults; i++)
+			if (!bms_is_member(defmap[i], cstate->check_null_once))
+				defmap[n++] = defmap[i];
+		cstate->num_defaults = n;
+		bms_free(cstate->check_null_once);
+		cstate->check_null_once = NULL;
+	}
+
 	return true;
 }
 

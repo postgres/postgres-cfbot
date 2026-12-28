@@ -60,6 +60,7 @@
 #include "common/int.h"
 #include "executor/executor.h"
 #include "lib/dshash.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "port/pg_bitutils.h"
 #include "storage/lwlock.h"
@@ -1459,10 +1460,25 @@ UpdateDomainConstraintRef(DomainConstraintRef *ref)
 }
 
 /*
+ * contain_volatile_functions() doesn't examine the constraints of a domain
+ * appearing in a cast.  Treat such casts as potentially volatile rather
+ * than recursing into other domains' constraints.
+ */
+static bool
+contain_domain_coercion(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, CoerceToDomain))
+		return true;
+	return expression_tree_walker(node, contain_domain_coercion, context);
+}
+
+/*
  * DomainHasConstraints --- utility routine to check if a domain has constraints
  *
  * Returns true if the domain has any constraints at all.  If has_volatile
- * is not NULL, also checks whether any CHECK constraint contains a volatile
+ * is not NULL, also checks whether any CHECK constraint could contain a volatile
  * expression and sets *has_volatile accordingly.
  *
  * This is defined to return false, not fail, if type is not a domain.
@@ -1488,8 +1504,11 @@ DomainHasConstraints(Oid type_id, bool *has_volatile)
 		foreach_node(DomainConstraintState, constrstate,
 					 typentry->domainData->constraints)
 		{
+			Node	   *expr = (Node *) constrstate->check_expr;
+
 			if (constrstate->constrainttype == DOM_CONSTRAINT_CHECK &&
-				contain_volatile_functions((Node *) constrstate->check_expr))
+				(contain_volatile_functions(expr) ||
+				 contain_domain_coercion(expr, NULL)))
 			{
 				*has_volatile = true;
 				break;

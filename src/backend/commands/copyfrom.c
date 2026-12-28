@@ -1785,6 +1785,7 @@ BeginCopyFrom(ParseState *pstate,
 	for (int attnum = 1; attnum <= num_phys_attrs; attnum++)
 	{
 		Form_pg_attribute att = TupleDescAttr(tupDesc, attnum - 1);
+		bool		omitted;
 
 		/* We don't need info for dropped attributes */
 		if (att->attisdropped)
@@ -1803,12 +1804,26 @@ BeginCopyFrom(ParseState *pstate,
 		 * the column list, unless the DEFAULT option was given. We never need
 		 * default values for generated columns.
 		 */
-		if ((cstate->opts.default_print != NULL ||
-			 !list_member_int(cstate->attnumlist, attnum)) &&
+		omitted = !list_member_int(cstate->attnumlist, attnum);
+		if ((omitted || cstate->opts.default_print != NULL) &&
 			!att->attgenerated)
 		{
-			Expr	   *defexpr = (Expr *) build_column_default(cstate->rel,
-																attnum);
+			Expr	   *defexpr;
+
+			/* A DEFAULT marker in the input requires an actual default. */
+			if (omitted)
+			{
+				bool		check_once;
+
+				defexpr = (Expr *) build_column_default_or_domain_null(cstate->rel,
+																	   attnum,
+																	   &check_once);
+				if (check_once)
+					cstate->check_null_once = bms_add_member(cstate->check_null_once,
+															 attnum - 1);
+			}
+			else
+				defexpr = (Expr *) build_column_default(cstate->rel, attnum);
 
 			if (defexpr != NULL)
 			{
@@ -1818,9 +1833,7 @@ BeginCopyFrom(ParseState *pstate,
 				/* Initialize executable expression in copycontext */
 				defexprs[attnum - 1] = ExecInitExpr(defexpr, NULL);
 
-				/* if NOT copied from input */
-				/* use default value if one exists */
-				if (!list_member_int(cstate->attnumlist, attnum))
+				if (omitted)
 				{
 					defmap[num_defaults] = attnum - 1;
 					num_defaults++;

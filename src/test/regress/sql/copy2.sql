@@ -603,6 +603,32 @@ CREATE DOMAIN d_int_not_null AS integer NOT NULL CHECK (value > 0);
 CREATE DOMAIN d_int_positive_maybe_null AS integer CHECK (value > 0);
 CREATE TABLE t_on_error_null (a d_int_not_null, b d_int_positive_maybe_null, c integer);
 
+-- ON_ERROR IGNORE still checks implicit NULLs in valid input rows.
+COPY t_on_error_null(c) FROM STDIN WITH (on_error ignore);
+1
+\.
+
+BEGIN;
+ALTER TABLE t_on_error_null ADD COLUMN overridden d_int_not_null DEFAULT 11;
+-- Empty input and discarded rows need no implicit domain value.
+COPY t_on_error_null(c) FROM STDIN;
+\.
+COPY t_on_error_null(c) FROM STDIN WITH (on_error ignore);
+bad_integer
+\.
+-- A column default takes precedence over the domain default.
+ALTER DOMAIN d_int_not_null SET DEFAULT 7;
+COPY t_on_error_null(c) FROM STDIN;
+42
+\.
+COPY t_on_error_null TO STDOUT;
+ROLLBACK;
+
+-- A DEFAULT marker requires a declared default, even for a nullable domain.
+COPY t_on_error_null(a, b) FROM STDIN WITH (DEFAULT '\D');
+1	\D
+\.
+
 \pset null NULL
 COPY t_on_error_null FROM STDIN WITH (on_error set_null); -- fail
 \N	11	13
@@ -699,6 +725,29 @@ a
 2
 \.
 SELECT * FROM check_ign_err_default;
+
+-- Check a constant domain NULL once per COPY.  A volatile constraint and
+-- a declared default must still run in column order for each accepted row.
+BEGIN;
+SET LOCAL track_functions = 'pl';
+CREATE FUNCTION copy_positive(int) RETURNS boolean
+    LANGUAGE plpgsql IMMUTABLE AS $$BEGIN RETURN $1 > 0; END$$;
+CREATE DOMAIN copy_const AS int CHECK (copy_positive(VALUE));
+CREATE SEQUENCE copy_seq;
+CREATE DOMAIN copy_volatile AS int CHECK (nextval('copy_seq') > 0);
+-- A cast in a CHECK can also invoke a volatile domain constraint.
+CREATE DOMAIN copy_nested AS int CHECK (VALUE::copy_volatile IS NULL);
+CREATE TABLE copy_domains (a copy_const, b int DEFAULT nextval('copy_seq'),
+                           c copy_volatile, d copy_nested, n int);
+COPY copy_domains (n) FROM STDIN WITH (ON_ERROR ignore);
+bad
+1
+2
+3
+\.
+SELECT pg_stat_get_xact_function_calls('copy_positive(int)'::regprocedure) AS calls;
+COPY copy_domains TO STDOUT;
+ROLLBACK;
 
 -- tests for reject_limit option
 COPY check_ign_err FROM STDIN WITH (on_error ignore, reject_limit 3);
