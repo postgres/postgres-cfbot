@@ -2595,6 +2595,7 @@ RelMapping
 RelOptInfo
 RelOptKind
 RelPathStr
+RelReclaimCtlData
 RelStatsInfo
 RelSyncCallbackFunction
 RelToCheck

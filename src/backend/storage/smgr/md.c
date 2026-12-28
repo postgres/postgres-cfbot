@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 
 #include "access/xlogutils.h"
 #include "commands/tablespace.h"
@@ -37,6 +38,7 @@
 #include "storage/fd.h"
 #include "storage/md.h"
 #include "storage/relfilelocator.h"
+#include "storage/relreclaim.h"
 #include "storage/smgr.h"
 #include "storage/sync.h"
 #include "utils/memutils.h"
@@ -301,7 +303,11 @@ mdcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
  * Additional segments, if any, are truncated and then unlinked.  The reason
  * for truncating is that other backends may still hold open FDs for these at
  * the smgr level, so that the kernel can't remove the file yet.  We want to
- * reclaim the disk space right away despite that.
+ * reclaim the disk space right away despite that.  When defer_relation_unlink
+ * is enabled, eligible segments (additional segments on primaries, and also
+ * segment 0 on standbys and non-main forks) are instead renamed into the
+ * tablespace's pgsql_tmp directory and truncated/unlinked asynchronously by
+ * B_REL_RECLAIMER.
  *
  * We do not need to go through this dance for temp relations, though, because
  * we never make WAL entries for temp rels, and so a temp rel poses no threat
@@ -370,6 +376,119 @@ do_truncate(const char *path)
 	return ret;
 }
 
+/* Minimum single-segment file size before deferring unlink (1 MB). */
+#define MD_DEFER_UNLINK_MIN_SIZE	(1024 * 1024)
+
+/*
+ * Truncate and unlink a single relation segment file synchronously.
+ */
+static void
+mdunlink_segment_sync(const char *path)
+{
+	int			ret;
+
+	ret = do_truncate(path);
+	if (ret < 0 && errno == ENOENT)
+		return;
+
+	ret = unlink(path);
+	if (ret < 0 && errno != ENOENT)
+		ereport(WARNING,
+				errcode_for_file_access(),
+				errmsg("could not remove file \"%s\": %m", path));
+}
+
+/*
+ * Detach eligible segments of a relation fork into flat files under the
+ * tablespace's pgsql_tmp/ directory for asynchronous reclamation by
+ * B_REL_RECLAIMER.  Returns true if handled (leaving primary MAIN_FORKNUM
+ * segment 0 truncated and tombstoned), or false to let mdunlinkfork() run
+ * the standard synchronous path.
+ */
+static bool
+mdunlinkfork_deferred(RelFileLocatorBackend rlocator, ForkNumber forknum,
+					  bool isRedo, const char *path)
+{
+	MdPathStr	segpath;
+	struct stat st;
+	BlockNumber segno;
+	BlockNumber max_segno = 0;
+	bool		detach_seg0 = false;
+
+	if (!isRedo && forknum == MAIN_FORKNUM)
+	{
+		/*
+		 * On primaries, MAIN_FORKNUM segment 0 stays synchronous and
+		 * tombstoned for relfilenumber reuse safety.  Probe segment 1 first
+		 * so single-segment primary tables pay only one lstat() before
+		 * falling back.
+		 */
+		sprintf(segpath.str, "%s.1", path);
+		if (lstat(segpath.str, &st) < 0)
+			return false;
+		max_segno = 1;
+	}
+	else
+	{
+		if (lstat(path, &st) < 0)
+			return false;
+
+		if ((int64) st.st_size >= MD_DEFER_UNLINK_MIN_SIZE)
+			detach_seg0 = true;
+	}
+
+	for (segno = max_segno + 1;; segno++)
+	{
+		sprintf(segpath.str, "%s.%u", path, segno);
+		if (lstat(segpath.str, &st) < 0)
+		{
+			if (errno != ENOENT)
+				ereport(WARNING,
+						errcode_for_file_access(),
+						errmsg("could not stat file \"%s\": %m",
+							   segpath.str));
+			break;
+		}
+		max_segno = segno;
+	}
+
+	if (max_segno > 0 && (isRedo || forknum != MAIN_FORKNUM))
+		detach_seg0 = true;
+
+	if (max_segno == 0 && !detach_seg0)
+		return false;
+
+	/*
+	 * Detach additional segments high-to-low so a crash mid-drop never leaves
+	 * a numbering gap.  Always cancel pending fsync requests before moving
+	 * the segment out of place.
+	 */
+	for (segno = max_segno; segno >= 1; segno--)
+	{
+		sprintf(segpath.str, "%s.%u", path, segno);
+		register_forget_request(rlocator, forknum, segno);
+
+		if (!RelReclaimDetachSegment(rlocator, forknum, segno, segpath.str))
+			mdunlink_segment_sync(segpath.str);
+	}
+
+	/* Handle segment 0 last */
+	if (detach_seg0)
+	{
+		register_forget_request(rlocator, forknum, 0);
+		if (!RelReclaimDetachSegment(rlocator, forknum, 0, path))
+			mdunlink_segment_sync(path);
+	}
+	else
+	{
+		/* Primary MAIN_FORKNUM tombstone until next checkpoint */
+		(void) do_truncate(path);
+		register_unlink_tombstone(rlocator);
+	}
+
+	return true;
+}
+
 static void
 mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 {
@@ -378,6 +497,10 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 	int			save_errno;
 
 	path = relpath(rlocator, forknum);
+
+	if (RelReclaimCanDefer(rlocator) &&
+		mdunlinkfork_deferred(rlocator, forknum, isRedo, path.str))
+		return;
 
 	/*
 	 * Truncate and then unlink the first segment, or just register a request

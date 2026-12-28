@@ -228,6 +228,8 @@
 #io_worker_idle_timeout = 60s
 #io_worker_launch_interval = 100ms
 
+#defer_relation_unlink = on             # defer large relation unlink to background reclaimer
+
 # - Worker Processes -
 
 #max_worker_processes = 8               # (change requires restart)
@@ -560,10 +562,11 @@
                                         # backend               bgworker
                                         # bgwriter              checkpointer
                                         # checksums             ioworker
-                                        # postmaster            slotsyncworker
-                                        # startup               syslogger
-                                        # walreceiver           walsummarizer
-                                        # walwriter             walsender
+                                        # postmaster            relreclaimer
+                                        # slotsyncworker        startup
+                                        # syslogger             walreceiver
+                                        # walsummarizer         walwriter
+                                        # walsender
                                         #
                                         # Level values in order of decreasing
                                         # detail:

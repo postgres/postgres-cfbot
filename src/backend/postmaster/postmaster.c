@@ -115,6 +115,7 @@
 #include "storage/ipc.h"
 #include "storage/pmsignal.h"
 #include "storage/proc.h"
+#include "storage/relreclaim.h"
 #include "storage/shmem_internal.h"
 #include "tcop/backend_startup.h"
 #include "tcop/tcopprot.h"
@@ -266,8 +267,13 @@ static PMChild *StartupPMChild = NULL,
 		   *WalSummarizerPMChild = NULL,
 		   *AutoVacLauncherPMChild = NULL,
 		   *PgArchPMChild = NULL,
+		   *RelReclaimPMChild = NULL,
 		   *SysLoggerPMChild = NULL,
 		   *SlotSyncWorkerPMChild = NULL;
+
+/* Relation reclaimer launch tracking (postmaster-local; never reads shmem) */
+static bool RelReclaimRequested = true;
+static time_t last_relreclaim_fatal_time = 0;
 
 /* Startup process's status */
 typedef enum
@@ -2512,6 +2518,28 @@ process_pm_child_exit(void)
 			continue;
 		}
 
+		/*
+		 * Was it the relation reclaimer?  Normal exit (0) is expected when
+		 * disabled and empty; FATAL exit (1) is logged and retried later
+		 * rather than crashing the whole cluster.
+		 */
+		if (RelReclaimPMChild && pid == RelReclaimPMChild->pid)
+		{
+			ReleasePostmasterChildSlot(RelReclaimPMChild);
+			RelReclaimPMChild = NULL;
+			if (!EXIT_STATUS_0(exitstatus) && !EXIT_STATUS_1(exitstatus))
+				HandleChildCrash(pid, exitstatus,
+								 _("relation reclaimer process"));
+			else if (!EXIT_STATUS_0(exitstatus))
+			{
+				LogChildExit(LOG, _("relation reclaimer process"),
+							 pid, exitstatus);
+				last_relreclaim_fatal_time = time(NULL);
+				RelReclaimRequested = true;
+			}
+			continue;
+		}
+
 		/* Was it the system logger?  If so, try to start a new one */
 		if (SysLoggerPMChild && pid == SysLoggerPMChild->pid)
 		{
@@ -2970,7 +2998,8 @@ PostmasterStateMachine(void)
 								B_WAL_WRITER,
 								B_BG_WRITER,
 								B_SLOTSYNC_WORKER,
-								B_WAL_SUMMARIZER);
+								B_WAL_SUMMARIZER,
+								B_REL_RECLAIMER);
 
 		/* If we're in recovery, also stop startup and walreceiver procs */
 		targetMask = btmask_add(targetMask,
@@ -3194,6 +3223,7 @@ PostmasterStateMachine(void)
 			Assert(WalWriterPMChild == NULL);
 			Assert(AutoVacLauncherPMChild == NULL);
 			Assert(SlotSyncWorkerPMChild == NULL);
+			Assert(RelReclaimPMChild == NULL);
 			/* syslogger is not considered here */
 			UpdatePMState(PM_NO_CHILDREN);
 		}
@@ -3267,6 +3297,8 @@ PostmasterStateMachine(void)
 
 		/* allow background workers to immediately restart */
 		ResetBackgroundWorkerCrashTimes();
+		RelReclaimRequested = true;
+		last_relreclaim_fatal_time = 0;
 
 		shmem_exit(1);
 
@@ -3455,6 +3487,29 @@ LaunchMissingBackgroundProcesses(void)
 		(pmState == PM_RUN || pmState == PM_HOT_STANDBY) &&
 		Shutdown <= SmartShutdown)
 		WalSummarizerPMChild = StartChildProcess(B_WAL_SUMMARIZER);
+
+	/* Start the relation reclaimer when enabled or requested. */
+	if (RelReclaimPMChild == NULL &&
+		!IsBinaryUpgrade &&
+		(pmState == PM_RUN || pmState == PM_RECOVERY ||
+		 pmState == PM_HOT_STANDBY) &&
+		Shutdown <= SmartShutdown &&
+		(defer_relation_unlink || RelReclaimRequested))
+	{
+		time_t		curtime = time(NULL);
+
+		if (last_relreclaim_fatal_time == 0 ||
+			curtime < last_relreclaim_fatal_time ||
+			curtime - last_relreclaim_fatal_time >= 10)
+		{
+			RelReclaimPMChild = StartChildProcess(B_REL_RECLAIMER);
+			if (RelReclaimPMChild != NULL)
+			{
+				RelReclaimRequested = false;
+				last_relreclaim_fatal_time = 0;
+			}
+		}
+	}
 
 	/* Get other worker processes running, if needed */
 	if (StartWorkerNeeded || HaveCrashedWorker)
@@ -3830,6 +3885,10 @@ process_pm_pmsignal(void)
 		 * changes, so that maybe_start_io_workers() will run.
 		 */
 	}
+
+	/* Process relation reclaimer start requests. */
+	if (CheckPostmasterSignal(PMSIGNAL_START_REL_RECLAIMER))
+		RelReclaimRequested = true;
 
 	/* Process background worker state changes. */
 	if (CheckPostmasterSignal(PMSIGNAL_BACKGROUND_WORKER_CHANGE))

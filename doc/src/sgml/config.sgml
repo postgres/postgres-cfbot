@@ -3075,6 +3075,50 @@ include_dir 'conf.d'
         </para>
        </listitem>
       </varlistentry>
+
+      <varlistentry id="guc-defer-relation-unlink" xreflabel="defer_relation_unlink">
+       <term><varname>defer_relation_unlink</varname> (<type>boolean</type>)
+       <indexterm>
+        <primary><varname>defer_relation_unlink</varname> configuration parameter</primary>
+       </indexterm>
+       </term>
+       <listitem>
+        <para>
+         When enabled, <command>DROP TABLE</command>, <command>TRUNCATE</command>,
+         <command>REINDEX</command>, <command>VACUUM FULL</command>,
+         <command>CLUSTER</command>, and rewriting <command>ALTER TABLE</command>
+         move eligible relation segment files into per-tablespace
+         <filename>pgsql_tmp/pgsql_tmpdrop.*</filename> files and reclaim their
+         disk space asynchronously in the relation reclaimer process.
+         Disk space for detached segments is no longer released synchronously
+         at commit; pending files are counted in
+         <function>pg_tablespace_size()</function> (not
+         <function>pg_database_size()</function>) and can be inspected with
+         <function>pg_ls_tmpdir()</function> (or
+         <function>pg_ls_tmpdir(<replaceable>tablespace_oid</replaceable>)</function>
+         for non-default tablespaces) filtering on the
+         <literal>pgsql_tmpdrop.</literal> prefix.
+         The relation reclaimer truncates regular files from the tail in 64 MB
+         chunks before unlinking so shutdown requests and signal barriers stay
+         responsive on large fragmented segments.
+         On primaries, main-fork segment 0 (up to <varname>segment_size</varname>,
+         1 GB by default) remains synchronous and tombstoned until the next
+         checkpoint, while additional segments and non-main forks of at least
+         1 MB (or multi-segment forks) are deferred.  On physical standbys,
+         segment 0 of eligible forks is also deferred; WAL replay follows the
+         standby's own server-level setting.
+         If a tablespace's <filename>pgsql_tmp</filename> directory resides on
+         a different filesystem (<literal>EXDEV</literal>) or the
+         filesystem is full (<literal>ENOSPC</literal>), detachment silently
+         falls back to synchronous truncation and unlinking.
+         <command>DROP DATABASE</command> and <command>VACUUM</command> tail
+         truncation remain synchronous.
+         The default is <literal>on</literal>.  Only superusers and users with
+         the appropriate <literal>SET</literal> privilege can change this
+         setting.
+        </para>
+       </listitem>
+      </varlistentry>
      </variablelist>
     </sect2>
 
@@ -7576,6 +7620,7 @@ local0.*    /var/log/postgresql
          <member><literal>checksums</literal></member>
          <member><literal>ioworker</literal></member>
          <member><literal>postmaster</literal></member>
+         <member><literal>relreclaimer</literal></member>
          <member><literal>slotsyncworker</literal></member>
          <member><literal>startup</literal></member>
          <member><literal>syslogger</literal></member>

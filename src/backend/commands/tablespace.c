@@ -73,6 +73,7 @@
 #include "storage/lmgr.h"
 #include "storage/lwlock.h"
 #include "storage/procsignal.h"
+#include "storage/relreclaim.h"
 #include "storage/standby.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -494,6 +495,13 @@ DropTableSpace(DropTableSpaceStmt *stmt)
 	deleteSharedDependencyRecordsFor(TableSpaceRelationId, tablespaceoid, 0);
 
 	/*
+	 * Reclaim any deferred relation segments in this tablespace before taking
+	 * TablespaceCreateLock so draining stays cancelable and does not block
+	 * concurrent tablespace operations.
+	 */
+	(void) RelReclaimDrainTablespace(tablespaceoid, WARNING);
+
+	/*
 	 * Acquire TablespaceCreateLock to ensure that no TablespaceCreateDbspace
 	 * is running concurrently.
 	 */
@@ -526,6 +534,7 @@ DropTableSpace(DropTableSpaceStmt *stmt)
 		 */
 		LWLockRelease(TablespaceCreateLock);
 		WaitForProcSignalBarrier(EmitProcSignalBarrier(PROCSIGNAL_BARRIER_SMGRRELEASE));
+		(void) RelReclaimDrainTablespace(tablespaceoid, WARNING);
 		LWLockAcquire(TablespaceCreateLock, LW_EXCLUSIVE);
 
 		/* And now try again. */
@@ -1576,6 +1585,7 @@ tblspc_redo(XLogReaderState *record)
 		 * etc etc. There's not much we can do about that, so just remove what
 		 * we can and press on.
 		 */
+		(void) RelReclaimDrainTablespace(xlrec->ts_id, LOG);
 		if (!destroy_tablespace_directories(xlrec->ts_id, true))
 		{
 			ResolveRecoveryConflictWithTablespace(xlrec->ts_id);
@@ -1588,6 +1598,7 @@ tblspc_redo(XLogReaderState *record)
 			 * that would crash the database and require manual intervention
 			 * before we could get past this WAL record on restart).
 			 */
+			(void) RelReclaimDrainTablespace(xlrec->ts_id, LOG);
 			if (!destroy_tablespace_directories(xlrec->ts_id, true))
 				ereport(LOG,
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
