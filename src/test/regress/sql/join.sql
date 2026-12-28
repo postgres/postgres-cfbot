@@ -5204,3 +5204,33 @@ FROM (VALUES (1)) AS v(z) LEFT JOIN
 WHERE s.x = s.c;
 
 ROLLBACK;
+
+-- A single-batch hash join on the inner side of a nestloop rebuilds its hash
+-- table on every rescan if the hashed side depends on the nestloop's outer
+-- relation.  Check that we don't choose a plan that hashes the LATERAL
+-- subquery on every loop.
+CREATE TEMP TABLE hjr_ev (gid int, ts int, lk_id int);
+INSERT INTO hjr_ev
+  SELECT g % 20 + 1, g % 90, (g * 7919) % 2000 FROM generate_series(1, 20000) g;
+INSERT INTO hjr_ev
+  SELECT 1000 + g % 100, g % 90, (g * 104729) % 2000 FROM generate_series(1, 100) g;
+CREATE INDEX ON hjr_ev (gid);
+CREATE TEMP TABLE hjr_lk (id int PRIMARY KEY, name text);
+INSERT INTO hjr_lk SELECT g, 'n' || g FROM generate_series(0, 1999) g;
+ANALYZE hjr_ev, hjr_lk;
+EXPLAIN (COSTS OFF)
+SELECT count(k.name)
+FROM unnest(ARRAY(SELECT 1000 + g FROM generate_series(0, 99) g)) AS g(id)
+CROSS JOIN LATERAL (SELECT e.lk_id FROM hjr_ev e WHERE e.gid = g.id
+                    ORDER BY e.ts DESC LIMIT 100) e
+JOIN hjr_lk k ON k.id = e.lk_id;
+DROP TABLE hjr_ev, hjr_lk;
+
+CREATE TEMP TABLE fs_items (id int PRIMARY KEY, repeat_count int);
+INSERT INTO fs_items VALUES (1, 10), (2, 20);
+ANALYZE fs_items;
+EXPLAIN (COSTS OFF)
+SELECT i.id, g.id
+FROM fs_items i
+CROSS JOIN LATERAL generate_series(1, i.repeat_count) g(id);
+DROP TABLE fs_items;
