@@ -204,18 +204,28 @@ ExecSerializePlan(Plan *plan, EState *estate)
 	 * preserved).  This positively ensures that the worker won't try to run,
 	 * or even do ExecInitNode on, an unsafe subplan.  That's important to
 	 * protect, eg, non-parallel-aware FDWs from getting into trouble.
+	 *
+	 * Also preserve rewindPlanIDs for the transferred subplans so parallel
+	 * workers initialize parameterless parallel-safe subplans with the same
+	 * REWIND flag as the leader.
 	 */
 	pstmt->subplans = NIL;
+	pstmt->rewindPlanIDs = NULL;
 	foreach(lc, estate->es_plannedstmt->subplans)
 	{
 		Plan	   *subplan = (Plan *) lfirst(lc);
 
 		if (subplan && !subplan->parallel_safe)
 			subplan = NULL;
+		else if (subplan &&
+				 bms_is_member(foreach_current_index(lc) + 1,
+							   estate->es_plannedstmt->rewindPlanIDs))
+			pstmt->rewindPlanIDs =
+				bms_add_member(pstmt->rewindPlanIDs,
+							   foreach_current_index(lc) + 1);
 		pstmt->subplans = lappend(pstmt->subplans, subplan);
 	}
 
-	pstmt->rewindPlanIDs = NULL;
 	pstmt->rowMarks = NIL;
 
 	/*
