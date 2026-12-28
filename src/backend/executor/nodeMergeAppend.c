@@ -195,6 +195,7 @@ ExecInitMergeAppend(MergeAppend *node, EState *estate, int eflags)
 	mergestate->ms_asyncrequests = NULL;
 	mergestate->ms_asyncpending = NULL;
 	mergestate->ms_eventset = NULL;
+	mergestate->ms_eventset_invalid = false;
 
 	if (mergestate->ms_nasyncplans > 0)
 	{
@@ -598,6 +599,7 @@ ExecMergeAppendAsyncEventWait(MergeAppendState *node)
 
 	Assert(node->ms_eventset == NULL);
 	node->ms_eventset = CreateWaitEventSet(CurrentResourceOwner, nevents);
+	node->ms_eventset_invalid = false;
 	ExecAsyncEventWait(node->ms_asyncplans,
 					   node->ms_asyncrequests,
 					   node->ms_eventset,
@@ -606,6 +608,7 @@ ExecMergeAppendAsyncEventWait(MergeAppendState *node)
 					   WAIT_EVENT_MERGE_APPEND_READY);
 	FreeWaitEventSet(node->ms_eventset);
 	node->ms_eventset = NULL;
+	node->ms_eventset_invalid = false;
 }
 
 /* ----------------------------------------------------------------

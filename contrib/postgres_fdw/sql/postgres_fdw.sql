@@ -4765,8 +4765,35 @@ DELETE FROM async_sub_p0
 SELECT count(*) FROM async_sub_p0;
 ROLLBACK;
 
+-- Test cases where a SubPlan consumes the result of a request that the outer
+-- Append or MergeAppend has already added to its WaitEventSet
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 5;
+SELECT count(*) FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 5;
+-- Likewise, but with two partitions sharing each connection
+CREATE TABLE async_sub_t2 AS SELECT k, 2 AS p FROM generate_series(1, 10) k;
+CREATE TABLE async_sub_t3 AS SELECT k, 3 AS p FROM generate_series(1, 10) k;
+CREATE FOREIGN TABLE async_sub_p2 PARTITION OF async_sub_pt FOR VALUES IN (2)
+  SERVER loopback OPTIONS (table_name 'async_sub_t2', fetch_size '1');
+CREATE FOREIGN TABLE async_sub_p3 PARTITION OF async_sub_pt FOR VALUES IN (3)
+  SERVER loopback2 OPTIONS (table_name 'async_sub_t3', fetch_size '1');
+SELECT count(*) FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 5;
+SET enable_sort TO off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 30
+  ORDER BY k, p;
+SELECT * FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 30
+  ORDER BY k, p;
+RESET enable_sort;
+
 -- Clean up
-DROP TABLE async_sub_pt, async_sub_ex, async_sub_t0, async_sub_t1;
+DROP TABLE async_sub_pt, async_sub_ex, async_sub_t0, async_sub_t1,
+  async_sub_t2, async_sub_t3;
 
 ALTER SERVER loopback OPTIONS (DROP async_capable);
 ALTER SERVER loopback2 OPTIONS (DROP async_capable);

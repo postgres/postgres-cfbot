@@ -8769,6 +8769,14 @@ postgresForeignAsyncConfigureWait(AsyncRequest *areq)
 		if (areq->request_complete)
 			return;
 		Assert(areq->callback_pending);
+
+		/*
+		 * A SubPlan executed while completing the request may have consumed
+		 * the result of a request already added to the set.  If so, the
+		 * caller will retry with a new set.
+		 */
+		if (ExecAsyncIsRequestorEventSetInvalid(requestor))
+			return;
 	}
 
 	/* We must have run out of tuples */
@@ -8990,6 +8998,12 @@ process_pending_request(AsyncRequest *areq)
 
 	/* The request should be currently in-process */
 	Assert(fsstate->conn_state->pendingAreq == areq);
+
+	/*
+	 * If the requestor is building a WaitEventSet, this request's socket may
+	 * already be in it, so tell the requestor not to use that set.
+	 */
+	ExecAsyncInvalidateRequestorEventSet(areq->requestor);
 
 	fetch_more_data(node);
 

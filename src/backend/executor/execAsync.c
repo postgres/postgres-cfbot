@@ -182,6 +182,67 @@ ExecAsyncGetRequestorEventSet(PlanState *requestor)
 }
 
 /*
+ * Mark the WaitEventSet associated with an async-aware plan as invalid, if
+ * one is currently active and has subplan wait events registered.
+ *
+ * Call this when an asynchronous request is processed outside of
+ * ExecAsyncNotify() (for example, re-entrantly from a SubPlan or InitPlan
+ * evaluated during ExecAsyncConfigureWait()), so that any socket event
+ * already registered for it in the requestor's WaitEventSet is neither waited
+ * on nor registered a second time.
+ */
+void
+ExecAsyncInvalidateRequestorEventSet(PlanState *requestor)
+{
+	switch (nodeTag(requestor))
+	{
+		case T_AppendState:
+			{
+				AppendState *node = (AppendState *) requestor;
+
+				if (node->as_eventset != NULL &&
+					GetNumRegisteredWaitEvents(node->as_eventset) > 1)
+					node->as_eventset_invalid = true;
+				break;
+			}
+		case T_MergeAppendState:
+			{
+				MergeAppendState *node = (MergeAppendState *) requestor;
+
+				if (node->ms_eventset != NULL &&
+					GetNumRegisteredWaitEvents(node->ms_eventset) > 1)
+					node->ms_eventset_invalid = true;
+				break;
+			}
+		default:
+			/* If the node doesn't support async, caller messed up. */
+			elog(ERROR, "unrecognized node type: %d",
+				 (int) nodeTag(requestor));
+	}
+}
+
+/*
+ * Check whether the WaitEventSet associated with an async-aware plan has been
+ * invalidated during wait-event configuration.
+ */
+bool
+ExecAsyncIsRequestorEventSetInvalid(PlanState *requestor)
+{
+	switch (nodeTag(requestor))
+	{
+		case T_AppendState:
+			return ((AppendState *) requestor)->as_eventset_invalid;
+		case T_MergeAppendState:
+			return ((MergeAppendState *) requestor)->ms_eventset_invalid;
+		default:
+			/* If the node doesn't support async, caller messed up. */
+			elog(ERROR, "unrecognized node type: %d",
+				 (int) nodeTag(requestor));
+			return false;
+	}
+}
+
+/*
  * Workhorse function for Exec{Merge}AppendAsyncEventWait.
  */
 void
@@ -210,7 +271,18 @@ ExecAsyncEventWait(Bitmapset *asyncplans,
 		AsyncRequest *areq = asyncrequests[i];
 
 		if (areq->callback_pending)
+		{
 			ExecAsyncConfigureWait(areq);
+
+			/*
+			 * If a callback invalidated the WaitEventSet (for example, a
+			 * SubPlan consumed a previously configured request), abort
+			 * without waiting so the caller can retry with a fresh
+			 * WaitEventSet.
+			 */
+			if (ExecAsyncIsRequestorEventSetInvalid(areq->requestor))
+				return;
+		}
 	}
 
 	/*
