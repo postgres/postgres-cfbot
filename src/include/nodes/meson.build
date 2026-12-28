@@ -33,19 +33,21 @@ endforeach
 
 node_support_output = [
   'nodetags.h',
-  'outfuncs.funcs.c', 'outfuncs.switch.c',
-  'readfuncs.funcs.c', 'readfuncs.switch.c',
-  'copyfuncs.funcs.c', 'copyfuncs.switch.c',
-  'equalfuncs.funcs.c', 'equalfuncs.switch.c',
+  'outfuncs.switch.c',
+  'readfuncs.switch.c',
+  'copyfuncs.switch.c',
+  'equalfuncs.switch.c',
   'queryjumblefuncs.funcs.c', 'queryjumblefuncs.switch.c',
+  'nodemetadata.data.c',
 ]
 node_support_install = [
   dir_include_server / 'nodes',
+  false,
+  false,
+  false,
+  false,
   false, false,
-  false, false,
-  false, false,
-  false, false,
-  false, false,
+  false,
 ]
 
 generated_nodes = custom_target('nodetags.h',

@@ -3,10 +3,9 @@
 #
 # Generate node support files:
 # - nodetags.h
-# - copyfuncs
-# - equalfuncs
-# - readfuncs
-# - outfuncs
+# - nodemetadata.data.c (field metadata driving copy/equal/out/read)
+# - copyfuncs, equalfuncs, readfuncs, outfuncs switches for custom nodes
+# - queryjumblefuncs
 #
 # Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
 # Portions Copyright (c) 1994, Regents of the University of California
@@ -628,328 +627,202 @@ foreach my $infile (sort @ARGV)
 }
 
 
-# copyfuncs.c, equalfuncs.c
+# copyfuncs.switch.c, equalfuncs.switch.c, outfuncs.switch.c,
+# readfuncs.switch.c, nodemetadata.data.c
+#
+# Copy, equal, out and read support for node types is driven by the
+# metadata arrays written to nodemetadata.data.c (see nodes/nodemetadata.h).
+# Only node types with custom implementations get switch cases.
 
-push @output_files, 'copyfuncs.funcs.c';
-open my $cff, '>', "$output_path/copyfuncs.funcs.c$tmpext" or die $!;
-push @output_files, 'equalfuncs.funcs.c';
-open my $eff, '>', "$output_path/equalfuncs.funcs.c$tmpext" or die $!;
 push @output_files, 'copyfuncs.switch.c';
 open my $cfs, '>', "$output_path/copyfuncs.switch.c$tmpext" or die $!;
 push @output_files, 'equalfuncs.switch.c';
 open my $efs, '>', "$output_path/equalfuncs.switch.c$tmpext" or die $!;
-
-printf $cff $header_comment, 'copyfuncs.funcs.c';
-printf $eff $header_comment, 'equalfuncs.funcs.c';
-printf $cfs $header_comment, 'copyfuncs.switch.c';
-printf $efs $header_comment, 'equalfuncs.switch.c';
-
-# add required #include lines to each file set
-print $cff $node_includes;
-print $eff $node_includes;
-
-foreach my $n (@node_types)
-{
-	next if elem $n, @abstract_types;
-	next if elem $n, @nodetag_only;
-	my $struct_no_copy = (elem $n, @no_copy);
-	my $struct_no_equal = (elem $n, @no_equal);
-	next if $struct_no_copy && $struct_no_equal;
-
-	print $cfs "\t\tcase T_${n}:\n"
-	  . "\t\t\tretval = _copy${n}(from);\n"
-	  . "\t\t\tbreak;\n"
-	  unless $struct_no_copy;
-
-	print $efs "\t\tcase T_${n}:\n"
-	  . "\t\t\tretval = _equal${n}(a, b);\n"
-	  . "\t\t\tbreak;\n"
-	  unless $struct_no_equal;
-
-	next if elem $n, @custom_copy_equal;
-
-	print $cff "
-static $n *
-_copy${n}(const $n *from)
-{
-\t${n} *newnode = makeNode($n);
-
-" unless $struct_no_copy;
-
-	print $eff "
-static bool
-_equal${n}(const $n *a, const $n *b)
-{
-" unless $struct_no_equal;
-
-	# track already-processed fields to support field order checks
-	my %previous_fields;
-
-	# print instructions for each field
-	foreach my $f (@{ $node_type_info{$n}->{fields} })
-	{
-		my $t = $node_type_info{$n}->{field_types}{$f};
-		my @a = @{ $node_type_info{$n}->{field_attrs}{$f} };
-		my $copy_ignore = $struct_no_copy;
-		my $equal_ignore = $struct_no_equal;
-
-		# extract per-field attributes
-		my $array_size_field;
-		my $copy_as_field;
-		my $copy_as_scalar = 0;
-		my $equal_as_scalar = 0;
-		foreach my $a (@a)
-		{
-			if ($a =~ /^array_size\(([\w.]+)\)$/)
-			{
-				$array_size_field = $1;
-				# insist that we copy or compare the array size first!
-				die
-				  "array size field $array_size_field for field $n.$f must precede $f\n"
-				  if (!$previous_fields{$array_size_field});
-			}
-			elsif ($a =~ /^copy_as\(([\w.]+)\)$/)
-			{
-				$copy_as_field = $1;
-			}
-			elsif ($a eq 'copy_as_scalar')
-			{
-				$copy_as_scalar = 1;
-			}
-			elsif ($a eq 'equal_as_scalar')
-			{
-				$equal_as_scalar = 1;
-			}
-			elsif ($a eq 'equal_ignore')
-			{
-				$equal_ignore = 1;
-			}
-		}
-
-		# override type-specific copy method if requested
-		if (defined $copy_as_field)
-		{
-			print $cff "\tnewnode->$f = $copy_as_field;\n"
-			  unless $copy_ignore;
-			$copy_ignore = 1;
-		}
-		elsif ($copy_as_scalar)
-		{
-			print $cff "\tCOPY_SCALAR_FIELD($f);\n"
-			  unless $copy_ignore;
-			$copy_ignore = 1;
-		}
-
-		# override type-specific equal method if requested
-		if ($equal_as_scalar)
-		{
-			print $eff "\tCOMPARE_SCALAR_FIELD($f);\n"
-			  unless $equal_ignore;
-			$equal_ignore = 1;
-		}
-
-		# select instructions by field type
-		if ($t eq 'char*')
-		{
-			print $cff "\tCOPY_STRING_FIELD($f);\n" unless $copy_ignore;
-			print $eff "\tCOMPARE_STRING_FIELD($f);\n" unless $equal_ignore;
-		}
-		elsif ($t eq 'Bitmapset*' || $t eq 'Relids')
-		{
-			print $cff "\tCOPY_BITMAPSET_FIELD($f);\n" unless $copy_ignore;
-			print $eff "\tCOMPARE_BITMAPSET_FIELD($f);\n"
-			  unless $equal_ignore;
-		}
-		elsif ($t eq 'ParseLoc')
-		{
-			print $cff "\tCOPY_LOCATION_FIELD($f);\n" unless $copy_ignore;
-			print $eff "\tCOMPARE_LOCATION_FIELD($f);\n" unless $equal_ignore;
-		}
-		elsif (elem $t, @scalar_types or elem $t, @enum_types)
-		{
-			print $cff "\tCOPY_SCALAR_FIELD($f);\n" unless $copy_ignore;
-			if (elem 'equal_ignore_if_zero', @a)
-			{
-				print $eff
-				  "\tif (a->$f != b->$f && a->$f != 0 && b->$f != 0)\n\t\treturn false;\n";
-			}
-			else
-			{
-				# All CoercionForm fields are treated as equal_ignore
-				print $eff "\tCOMPARE_SCALAR_FIELD($f);\n"
-				  unless $equal_ignore || $t eq 'CoercionForm';
-			}
-		}
-		# arrays of scalar types
-		elsif ($t =~ /^(\w+)\*$/ and elem $1, @scalar_types)
-		{
-			my $tt = $1;
-			if (!defined $array_size_field)
-			{
-				die "no array size defined for $n.$f of type $t\n";
-			}
-			if ($node_type_info{$n}->{field_types}{$array_size_field} eq
-				'List*')
-			{
-				print $cff
-				  "\tCOPY_POINTER_FIELD($f, list_length(from->$array_size_field) * sizeof($tt));\n"
-				  unless $copy_ignore;
-				print $eff
-				  "\tCOMPARE_POINTER_FIELD($f, list_length(a->$array_size_field) * sizeof($tt));\n"
-				  unless $equal_ignore;
-			}
-			else
-			{
-				print $cff
-				  "\tCOPY_POINTER_FIELD($f, from->$array_size_field * sizeof($tt));\n"
-				  unless $copy_ignore;
-				print $eff
-				  "\tCOMPARE_POINTER_FIELD($f, a->$array_size_field * sizeof($tt));\n"
-				  unless $equal_ignore;
-			}
-		}
-		elsif ($t eq 'function pointer')
-		{
-			# we can copy and compare as a scalar
-			print $cff "\tCOPY_SCALAR_FIELD($f);\n" unless $copy_ignore;
-			print $eff "\tCOMPARE_SCALAR_FIELD($f);\n" unless $equal_ignore;
-		}
-		# node type
-		elsif (($t =~ /^(\w+)\*$/ or $t =~ /^struct\s+(\w+)\*$/)
-			and elem $1, @node_types)
-		{
-			die
-			  "node type \"$1\" lacks copy support, which is required for struct \"$n\" field \"$f\"\n"
-			  if (elem $1, @no_copy or elem $1, @nodetag_only)
-			  and $1 ne 'List'
-			  and !$copy_ignore;
-			die
-			  "node type \"$1\" lacks equal support, which is required for struct \"$n\" field \"$f\"\n"
-			  if (elem $1, @no_equal or elem $1, @nodetag_only)
-			  and $1 ne 'List'
-			  and !$equal_ignore;
-
-			print $cff "\tCOPY_NODE_FIELD($f);\n" unless $copy_ignore;
-			print $eff "\tCOMPARE_NODE_FIELD($f);\n" unless $equal_ignore;
-		}
-		# array (inline)
-		elsif ($t =~ /^\w+\[\w+\]$/)
-		{
-			print $cff "\tCOPY_ARRAY_FIELD($f);\n" unless $copy_ignore;
-			print $eff "\tCOMPARE_ARRAY_FIELD($f);\n" unless $equal_ignore;
-		}
-		elsif ($t eq 'struct CustomPathMethods*'
-			|| $t eq 'struct CustomScanMethods*')
-		{
-			# Fields of these types are required to be a pointer to a
-			# static table of callback functions.  So we don't copy
-			# the table itself, just reference the original one.
-			print $cff "\tCOPY_SCALAR_FIELD($f);\n" unless $copy_ignore;
-			print $eff "\tCOMPARE_SCALAR_FIELD($f);\n" unless $equal_ignore;
-		}
-		else
-		{
-			die
-			  "could not handle type \"$t\" in struct \"$n\" field \"$f\"\n";
-		}
-
-		$previous_fields{$f} = 1;
-	}
-
-	print $cff "
-\treturn newnode;
-}
-" unless $struct_no_copy;
-	print $eff "
-\treturn true;
-}
-" unless $struct_no_equal;
-}
-
-close $cff;
-close $eff;
-close $cfs;
-close $efs;
-
-
-# outfuncs.c, readfuncs.c
-
-push @output_files, 'outfuncs.funcs.c';
-open my $off, '>', "$output_path/outfuncs.funcs.c$tmpext" or die $!;
-push @output_files, 'readfuncs.funcs.c';
-open my $rff, '>', "$output_path/readfuncs.funcs.c$tmpext" or die $!;
 push @output_files, 'outfuncs.switch.c';
 open my $ofs, '>', "$output_path/outfuncs.switch.c$tmpext" or die $!;
 push @output_files, 'readfuncs.switch.c';
 open my $rfs, '>', "$output_path/readfuncs.switch.c$tmpext" or die $!;
+push @output_files, 'nodemetadata.data.c';
+open my $nmd, '>', "$output_path/nodemetadata.data.c$tmpext" or die $!;
 
-printf $off $header_comment, 'outfuncs.funcs.c';
-printf $rff $header_comment, 'readfuncs.funcs.c';
+printf $cfs $header_comment, 'copyfuncs.switch.c';
+printf $efs $header_comment, 'equalfuncs.switch.c';
 printf $ofs $header_comment, 'outfuncs.switch.c';
 printf $rfs $header_comment, 'readfuncs.switch.c';
+printf $nmd $header_comment, 'nodemetadata.data.c';
 
-print $off $node_includes;
-print $rff $node_includes;
+print $nmd $node_includes;
+
+# Map scalar C types to the NodeFieldType used to process them.
+my %scalar_nft = (
+	bool => 'NFT_BOOL',
+	char => 'NFT_CHAR',
+	double => 'NFT_DOUBLE',
+	Cardinality => 'NFT_DOUBLE',
+	Cost => 'NFT_DOUBLE',
+	Selectivity => 'NFT_DOUBLE',
+	int => 'NFT_INT',
+	int16 => 'NFT_INT',
+	int32 => 'NFT_INT',
+	AttrNumber => 'NFT_INT',
+	StrategyNumber => 'NFT_INT',
+	uint32 => 'NFT_UINT',
+	BlockNumber => 'NFT_UINT',
+	Index => 'NFT_UINT',
+	SubTransactionId => 'NFT_UINT',
+	int64 => 'NFT_INT64',
+	uint64 => 'NFT_UINT64',
+	AclMode => 'NFT_UINT64',
+	Oid => 'NFT_OID',
+	RelFileNumber => 'NFT_OID',
+	long => 'NFT_LONG',
+	QualCost => 'NFT_QUALCOST',
+	ParseLoc => 'NFT_LOCATION',);
+
+# NodeFieldTypes that outNode()/nodeRead() can handle as array elements
+my @array_elem_rw_nft = qw(NFT_INT NFT_UINT NFT_OID NFT_BOOL);
+
+# values allowed in copy_as() and read_as(); they all mean "zero"
+my @zero_values = qw(0 NULL NIL false InvalidOid);
+
+# index of each node type in NodeTypeInfos[]; 0 is reserved
+my %type_index;
+my @meta_types = (undef);
+foreach my $n (@node_types)
+{
+	$type_index{$n} = scalar @meta_types;
+	push @meta_types, $n;
+}
+
+# node tag numbers, computed the same way as for nodetags.h
+my %tag_number;
+my $max_tag = 0;
+{
+	my $t = 0;
+	foreach my $n (@node_types, @extra_tags)
+	{
+		next if elem $n, @abstract_types;
+		my $num;
+		if (defined $manual_nodetag_number{$n})
+		{
+			$num = $manual_nodetag_number{$n};
+		}
+		else
+		{
+			$t++;
+			$num = $t;
+		}
+		$tag_number{$n} = $num;
+		$max_tag = $num if $num > $max_tag;
+	}
+}
+
+# string pools, deduplicated
+my %type_name_off;
+my @type_name_pool;
+my $type_name_len = 0;
+my %field_name_off;
+my @field_name_pool;
+my $field_name_len = 0;
+
+sub pool_add
+{
+	my ($map, $pool, $lenref, $s) = @_;
+	return $map->{$s} if defined $map->{$s};
+	$map->{$s} = $$lenref;
+	push @$pool, $s;
+	$$lenref += length($s) + 1;
+	return $map->{$s};
+}
+
+my @type_rows;
+my @field_rows;
+my @size_checks;
 
 foreach my $n (@node_types)
 {
-	next if elem $n, @abstract_types;
-	next if elem $n, @nodetag_only;
-	next if elem $n, @no_read_write;
-	next if elem $n, @special_read_write;
-
+	my $abstract = elem $n, @abstract_types;
+	my $tagonly = elem $n, @nodetag_only;
+	my $struct_no_copy = (elem $n, @no_copy);
+	my $struct_no_equal = (elem $n, @no_equal);
 	my $no_read = (elem $n, @no_read);
+	my $custom_ce = (elem $n, @custom_copy_equal);
+	my $custom_rw = (elem $n, @custom_read_write);
+	my $special_rw = (elem $n, @special_read_write);
+	my $has_struct = defined $node_type_info{$n}->{fields} && $n ne 'List';
 
-	# output format starts with upper case node type name
-	my $N = uc $n;
+	my @tflags;
+	push @tflags, 'NODETYPE_ABSTRACT' if $abstract;
+	push @tflags, 'NODETYPE_NODETAG_ONLY' if $tagonly;
+	push @tflags, 'NODETYPE_CUSTOM_COPY_EQUAL' if $custom_ce;
+	push @tflags, 'NODETYPE_CUSTOM_READ_WRITE' if $custom_rw;
+	push @tflags, 'NODETYPE_SPECIAL_READ_WRITE' if $special_rw;
 
-	print $ofs "\t\t\tcase T_${n}:\n"
-	  . "\t\t\t\t_out${n}(str, obj);\n"
-	  . "\t\t\t\tbreak;\n";
+	# does this type get each kind of support?
+	my $do_copy = !$abstract && !$tagonly && !$struct_no_copy;
+	my $do_equal = !$abstract && !$tagonly && !$struct_no_equal;
+	my $do_write = !$abstract && !$tagonly
+	  && !(elem $n, @no_read_write)
+	  && !$special_rw;
+	my $do_read = $do_write && !$no_read;
+	push @tflags, 'NODETYPE_COPY' if $do_copy;
+	push @tflags, 'NODETYPE_EQUAL' if $do_equal;
+	push @tflags, 'NODETYPE_WRITE' if $do_write;
+	push @tflags, 'NODETYPE_READ' if $do_read;
 
-	print $rfs "\tif (MATCH(\"$N\", "
-	  . length($N) . "))\n"
-	  . "\t\treturn (Node *) _read${n}(ctx);\n"
-	  unless $no_read;
-
-	next if elem $n, @custom_read_write;
-
-	print $off "
-static void
-_out${n}(StringInfo str, const $n *node)
-{
-\tWRITE_NODE_TYPE(\"$N\");
-
-";
-
-	if (!$no_read)
+	# switch cases, only for custom implementations
+	if (!$abstract && !$tagonly)
 	{
-		my $macro =
-		  (@{ $node_type_info{$n}->{fields} } > 0)
-		  ? 'READ_LOCALS'
-		  : 'READ_LOCALS_NO_FIELDS';
-		print $rff "
-static $n *
-_read${n}(ReadNodeContext *ctx)
-{
-\t$macro($n);
-
-";
+		if ($custom_ce)
+		{
+			print $cfs "\t\tcase T_${n}:\n"
+			  . "\t\t\tretval = _copy${n}(from);\n"
+			  . "\t\t\tbreak;\n"
+			  unless $struct_no_copy;
+			print $efs "\t\tcase T_${n}:\n"
+			  . "\t\t\tretval = _equal${n}(a, b);\n"
+			  . "\t\t\tbreak;\n"
+			  unless $struct_no_equal;
+		}
+		if ($custom_rw && $do_write)
+		{
+			print $ofs "\t\t\tcase T_${n}:\n"
+			  . "\t\t\t\t_out${n}(str, obj);\n"
+			  . "\t\t\t\tbreak;\n";
+			print $rfs "\t\tcase T_${n}:\n"
+			  . "\t\t\treturn (Node *) _read${n}(ctx);\n"
+			  unless $no_read;
+		}
 	}
 
-	# track already-processed fields to support field order checks
-	# (this isn't quite redundant with the previous loop, since
-	# we may be considering structs that lack copy/equal support)
+	# Field metadata is only needed for types that the generic code
+	# processes.  Custom implementations skip the corresponding checks, as
+	# before.
+	my $gen_ce = ($do_copy || $do_equal) && !$custom_ce;
+	my $gen_rw = $do_write && !$custom_rw;
+	my $first_field = scalar @field_rows;
+	my @fields = ($has_struct && ($gen_ce || $gen_rw))
+	  ? @{ $node_type_info{$n}->{fields} } : ();
+	my %field_pos;
 	my %previous_fields;
+	for (my $i = 0; $i < @fields; $i++)
+	{
+		$field_pos{ $fields[$i] } = $i;
+	}
 
-	# print instructions for each field
-	foreach my $f (@{ $node_type_info{$n}->{fields} })
+	foreach my $f (@fields)
 	{
 		my $t = $node_type_info{$n}->{field_types}{$f};
 		my @a = @{ $node_type_info{$n}->{field_attrs}{$f} };
 
-		# extract per-field attributes
+		my $copy = $gen_ce && $do_copy;
+		my $equal = $gen_ce && $do_equal;
+		my $write = $gen_rw;
+		my $read = $gen_rw && !$no_read;
+		my @flags;
+
 		my $array_size_field;
+		my $copy_as_field;
 		my $read_as_field;
 		my $read_write_ignore = 0;
 		foreach my $a (@a)
@@ -957,14 +830,30 @@ _read${n}(ReadNodeContext *ctx)
 			if ($a =~ /^array_size\(([\w.]+)\)$/)
 			{
 				$array_size_field = $1;
-				# insist that we read the array size first!
-				die
-				  "array size field $array_size_field for field $n.$f must precede $f\n"
-				  if (!$previous_fields{$array_size_field} && !$no_read);
+			}
+			elsif ($a =~ /^copy_as\(([\w.]+)\)$/)
+			{
+				$copy_as_field = $1;
 			}
 			elsif ($a =~ /^read_as\(([\w.]+)\)$/)
 			{
 				$read_as_field = $1;
+			}
+			elsif ($a eq 'copy_as_scalar')
+			{
+				push @flags, 'NODEFIELD_COPY_AS_SCALAR';
+			}
+			elsif ($a eq 'equal_as_scalar')
+			{
+				push @flags, 'NODEFIELD_EQUAL_AS_SCALAR';
+			}
+			elsif ($a eq 'equal_ignore')
+			{
+				$equal = 0;
+			}
+			elsif ($a eq 'equal_ignore_if_zero')
+			{
+				push @flags, 'NODEFIELD_EQUAL_IGNORE_IF_ZERO';
 			}
 			elsif ($a eq 'read_write_ignore')
 			{
@@ -972,262 +861,323 @@ _read${n}(ReadNodeContext *ctx)
 			}
 		}
 
-		if ($read_write_ignore)
+		# copy_as(): the new node is zeroed by makeNode(), so a zero value
+		# just means "don't copy"
+		if (defined $copy_as_field)
 		{
-			# nothing to do if no_read
-			next if $no_read;
-			# for read_write_ignore with read_as(), emit the appropriate
-			# assignment on the read side and move on.
-			if (defined $read_as_field)
-			{
-				print $rff "\tlocal_node->$f = $read_as_field;\n";
-				next;
-			}
-			# else, bad specification
-			die "$n.$f must not be marked read_write_ignore\n";
+			die "$n.$f: copy_as($copy_as_field) is not supported\n"
+			  unless elem $copy_as_field, @zero_values;
+			$copy = 0;
 		}
 
-		# select instructions by field type
-		if ($t eq 'bool')
+		if ($read_write_ignore)
 		{
-			print $off "\tWRITE_BOOL_FIELD($f);\n";
-			print $rff "\tREAD_BOOL_FIELD($f);\n" unless $no_read;
+			$write = 0;
+			if ($read)
+			{
+				die "$n.$f must not be marked read_write_ignore\n"
+				  unless defined $read_as_field;
+			}
+			$read = 0;
 		}
-		elsif ($t eq 'ParseLoc')
+		if (defined $read_as_field)
 		{
-			print $off "\tWRITE_LOCATION_FIELD($f);\n";
-			print $rff "\tREAD_LOCATION_FIELD($f);\n" unless $no_read;
+			die "$n.$f: read_as($read_as_field) is not supported\n"
+			  unless elem $read_as_field, @zero_values;
+			push @flags, 'NODEFIELD_READ_AS_ZERO' if $read;
 		}
-		elsif ($t eq 'int'
-			|| $t eq 'int16'
-			|| $t eq 'int32'
-			|| $t eq 'AttrNumber'
-			|| $t eq 'StrategyNumber')
+
+		my $typeid;
+		my $size = "sizeof(((const $n *) 0)->$f)";
+		my $ce_ok = 1;          # copy/equal can handle this type
+		my $rw_ok = 1;          # out/read can handle this type
+		my $node_type;
+		my $missing_size = 0;
+		my $elem_size = 0;
+
+		if ($t eq 'char*')
 		{
-			print $off "\tWRITE_INT_FIELD($f);\n";
-			print $rff "\tREAD_INT_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'uint32'
-			|| $t eq 'BlockNumber'
-			|| $t eq 'Index'
-			|| $t eq 'SubTransactionId')
-		{
-			print $off "\tWRITE_UINT_FIELD($f);\n";
-			print $rff "\tREAD_UINT_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'int64')
-		{
-			print $off "\tWRITE_INT64_FIELD($f);\n";
-			print $rff "\tREAD_INT64_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'uint64'
-			|| $t eq 'AclMode')
-		{
-			print $off "\tWRITE_UINT64_FIELD($f);\n";
-			print $rff "\tREAD_UINT64_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'Oid' || $t eq 'RelFileNumber')
-		{
-			print $off "\tWRITE_OID_FIELD($f);\n";
-			print $rff "\tREAD_OID_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'long')
-		{
-			print $off "\tWRITE_LONG_FIELD($f);\n";
-			print $rff "\tREAD_LONG_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'char')
-		{
-			print $off "\tWRITE_CHAR_FIELD($f);\n";
-			print $rff "\tREAD_CHAR_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'double')
-		{
-			print $off "\tWRITE_FLOAT_FIELD($f);\n";
-			print $rff "\tREAD_FLOAT_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'Cardinality')
-		{
-			print $off "\tWRITE_FLOAT_FIELD($f);\n";
-			print $rff "\tREAD_FLOAT_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'Cost')
-		{
-			print $off "\tWRITE_FLOAT_FIELD($f);\n";
-			print $rff "\tREAD_FLOAT_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'QualCost')
-		{
-			print $off "\tWRITE_FLOAT_FIELD($f.startup);\n";
-			print $off "\tWRITE_FLOAT_FIELD($f.per_tuple);\n";
-			print $rff "\tREAD_FLOAT_FIELD($f.startup);\n" unless $no_read;
-			print $rff "\tREAD_FLOAT_FIELD($f.per_tuple);\n" unless $no_read;
-		}
-		elsif ($t eq 'Selectivity')
-		{
-			print $off "\tWRITE_FLOAT_FIELD($f);\n";
-			print $rff "\tREAD_FLOAT_FIELD($f);\n" unless $no_read;
-		}
-		elsif ($t eq 'char*')
-		{
-			print $off "\tWRITE_STRING_FIELD($f);\n";
-			print $rff "\tREAD_STRING_FIELD($f);\n" unless $no_read;
+			$typeid = 'NFT_STRING';
 		}
 		elsif ($t eq 'Bitmapset*' || $t eq 'Relids')
 		{
-			print $off "\tWRITE_BITMAPSET_FIELD($f);\n";
-			print $rff "\tREAD_BITMAPSET_FIELD($f);\n" unless $no_read;
+			$typeid = 'NFT_BITMAPSET';
+		}
+		elsif (defined $scalar_nft{$t})
+		{
+			$typeid = $scalar_nft{$t};
+			# location fields are never compared
+			$equal = 0 if $t eq 'ParseLoc';
 		}
 		elsif (elem $t, @enum_types)
 		{
-			print $off "\tWRITE_ENUM_FIELD($f, $t);\n";
-			print $rff "\tREAD_ENUM_FIELD($f, $t);\n" unless $no_read;
+			$typeid = 'NFT_ENUM';
+			# All CoercionForm fields are treated as equal_ignore
+			$equal = 0 if $t eq 'CoercionForm';
+		}
+		elsif (elem $t, @scalar_types)
+		{
+			$typeid = 'NFT_SCALAR';
+			$rw_ok = 0;
 		}
 		# arrays of scalar types
-		elsif ($t =~ /^(\w+)(\*|\[\w+\])$/ and elem $1, @scalar_types)
+		elsif ($t =~ /^(\w+)\*$/ and elem $1, @scalar_types)
 		{
-			my $tt = uc $1;
-			if (!defined $array_size_field)
-			{
-				die "no array size defined for $n.$f of type $t\n";
-			}
-			if ($node_type_info{$n}->{field_types}{$array_size_field} eq
-				'List*')
-			{
-				print $off
-				  "\tWRITE_${tt}_ARRAY($f, list_length(node->$array_size_field));\n";
-				print $rff
-				  "\tREAD_${tt}_ARRAY($f, list_length(local_node->$array_size_field));\n"
-				  unless $no_read;
-			}
-			else
-			{
-				print $off
-				  "\tWRITE_${tt}_ARRAY($f, node->$array_size_field);\n";
-				print $rff
-				  "\tREAD_${tt}_ARRAY($f, local_node->$array_size_field);\n"
-				  unless $no_read;
-			}
+			my $tt = $1;
+			$missing_size = 1 unless defined $array_size_field;
+			$typeid = $scalar_nft{$tt} // 'NFT_SCALAR';
+			$rw_ok = 0 unless elem $typeid, @array_elem_rw_nft;
+			push @flags, 'NODEFIELD_ARRAY';
+			$elem_size = "sizeof(*((const $n *) 0)->$f)";
 		}
 		elsif ($t eq 'function pointer')
 		{
+			$typeid = 'NFT_FUNCPTR';
 			# We don't print these, and we can't read them either
 			die "cannot read function pointer in struct \"$n\" field \"$f\"\n"
-			  unless $no_read;
+			  if $read;
+			$write = 0;
 		}
-		# Special treatments of several Path node fields
 		elsif ($t eq 'RelOptInfo*' && elem 'write_only_relids', @a)
 		{
-			print $off
-			  "\tappendStringInfoString(str, \" :parent_relids \");\n"
-			  . "\toutBitmapset(str, node->$f->relids);\n";
+			$typeid = 'NFT_PARENT_RELIDS';
+			$node_type = 'RelOptInfo';
+			$read = 0;
 		}
-		elsif ($t eq 'PathTarget*' && elem 'write_only_nondefault_pathtarget',
-			@a)
+		elsif ($t eq 'PathTarget*'
+			&& elem 'write_only_nondefault_pathtarget', @a)
 		{
+			# array_size_field is abused to point at the parent field
 			(my $f2 = $f) =~ s/pathtarget/parent/;
-			print $off "\tif (node->$f != node->$f2->reltarget)\n"
-			  . "\t\tWRITE_NODE_FIELD($f);\n";
+			die "$n.$f: field $f2 must precede $f\n"
+			  unless $previous_fields{$f2};
+			$array_size_field = $f2;
+			$typeid = 'NFT_NONDEFAULT_PATHTARGET';
+			$node_type = 'PathTarget';
+			$read = 0;
 		}
 		elsif ($t eq 'ParamPathInfo*' && elem 'write_only_req_outer', @a)
 		{
-			print $off
-			  "\tappendStringInfoString(str, \" :required_outer \");\n"
-			  . "\tif (node->$f)\n"
-			  . "\t\toutBitmapset(str, node->$f->ppi_req_outer);\n"
-			  . "\telse\n"
-			  . "\t\toutBitmapset(str, NULL);\n";
+			$typeid = 'NFT_REQ_OUTER';
+			$node_type = 'ParamPathInfo';
+			$read = 0;
 		}
 		# node type
 		elsif (($t =~ /^(\w+)\*$/ or $t =~ /^struct\s+(\w+)\*$/)
 			and elem $1, @node_types)
 		{
-			die
-			  "node type \"$1\" lacks write support, which is required for struct \"$n\" field \"$f\"\n"
-			  if (elem $1, @no_read_write or elem $1, @nodetag_only);
-			die
-			  "node type \"$1\" lacks read support, which is required for struct \"$n\" field \"$f\"\n"
-			  if (elem $1, @no_read or elem $1, @nodetag_only)
-			  and !$no_read;
-
-			print $off "\tWRITE_NODE_FIELD($f);\n";
-			print $rff "\tREAD_NODE_FIELD($f);\n" unless $no_read;
+			$node_type = $1;
+			$typeid = $type_index{$1};
 		}
-		# arrays of node pointers (currently supported for write only)
+		# arrays of node pointers
 		elsif (($t =~ /^(\w+)\*\*$/ or $t =~ /^struct\s+(\w+)\*\*$/)
 			and elem($1, @node_types))
 		{
-			if (!defined $array_size_field)
-			{
-				die "no array size defined for $n.$f of type $t\n";
-			}
-			if ($node_type_info{$n}->{field_types}{$array_size_field} eq
-				'List*')
-			{
-				print $off
-				  "\tWRITE_NODE_ARRAY($f, list_length(node->$array_size_field));\n";
-				print $rff
-				  "\tREAD_NODE_ARRAY($f, list_length(local_node->$array_size_field));\n"
-				  unless $no_read;
-			}
-			else
-			{
-				print $off
-				  "\tWRITE_NODE_ARRAY($f, node->$array_size_field);\n";
-				print $rff
-				  "\tREAD_NODE_ARRAY($f, local_node->$array_size_field);\n"
-				  unless $no_read;
-			}
+			$missing_size = 1 unless defined $array_size_field;
+			$node_type = $1;
+			$typeid = $type_index{$1};
+			push @flags, 'NODEFIELD_ARRAY';
+			$elem_size = "sizeof(*((const $n *) 0)->$f)";
+			$ce_ok = 0;
 		}
-		elsif ($t eq 'struct CustomPathMethods*'
-			|| $t eq 'struct CustomScanMethods*')
+		# array (inline)
+		elsif ($t =~ /^(\w+)\[\w+\]$/)
 		{
-			print $off q{
-	/* CustomName is a key to lookup CustomScanMethods */
-	appendStringInfoString(str, " :methods ");
-	outToken(str, node->methods->CustomName);
-};
-			print $rff q!
-	{
-		/* Lookup CustomScanMethods by CustomName */
-		char	   *custom_name;
-		const CustomScanMethods *methods;
-		token = pg_strtok(ctx, &length); /* skip methods: */
-		token = pg_strtok(ctx, &length); /* CustomName */
-		custom_name = nullable_string(token, length);
-		methods = GetCustomScanMethods(custom_name, false);
-		local_node->methods = methods;
-	}
-! unless $no_read;
+			my $tt = $1;
+			$typeid = $scalar_nft{$tt} // 'NFT_SCALAR';
+			push @flags, 'NODEFIELD_INLINE_ARRAY';
+			$elem_size = "sizeof(((const $n *) 0)->${f}[0])";
+			# out/read need a size and a known element type
+			$rw_ok = 0
+			  unless defined $array_size_field
+			  && elem $typeid, @array_elem_rw_nft;
+		}
+		elsif ($t eq 'struct CustomPathMethods*')
+		{
+			$typeid = 'NFT_CUSTOM_PATH_METHODS';
+		}
+		elsif ($t eq 'struct CustomScanMethods*')
+		{
+			$typeid = 'NFT_CUSTOM_SCAN_METHODS';
 		}
 		else
 		{
-			die
-			  "could not handle type \"$t\" in struct \"$n\" field \"$f\"\n";
+			# only an error if some support function needs the field
+			$typeid = 'NFT_SCALAR';
+			$ce_ok = 0;
+			$rw_ok = 0;
 		}
 
-		# for read_as() without read_write_ignore, we have to read the value
-		# that outfuncs.c wrote and then overwrite it.
-		if (defined $read_as_field)
+		if (defined $node_type && $node_type ne 'List')
 		{
-			print $rff "\tlocal_node->$f = $read_as_field;\n" unless $no_read;
+			die
+			  "node type \"$node_type\" lacks copy support, which is required for struct \"$n\" field \"$f\"\n"
+			  if (elem $node_type, @no_copy or elem $node_type, @nodetag_only)
+			  and $copy
+			  and !(elem 'NODEFIELD_COPY_AS_SCALAR', @flags);
+			die
+			  "node type \"$node_type\" lacks equal support, which is required for struct \"$n\" field \"$f\"\n"
+			  if (elem $node_type, @no_equal or elem $node_type, @nodetag_only)
+			  and $equal
+			  and !(elem 'NODEFIELD_EQUAL_AS_SCALAR', @flags);
+			die
+			  "node type \"$node_type\" lacks write support, which is required for struct \"$n\" field \"$f\"\n"
+			  if (elem $node_type, @no_read_write or elem $node_type, @nodetag_only)
+			  and $write
+			  and $typeid !~ /^NFT_/;
+			die
+			  "node type \"$node_type\" lacks read support, which is required for struct \"$n\" field \"$f\"\n"
+			  if (elem $node_type, @no_read or elem $node_type, @nodetag_only)
+			  and $read;
 		}
+
+		die "could not handle type \"$t\" in struct \"$n\" field \"$f\"\n"
+		  if (!$ce_ok
+			&& (($copy && !(elem 'NODEFIELD_COPY_AS_SCALAR', @flags))
+				|| ($equal && !(elem 'NODEFIELD_EQUAL_AS_SCALAR', @flags))))
+		  || (!$rw_ok && ($write || $read));
+
+		die "no array size defined for $n.$f of type $t\n"
+		  if $missing_size && ($copy || $equal || $write || $read);
+
+		my $array_size_pos = -1;
+		if (defined $array_size_field)
+		{
+			# insist that we copy, compare or read the array size first!
+			die
+			  "array size field $array_size_field for field $n.$f must precede $f\n"
+			  if !$previous_fields{$array_size_field}
+			  && ($copy || $equal || $read);
+			die "array size field $array_size_field for field $n.$f does not exist\n"
+			  unless defined $field_pos{$array_size_field};
+			$array_size_pos = $field_pos{$array_size_field};
+			push @flags, 'NODEFIELD_ARRAY_SIZE_LIST'
+			  if $node_type_info{$n}->{field_types}{$array_size_field} eq
+			  'List*';
+		}
+
+		unshift @flags, 'NODEFIELD_READ' if $read;
+		unshift @flags, 'NODEFIELD_WRITE' if $write;
+		unshift @flags, 'NODEFIELD_EQUAL' if $equal;
+		unshift @flags, 'NODEFIELD_COPY' if $copy;
+
+		my $name_off =
+		  pool_add(\%field_name_off, \@field_name_pool, \$field_name_len,
+			$f);
+		die "$n.$f: array size field index $array_size_pos does not fit in int8\n"
+		  if $array_size_pos > 127;
+		push @field_rows,
+			"\t{$name_off, offsetof($n, $f), $size, $typeid, "
+		  . (@flags ? join(' | ', @flags) : '0')
+		  . ", $elem_size, $array_size_pos},\t/* $n.$f */\n";
 
 		$previous_fields{$f} = 1;
 	}
 
-	print $off "}
-";
-	print $rff "
-\tREAD_DONE();
-}
-" unless $no_read;
+	my $num_fields = scalar(@field_rows) - $first_field;
+	my $tag = ($abstract || !defined $tag_number{$n}) ? 'T_Invalid' : "T_$n";
+	my $tsize = $has_struct && !$abstract && !$tagonly ? "sizeof($n)" : '0';
+	push @size_checks, $n if $tsize ne '0';
+	my $name_off =
+	  pool_add(\%type_name_off, \@type_name_pool, \$type_name_len, $n);
+	push @type_rows,
+		"\t{$tag, $name_off, $tsize, $first_field, $num_fields, "
+	  . (@tflags ? join(' | ', @tflags) : '0')
+	  . "},\t/* $n */\n";
 }
 
-close $off;
-close $rff;
+die "too many node fields\n" if scalar(@field_rows) > 65535;
+die "too many node types\n" if scalar(@meta_types) > 32767;
+die "node type name pool too large\n" if $type_name_len > 65535;
+die "node field name pool too large\n" if $field_name_len > 65535;
+
+# readable types, sorted by upper-case name for binary search
+my @by_name;
+{
+	my %seen;
+	foreach my $n (@node_types)
+	{
+		next if elem $n, @abstract_types;
+		next if elem $n, @nodetag_only;
+		next if elem $n, @no_read_write;
+		next if elem $n, @special_read_write;
+		next if elem $n, @no_read;
+		my $N = uc $n;
+		die "node types \"$seen{$N}\" and \"$n\" differ only in case\n"
+		  if defined $seen{$N};
+		$seen{$N} = $n;
+		push @by_name, $n;
+	}
+	@by_name = sort { uc($a) cmp uc($b) } @by_name;
+}
+
+sub print_pool
+{
+	my ($fh, $name, $pool, $len) = @_;
+
+	# Some compilers (MSVC) limit the total length of a string literal
+	die "$name string pool is too large\n" if $len > 65535;
+
+	print $fh "\nconst char $name\[\] =\n";
+	for (my $i = 0; $i < @$pool; $i++)
+	{
+		# the final string's terminator comes from the literal itself
+		my $term = ($i < $#$pool) ? '\0' : '';
+		print $fh "\t\"$pool->[$i]$term\""
+		  . ($i < $#$pool ? "\n" : ";\n");
+	}
+}
+
+print_pool($nmd, 'NodeTypeNames', \@type_name_pool, $type_name_len);
+print_pool($nmd, 'NodeFieldNames', \@field_name_pool, $field_name_len);
+
+print $nmd "\n";
+foreach my $n (@size_checks)
+{
+	print $nmd
+	  "StaticAssertDecl(sizeof($n) <= PG_UINT16_MAX, \"$n is too large for NodeTypeInfo\");\n";
+}
+
+print $nmd "\nconst NodeTypeInfo NodeTypeInfos[] = {\n";
+print $nmd "\t{T_Invalid, 0, 0, 0, 0, 0},\n";
+print $nmd $_ foreach @type_rows;
+print $nmd "};\n";
+print $nmd "\nconst int NumNodeTypeInfos = lengthof(NodeTypeInfos);\n";
+
+print $nmd "\nconst NodeFieldInfo NodeFieldInfos[] = {\n";
+print $nmd $_ foreach @field_rows;
+print $nmd "\t{0, 0, 0, 0, 0, 0, -1}\n";
+print $nmd "};\n";
+
+my @tag_map = (0) x ($max_tag + 1);
+foreach my $n (@node_types)
+{
+	next unless defined $tag_number{$n};
+	$tag_map[ $tag_number{$n} ] = $type_index{$n};
+}
+print $nmd "\nconst uint16 NodeTagToTypeInfo[] = {\n";
+for (my $i = 0; $i <= $max_tag; $i++)
+{
+	print $nmd "\t$tag_map[$i],\n";
+}
+print $nmd "};\n";
+print $nmd
+  "\nconst int NumNodeTagToTypeInfo = lengthof(NodeTagToTypeInfo);\n";
+
+print $nmd "\nconst uint16 NodeTypeInfosByName[] = {\n";
+foreach my $n (@by_name)
+{
+	print $nmd "\t$type_index{$n},\t/* $n */\n";
+}
+print $nmd "};\n";
+print $nmd
+  "\nconst int NumNodeTypeInfosByName = lengthof(NodeTypeInfosByName);\n";
+
+close $cfs;
+close $efs;
 close $ofs;
 close $rfs;
+close $nmd;
 
 
 # queryjumblefuncs.c
