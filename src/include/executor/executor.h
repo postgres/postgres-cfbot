@@ -65,6 +65,12 @@ typedef struct FullTransactionId FullTransactionId;
  * WITH_NO_DATA indicates that we are performing REFRESH MATERIALIZED VIEW
  * ... WITH NO DATA.  Currently, the only effect is to suppress errors about
  * scanning unpopulated materialized views.
+ *
+ * RESCAN indicates that the plan node is inside a loop that is expected to
+ * rescan it repeatedly (possibly with parameter changes), so nodes with
+ * parameter-free subtrees may retain expensive state across rescans.  Unlike
+ * REWIND, it does not promise that the node itself has no parameter changes,
+ * and does not ask nodes like Material or Sort to buffer output for replay.
  */
 #define EXEC_FLAG_EXPLAIN_ONLY		0x0001	/* EXPLAIN, no ANALYZE */
 #define EXEC_FLAG_EXPLAIN_GENERIC	0x0002	/* EXPLAIN (GENERIC_PLAN) */
@@ -73,6 +79,7 @@ typedef struct FullTransactionId FullTransactionId;
 #define EXEC_FLAG_MARK				0x0010	/* need mark/restore */
 #define EXEC_FLAG_SKIP_TRIGGERS		0x0020	/* skip AfterTrigger setup */
 #define EXEC_FLAG_WITH_NO_DATA		0x0040	/* REFRESH ... WITH NO DATA */
+#define EXEC_FLAG_RESCAN			0x0080	/* subtree will be rescanned */
 
 
 /* Hook for plugins to get control in ExecutorStart() */

@@ -612,10 +612,17 @@ ExecInitSetOp(SetOp *node, EState *estate, int eflags)
 	 * initialize child nodes
 	 *
 	 * If we are hashing then the child plans do not need to handle REWIND
-	 * efficiently; see ExecReScanSetOp.
+	 * efficiently; see ExecReScanSetOp.  If neither child has external
+	 * parameters, ExecReScanSetOp replays the hash table without rescanning
+	 * them, so clear RESCAN as well.
 	 */
 	if (node->strategy == SETOP_HASHED)
+	{
 		eflags &= ~EXEC_FLAG_REWIND;
+		if (bms_is_empty(outerPlan(node)->extParam) &&
+			bms_is_empty(innerPlan(node)->extParam))
+			eflags &= ~EXEC_FLAG_RESCAN;
+	}
 	outerPlanState(setopstate) = ExecInitNode(outerPlan(node), estate, eflags);
 	innerPlanState(setopstate) = ExecInitNode(innerPlan(node), estate, eflags);
 
