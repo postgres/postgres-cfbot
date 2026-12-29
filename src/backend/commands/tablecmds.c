@@ -707,6 +707,8 @@ static void ATPrepSetAccessMethod(AlteredTableInfo *tab, Relation rel, const cha
 static void ATExecSetAccessMethodNoStorage(Relation rel, Oid newAccessMethodId);
 static void ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel,
 									bool toLogged);
+static void ATCheckTableRewrite(Relation rel);
+static void ATCheckPersistenceForeignKeys(AlteredTableInfo *tab, bool lock_only);
 static void ATPrepSetTableSpace(AlteredTableInfo *tab, Relation rel,
 								const char *tablespacename, LOCKMODE lockmode);
 static void ATExecSetTableSpace(Oid tableOid, Oid newTableSpace, LOCKMODE lockmode);
@@ -5921,6 +5923,20 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 {
 	ListCell   *ltab;
 
+	/*
+	 * Check the foreign keys of tables changing persistence before rewriting
+	 * anything, so that the common failure is cheap.  This sees the foreign
+	 * keys added in phase 2.  User code run below can still change things, so
+	 * the check is repeated at the end.
+	 */
+	foreach(ltab, *wqueue)
+	{
+		AlteredTableInfo *tab = (AlteredTableInfo *) lfirst(ltab);
+
+		if (tab->chgPersistence)
+			ATCheckPersistenceForeignKeys(tab, false);
+	}
+
 	/* Go through each table that needs to be checked or rewritten */
 	foreach(ltab, *wqueue)
 	{
@@ -5975,34 +5991,29 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 			char		persistence;
 
 			OldHeap = table_open(tab->relid, NoLock);
+			ATCheckTableRewrite(OldHeap);
+			table_close(OldHeap, NoLock);
 
 			/*
-			 * We don't support rewriting of system catalogs; there are too
-			 * many corner cases and too little benefit.  In particular this
-			 * is certainly not going to work for mapped catalogs.
+			 * Fire off an Event Trigger now, before actually rewriting the
+			 * table.  This must happen before we look at the relation below,
+			 * as the trigger can run commands that change it, such as its
+			 * persistence, and we must not undo those changes.
+			 *
+			 * We don't support Event Trigger for nested commands anywhere,
+			 * here included, and parsetree is given NULL when coming from
+			 * AlterTableInternal.
+			 *
+			 * And fire it only once.
 			 */
-			if (IsSystemRelation(OldHeap))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot rewrite system relation \"%s\"",
-								RelationGetRelationName(OldHeap))));
+			if (parsetree)
+				EventTriggerTableRewrite((Node *) parsetree,
+										 tab->relid,
+										 tab->rewrite);
 
-			if (RelationIsUsedAsCatalogTable(OldHeap))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot rewrite table \"%s\" used as a catalog table",
-								RelationGetRelationName(OldHeap))));
+			OldHeap = table_open(tab->relid, NoLock);
 
-			/*
-			 * Don't allow rewrite on temp tables of other backends ... their
-			 * local buffer manager is not going to cope.  (This is redundant
-			 * with the check in CheckAlterTableIsSafe, but for safety we'll
-			 * check here too.)
-			 */
-			if (RELATION_IS_OTHER_TEMP(OldHeap))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot rewrite temporary tables of other sessions")));
+			ATCheckTableRewrite(OldHeap);
 
 			/*
 			 * Select destination tablespace (same as original unless user
@@ -6030,21 +6041,6 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 				tab->newrelpersistence : OldHeap->rd_rel->relpersistence;
 
 			table_close(OldHeap, NoLock);
-
-			/*
-			 * Fire off an Event Trigger now, before actually rewriting the
-			 * table.
-			 *
-			 * We don't support Event Trigger for nested commands anywhere,
-			 * here included, and parsetree is given NULL when coming from
-			 * AlterTableInternal.
-			 *
-			 * And fire it only once.
-			 */
-			if (parsetree)
-				EventTriggerTableRewrite((Node *) parsetree,
-										 tab->relid,
-										 tab->rewrite);
 
 			/*
 			 * Create transient table that will receive the modified data.
@@ -6198,6 +6194,54 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 			CommandCounterIncrement();
 		}
 	}
+
+	/*
+	 * Check the foreign keys of tables changing persistence again.  User code
+	 * that ran above, such as table_rewrite event triggers or expressions
+	 * evaluated during a rewrite, can add foreign keys, or change the
+	 * persistence of the other side, while this table still has its old
+	 * persistence.
+	 */
+	foreach(ltab, *wqueue)
+	{
+		AlteredTableInfo *tab = (AlteredTableInfo *) lfirst(ltab);
+
+		if (tab->chgPersistence)
+			ATCheckPersistenceForeignKeys(tab, false);
+	}
+}
+
+/* Check before firing the event, and again in case it changed the relation. */
+static void
+ATCheckTableRewrite(Relation rel)
+{
+	/*
+	 * We don't support rewriting of system catalogs; there are too
+	 * many corner cases and too little benefit.  In particular this
+	 * is certainly not going to work for mapped catalogs.
+	 */
+	if (IsSystemRelation(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot rewrite system relation \"%s\"",
+						RelationGetRelationName(rel))));
+
+	if (RelationIsUsedAsCatalogTable(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot rewrite table \"%s\" used as a catalog table",
+						RelationGetRelationName(rel))));
+
+	/*
+	 * Don't allow rewrite on temp tables of other backends ... their
+	 * local buffer manager is not going to cope.  (This is redundant
+	 * with the check in CheckAlterTableIsSafe, but for safety we'll
+	 * check here too.)
+	 */
+	if (RELATION_IS_OTHER_TEMP(rel))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot rewrite temporary tables of other sessions")));
 }
 
 /*
@@ -11631,6 +11675,27 @@ addFkRecurseReferenced(Constraint *fkconstraint, Relation rel,
 
 	Assert(CheckRelationLockedByMe(pkrel, ShareRowExclusiveLock, true));
 	Assert(CheckRelationLockedByMe(rel, ShareRowExclusiveLock, true));
+
+	/*
+	 * ATAddForeignKeyConstraint checks the persistence of the referenced
+	 * relation named in the constraint, but that says nothing about the
+	 * partitions below it: a permanent partitioned table may contain unlogged
+	 * partitions, whose data vanishes on crash recovery just as for a
+	 * standalone unlogged table.  Every relation on the referenced side
+	 * passes through here, both when the constraint is created and when it is
+	 * cloned for a newly created or attached partition, so repeat the check
+	 * for each of them.  Only the permanent-to-unlogged combination needs to
+	 * be considered, because temporary relations cannot be partitions of
+	 * permanent ones.
+	 */
+	if (rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
+		!RelationIsPermanent(pkrel))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+				 errmsg("constraints on permanent tables may reference only permanent tables"),
+				 errdetail("Table \"%s\" is an unlogged partition of a table referenced by permanent table \"%s\".",
+						   RelationGetRelationName(pkrel),
+						   RelationGetRelationName(rel))));
 
 	/*
 	 * Create action triggers to enforce the constraint, or skip them if the
@@ -20277,18 +20342,12 @@ ATExecSetCompression(Relation rel,
 /*
  * Preparation phase for SET LOGGED/UNLOGGED
  *
- * This verifies that we're not trying to change a temp table.  Also,
- * existing foreign key constraints are checked to avoid ending up with
- * permanent tables referencing unlogged tables.
+ * This verifies that we're not trying to change a temp table.  Foreign keys
+ * are checked later, by ATCheckPersistenceForeignKeys.
  */
 static void
 ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel, bool toLogged)
 {
-	Relation	pg_constraint;
-	HeapTuple	tuple;
-	SysScanDesc scan;
-	ScanKeyData skey[1];
-
 	/*
 	 * Disallow changing status for a temp table.  Also verify whether we can
 	 * get away with doing nothing; in such cases we don't need to run the
@@ -20328,11 +20387,37 @@ ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel, bool toLogged)
 				 errdetail("Unlogged relations cannot be published or excluded via an EXCEPT clause."),
 				 errhint("Drop the table from the publication, or remove it from the publication's EXCEPT clause, first.")));
 
-	/*
-	 * Check existing foreign key constraints to preserve the invariant that
-	 * permanent tables cannot reference unlogged ones.  Self-referencing
-	 * foreign keys can safely be ignored.
-	 */
+	/* force rewrite if necessary; see comment in ATRewriteTables */
+	tab->rewrite |= AT_REWRITE_ALTER_PERSISTENCE;
+	if (toLogged)
+		tab->newrelpersistence = RELPERSISTENCE_PERMANENT;
+	else
+		tab->newrelpersistence = RELPERSISTENCE_UNLOGGED;
+	tab->chgPersistence = true;
+
+	/* Lock existing foreign key endpoints before phase 2 can wait for locks. */
+	ATCheckPersistenceForeignKeys(tab, true);
+}
+
+/*
+ * Check foreign keys for SET LOGGED/UNLOGGED
+ *
+ * This preserves the invariant that permanent tables cannot reference
+ * unlogged ones.  It runs in phase 3 rather than at preparation; see
+ * ATRewriteTables.
+ */
+static void
+ATCheckPersistenceForeignKeys(AlteredTableInfo *tab, bool lock_only)
+{
+	bool		toLogged = (tab->newrelpersistence == RELPERSISTENCE_PERMANENT);
+	Relation	rel;
+	Relation	pg_constraint;
+	HeapTuple	tuple;
+	SysScanDesc scan;
+	ScanKeyData skey[1];
+
+	rel = table_open(tab->relid, NoLock);
+
 	pg_constraint = table_open(ConstraintRelationId, AccessShareLock);
 
 	/*
@@ -20367,6 +20452,12 @@ ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel, bool toLogged)
 
 			foreignrel = relation_open(foreignrelid, AccessShareLock);
 
+			if (lock_only)
+			{
+				relation_close(foreignrel, NoLock);
+				continue;
+			}
+
 			if (toLogged)
 			{
 				if (!RelationIsPermanent(foreignrel))
@@ -20388,7 +20479,7 @@ ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel, bool toLogged)
 							 errtableconstraint(rel, NameStr(con->conname))));
 			}
 
-			relation_close(foreignrel, AccessShareLock);
+			relation_close(foreignrel, NoLock);
 		}
 	}
 
@@ -20396,13 +20487,7 @@ ATPrepChangePersistence(AlteredTableInfo *tab, Relation rel, bool toLogged)
 
 	table_close(pg_constraint, AccessShareLock);
 
-	/* force rewrite if necessary; see comment in ATRewriteTables */
-	tab->rewrite |= AT_REWRITE_ALTER_PERSISTENCE;
-	if (toLogged)
-		tab->newrelpersistence = RELPERSISTENCE_PERMANENT;
-	else
-		tab->newrelpersistence = RELPERSISTENCE_UNLOGGED;
-	tab->chgPersistence = true;
+	table_close(rel, NoLock);
 }
 
 /*
