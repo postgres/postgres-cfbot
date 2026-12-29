@@ -35,7 +35,10 @@ typedef enum
  */
 typedef enum WaitLSNType
 {
-	/* Standby wait types (walreceiver/startup wakes) */
+	/*
+	 * Standby wait types (walreceiver/startup wakes).  Keep these contiguous
+	 * because WaitLSNWakeupAllStandby() iterates from REPLAY through FLUSH.
+	 */
 	WAIT_LSN_TYPE_STANDBY_REPLAY,
 	WAIT_LSN_TYPE_STANDBY_WRITE,
 	WAIT_LSN_TYPE_STANDBY_FLUSH,
@@ -102,6 +105,7 @@ extern PGDLLIMPORT WaitLSNState *waitLSNState;
 
 extern XLogRecPtr GetCurrentLSNForWaitType(WaitLSNType lsnType);
 extern void WaitLSNWakeup(WaitLSNType lsnType, XLogRecPtr currentLSN);
+extern void WaitLSNWakeupAllStandby(XLogRecPtr currentLSN);
 extern void WaitLSNCleanup(void);
 extern WaitLSNResult WaitForLSN(WaitLSNType lsnType, XLogRecPtr targetLSN,
 								int timeout);

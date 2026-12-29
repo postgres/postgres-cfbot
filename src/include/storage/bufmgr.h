@@ -241,6 +241,10 @@ extern Buffer ReadBufferWithoutRelcache(RelFileLocator rlocator,
 										ForkNumber forkNum, BlockNumber blockNum,
 										ReadBufferMode mode, BufferAccessStrategy strategy,
 										bool permanent);
+extern Buffer ReadBufferWithoutRelcacheSmgr(SMgrRelation smgr,
+											ForkNumber forkNum, BlockNumber blockNum,
+											ReadBufferMode mode, BufferAccessStrategy strategy,
+											bool permanent);
 
 extern bool StartReadBuffer(ReadBuffersOperation *operation,
 							Buffer *buffer,
