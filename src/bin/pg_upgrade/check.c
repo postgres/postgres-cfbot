@@ -29,6 +29,7 @@ static void check_for_user_defined_postfix_ops(ClusterInfo *cluster);
 static void check_for_incompatible_polymorphics(ClusterInfo *cluster);
 static void check_for_tables_with_oids(ClusterInfo *cluster);
 static void check_for_not_null_inheritance(ClusterInfo *cluster);
+static void check_for_unlogged_fk_refs(ClusterInfo *cluster);
 static void check_for_gist_inet_ops(ClusterInfo *cluster);
 static void check_for_new_tablespace_dir(void);
 static void check_for_user_defined_encoding_conversions(ClusterInfo *cluster);
@@ -672,6 +673,8 @@ check_and_dump_old_cluster(void)
 	 */
 	if (GET_MAJOR_VERSION(old_cluster.major_version) <= 1700)
 		check_for_not_null_inheritance(&old_cluster);
+
+	check_for_unlogged_fk_refs(&old_cluster);
 
 	/*
 	 * The btree_gist extension contains gist_inet_ops and gist_cidr_ops
@@ -1727,6 +1730,90 @@ check_for_not_null_inheritance(ClusterInfo *cluster)
 				 "You can fix this by running\n"
 				 "    ALTER TABLE tablename ALTER column SET NOT NULL;\n"
 				 "on each column listed in the file:\n"
+				 "    %s", report.path);
+	}
+	else
+		check_ok();
+}
+
+static void
+process_unlogged_fk_refs(DbInfo *dbinfo, PGresult *res, void *arg)
+{
+	UpgradeTaskReport *report = (UpgradeTaskReport *) arg;
+	int			ntups = PQntuples(res);
+
+	if (ntups == 0)
+		return;
+
+	if (report->file == NULL &&
+		(report->file = fopen_priv(report->path, "w")) == NULL)
+		pg_fatal("could not open file \"%s\": %m", report->path);
+
+	fprintf(report->file, "In database: %s\n", dbinfo->db_name);
+	for (int rowno = 0; rowno < ntups; rowno++)
+		fprintf(report->file, "  %s\n", PQgetvalue(res, rowno, 0));
+}
+
+/*
+ * A permanent table could reference an unlogged partition through its
+ * permanent parent.  Such constraints will fail to restore, as will direct
+ * references to unlogged tables that slipped through ALTER TABLE.
+ */
+static void
+check_for_unlogged_fk_refs(ClusterInfo *cluster)
+{
+	UpgradeTaskReport report;
+	UpgradeTask *task = upgrade_task_create();
+	char	   *query;
+
+	prep_status("Checking for foreign keys referencing unlogged tables");
+
+	report.file = NULL;
+	snprintf(report.path, sizeof(report.path), "%s/%s",
+			 log_opts.basedir, "unlogged_fk_refs.txt");
+
+	/*
+	 * Walk up from each unlogged table to find all the partitioned tables
+	 * through which it can be referenced.  Ordinary inheritance doesn't
+	 * count.  As in pg_dump, consider only top-level foreign keys and treat
+	 * partitioned tables as permanent on both sides, even if they were
+	 * marked unlogged before v18.
+	 */
+	query = psprintf("WITH RECURSIVE unlogged (leaf, relid, ispartition) AS ("
+					 "  SELECT oid, oid, relispartition FROM pg_catalog.pg_class "
+					 "  WHERE relkind = 'r' AND relpersistence = 'u' "
+					 "  UNION ALL "
+					 "  SELECT u.leaf, p.oid, p.relispartition "
+					 "  FROM unlogged u "
+					 "  JOIN pg_catalog.pg_inherits i ON i.inhrelid = u.relid "
+					 "  JOIN pg_catalog.pg_class p ON p.oid = i.inhparent "
+					 "  WHERE u.ispartition"
+					 ") "
+					 "SELECT pg_catalog.format('%%s constraint %%I references %%s', "
+					 "       c.conrelid::pg_catalog.regclass, c.conname, "
+					 "       u.leaf::pg_catalog.regclass) "
+					 "FROM unlogged u "
+					 "JOIN pg_catalog.pg_constraint c ON c.confrelid = u.relid "
+					 "JOIN pg_catalog.pg_class r ON r.oid = c.conrelid "
+					 "WHERE c.contype = 'f' "
+					 "AND (r.relpersistence = 'p' OR "
+					 "     (r.relkind = 'p' AND r.relpersistence = 'u')) %s",
+					 GET_MAJOR_VERSION(cluster->major_version) >= 1100 ?
+					 "AND c.conparentid = 0" : "");
+
+	upgrade_task_add_step(task, query, process_unlogged_fk_refs, true, &report);
+	pg_free(query);
+	upgrade_task_run(task, cluster);
+	upgrade_task_free(task);
+
+	if (report.file)
+	{
+		fclose(report.file);
+		pg_log(PG_REPORT, "fatal");
+		pg_fatal("Your installation contains foreign keys that would reference unlogged\n"
+				 "tables from permanent tables after upgrade.  Use ALTER TABLE ... SET\n"
+				 "LOGGED on the referenced tables or partitions before upgrading.\n"
+				 "You may need to drop and recreate the foreign keys listed in the file:\n"
 				 "    %s", report.path);
 	}
 	else
