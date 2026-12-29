@@ -220,13 +220,7 @@ die_on_query_failure(ArchiveHandle *AH, const char *query)
 void
 ExecuteSqlStatement(Archive *AHX, const char *query)
 {
-	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-	PGresult   *res;
-
-	res = PQexec(AH->connection, query);
-	if (PQresultStatus(res) != PGRES_COMMAND_OK)
-		die_on_query_failure(AH, query);
-	PQclear(res);
+	PQclear(ExecuteSqlQuery(AHX, query, PGRES_COMMAND_OK));
 }
 
 PGresult *
@@ -267,9 +261,10 @@ ExecuteSqlQueryForSingleRow(Archive *fout, const char *query)
  * Convenience function to send a query.
  * Monitors result to detect COPY statements
  */
-static void
-ExecuteSqlCommand(ArchiveHandle *AH, const char *qry, const char *desc)
+void
+ExecuteSqlCommand(Archive *AHX, const char *qry, const char *desc)
 {
+	ArchiveHandle *AH = (ArchiveHandle *) AHX;
 	PGconn	   *conn = AH->connection;
 	PGresult   *res;
 
@@ -346,7 +341,7 @@ ExecuteSimpleCommands(ArchiveHandle *AH, const char *buf, size_t bufLen)
 					 * We've found the end of a statement. Send it and reset
 					 * the buffer.
 					 */
-					ExecuteSqlCommand(AH, AH->sqlparse.curCmd->data,
+					ExecuteSqlCommand((Archive *) AH, AH->sqlparse.curCmd->data,
 									  "could not execute query");
 					resetPQExpBuffer(AH->sqlparse.curCmd);
 				}
@@ -426,14 +421,14 @@ ExecuteSqlCommandBuf(Archive *AHX, const char *buf, size_t bufLen)
 		 * string, but if it's not, we have to add a trailing null.
 		 */
 		if (buf[bufLen] == '\0')
-			ExecuteSqlCommand(AH, buf, "could not execute query");
+			ExecuteSqlCommand(AHX, buf, "could not execute query");
 		else
 		{
 			char	   *str = (char *) pg_malloc(bufLen + 1);
 
 			memcpy(str, buf, bufLen);
 			str[bufLen] = '\0';
-			ExecuteSqlCommand(AH, str, "could not execute query");
+			ExecuteSqlCommand(AHX, str, "could not execute query");
 			pg_free(str);
 		}
 	}
@@ -481,17 +476,13 @@ EndDBCopyMode(Archive *AHX, const char *tocEntryTag)
 void
 StartTransaction(Archive *AHX)
 {
-	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-
-	ExecuteSqlCommand(AH, "BEGIN", "could not start database transaction");
+	ExecuteSqlCommand(AHX, "BEGIN", "could not start database transaction");
 }
 
 void
 CommitTransaction(Archive *AHX)
 {
-	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-
-	ExecuteSqlCommand(AH, "COMMIT", "could not commit database transaction");
+	ExecuteSqlCommand(AHX, "COMMIT", "could not commit database transaction");
 }
 
 /*

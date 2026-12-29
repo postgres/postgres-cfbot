@@ -3527,16 +3527,11 @@ _doSetSessionAuth(ArchiveHandle *AH, const char *user)
 
 	if (RestoringToDB(AH))
 	{
-		PGresult   *res;
-
-		res = PQexec(AH->connection, cmd->data);
-
-		if (!res || PQresultStatus(res) != PGRES_COMMAND_OK)
-			/* NOT warn_or_exit_horribly... use -O instead to skip this. */
-			pg_fatal("could not set session user to \"%s\": %s",
-					 user, PQerrorMessage(AH->connection));
-
-		PQclear(res);
+		/*
+		 * Always exit on failure, because continuing would create objects
+		 * with the wrong owner.  Users can skip this with -O.
+		 */
+		ExecuteSqlStatement((Archive *) AH, cmd->data);
 	}
 	else
 		ahprintf(AH, "%s\n\n", cmd->data);
@@ -3670,18 +3665,7 @@ _selectOutputSchema(ArchiveHandle *AH, const char *schemaName)
 		appendPQExpBufferStr(qry, ", pg_catalog");
 
 	if (RestoringToDB(AH))
-	{
-		PGresult   *res;
-
-		res = PQexec(AH->connection, qry->data);
-
-		if (!res || PQresultStatus(res) != PGRES_COMMAND_OK)
-			warn_or_exit_horribly(AH,
-								  "could not set \"search_path\" to \"%s\": %s",
-								  schemaName, PQerrorMessage(AH->connection));
-
-		PQclear(res);
-	}
+		ExecuteSqlCommand((Archive *) AH, qry->data, "could not set \"search_path\"");
 	else
 		ahprintf(AH, "%s;\n\n", qry->data);
 
@@ -3731,18 +3715,8 @@ _selectTablespace(ArchiveHandle *AH, const char *tablespace)
 	}
 
 	if (RestoringToDB(AH))
-	{
-		PGresult   *res;
-
-		res = PQexec(AH->connection, qry->data);
-
-		if (!res || PQresultStatus(res) != PGRES_COMMAND_OK)
-			warn_or_exit_horribly(AH,
-								  "could not set \"default_tablespace\" to %s: %s",
-								  fmtId(want), PQerrorMessage(AH->connection));
-
-		PQclear(res);
-	}
+		ExecuteSqlCommand((Archive *) AH, qry->data,
+						  "could not set \"default_tablespace\"");
 	else
 		ahprintf(AH, "%s;\n\n", qry->data);
 
@@ -3780,18 +3754,8 @@ _selectTableAccessMethod(ArchiveHandle *AH, const char *tableam)
 	appendPQExpBuffer(cmd, "SET default_table_access_method = %s;", fmtId(want));
 
 	if (RestoringToDB(AH))
-	{
-		PGresult   *res;
-
-		res = PQexec(AH->connection, cmd->data);
-
-		if (!res || PQresultStatus(res) != PGRES_COMMAND_OK)
-			warn_or_exit_horribly(AH,
-								  "could not set \"default_table_access_method\": %s",
-								  PQerrorMessage(AH->connection));
-
-		PQclear(res);
-	}
+		ExecuteSqlCommand((Archive *) AH, cmd->data,
+						  "could not set \"default_table_access_method\"");
 	else
 		ahprintf(AH, "%s\n\n", cmd->data);
 
@@ -3829,17 +3793,7 @@ _printTableAccessMethodNoStorage(ArchiveHandle *AH, TocEntry *te)
 					  fmtId(tableam));
 
 	if (RestoringToDB(AH))
-	{
-		PGresult   *res;
-
-		res = PQexec(AH->connection, cmd->data);
-
-		if (!res || PQresultStatus(res) != PGRES_COMMAND_OK)
-			warn_or_exit_horribly(AH,
-								  "could not alter table access method: %s",
-								  PQerrorMessage(AH->connection));
-		PQclear(res);
-	}
+		ExecuteSqlCommand((Archive *) AH, cmd->data, "could not alter table access method");
 	else
 		ahprintf(AH, "%s\n\n", cmd->data);
 
