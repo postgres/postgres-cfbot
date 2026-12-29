@@ -1604,6 +1604,141 @@ SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats WHERE a = 0 AND (b 
 
 DROP TABLE expr_stats;
 
+-- Match otherwise uncovered boolean clauses as whole expressions.
+CREATE TABLE expr_stats_whole (a boolean, b integer)
+  WITH (autovacuum_enabled = off);
+INSERT INTO expr_stats_whole
+SELECT CASE WHEN i <= 40 THEN false WHEN i <= 80 THEN NULL ELSE true END,
+       CASE WHEN i <= 80 THEN 1 ELSE 2 END
+FROM generate_series(1, 100) AS s(i);
+ANALYZE expr_stats_whole;
+
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    AND b = 1');
+
+CREATE STATISTICS expr_stats_whole_mcv (mcv) ON
+  (NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)), b
+  FROM expr_stats_whole;
+ANALYZE expr_stats_whole;
+
+-- The stored expression has true, false and NULL results.  Only true matches.
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    AND b = 1');
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    AND b = 2');
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false WHEN a IS FALSE THEN NULL ELSE true END)
+    OR b = 1');
+
+-- Whole-clause matches need not have the underlying columns as statistics keys.
+DROP STATISTICS expr_stats_whole_mcv;
+CREATE STATISTICS expr_stats_whole_mcv (mcv)
+  ON (b = 1), (a IS NULL) FROM expr_stats_whole;
+ANALYZE expr_stats_whole;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE b = 1 AND a IS NULL');
+
+-- An expression folded to a bare Var matches a boolean Var clause.
+DROP STATISTICS expr_stats_whole_mcv;
+CREATE STATISTICS expr_stats_whole_mcv (mcv)
+  ON ((a AND true)), b FROM expr_stats_whole;
+ANALYZE expr_stats_whole;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE a AND b = 2');
+
+-- Use expression statistics for the ordinary OR and partial-MCV AND estimates.
+TRUNCATE expr_stats_whole;
+INSERT INTO expr_stats_whole
+SELECT i <= 90, CASE WHEN i <= 90 THEN 1 ELSE 2 END
+FROM generate_series(1, 100) AS s(i);
+DROP STATISTICS expr_stats_whole_mcv;
+CREATE STATISTICS expr_stats_whole_mcv (mcv) ON
+  (NOT (CASE WHEN a IS TRUE THEN false ELSE true END)), b
+  FROM expr_stats_whole;
+ANALYZE expr_stats_whole;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false ELSE true END) OR b = 1');
+TRUNCATE expr_stats_whole;
+INSERT INTO expr_stats_whole
+SELECT i <= 2500, CASE WHEN i <= 2500 THEN 1 ELSE 2 + i % 200 END
+FROM generate_series(1, 10000) AS s(i);
+ALTER STATISTICS expr_stats_whole_mcv SET STATISTICS 1;
+ANALYZE expr_stats_whole;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole WHERE b = 1');
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_whole
+  WHERE NOT (CASE WHEN a IS TRUE THEN false ELSE true END) AND b = 1');
+
+DROP TABLE expr_stats_whole;
+
+-- Ignore binary-compatible relabeling on both sides of an expression match.
+CREATE DOMAIN expr_stats_flag AS boolean;
+CREATE TABLE expr_stats_relabel (a expr_stats_flag, b expr_stats_flag, c int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO expr_stats_relabel
+SELECT i <= 50, NULL, CASE WHEN i <= 50 THEN 1 ELSE 2 END
+FROM generate_series(1, 100) AS s(i);
+CREATE STATISTICS expr_stats_relabel_mcv (mcv)
+  ON ((coalesce(a, b))::boolean), c FROM expr_stats_relabel;
+ANALYZE expr_stats_relabel;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_relabel
+  WHERE coalesce(a, b)::boolean AND c = 1');
+DROP TABLE expr_stats_relabel;
+DROP DOMAIN expr_stats_flag;
+
+-- Preserve range pairing when ordinary coverage and a whole-clause match coexist.
+CREATE TABLE expr_stats_range (b integer, c boolean)
+  WITH (autovacuum_enabled = off);
+INSERT INTO expr_stats_range
+SELECT CASE WHEN (i / 10) % 100 < 10 THEN 0 ELSE (i / 10) % 100 END,
+       (i / 1000) % 2 = 0
+FROM generate_series(0, 9999) AS s(i);
+CREATE STATISTICS expr_stats_range_mcv (mcv)
+  ON b, c, (b > 50) FROM expr_stats_range;
+-- Keep MCV coverage partial so the ordinary estimate affects the result.
+ALTER STATISTICS expr_stats_range_mcv SET STATISTICS 1;
+ANALYZE expr_stats_range;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_range
+  WHERE b > 50 AND b < 60 AND c');
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_range
+  WHERE b > 40 AND b > 50 AND b < 60 AND c');
+DROP TABLE expr_stats_range;
+
+-- Prefer attribute/expression coverage before falling back to whole-clause matches.
+CREATE TABLE expr_stats_coverage (a int, b int, c int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO expr_stats_coverage
+SELECT i % 10, (i / 10) % 10,
+       CASE WHEN (i % 10 = 1 OR (i / 10) % 10 = 1) THEN 2 ELSE 1 END
+FROM generate_series(1, 10000) i;
+CREATE STATISTICS expr_stats_coverage_ab (mcv) ON a, b
+  FROM expr_stats_coverage;
+CREATE STATISTICS expr_stats_coverage_full (mcv) ON a, b, c, (a = 1 OR b = 1)
+  FROM expr_stats_coverage;
+ANALYZE expr_stats_coverage;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_coverage
+  WHERE (a = 1 OR b = 1) AND c = 1');
+-- OR estimation also needs entries for clauses without a whole-expression match.
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_coverage
+  WHERE a = 1 OR b = 1');
+DROP TABLE expr_stats_coverage;
+
+CREATE TABLE expr_stats_redundant (a int, c int, d int)
+  WITH (autovacuum_enabled = off);
+INSERT INTO expr_stats_redundant
+SELECT i % 10, CASE WHEN i % 10 = 1 THEN 0 ELSE 1 END, i % 10
+FROM generate_series(1, 10000) i;
+CREATE STATISTICS expr_stats_redundant_red (mcv) ON a, (a = 1)
+  FROM expr_stats_redundant;
+CREATE STATISTICS expr_stats_redundant_ac (mcv) ON a, c, d
+  FROM expr_stats_redundant;
+ANALYZE expr_stats_redundant;
+SELECT * FROM check_estimated_rows('SELECT * FROM expr_stats_redundant
+  WHERE a = 1 AND a < 10 AND c = 1');
+DROP TABLE expr_stats_redundant;
+
 -- test handling of a mix of compatible and incompatible expressions
 CREATE TABLE expr_stats_incompatible_test (
     c0 double precision,

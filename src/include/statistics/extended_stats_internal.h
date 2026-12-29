@@ -69,6 +69,8 @@ typedef struct StatsBuildData
 } StatsBuildData;
 
 
+extern int	statext_find_clause_expression(Node *clause, List *exprs);
+
 extern MVNDistinct *statext_ndistinct_build(double totalrows, StatsBuildData *data);
 extern bytea *statext_ndistinct_serialize(MVNDistinct *ndistinct);
 extern MVNDistinct *statext_ndistinct_deserialize(bytea *data);
