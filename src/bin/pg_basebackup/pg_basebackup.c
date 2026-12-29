@@ -189,7 +189,8 @@ static XLogRecPtr xlogendptr;
 #ifndef WIN32
 static int	has_xlogendptr = 0;
 #else
-static volatile LONG has_xlogendptr = 0;
+/* The type is for use with InterlockedIncrement(). */
+static LONG has_xlogendptr = 0;
 #endif
 
 /* Contents of configuration file to be generated */
@@ -516,6 +517,15 @@ reached_end_position(XLogRecPtr segendpos, uint32 timeline,
 		return false;
 #endif
 	}
+
+#ifdef WIN32
+
+	/*
+	 * We need a memory barrier to guarantee that we also see the new value of
+	 * xlogendptr.
+	 */
+	MemoryBarrier();
+#endif
 
 	/*
 	 * At this point we have an end pointer, so compare it to the current
