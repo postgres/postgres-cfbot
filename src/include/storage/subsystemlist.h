@@ -70,6 +70,7 @@ PG_SHMEM_SUBSYSTEM(WalSndShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(WalRcvShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(WalSummarizerShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(PgArchShmemCallbacks)
+PG_SHMEM_SUBSYSTEM(RelReclaimShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(ApplyLauncherShmemCallbacks)
 PG_SHMEM_SUBSYSTEM(SlotSyncShmemCallbacks)
 

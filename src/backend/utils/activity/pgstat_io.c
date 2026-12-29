@@ -354,6 +354,7 @@ pgstat_tracks_io_bktype(BackendType bktype)
 		case B_DEAD_END_BACKEND:
 		case B_ARCHIVER:
 		case B_IO_WORKER:
+		case B_REL_RECLAIMER:
 		case B_LOGGER:
 			return false;
 

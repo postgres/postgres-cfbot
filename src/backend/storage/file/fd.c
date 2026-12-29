@@ -3398,6 +3398,16 @@ RemovePgTempFilesInDir(const char *tmpdirname, bool missing_ok, bool unlink_all)
 			strcmp(temp_de->d_name, "..") == 0)
 			continue;
 
+		/*
+		 * Leave deferred relation unlink files for B_REL_RECLAIMER so startup
+		 * is not stalled truncating large dropped segments.
+		 */
+		if (!unlink_all &&
+			strncmp(temp_de->d_name,
+					PG_RELRECLAIM_FILE_PREFIX,
+					strlen(PG_RELRECLAIM_FILE_PREFIX)) == 0)
+			continue;
+
 		snprintf(rm_path, sizeof(rm_path), "%s/%s",
 				 tmpdirname, temp_de->d_name);
 
@@ -3761,6 +3771,19 @@ walkdir(const char *path,
 
 
 /*
+ * Return true if fname's basename matches PG_RELRECLAIM_FILE_PREFIX.
+ */
+static bool
+is_relreclaim_file(const char *fname)
+{
+	const char *base = last_dir_separator(fname);
+
+	base = (base != NULL) ? base + 1 : fname;
+	return strncmp(base, PG_RELRECLAIM_FILE_PREFIX,
+				   strlen(PG_RELRECLAIM_FILE_PREFIX)) == 0;
+}
+
+/*
  * Hint to the OS that it should get ready to fsync() this file.
  *
  * Ignores errors trying to open unreadable files, and logs other errors at a
@@ -3775,6 +3798,10 @@ pre_sync_fname(const char *fname, bool isdir, int elevel)
 
 	/* Don't try to flush directories, it'll likely just fail */
 	if (isdir)
+		return;
+
+	/* Skip dead deferred-unlink files; B_REL_RECLAIMER will remove them */
+	if (is_relreclaim_file(fname))
 		return;
 
 	ereport_startup_progress("syncing data directory (pre-fsync), elapsed time: %ld.%02d s, current path: %s",
@@ -3809,6 +3836,10 @@ pre_sync_fname(const char *fname, bool isdir, int elevel)
 static void
 datadir_fsync_fname(const char *fname, bool isdir, int elevel)
 {
+	/* Skip dead deferred-unlink files; B_REL_RECLAIMER will remove them */
+	if (!isdir && is_relreclaim_file(fname))
+		return;
+
 	ereport_startup_progress("syncing data directory (fsync), elapsed time: %ld.%02d s, current path: %s",
 							 fname);
 

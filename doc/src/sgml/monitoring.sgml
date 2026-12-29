@@ -1165,6 +1165,14 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
         </listitem>
         <listitem>
          <para>
+          <literal>relation reclaimer</literal>: The auxiliary process that
+          truncates and unlinks detached relation segment files when
+          <xref linkend="guc-defer-relation-unlink"/> is <literal>on</literal>,
+          or briefly after restart while draining leftover pre-restart files.
+         </para>
+        </listitem>
+        <listitem>
+         <para>
           <literal>slotsync worker</literal>: The background process that
           synchronizes logical replication slots on a streaming replication
           standby server, active when <xref linkend="guc-sync-replication-slots"/>

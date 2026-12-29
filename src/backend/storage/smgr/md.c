@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 
 #include "access/xlogutils.h"
 #include "commands/tablespace.h"
@@ -37,8 +38,10 @@
 #include "storage/fd.h"
 #include "storage/md.h"
 #include "storage/relfilelocator.h"
+#include "storage/relreclaim.h"
 #include "storage/smgr.h"
 #include "storage/sync.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
@@ -245,7 +248,16 @@ mdcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
 
 	path = relpath(reln->smgr_rlocator, forknum);
 
-	fd = PathNameOpenFile(path.str, _mdfd_open_flags() | O_CREAT | O_EXCL);
+	{
+		int			reclaim_attempts = 0;
+
+		fd = PathNameOpenFile(path.str, _mdfd_open_flags() | O_CREAT | O_EXCL);
+		while (fd < 0 && errno == ENOSPC &&
+			   RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+									  NULL, BLCKSZ, &reclaim_attempts))
+			fd = PathNameOpenFile(path.str,
+								  _mdfd_open_flags() | O_CREAT | O_EXCL);
+	}
 
 	if (fd < 0)
 	{
@@ -301,7 +313,11 @@ mdcreate(SMgrRelation reln, ForkNumber forknum, bool isRedo)
  * Additional segments, if any, are truncated and then unlinked.  The reason
  * for truncating is that other backends may still hold open FDs for these at
  * the smgr level, so that the kernel can't remove the file yet.  We want to
- * reclaim the disk space right away despite that.
+ * reclaim the disk space right away despite that.  When defer_relation_unlink
+ * is enabled, eligible segments (additional segments on primaries, and also
+ * segment 0 on standbys and non-main forks) are instead renamed into the
+ * tablespace's pgsql_tmp directory and truncated/unlinked asynchronously by
+ * B_REL_RECLAIMER.
  *
  * We do not need to go through this dance for temp relations, though, because
  * we never make WAL entries for temp rels, and so a temp rel poses no threat
@@ -370,6 +386,119 @@ do_truncate(const char *path)
 	return ret;
 }
 
+/* Minimum single-segment file size before deferring unlink (1 MB). */
+#define MD_DEFER_UNLINK_MIN_SIZE	(1024 * 1024)
+
+/*
+ * Truncate and unlink a single relation segment file synchronously.
+ */
+static void
+mdunlink_segment_sync(const char *path)
+{
+	int			ret;
+
+	ret = do_truncate(path);
+	if (ret < 0 && errno == ENOENT)
+		return;
+
+	ret = unlink(path);
+	if (ret < 0 && errno != ENOENT)
+		ereport(WARNING,
+				errcode_for_file_access(),
+				errmsg("could not remove file \"%s\": %m", path));
+}
+
+/*
+ * Detach eligible segments of a relation fork into flat files under the
+ * tablespace's pgsql_tmp/ directory for asynchronous reclamation by
+ * B_REL_RECLAIMER.  Returns true if handled (leaving primary MAIN_FORKNUM
+ * segment 0 truncated and tombstoned), or false to let mdunlinkfork() run
+ * the standard synchronous path.
+ */
+static bool
+mdunlinkfork_deferred(RelFileLocatorBackend rlocator, ForkNumber forknum,
+					  bool isRedo, const char *path)
+{
+	MdPathStr	segpath;
+	struct stat st;
+	BlockNumber segno;
+	BlockNumber max_segno = 0;
+	bool		detach_seg0 = false;
+
+	if (!isRedo && forknum == MAIN_FORKNUM)
+	{
+		/*
+		 * On primaries, MAIN_FORKNUM segment 0 stays synchronous and
+		 * tombstoned for relfilenumber reuse safety.  Probe segment 1 first
+		 * so single-segment primary tables pay only one lstat() before
+		 * falling back.
+		 */
+		sprintf(segpath.str, "%s.1", path);
+		if (lstat(segpath.str, &st) < 0)
+			return false;
+		max_segno = 1;
+	}
+	else
+	{
+		if (lstat(path, &st) < 0)
+			return false;
+
+		if ((int64) st.st_size >= MD_DEFER_UNLINK_MIN_SIZE)
+			detach_seg0 = true;
+	}
+
+	for (segno = max_segno + 1;; segno++)
+	{
+		sprintf(segpath.str, "%s.%u", path, segno);
+		if (lstat(segpath.str, &st) < 0)
+		{
+			if (errno != ENOENT)
+				ereport(WARNING,
+						errcode_for_file_access(),
+						errmsg("could not stat file \"%s\": %m",
+							   segpath.str));
+			break;
+		}
+		max_segno = segno;
+	}
+
+	if (max_segno > 0 && (isRedo || forknum != MAIN_FORKNUM))
+		detach_seg0 = true;
+
+	if (max_segno == 0 && !detach_seg0)
+		return false;
+
+	/*
+	 * Detach additional segments high-to-low so a crash mid-drop never leaves
+	 * a numbering gap.  Always cancel pending fsync requests before moving
+	 * the segment out of place.
+	 */
+	for (segno = max_segno; segno >= 1; segno--)
+	{
+		sprintf(segpath.str, "%s.%u", path, segno);
+		register_forget_request(rlocator, forknum, segno);
+
+		if (!RelReclaimDetachSegment(rlocator, forknum, segno, segpath.str))
+			mdunlink_segment_sync(segpath.str);
+	}
+
+	/* Handle segment 0 last */
+	if (detach_seg0)
+	{
+		register_forget_request(rlocator, forknum, 0);
+		if (!RelReclaimDetachSegment(rlocator, forknum, 0, path))
+			mdunlink_segment_sync(path);
+	}
+	else
+	{
+		/* Primary MAIN_FORKNUM tombstone until next checkpoint */
+		(void) do_truncate(path);
+		register_unlink_tombstone(rlocator);
+	}
+
+	return true;
+}
+
 static void
 mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 {
@@ -378,6 +507,10 @@ mdunlinkfork(RelFileLocatorBackend rlocator, ForkNumber forknum, bool isRedo)
 	int			save_errno;
 
 	path = relpath(rlocator, forknum);
+
+	if (RelReclaimCanDefer(rlocator) &&
+		mdunlinkfork_deferred(rlocator, forknum, isRedo, path.str))
+		return;
 
 	/*
 	 * Truncate and then unlink the first segment, or just register a request
@@ -490,6 +623,7 @@ mdextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 	pgoff_t		seekpos;
 	ssize_t		nbytes;
 	MdfdVec    *v;
+	int			reclaim_attempts = 0;
 
 	/* If this build supports direct I/O, the buffer must be I/O aligned. */
 	if (PG_O_DIRECT != 0 && PG_IO_ALIGN_SIZE <= BLCKSZ)
@@ -513,6 +647,7 @@ mdextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 						relpath(reln->smgr_rlocator, forknum).str,
 						InvalidBlockNumber)));
 
+retry:
 	v = _mdfd_getseg(reln, forknum, blocknum, skipFsync, EXTENSION_CREATE);
 
 	seekpos = (pgoff_t) BLCKSZ * (blocknum % ((BlockNumber) RELSEG_SIZE));
@@ -521,6 +656,11 @@ mdextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 
 	if ((nbytes = FileWrite(v->mdfd_vfd, buffer, BLCKSZ, seekpos, WAIT_EVENT_DATA_FILE_EXTEND)) != BLCKSZ)
 	{
+		if ((nbytes >= 0 || errno == ENOSPC) &&
+			RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+								   NULL, BLCKSZ, &reclaim_attempts))
+			goto retry;
+
 		if (nbytes < 0)
 			ereport(ERROR,
 					(errcode_for_file_access(),
@@ -580,12 +720,14 @@ mdzeroextend(SMgrRelation reln, ForkNumber forknum,
 		BlockNumber segstartblock = curblocknum % ((BlockNumber) RELSEG_SIZE);
 		pgoff_t		seekpos = (pgoff_t) BLCKSZ * segstartblock;
 		int			numblocks;
+		int			reclaim_attempts = 0;
 
 		if (segstartblock + remblocks > RELSEG_SIZE)
 			numblocks = RELSEG_SIZE - segstartblock;
 		else
 			numblocks = remblocks;
 
+retry:
 		v = _mdfd_getseg(reln, forknum, curblocknum, skipFsync, EXTENSION_CREATE);
 
 		Assert(segstartblock < RELSEG_SIZE);
@@ -622,6 +764,12 @@ mdzeroextend(SMgrRelation reln, ForkNumber forknum,
 			}
 			if (ret != 0)
 			{
+				if (errno == ENOSPC &&
+					RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+										   NULL, (int64) BLCKSZ * numblocks,
+										   &reclaim_attempts))
+					goto retry;
+
 				ereport(ERROR,
 						errcode_for_file_access(),
 						errmsg("could not extend file \"%s\" with FileFallocate(): %m",
@@ -640,15 +788,30 @@ mdzeroextend(SMgrRelation reln, ForkNumber forknum,
 			 * to avoid multiple writes or needing a zeroed buffer for the
 			 * whole length of the extension.
 			 */
-			ret = FileZero(v->mdfd_vfd,
-						   seekpos, (pgoff_t) BLCKSZ * numblocks,
-						   WAIT_EVENT_DATA_FILE_EXTEND);
+			if (CritSectionCount == 0 && reclaim_attempts == 0 &&
+				IS_INJECTION_POINT_ATTACHED("relreclaim-mdzeroextend-enospc"))
+			{
+				ret = -1;
+				errno = ENOSPC;
+			}
+			else
+				ret = FileZero(v->mdfd_vfd,
+							   seekpos, (pgoff_t) BLCKSZ * numblocks,
+							   WAIT_EVENT_DATA_FILE_EXTEND);
 			if (ret < 0)
+			{
+				if (errno == ENOSPC &&
+					RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+										   NULL, (int64) BLCKSZ * numblocks,
+										   &reclaim_attempts))
+					goto retry;
+
 				ereport(ERROR,
 						errcode_for_file_access(),
 						errmsg("could not extend file \"%s\": %m",
 							   FilePathName(v->mdfd_vfd)),
 						errhint("Check free disk space."));
+			}
 		}
 
 		if (!skipFsync && !SmgrIsTemp(reln))
@@ -1858,7 +2021,15 @@ _mdfd_getseg(SMgrRelation reln, ForkNumber forknum, BlockNumber blkno,
 							blkno, nblocks)));
 		}
 
-		v = _mdfd_openseg(reln, forknum, nextsegno, flags);
+		{
+			int			reclaim_attempts = 0;
+
+			v = _mdfd_openseg(reln, forknum, nextsegno, flags);
+			while (v == NULL && (flags & O_CREAT) && errno == ENOSPC &&
+				   RelReclaimTryFreeSpace(reln->smgr_rlocator.locator.spcOid,
+										  NULL, BLCKSZ, &reclaim_attempts))
+				v = _mdfd_openseg(reln, forknum, nextsegno, flags);
+		}
 
 		if (v == NULL)
 		{

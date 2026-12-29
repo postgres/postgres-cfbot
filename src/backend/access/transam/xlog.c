@@ -95,6 +95,7 @@
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
 #include "storage/reinit.h"
+#include "storage/relreclaim.h"
 #include "storage/spin.h"
 #include "storage/subsystems.h"
 #include "storage/sync.h"
@@ -2501,6 +2502,7 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 			Size		nbytes;
 			Size		nleft;
 			ssize_t		written;
+			int			reclaim_attempts = 0;
 			instr_time	start;
 
 			/* OK to write the page(s) */
@@ -2526,6 +2528,12 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 					int			save_errno;
 
 					if (errno == EINTR)
+						continue;
+
+					if ((errno == ENOSPC || written == 0) &&
+						RelReclaimTryFreeSpace(InvalidOid, XLOGDIR,
+											   (int64) nleft,
+											   &reclaim_attempts))
 						continue;
 
 					save_errno = errno;
@@ -3329,6 +3337,7 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 	int			fd;
 	int			save_errno;
 	int			open_flags = O_RDWR | O_CREAT | O_EXCL | PG_BINARY;
+	int			reclaim_attempts = 0;
 	instr_time	io_start;
 
 	Assert(logtli != 0);
@@ -3366,12 +3375,24 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 	if (io_direct_flags & IO_DIRECT_WAL_INIT)
 		open_flags |= PG_O_DIRECT;
 
+retry_init:
 	/* do not use get_sync_bit() here --- want to fsync only at end of fill */
 	fd = BasicOpenFile(tmppath, open_flags);
+
+	/*
+	 * RelReclaimTryFreeSpace() uses no palloc, locks, or ereport, so it is
+	 * safe even when called from XLogWrite()'s critical section.
+	 */
 	if (fd < 0)
+	{
+		if (errno == ENOSPC &&
+			RelReclaimTryFreeSpace(InvalidOid, XLOGDIR, wal_segment_size,
+								   &reclaim_attempts))
+			goto retry_init;
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not create file \"%s\": %m", tmppath)));
+	}
 
 	/* Measure I/O timing when initializing segment */
 	io_start = pgstat_prepare_io_time(track_wal_io_timing);
@@ -3414,11 +3435,16 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 	if (save_errno)
 	{
 		/*
-		 * If we fail to make the file, delete it to release disk space
+		 * If we fail to make the file, close and delete it to release disk
+		 * space
 		 */
+		close(fd);
 		unlink(tmppath);
 
-		close(fd);
+		if (save_errno == ENOSPC &&
+			RelReclaimTryFreeSpace(InvalidOid, XLOGDIR, wal_segment_size,
+								   &reclaim_attempts))
+			goto retry_init;
 
 		errno = save_errno;
 
@@ -3442,7 +3468,15 @@ XLogFileInitInternal(XLogSegNo logsegno, TimeLineID logtli,
 	if (pg_fsync(fd) != 0)
 	{
 		save_errno = errno;
+		pgstat_report_wait_end();
 		close(fd);
+		if (save_errno == ENOSPC)
+		{
+			unlink(tmppath);
+			if (RelReclaimTryFreeSpace(InvalidOid, XLOGDIR, wal_segment_size,
+									   &reclaim_attempts))
+				goto retry_init;
+		}
 		errno = save_errno;
 		ereport(ERROR,
 				(errcode_for_file_access(),

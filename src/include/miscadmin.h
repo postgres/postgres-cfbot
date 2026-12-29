@@ -365,6 +365,7 @@ typedef enum BackendType
 	B_BG_WRITER,
 	B_CHECKPOINTER,
 	B_IO_WORKER,
+	B_REL_RECLAIMER,
 	B_STARTUP,
 	B_WAL_RECEIVER,
 	B_WAL_SUMMARIZER,
@@ -403,6 +404,7 @@ extern PGDLLIMPORT BackendType MyBackendType;
 #define AmWalSummarizerProcess()	(MyBackendType == B_WAL_SUMMARIZER)
 #define AmWalWriterProcess()		(MyBackendType == B_WAL_WRITER)
 #define AmIoWorkerProcess()			(MyBackendType == B_IO_WORKER)
+#define AmRelReclaimerProcess()		(MyBackendType == B_REL_RECLAIMER)
 #define AmDataChecksumsWorkerProcess() \
 	(MyBackendType == B_DATACHECKSUMSWORKER_LAUNCHER || \
 	 MyBackendType == B_DATACHECKSUMSWORKER_WORKER)

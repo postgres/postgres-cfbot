@@ -200,6 +200,7 @@
      the <glossterm linkend="glossary-background-writer">background writer</glossterm>,
      the <glossterm linkend="glossary-checkpointer">checkpointer</glossterm>,
      the <glossterm linkend="glossary-logger">logger</glossterm>,
+     the <glossterm linkend="glossary-relation-reclaimer">relation reclaimer</glossterm>,
      the <glossterm linkend="glossary-startup-process">startup process</glossterm>,
      the <glossterm linkend="glossary-wal-archiver">WAL archiver</glossterm>,
      the <glossterm linkend="glossary-wal-receiver">WAL receiver</glossterm>
@@ -1561,6 +1562,18 @@
      The system catalog
      <link linkend="catalog-pg-class"><structname>pg_class</structname></link>
      holds an entry for each <productname>PostgreSQL</productname> relation.
+    </para>
+   </glossdef>
+  </glossentry>
+
+  <glossentry id="glossary-relation-reclaimer">
+   <glossterm>Relation reclaimer (process)</glossterm>
+   <glossdef>
+    <para>
+     An <glossterm linkend="glossary-auxiliary-proc">auxiliary process</glossterm>
+     that truncates and unlinks dropped relation segment files moved into
+     <filename>pgsql_tmp</filename> when
+     <xref linkend="guc-defer-relation-unlink"/> is enabled.
     </para>
    </glossdef>
   </glossentry>

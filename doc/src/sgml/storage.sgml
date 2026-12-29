@@ -301,6 +301,10 @@ The name of a temporary file has the form
 <filename>pgsql_tmp<replaceable>PPP</replaceable>.<replaceable>NNN</replaceable></filename>,
 where <replaceable>PPP</replaceable> is the PID of the owning backend and
 <replaceable>NNN</replaceable> distinguishes different temporary files of that backend.
+When <xref linkend="guc-defer-relation-unlink"/> is enabled, dropped relation
+segments awaiting background reclamation also reside in
+<filename>pgsql_tmp</filename> with the prefix
+<filename>pgsql_tmpdrop.</filename>.
 </para>
 
 </sect1>

@@ -62,5 +62,6 @@ extern ssize_t pg_pwrite_zeros(int fd, size_t size, pgoff_t offset);
 /* Filename components */
 #define PG_TEMP_FILES_DIR "pgsql_tmp"
 #define PG_TEMP_FILE_PREFIX "pgsql_tmp"
+#define PG_RELRECLAIM_FILE_PREFIX "pgsql_tmpdrop."
 
 #endif							/* FILE_UTILS_H */
