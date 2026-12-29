@@ -9273,8 +9273,10 @@ get_json_behavior(JsonBehavior *behavior, deparse_context *context,
 
 	appendStringInfoString(context->buf, behavior_names[behavior->btype]);
 
+	/* raw_expr is NULL in a planned expression */
 	if (behavior->btype == JSON_BEHAVIOR_DEFAULT)
-		get_rule_expr(behavior->expr, context, false);
+		get_rule_expr(behavior->raw_expr ? behavior->raw_expr : behavior->expr,
+					  context, false);
 
 	appendStringInfo(context->buf, " ON %s", on);
 }

@@ -1817,6 +1817,13 @@ typedef enum JsonBehaviorType
  * occurs on evaluating the SQL/JSON query function.  'coerce' is set to true
  * if 'expr' isn't already of the expected target type given by
  * JsonExpr.returning.
+ *
+ * For JSON_BEHAVIOR_DEFAULT, 'raw_expr' is the DEFAULT expression before it
+ * was coerced to the target type, except that a literal may already be
+ * converted (see transformJsonBehavior()).  It is used only by ruleutils.c for
+ * deparsing: the coercion can raise an error for a value that is too long,
+ * which no SQL cast does.  It is not walked, so dependencies are recorded only
+ * for 'expr', and the planner drops it.
  */
 typedef struct JsonBehavior
 {
@@ -1824,6 +1831,8 @@ typedef struct JsonBehavior
 
 	JsonBehaviorType btype;
 	Node	   *expr;
+	/* DEFAULT expression before coercion, for deparsing */
+	Node	   *raw_expr pg_node_attr(equal_ignore, query_jumble_ignore);
 	bool		coerce;
 	ParseLoc	location;		/* token location, or -1 if unknown */
 } JsonBehavior;
