@@ -5312,6 +5312,8 @@ NUM_numpart_from_char(NUMProc *Np, int id)
 {
 	bool		isread = false;
 
+	Np->num_in = false;
+
 #ifdef DEBUG_TO_FROM_CHAR
 	elog(DEBUG_elog_output, " --- scan start --- id=%s",
 		 (id == NUM_0 || id == NUM_9) ? "NUM_0/9" : id == NUM_DEC ? "NUM_DEC" : "???");
@@ -5402,6 +5404,7 @@ NUM_numpart_from_char(NUMProc *Np, int id)
 			return;
 
 		NUM_EMITC(*Np->input_p);
+		Np->num_in = true;
 
 		if (Np->read_dec)
 			Np->read_post++;
@@ -5736,6 +5739,7 @@ NUM_processor_from_char(const FormatNode *node, NUMDesc *Num,
 			   *Np = &_Np;
 	const char *pattern;
 	size_t		pattern_len;
+	bool		plain_format = true;
 
 	MemSet(Np, 0, sizeof(NUMProc));
 
@@ -5805,6 +5809,57 @@ NUM_processor_from_char(const FormatNode *node, NUMDesc *Num,
 	NUM_prepare_locale(Np);
 
 	/*
+	 * In fill mode, the output can omit digit positions and group
+	 * separators.  The input parser does not in general account for these
+	 * omissions when literals and other complex format actions are present.
+	 * Limit the change in group handling to formats containing only numeric
+	 * actions, with sign actions confined to the start or end.
+	 */
+	if (IS_FILLMODE(Np->Num))
+	{
+		bool		saw_number = false;
+		bool		saw_post_sign = false;
+
+		for (const FormatNode *n = node; n->type != NODE_TYPE_END; n++)
+		{
+			if (n->type != NODE_TYPE_ACTION)
+			{
+				plain_format = false;
+				break;
+			}
+
+			switch (n->key->id)
+			{
+				case NUM_9:
+				case NUM_0:
+				case NUM_COMMA:
+				case NUM_G:
+				case NUM_DEC:
+				case NUM_D:
+					if (saw_post_sign)
+						plain_format = false;
+					saw_number = true;
+					break;
+				case NUM_S:
+				case NUM_MI:
+				case NUM_PL:
+				case NUM_SG:
+				case NUM_PR:
+					if (saw_number)
+						saw_post_sign = true;
+					break;
+				case NUM_FM:
+					break;
+				default:
+					plain_format = false;
+					break;
+			}
+			if (!plain_format)
+				break;
+		}
+	}
+
+	/*
 	 * Processor direct cycle
 	 */
 	Np->input_p = Np->input;
@@ -5845,29 +5900,25 @@ NUM_processor_from_char(const FormatNode *node, NUMDesc *Num,
 					break;		/* switch() case: */
 
 				case NUM_COMMA:
-					if (!Np->num_in)
-					{
-						if (IS_FILLMODE(Np->Num))
-							continue;
-					}
-					if (*Np->input_p != ',')
-						continue;
-					break;
-
 				case NUM_G:
-					pattern = Np->L_thousands_sep;
+					pattern = n->key->id == NUM_COMMA ? "," : Np->L_thousands_sep;
 					pattern_len = strlen(pattern);
-					if (!Np->num_in)
-					{
-						if (IS_FILLMODE(Np->Num))
-							continue;
-					}
 
 					/*
-					 * Because L_thousands_sep typically contains data
-					 * characters (either '.' or ','), we can't use
-					 * NUM_eat_non_data_chars here.  Instead skip only if the
-					 * input matches L_thousands_sep.
+					 * Fill mode suppresses group separators after a digit
+					 * position that emitted no digit.  Also preserve the
+					 * existing interpretation when the same separator could
+					 * be a decimal point that has not yet been read.
+					 */
+					if (IS_FILLMODE(Np->Num) &&
+						(!plain_format || !Np->num_in ||
+						 (!Np->read_dec && IS_DECIMAL(Np->Num) &&
+						  strcmp(Np->decimal, pattern) == 0)))
+						continue;
+
+					/*
+					 * Skip only if the input matches the group separator,
+					 * which may consist of more than one byte.
 					 */
 					if (AMOUNT_TEST(pattern_len) &&
 						strncmp(Np->input_p, pattern, pattern_len) == 0)

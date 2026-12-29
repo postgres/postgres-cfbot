@@ -1096,6 +1096,20 @@ SELECT to_number(' . 0 1-', ' 9 9 . 9 9 S');
 SELECT to_number('34,50','999,99');
 SELECT to_number('123,000','999G');
 SELECT to_number('123456','999G999');
+-- Fill mode must consume present group separators.
+SELECT to_number('1,234', 'FM9,999');
+SELECT to_number('12,345', 'FM99,999');
+SELECT to_number('1,234,567', 'FM9,999,999');
+SELECT to_number('1,234.5', 'FM9,999.9');
+SELECT to_number('1,234', 'FM9G999');
+SELECT to_number(to_char(1234, 'FM9,999'), 'FM9,999');
+SELECT to_number('-1,234,567', 'FM9G999G999');
+SELECT to_number('1234', 'FM9,999');
+-- Preserve correct round trips involving literal text.
+SELECT to_number(to_char(-123, 'FM,","999'), 'FM,","999');
+SELECT to_number(to_char(-1234.5, 'FM9,999.99"kg"MI'), 'FM9,999.99"kg"MI');
+SELECT to_number(to_char(-1234.5, 'FM9"+"09,9,999SGD9'), 'FM9"+"09,9,999SGD9');
+
 SELECT to_number('$1234.56','L9,999.99');
 SELECT to_number('$1234.56','L99,999.99');
 SELECT to_number('$1,234.56','L99,999.99');
