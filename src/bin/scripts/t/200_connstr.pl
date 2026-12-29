@@ -16,10 +16,14 @@ $ENV{LC_ALL} = 'C';
 $ENV{PGCLIENTENCODING} = 'LATIN1';
 
 # Create database names covering the range of LATIN1 characters and
-# run the utilities' --all options over them.
-my $dbname1 = generate_ascii_string(1, 63);    # contains '='
+# run the utilities' --all options over them.  Skip characters not
+# allowed in database names.
+my $dbname1 =
+	generate_ascii_string(1, 9)
+  . generate_ascii_string(11, 12)
+  . generate_ascii_string(14, 63);    # contains '='
 my $dbname2 =
-  generate_ascii_string(67, 129);    # skip 64-66 to keep length to 62
+  generate_ascii_string(67, 129);     # skip 64-66 to keep length to 63
 my $dbname3 = generate_ascii_string(130, 192);
 my $dbname4 = generate_ascii_string(193, 255);
 
@@ -29,7 +33,7 @@ $node->start;
 
 foreach my $dbname ($dbname1, $dbname2, $dbname3, $dbname4, 'CamelCase')
 {
-	$node->run_log([ 'createdb', $dbname ]);
+	$node->run_log([ 'createdb', $dbname ]) or die 'createdb failed';
 }
 
 $node->command_ok(
