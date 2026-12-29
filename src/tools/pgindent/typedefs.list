@@ -758,6 +758,7 @@ EphemeralNamedRelationMetadataData
 EquivalenceClass
 EquivalenceMember
 EquivalenceMemberIterator
+ErrCodeName
 ErrorContextCallback
 ErrorData
 ErrorSaveContext

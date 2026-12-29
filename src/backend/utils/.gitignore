@@ -5,6 +5,7 @@
 /guc_tables.inc.c
 /probes.h
 /errcodes.h
+/errcodes_names.h
 /pgstat_wait_event.c
 /wait_event_funcs_data.c
 /wait_event_types.h

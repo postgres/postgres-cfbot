@@ -12,6 +12,9 @@
 #   src/include/utils/errcodes.h
 #      macros defining errcode constants to be used in the rest of the source
 #
+#   src/include/utils/errcodes_names.h
+#      a table mapping SQLSTATE codes to their condition names
+#
 #   src/pl/plpgsql/src/plerrcodes.h
 #      a list of PL/pgSQL condition names and their SQLSTATE codes
 #
