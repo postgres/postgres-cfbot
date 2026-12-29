@@ -749,6 +749,8 @@ extern void pgstat_lock_reset_backend_cb(ProcNumber procnum, TimestampTz ts);
 #define PGSTAT_LOGMSG_TRACK_NONE	INT32_MAX
 
 extern void pgstat_count_logmsg(ErrorData *edata);
+extern const char *pgstat_get_logmsg_errcode_name(int sqlerrcode);
+extern PgStat_LogMsgStats *pgstat_fetch_stat_logmsg(void);
 
 /*
  * Functions in pgstat_database.c

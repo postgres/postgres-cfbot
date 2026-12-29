@@ -35,6 +35,7 @@
 #include "common/hashfn.h"
 #include "miscadmin.h"
 #include "storage/proc.h"
+#include "utils/errcodes_names.h"
 #include "utils/pgstat_internal.h"
 
 /* Minimum message severity level to track; see also guc_parameters.dat */
@@ -194,6 +195,35 @@ pgstat_count_logmsg(ErrorData *edata)
 	LWLockRelease(&shmem->lock);
 
 	pgstat_logmsg_counting = false;
+}
+
+/*
+ * Return the condition name for a SQLSTATE error code as listed in
+ * errcodes.txt, or NULL if the code has no name (e.g. custom codes raised
+ * from user code).
+ */
+const char *
+pgstat_get_logmsg_errcode_name(int sqlerrcode)
+{
+	for (int i = 0; errcodes_names[i].name != NULL; i++)
+	{
+		if (errcodes_names[i].sqlerrcode == sqlerrcode)
+			return errcodes_names[i].name;
+	}
+
+	return NULL;
+}
+
+/*
+ * Support function for the SQL-callable pgstat* functions.  Returns a
+ * pointer to the log message statistics struct.
+ */
+PgStat_LogMsgStats *
+pgstat_fetch_stat_logmsg(void)
+{
+	pgstat_snapshot_fixed(PGSTAT_KIND_LOGMSG);
+
+	return &pgStatLocal.snapshot.logmsg;
 }
 
 void

@@ -9346,7 +9346,10 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
         as in <xref linkend="guc-client-min-messages"/>, and not above
         <literal>ERROR</literal> as in
         <xref linkend="guc-log-min-messages"/>.  The default is
-        <literal>none</literal>, which disables counting entirely.
+        <literal>none</literal>, which disables counting entirely.  The
+        collected counts are shown in the
+        <link linkend="monitoring-pg-stat-log-messages-view">
+        <structname>pg_stat_log_messages</structname></link> view.
         Only superusers and users with the appropriate <literal>SET</literal>
         privilege can change this setting.
        </para>

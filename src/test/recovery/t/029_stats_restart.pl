@@ -298,6 +298,49 @@ cmp_ok(
 	$wal_restart_immediate->{reset},
 	"$sect: reset timestamp is new");
 
+
+## checks related to log message stats persistence around restarts
+
+# emit a log message with a distinctive SQLSTATE and check it is counted
+$node->safe_psql($connect_db,
+	q{DO $$ BEGIN RAISE WARNING 'stats restart test' USING ERRCODE = 'ZZ777'; END $$;}
+);
+
+$sect = "logmsg";
+my $logmsg = logmsg_stats();
+is($logmsg->{count}, '1', "$sect: emitted message counted");
+
+# counts survive a clean restart
+$node->restart;
+
+$sect = "logmsg post restart";
+my $logmsg_restart = logmsg_stats();
+is($logmsg_restart->{count}, '1',
+	"$sect: count persisted across clean restart");
+is($logmsg_restart->{reset}, $logmsg->{reset}, "$sect: stats_reset equal");
+
+# counts are discarded after a crash
+$node->stop('immediate');
+$node->start;
+
+$sect = "logmsg post immediate restart";
+my $logmsg_crash = logmsg_stats();
+is($logmsg_crash->{count}, '', "$sect: counts discarded after crash");
+
+# an invalid number of entries in the stats file must not break the server
+$node->safe_psql($connect_db,
+	q{DO $$ BEGIN RAISE WARNING 'stats restart test' USING ERRCODE = 'ZZ777'; END $$;}
+);
+my $logmsg_kind = $node->safe_psql($connect_db,
+	"SELECT id FROM pg_stat_kind_info WHERE name = 'log_messages'");
+$node->stop;
+overwrite_logmsg_num_entries($og_stats, $logmsg_kind, 0x7FFFFFFF);
+$node->start;
+
+$sect = "logmsg invalid number of entries";
+my $logmsg_invalid = logmsg_stats();
+is($logmsg_invalid->{count}, '', "$sect: counts discarded");
+
 $node->stop;
 done_testing();
 
@@ -334,6 +377,23 @@ sub append_file
 	open my $fh, ">>", $filename
 	  or die "could not append to \"$filename\": $!";
 	print $fh $str;
+	close $fh;
+	return;
+}
+
+# Overwrite the number of entries, which is the first field of the log message
+# statistics.  They follow an 'F' and the ID of the statistics kind.
+sub overwrite_logmsg_num_entries
+{
+	my ($filename, $kind, $num_entries) = @_;
+	open my $fh, "+<:raw", $filename
+	  or die "could not open \"$filename\": $!";
+	my $contents = do { local $/; <$fh> };
+	my $tag = 'F' . pack('L', $kind);
+	my $pos = index($contents, $tag);
+	die "log message statistics not found in \"$filename\"" if $pos < 0;
+	seek($fh, $pos + length($tag), 0) or die "could not seek: $!";
+	print $fh pack('l', $num_entries);
 	close $fh;
 	return;
 }
@@ -376,6 +436,20 @@ sub io_stats
 		$connect_db, qq{SELECT reads FROM pg_stat_io
   WHERE context = '$context' AND object = '$object' AND
     backend_type = '$backend_type'});
+
+	return \%results;
+}
+
+sub logmsg_stats
+{
+	my %results;
+
+	$results{count} = $node->safe_psql(
+		$connect_db, q{SELECT count FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ777' AND elevel = 'WARNING'});
+	$results{reset} = $node->safe_psql(
+		$connect_db, q{SELECT stats_reset FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ777' AND elevel = 'WARNING'});
 
 	return \%results;
 }
