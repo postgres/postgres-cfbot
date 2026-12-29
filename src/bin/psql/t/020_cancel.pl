@@ -76,4 +76,37 @@ like(
 is($node->safe_psql('postgres', 'SELECT count(*) FROM cancel_log'),
 	'0', 'rest of the line is not executed after cancel');
 
+# Cancel a large object command, using a lock to make it block.
+my $lo_file = PostgreSQL::Test::Utils::tempdir . '/lo_import.txt';
+append_to_file($lo_file, 'some data');
+my $locker = $node->background_psql('postgres');
+$locker->query_safe(
+	'BEGIN; LOCK pg_largeobject_metadata IN ACCESS EXCLUSIVE MODE;');
+
+($stdin, $stdout, $stderr) = ('', '', '');
+$h = IPC::Run::start(
+	[ 'psql', '--no-psqlrc', '--command' => "\\lo_import '$lo_file'" ],
+	'<' => \$stdin,
+	'>' => \$stdout,
+	'2>' => \$stderr);
+$node->poll_query_until('postgres',
+	q{SELECT count(*) > 0 FROM pg_locks WHERE relation = 'pg_largeobject_metadata'::regclass AND NOT granted;}
+) or die "timed out";
+
+$h->signal('INT');
+
+# Wait for the cancel to be processed before releasing the lock, so that
+# \lo_import cannot succeed because of that.
+$node->poll_query_until('postgres',
+	q{SELECT count(*) = 0 FROM pg_locks WHERE relation = 'pg_largeobject_metadata'::regclass AND NOT granted;}
+) or die "timed out";
+finish $h;
+$locker->query_safe('ROLLBACK;');
+$locker->quit;
+
+like(
+	$stderr,
+	qr/canceling statement due to user request/,
+	'\lo_import was canceled');
+
 done_testing();
