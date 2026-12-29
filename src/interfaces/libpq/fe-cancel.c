@@ -336,6 +336,14 @@ PQcancelErrorMessage(const PGcancelConn *cancelConn)
 void
 PQcancelReset(PGcancelConn *cancelConn)
 {
+	/*
+	 * If PQcancelCreate failed, there's nothing to reuse.  Keep the original
+	 * error, so that later attempts still report why.  The address is the
+	 * last thing that PQcancelCreate sets up.
+	 */
+	if (!cancelConn || !cancelConn->conn.addr)
+		return;
+
 	pqClosePGconn(&cancelConn->conn);
 	cancelConn->conn.status = CONNECTION_ALLOCATED;
 	cancelConn->conn.whichhost = 0;
