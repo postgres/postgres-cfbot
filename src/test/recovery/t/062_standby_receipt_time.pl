@@ -112,6 +112,32 @@ like($log, qr/conflict with recovery/, 'lagging standby cancels query');
 unlike($log, qr/recovery still waiting/,
 	'lagging standby cancels query without waiting');
 
+# An idle standby has not looked for new WAL for longer than the grace period.
+# If several chunks of WAL then arrive before the startup process gets to run,
+# they must not be taken to be as old as its last look.
+SKIP:
+{
+	skip "SIGSTOP not supported on Windows", 1 if $windows_os;
+
+	$load->query_safe('SELECT 1');
+	$node_primary->wait_for_replay_catchup($node_standby);
+	my $startup_pid = $node_standby->safe_psql('postgres',
+		"SELECT pid FROM pg_stat_activity WHERE backend_type = 'startup'");
+	$log = run_conflict(
+		sub {
+			sleep(7);
+			kill 'STOP', $startup_pid;
+		},
+		sub {
+			$node_primary->wait_for_catchup($node_standby, 'flush');
+			kill 'CONT', $startup_pid;
+		});
+	like(
+		$log,
+		qr/recovery still waiting after .*recovery conflict on snapshot.*conflict with recovery/s,
+		'idle standby waits before canceling');
+}
+
 $load->quit;
 $standby_session->quit;
 

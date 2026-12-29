@@ -4053,6 +4053,15 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 									 -1L,
 									 WAIT_EVENT_RECOVERY_WAL_STREAM);
 					ResetLatch(&XLogRecoveryCtl->recoveryWakeupLatch);
+
+					/*
+					 * We may have slept for long, but walreceiver wakes us as
+					 * soon as it has flushed something, so whatever we find
+					 * now arrived just now.  Without this, WAL that arrives
+					 * in two chunks after an idle period would look as old as
+					 * our last check before going to sleep.
+					 */
+					flushedUptoTime = GetCurrentTimestamp();
 					break;
 				}
 
