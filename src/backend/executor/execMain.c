@@ -3038,11 +3038,20 @@ EvalPlanQualBegin(EPQState *epqstate)
 
 			while (--i >= 0)
 			{
-				/* copy value if any, but not execPlan link */
-				recheckestate->es_param_exec_vals[i].value =
-					parentestate->es_param_exec_vals[i].value;
-				recheckestate->es_param_exec_vals[i].isnull =
-					parentestate->es_param_exec_vals[i].isnull;
+				/*
+				 * Copy value if any, but not execPlan link. Skip output
+				 * parameters of InitPlans that have not yet been evaluated in
+				 * the parent EState, since recheckestate may have already
+				 * evaluated its own copy of such an InitPlan and cleared its
+				 * execPlan link.
+				 */
+				if (parentestate->es_param_exec_vals[i].execPlan == NULL)
+				{
+					recheckestate->es_param_exec_vals[i].value =
+						parentestate->es_param_exec_vals[i].value;
+					recheckestate->es_param_exec_vals[i].isnull =
+						parentestate->es_param_exec_vals[i].isnull;
+				}
 			}
 		}
 
@@ -3125,11 +3134,12 @@ EvalPlanQualStart(EPQState *epqstate, Plan *planTree)
 		 * InitPlans would have been evaluated before reaching EvalPlanQual.)
 		 *
 		 * This will not touch output params of InitPlans that occur somewhere
-		 * within the subplan tree, only those that are attached to the
-		 * ModifyTable node or above it and are referenced within the subplan.
-		 * That's OK though, because the planner would only attach such
-		 * InitPlans to a lower-level SubqueryScan node, and EPQ execution
-		 * will not descend into a SubqueryScan.
+		 * within the child plan tree or inside a SubPlan, only those that are
+		 * attached to the ModifyTable or LockRows node or above it and are
+		 * referenced within the child plan tree. That's OK though, because
+		 * lower-level InitPlans get their own execPlan links set up in
+		 * rcestate when ExecInitNode() initializes the subplans and planTree
+		 * below.
 		 *
 		 * The EState's per-output-tuple econtext is sufficiently short-lived
 		 * for this, since it should get reset before there is any chance of

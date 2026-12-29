@@ -1096,6 +1096,29 @@ id|value
 (1 row)
 
 
+starting permutation: updateforscip subplancip c1 c2 read
+step updateforscip: 
+	UPDATE accounts SET balance = balance + 100;
+
+step subplancip: 
+	UPDATE accounts SET balance = balance + 10
+	WHERE balance = 600
+	   OR (SELECT count(*) FROM parttbl
+	       WHERE parttbl.a = (SELECT id FROM table_a LIMIT 1)
+	         AND (SELECT value FROM table_a LIMIT 1) = 'tableAValue'
+	         AND accounts.accountid <> '') > 0;
+ <waiting ...>
+step c1: COMMIT;
+step subplancip: <... completed>
+step c2: COMMIT;
+step read: SELECT * FROM accounts ORDER BY accountid;
+accountid|balance|balance2
+---------+-------+--------
+checking |    710|    1420
+savings  |    710|    1420
+(2 rows)
+
+
 starting permutation: wrtwcte readwcte c1 c2
 step wrtwcte: UPDATE table_a SET value = 'tableAValue2' WHERE id = 1;
 step readwcte: 

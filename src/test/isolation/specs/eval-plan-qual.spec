@@ -155,6 +155,9 @@ step updateforss	{
 step updateforcip	{
 	UPDATE table_a SET value = NULL WHERE id = 1;
 }
+step updateforscip	{
+	UPDATE accounts SET balance = balance + 100;
+}
 
 # these tests exercise mark/restore during EPQ recheck, cf bug #15032
 
@@ -244,6 +247,14 @@ step updateforcip2	{
 step updateforcip3	{
 	WITH d(val) AS (SELECT text 'newValue' FROM generate_series(1,1))
 	UPDATE table_a SET value = COALESCE(value, (SELECT val FROM d)) WHERE id = 1;
+}
+step subplancip	{
+	UPDATE accounts SET balance = balance + 10
+	WHERE balance = 600
+	   OR (SELECT count(*) FROM parttbl
+	       WHERE parttbl.a = (SELECT id FROM table_a LIMIT 1)
+	         AND (SELECT value FROM table_a LIMIT 1) = 'tableAValue'
+	         AND accounts.accountid <> '') > 0;
 }
 step wrtwcte	{ UPDATE table_a SET value = 'tableAValue2' WHERE id = 1; }
 step wrjt	{ UPDATE jointest SET data = 42 WHERE id = 7; }
@@ -413,6 +424,8 @@ permutation wx2_ext partiallock_ext c2 c1 read_ext
 permutation updateforss readforss c1 c2
 permutation updateforcip updateforcip2 c1 c2 read_a
 permutation updateforcip updateforcip3 c1 c2 read_a
+# test conditional InitPlans inside a correlated SubPlan across multiple EPQ rechecks
+permutation updateforscip subplancip c1 c2 read
 permutation wrtwcte readwcte c1 c2
 permutation wrjt selectjoinforupdate c2 c1
 permutation wrjt selectresultforupdate c2 c1
