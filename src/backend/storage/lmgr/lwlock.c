@@ -1511,10 +1511,11 @@ LWLockConflictsWithVar(LWLock *lock, pg_atomic_uint64 *valptr, uint64 oldval,
 	/*
 	 * Test first to see if it the slot is free right now.
 	 *
-	 * XXX: the unique caller of this routine, WaitXLogInsertionsToFinish()
-	 * via LWLockWaitForVar(), uses an implied barrier with a spinlock before
-	 * this, so we don't need a memory barrier here as far as the current
-	 * usage is concerned.  But that might not be safe in general.
+	 * XXX: the unique caller of this routine, WaitXLogInsertionsToFinish(),
+	 * reads the insert position through GetInsertCurrBytePos(), which issues
+	 * an explicit read barrier before this, so we don't need a memory barrier
+	 * here as far as the current usage is concerned.  But that might not be
+	 * safe in general.
 	 */
 	mustwait = (pg_atomic_read_u32(&lock->state) & LW_VAL_EXCLUSIVE) != 0;
 

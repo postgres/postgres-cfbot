@@ -398,28 +398,220 @@ typedef union WALInsertLockPadded
 static SessionBackupState sessionBackupState = SESSION_BACKUP_NONE;
 
 /*
- * Shared state data for WAL insertion.
+ * A pair of 64-bit positions that must be updated together as one unit.
+ *
+ * The two words are always written as a unit, and the layout is the same
+ * either way -- 16 bytes, two 64-bit words -- so the shared-memory image does
+ * not depend on which of the two paths below is compiled.
  */
+
+/*
+ * A snapshot of a pair, as read by XLogPairRead(), and the value a caller
+ * fills in before committing it back.
+ */
+typedef struct XLogPair
+{
+	uint64		first;
+	uint64		second;
+} XLogPair;
+
+/*
+ * Bracket a read-modify-write of a pair, the way PG_TRY() and PG_CATCH()
+ * bracket a protected block.
+ *
+ * XLOG_PAIR_BEGIN() opens the critical section and reads the pair into _pos;
+ * the caller then computes the new value; XLOG_PAIR_COMMIT() commits it and
+ * closes the section.  Everything else -- the retry loop and its backoff, or
+ * the lock -- stays inside the two macros.
+ *
+ * The pair is written with a single 128-bit compare-exchange where the
+ * platform provides one, and otherwise under a lock bit.  Define
+ * XLOG_FORCE_EMULATED_PAIR to exercise the latter even where the native path
+ * is available, for testing.
+ */
+#if defined(PG_HAVE_ATOMIC_PAIR128_SUPPORT) && !defined(XLOG_FORCE_EMULATED_PAIR)
+
+/* On this path the pair is one 128-bit atomic object. */
+typedef pg_atomic_pair128 XLogAtomicPair;
+
+/* Initialize a pair before any concurrent use. */
+static inline void
+XLogPairInit(XLogAtomicPair *pair, uint64 first, uint64 second)
+{
+	pg_atomic_init_pair128_impl(pair, first, second);
+}
+
+/*
+ * Read a pair.  The two words are read separately and need not form a
+ * consistent snapshot: the caller compares what it read against the new value
+ * when it commits, so a torn read only costs a retry.
+ */
+static inline XLogPair
+XLogPairRead(XLogAtomicPair *pair)
+{
+	XLogPair	pos;
+
+	pos.first = pg_atomic_read_pair128_first_impl(pair);
+	pos.second = pg_atomic_read_pair128_second_impl(pair);
+
+	return pos;
+}
+
+/*
+ * On this path the commit can fail, so the calculation between the two macros
+ * runs again after every failed attempt and must recompute from _pos rather
+ * than accumulate.  A failed compare-exchange stores the value the pair holds
+ * now back into _pos, which is what the next attempt compares against;
+ * without that the loop would keep testing a stale value forever.
+ *
+ * A failed compare-exchange blocks no one, so the retry backs off with PAUSE
+ * instead of sleeping.  The window doubles with each attempt up to this cap;
+ * wider caps measured worse under contention.
+ */
+#define XLOG_PAIR_MAX_BACKOFF 4
+
+#define XLOG_PAIR_BEGIN(_pair, _pos) \
+	do { \
+		int			_backoff = 0; \
+		\
+		(_pos) = XLogPairRead(_pair); \
+		for (;;) \
+		{
+
+#define XLOG_PAIR_COMMIT(_pair, _pos, _newpos) \
+			if (pg_atomic_compare_exchange_pair128_impl(_pair, \
+														&(_pos).first, \
+														&(_pos).second, \
+														(_newpos).first, \
+														(_newpos).second)) \
+				break; \
+			for (int _i = 1 << _backoff; _i > 0; _i--) \
+				SPIN_DELAY(); \
+			if (_backoff < XLOG_PAIR_MAX_BACKOFF) \
+				_backoff++; \
+		} \
+	} while (0)
+
+#else							/* !PG_HAVE_ATOMIC_PAIR128_SUPPORT */
+
+/*
+ * Without a native compare-exchange the two words are written under a lock
+ * bit, kept in `second`: positions are always MAXALIGN-aligned, so bit 0 is
+ * always zero and free to use.  XLogPairRead() masks the bit off, so readers
+ * see the position alone, and nothing outside the pair's own update path has
+ * any other reason to touch `second`.
+ */
+typedef struct XLogAtomicPair
+{
+	pg_atomic_uint64 first;
+	pg_atomic_uint64 second;
+} XLogAtomicPair;
+
+#define XLOG_PAIR_LOCKBIT ((uint64) 1)
+
+/* Initialize a pair before any concurrent use. */
+static inline void
+XLogPairInit(XLogAtomicPair *pair, uint64 first, uint64 second)
+{
+	pg_atomic_init_u64(&pair->first, first);
+	pg_atomic_init_u64(&pair->second, second);
+}
+
+/*
+ * Read a pair.  The lock bit is masked off, so `second` always holds the
+ * position alone.
+ */
+static inline XLogPair
+XLogPairRead(XLogAtomicPair *pair)
+{
+	XLogPair	pos;
+
+	pos.first = pg_atomic_read_u64(&pair->first);
+	pos.second = pg_atomic_read_u64(&pair->second) & ~XLOG_PAIR_LOCKBIT;
+
+	return pos;
+}
+
+/*
+ * Take the pair lock by setting the lock bit in `second`, spinning with
+ * backoff until it can be taken.  Returns holding the lock, which
+ * XLogPairCommit() releases.  This follows the LWLockWaitListLock() idiom:
+ * try once with an atomic fetch-or, and only then spin, re-reading until the
+ * holder releases before retrying the acquire.
+ *
+ * Unlike the native path, a waiter here can face a long wait: the holder is
+ * not spinning on a value but performing the update, so the backoff grows all
+ * the way to a sleep, as in the spinlock this replaces.
+ */
+pg_noinline static void
+XLogPairLock(XLogAtomicPair *pair)
+{
+	uint64		old;
+	SpinDelayStatus delayStatus;
+
+	init_local_spin_delay(&delayStatus);
+	for (;;)
+	{
+		old = pg_atomic_fetch_or_u64(&pair->second, XLOG_PAIR_LOCKBIT);
+		if (!(old & XLOG_PAIR_LOCKBIT))
+			break;				/* got the lock */
+
+		/* Spin until the holder releases, then retry the acquire. */
+		while (old & XLOG_PAIR_LOCKBIT)
+		{
+			perform_spin_delay(&delayStatus);
+			old = pg_atomic_read_u64(&pair->second);
+		}
+	}
+	finish_spin_delay(&delayStatus);
+}
+
+/*
+ * Store the new pair and release the lock.  The lock is held, so the pair
+ * cannot have moved and the store cannot fail.  `second` is written last,
+ * which both publishes it and clears the lock bit, and the write barrier
+ * keeps `first` visible before the lock goes away.  Overwriting `second`
+ * outright is safe because every other writer spins on the lock bit, so there
+ * is no read-modify-write to lose.
+ */
+static inline void
+XLogPairCommit(XLogAtomicPair *pair, XLogPair newpos)
+{
+	Assert((newpos.second & XLOG_PAIR_LOCKBIT) == 0);
+
+	pg_atomic_write_u64(&pair->first, newpos.first);
+
+	pg_write_barrier();
+
+	pg_atomic_write_u64(&pair->second, newpos.second);
+}
+
+/*
+ * The lock is held across the whole update, so there is no retry loop here at
+ * all, and _pos is only what the caller read under the lock.
+ */
+#define XLOG_PAIR_BEGIN(_pair, _pos) \
+	do { \
+		XLogPairLock(_pair); \
+		(_pos) = XLogPairRead(_pair);
+
+#define XLOG_PAIR_COMMIT(_pair, _pos, _newpos) \
+		XLogPairCommit(_pair, (_newpos)); \
+	} while (0)
+
+#endif							/* PG_HAVE_ATOMIC_PAIR128_SUPPORT */
+
+/* Shared state data for WAL insertion. */
 typedef struct XLogCtlInsert
 {
-	slock_t		insertpos_lck;	/* protects CurrBytePos and PrevBytePos */
+	XLogAtomicPair CurrPrevPos;
 
 	/*
-	 * CurrBytePos is the end of reserved WAL. The next record will be
-	 * inserted at that position. PrevBytePos is the start position of the
-	 * previously inserted (or rather, reserved) record - it is copied to the
-	 * prev-link of the next record. These are stored as "usable byte
-	 * positions" rather than XLogRecPtrs (see XLogBytePosToRecPtr()).
-	 */
-	uint64		CurrBytePos;
-	uint64		PrevBytePos;
-
-	/*
-	 * Make sure the above heavily-contended spinlock and byte positions are
-	 * on their own cache line. In particular, the RedoRecPtr and full page
-	 * write variables below should be on a different cache line. They are
-	 * read on every WAL insertion, but updated rarely, and we don't want
-	 * those reads to steal the cache line containing Curr/PrevBytePos.
+	 * Make sure the above heavily-contended reservation state is on its own
+	 * cache line. In particular, the RedoRecPtr and full page write variables
+	 * below should be on a different cache line. They are read on every WAL
+	 * insertion, but updated rarely, and we don't want those reads to steal
+	 * the cache line containing Curr/PrevBytePos.
 	 */
 	char		pad[PG_CACHE_LINE_SIZE];
 
@@ -450,6 +642,23 @@ typedef struct XLogCtlInsert
 	 */
 	WALInsertLockPadded *WALInsertLocks;
 } XLogCtlInsert;
+
+/*
+ * Read CurrBytePos without needing a snapshot of both reservation positions.
+ *
+ * The read barrier orders this load against the WAL buffer contents that were
+ * written before CurrBytePos advanced.  The reservation no longer runs under a
+ * spinlock, so that ordering is no longer implied by a lock acquire/release
+ * and must be stated explicitly; see also the note in LWLockConflictsWithVar().
+ */
+static inline uint64
+GetInsertCurrBytePos(XLogCtlInsert *Insert)
+{
+	uint64		bytepos = XLogPairRead(&Insert->CurrPrevPos).first;
+
+	pg_read_barrier();
+	return bytepos;
+}
 
 /*
  * Total shared-memory state for XLOG.
@@ -882,8 +1091,8 @@ XLogInsertRecord(XLogRecData *rdata,
 	 * record to the shared WAL buffer cache is a two-step process:
 	 *
 	 * 1. Reserve the right amount of space from the WAL. The current head of
-	 *	  reserved space is kept in Insert->CurrBytePos, and is protected by
-	 *	  insertpos_lck.
+	 *	  reserved space is advanced together with the previous record's start,
+	 *	  using a 128-bit CAS or a spinlock.
 	 *
 	 * 2. Copy the record to the reserved WAL space. This involves finding the
 	 *	  correct WAL buffer containing the reserved space, and copying the
@@ -1192,8 +1401,8 @@ XLogInsertRecord(XLogRecData *rdata,
  *
  * This is the performance critical part of XLogInsert that must be serialized
  * across backends. The rest can happen mostly in parallel. Try to keep this
- * section as short as possible, insertpos_lck can be heavily contended on a
- * busy system.
+ * section as short as possible, since reservation can be heavily contended
+ * on a busy system.
  *
  * NB: The space calculation here must match the code in CopyXLogRecordToWAL,
  * where we actually copy the record to the reserved space.
@@ -1208,8 +1417,9 @@ ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos, XLogRecPtr *EndPos,
 {
 	XLogCtlInsert *Insert = &XLogCtl->Insert;
 	uint64		startbytepos;
-	uint64		endbytepos;
 	uint64		prevbytepos;
+	XLogPair	pos;
+	XLogPair	newpos;
 
 	size = MAXALIGN(size);
 
@@ -1217,27 +1427,26 @@ ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos, XLogRecPtr *EndPos,
 	Assert(size > SizeOfXLogRecord);
 
 	/*
-	 * The duration the spinlock needs to be held is minimized by minimizing
-	 * the calculations that have to be done while holding the lock. The
-	 * current tip of reserved WAL is kept in CurrBytePos, as a byte position
-	 * that only counts "usable" bytes in WAL, that is, it excludes all WAL
-	 * page headers. The mapping between "usable" byte positions and physical
-	 * positions (XLogRecPtrs) can be done outside the locked region, and
-	 * because the usable byte position doesn't include any headers, reserving
-	 * X bytes from WAL is almost as simple as "CurrBytePos += X".
+	 * Keep calculations outside the serialized reservation step where
+	 * possible. The current tip of reserved WAL is kept in CurrBytePos, as a
+	 * byte position that only counts "usable" bytes in WAL, that is, it
+	 * excludes all WAL page headers. The mapping between "usable" byte
+	 * positions and physical positions (XLogRecPtrs) can be done after
+	 * reserving the bytes, and because the usable byte position doesn't
+	 * include any headers, reserving X bytes from WAL is almost as simple as
+	 * "CurrBytePos += X".
 	 */
-	SpinLockAcquire(&Insert->insertpos_lck);
+	XLOG_PAIR_BEGIN(&Insert->CurrPrevPos, pos);
 
-	startbytepos = Insert->CurrBytePos;
-	endbytepos = startbytepos + size;
-	prevbytepos = Insert->PrevBytePos;
-	Insert->CurrBytePos = endbytepos;
-	Insert->PrevBytePos = startbytepos;
+	startbytepos = pos.first;
+	prevbytepos = pos.second;
+	newpos.second = startbytepos;
+	newpos.first = startbytepos + size;
 
-	SpinLockRelease(&Insert->insertpos_lck);
+	XLOG_PAIR_COMMIT(&Insert->CurrPrevPos, pos, newpos);
 
 	*StartPos = XLogBytePosToRecPtr(startbytepos);
-	*EndPos = XLogBytePosToEndRecPtr(endbytepos);
+	*EndPos = XLogBytePosToEndRecPtr(newpos.first);
 	*PrevPtr = XLogBytePosToRecPtr(prevbytepos);
 
 	/*
@@ -1245,7 +1454,7 @@ ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos, XLogRecPtr *EndPos,
 	 * XLogRecPtrs work consistently in both directions.
 	 */
 	Assert(XLogRecPtrToBytePos(*StartPos) == startbytepos);
-	Assert(XLogRecPtrToBytePos(*EndPos) == endbytepos);
+	Assert(XLogRecPtrToBytePos(*EndPos) == newpos.first);
 	Assert(XLogRecPtrToBytePos(*PrevPtr) == prevbytepos);
 }
 
@@ -1263,52 +1472,56 @@ ReserveXLogSwitch(XLogRecPtr *StartPos, XLogRecPtr *EndPos, XLogRecPtr *PrevPtr)
 {
 	XLogCtlInsert *Insert = &XLogCtl->Insert;
 	uint64		startbytepos;
-	uint64		endbytepos;
 	uint64		prevbytepos;
+	uint64		segleft;
 	uint32		size = MAXALIGN(SizeOfXLogRecord);
 	XLogRecPtr	ptr;
-	uint32		segleft;
+	XLogRecPtr	endptr;
+	XLogPair	pos;
+	XLogPair	newpos;
 
 	/*
-	 * These calculations are a bit heavy-weight to be done while holding a
-	 * spinlock, but since we're holding all the WAL insertion locks, there
-	 * are no other inserters competing for it. GetXLogInsertRecPtr() does
-	 * compete for it, but that's not called very frequently.
+	 * Holding all the WAL insertion locks excludes other reserving inserters,
+	 * so CurrBytePos cannot move under us.  If it is already at the beginning
+	 * of a segment there is nothing to reserve, and we can return without
+	 * touching the reservation pair at all.
 	 */
-	SpinLockAcquire(&Insert->insertpos_lck);
-
-	startbytepos = Insert->CurrBytePos;
-
+	startbytepos = XLogPairRead(&Insert->CurrPrevPos).first;
 	ptr = XLogBytePosToEndRecPtr(startbytepos);
 	if (XLogSegmentOffset(ptr, wal_segment_size) == 0)
 	{
-		SpinLockRelease(&Insert->insertpos_lck);
 		*EndPos = *StartPos = ptr;
 		return false;
 	}
 
-	endbytepos = startbytepos + size;
-	prevbytepos = Insert->PrevBytePos;
+	/*
+	 * Reserve the log-switch record, consuming the rest of the segment.
+	 */
+	XLOG_PAIR_BEGIN(&Insert->CurrPrevPos, pos);
 
-	*StartPos = XLogBytePosToRecPtr(startbytepos);
-	*EndPos = XLogBytePosToEndRecPtr(endbytepos);
+	startbytepos = pos.first;
+	prevbytepos = pos.second;
+	newpos.second = startbytepos;
+	newpos.first = startbytepos + size;
 
-	segleft = wal_segment_size - XLogSegmentOffset(*EndPos, wal_segment_size);
+	endptr = XLogBytePosToEndRecPtr(newpos.first);
+	segleft = wal_segment_size -
+		XLogSegmentOffset(endptr, wal_segment_size);
 	if (segleft != wal_segment_size)
 	{
-		/* consume the rest of the segment */
-		*EndPos += segleft;
-		endbytepos = XLogRecPtrToBytePos(*EndPos);
+		/* Consume the rest of the segment. */
+		endptr += segleft;
+		newpos.first = XLogRecPtrToBytePos(endptr);
 	}
-	Insert->CurrBytePos = endbytepos;
-	Insert->PrevBytePos = startbytepos;
 
-	SpinLockRelease(&Insert->insertpos_lck);
+	XLOG_PAIR_COMMIT(&Insert->CurrPrevPos, pos, newpos);
 
+	*StartPos = XLogBytePosToRecPtr(startbytepos);
+	*EndPos = endptr;
 	*PrevPtr = XLogBytePosToRecPtr(prevbytepos);
 
 	Assert(XLogSegmentOffset(*EndPos, wal_segment_size) == 0);
-	Assert(XLogRecPtrToBytePos(*EndPos) == endbytepos);
+	Assert(XLogRecPtrToBytePos(*EndPos) == newpos.first);
 	Assert(XLogRecPtrToBytePos(*StartPos) == startbytepos);
 	Assert(XLogRecPtrToBytePos(*PrevPtr) == prevbytepos);
 
@@ -1620,9 +1833,7 @@ WaitXLogInsertionsToFinish(XLogRecPtr upto)
 		return inserted;
 
 	/* Read the current insert position */
-	SpinLockAcquire(&Insert->insertpos_lck);
-	bytepos = Insert->CurrBytePos;
-	SpinLockRelease(&Insert->insertpos_lck);
+	bytepos = GetInsertCurrBytePos(Insert);
 	reservedUpto = XLogBytePosToEndRecPtr(bytepos);
 
 	/*
@@ -5654,7 +5865,7 @@ XLOGShmemInit(void *arg)
 	XLogCtl->data_checksum_is_local = ControlFile->data_checksum_is_local;
 	SetLocalDataChecksumState(XLogCtl->data_checksum_version);
 
-	SpinLockInit(&XLogCtl->Insert.insertpos_lck);
+	XLogPairInit(&XLogCtl->Insert.CurrPrevPos, 0, 0);
 	SpinLockInit(&XLogCtl->info_lck);
 	pg_atomic_init_u64(&XLogCtl->logInsertResult, InvalidXLogRecPtr);
 	pg_atomic_init_u64(&XLogCtl->logWriteResult, InvalidXLogRecPtr);
@@ -6741,8 +6952,9 @@ StartupXLOG(void)
 	 * previous incarnation.
 	 */
 	Insert = &XLogCtl->Insert;
-	Insert->PrevBytePos = XLogRecPtrToBytePos(endOfRecoveryInfo->lastRec);
-	Insert->CurrBytePos = XLogRecPtrToBytePos(EndOfLog);
+	XLogPairInit(&Insert->CurrPrevPos,
+				 XLogRecPtrToBytePos(EndOfLog),
+				 XLogRecPtrToBytePos(endOfRecoveryInfo->lastRec));
 
 	/*
 	 * Tricky point here: lastPage contains the *last* block that the LastRec
@@ -7852,7 +8064,7 @@ CreateCheckPoint(int flags)
 
 	if (shutdown)
 	{
-		XLogRecPtr	curInsert = XLogBytePosToRecPtr(Insert->CurrBytePos);
+		XLogRecPtr	curInsert = XLogBytePosToRecPtr(GetInsertCurrBytePos(Insert));
 
 		/*
 		 * Compute new REDO record ptr = location of next XLOG record.
@@ -10662,9 +10874,7 @@ GetXLogInsertRecPtr(void)
 	XLogCtlInsert *Insert = &XLogCtl->Insert;
 	uint64		current_bytepos;
 
-	SpinLockAcquire(&Insert->insertpos_lck);
-	current_bytepos = Insert->CurrBytePos;
-	SpinLockRelease(&Insert->insertpos_lck);
+	current_bytepos = GetInsertCurrBytePos(Insert);
 
 	return XLogBytePosToRecPtr(current_bytepos);
 }
@@ -10678,9 +10888,7 @@ GetXLogInsertEndRecPtr(void)
 	XLogCtlInsert *Insert = &XLogCtl->Insert;
 	uint64		current_bytepos;
 
-	SpinLockAcquire(&Insert->insertpos_lck);
-	current_bytepos = Insert->CurrBytePos;
-	SpinLockRelease(&Insert->insertpos_lck);
+	current_bytepos = GetInsertCurrBytePos(Insert);
 
 	return XLogBytePosToEndRecPtr(current_bytepos);
 }
