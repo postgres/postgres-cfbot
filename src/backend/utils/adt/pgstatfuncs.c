@@ -1993,6 +1993,54 @@ pg_stat_get_log_messages(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Returns statistics about server log messages of a backend with given PID.
+ */
+Datum
+pg_stat_get_backend_log_messages(PG_FUNCTION_ARGS)
+{
+	int			pid;
+	ReturnSetInfo *rsinfo;
+	PGPROC	   *proc;
+	ProcNumber	procnum;
+	PgBackendStatus *beentry;
+	PgStat_LogMsgBackendStats *stats;
+
+	InitMaterializedSRF(fcinfo, 0);
+	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	pid = PG_GETARG_INT32(0);
+
+	proc = BackendPidGetProc(pid);
+
+	if (!proc)
+		proc = AuxiliaryPidGetProc(pid);
+	if (!proc)
+		return (Datum) 0;
+
+	procnum = GetNumberFromPGProc(proc);
+	beentry = pgstat_get_beentry_by_proc_number(procnum);
+
+	if (!beentry || beentry->st_procpid != pid)
+		return (Datum) 0;
+
+	stats = pgstat_fetch_stat_backend_logmsg(procnum);
+
+	if (!stats)
+		return (Datum) 0;
+
+	for (int i = 0; i < stats->num_entries; i++)
+	{
+		PgStat_LogMsgBackendEntry *entry = &stats->entries[i];
+
+		pg_stat_log_messages_put_tuple(rsinfo, beentry->st_backendType,
+									   &entry->key, entry->count,
+									   stats->stat_reset_timestamp);
+	}
+
+	return (Datum) 0;
+}
+
+/*
  * Returns the number of log messages that could not be attributed to a
  * combination in the log message statistics.
  */
@@ -2319,13 +2367,14 @@ pg_stat_reset_backend_stats(PG_FUNCTION_ARGS)
 	procNumber = GetNumberFromPGProc(proc);
 
 	/*
-	 * Accumulate the backend's WAL, lock and I/O stats into the global stats,
-	 * then zero the entries.
+	 * Accumulate the backend's WAL, lock, I/O and log message stats into the
+	 * global stats, then zero the entries.
 	 */
 	ts = GetCurrentTimestamp();
 	pgstat_wal_reset_backend_cb(procNumber, ts);
 	pgstat_lock_reset_backend_cb(procNumber, ts);
 	pgstat_io_reset_backend_cb(procNumber, ts);
+	pgstat_logmsg_reset_backend_cb(procNumber, ts);
 
 	PG_RETURN_VOID();
 }

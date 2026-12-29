@@ -1319,6 +1319,9 @@ GRANT EXECUTE ON FUNCTION pg_stat_get_log_messages() TO pg_read_all_stats;
 REVOKE EXECUTE ON FUNCTION pg_stat_get_log_messages_dropped() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION pg_stat_get_log_messages_dropped() TO pg_read_all_stats;
 
+REVOKE EXECUTE ON FUNCTION pg_stat_get_backend_log_messages(int4) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pg_stat_get_backend_log_messages(int4) TO pg_read_all_stats;
+
 CREATE VIEW pg_stat_wal AS
     SELECT
         w.wal_records,

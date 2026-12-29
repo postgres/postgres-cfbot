@@ -748,11 +748,22 @@ SELECT pg_stat_force_next_flush();
 SELECT count(*), sum(count) FROM pg_stat_log_messages
   WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
 
+-- The process itself only shows the ones in its per-backend entry
+SELECT count(*), min(backend_type) AS backend_type
+  FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+
+-- Resetting the statistics of the process does not affect the view
+SELECT pg_stat_reset_backend_stats(pg_backend_pid());
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
+
 -- Test log message statistics privileges: pg_read_all_stats is required
 CREATE ROLE regress_stats_logmsg;
 SET ROLE regress_stats_logmsg;
 SELECT count(*) FROM pg_stat_log_messages;
 SELECT pg_stat_get_log_messages_dropped();
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
 RESET ROLE;
 GRANT pg_read_all_stats TO regress_stats_logmsg;
 SET ROLE regress_stats_logmsg;

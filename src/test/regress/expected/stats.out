@@ -1624,6 +1624,34 @@ SELECT count(*), sum(count) FROM pg_stat_log_messages
     40 |  40
 (1 row)
 
+-- The process itself only shows the ones in its per-backend entry
+SELECT count(*), min(backend_type) AS backend_type
+  FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+ count |  backend_type  
+-------+----------------
+    32 | client backend
+(1 row)
+
+-- Resetting the statistics of the process does not affect the view
+SELECT pg_stat_reset_backend_stats(pg_backend_pid());
+ pg_stat_reset_backend_stats 
+-----------------------------
+ 
+(1 row)
+
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
+ count | sum 
+-------+-----
+    40 |  40
+(1 row)
+
 -- Test log message statistics privileges: pg_read_all_stats is required
 CREATE ROLE regress_stats_logmsg;
 SET ROLE regress_stats_logmsg;
@@ -1631,6 +1659,8 @@ SELECT count(*) FROM pg_stat_log_messages;
 ERROR:  permission denied for view pg_stat_log_messages
 SELECT pg_stat_get_log_messages_dropped();
 ERROR:  permission denied for function pg_stat_get_log_messages_dropped
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+ERROR:  permission denied for function pg_stat_get_backend_log_messages
 RESET ROLE;
 GRANT pg_read_all_stats TO regress_stats_logmsg;
 SET ROLE regress_stats_logmsg;

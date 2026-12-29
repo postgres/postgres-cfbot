@@ -333,6 +333,17 @@ pgstat_fetch_stat_logmsg(void)
 	return &pgStatLocal.snapshot.logmsg;
 }
 
+/*
+ * Support function for the SQL-callable pgstat* functions. Returns a pointer
+ * to the log message statistics of one process, or NULL if it has none.
+ */
+PgStat_LogMsgBackendStats *
+pgstat_fetch_stat_backend_logmsg(ProcNumber procnum)
+{
+	return (PgStat_LogMsgBackendStats *)
+		pgstat_fetch_per_backend(PGSTAT_KIND_LOGMSG, procnum);
+}
+
 void
 pgstat_logmsg_init_shmem_cb(void *stats)
 {
@@ -465,4 +476,35 @@ pgstat_logmsg_per_backend_acc_cb(void *dst, void *entry)
 	}
 
 	stats->n_dropped += e->stats.n_dropped;
+}
+
+/*
+ * Reset the per-backend log message stats of one process, keeping its counts
+ * in the global stats.
+ */
+void
+pgstat_logmsg_reset_backend_cb(ProcNumber procnum, TimestampTz ts)
+{
+	PgStatShared_LogMsg *shmem = &pgStatLocal.shmem->logmsg;
+	PgStatShared_LogMsgBackendEntry *entry;
+
+	entry = (PgStatShared_LogMsgBackendEntry *) pgstat_get_per_backend_entry(PGSTAT_KIND_LOGMSG, procnum);
+	if (entry == NULL)
+		return;
+
+	LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
+	LWLockAcquire(&entry->header.lock, LW_EXCLUSIVE);
+
+	if (entry->header.backend_type != B_INVALID)
+	{
+		pgstat_logmsg_per_backend_acc_cb(&shmem->stats, entry);
+
+		entry->stats.num_entries = 0;
+		entry->stats.n_dropped = 0;
+		entry->stats.stat_reset_timestamp = ts;
+		shmem->generation++;
+	}
+
+	LWLockRelease(&entry->header.lock);
+	LWLockRelease(&shmem->lock);
 }

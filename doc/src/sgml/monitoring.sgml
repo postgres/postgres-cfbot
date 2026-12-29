@@ -6020,6 +6020,30 @@ description | Waiting for a newly initialized WAL file to reach durable storage
       </row>
 
       <row>
+       <entry id="pg-stat-get-backend-log-messages" role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_stat_get_backend_log_messages</primary>
+        </indexterm>
+        <function>pg_stat_get_backend_log_messages</function> ( <type>integer</type> )
+        <returnvalue>setof record</returnvalue>
+       </para>
+       <para>
+        Returns statistics about the messages emitted to the server log by the
+        backend with the specified process ID. The output fields are the same
+        as the ones in the <structname>pg_stat_log_messages</structname> view,
+        except that there are no database and user names. At most 32
+        combinations of database, user, severity level, and SQLSTATE code are
+        tracked for each backend; messages for any further combinations are
+        only counted in the view.
+       </para>
+       <para>
+        This function is restricted to superusers and roles with privileges of
+        the <literal>pg_read_all_stats</literal> role by default, but other
+        users can be granted EXECUTE to run the function.
+       </para></entry>
+      </row>
+
+      <row>
        <entry id="pg-stat-get-backend-wal" role="func_table_entry"><para role="func_signature">
         <indexterm>
          <primary>pg_stat_get_backend_wal</primary>
@@ -6197,7 +6221,9 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         <listitem>
          <para>
           <literal>log_messages</literal>: Reset all the counters shown in the
-          <structname>pg_stat_log_messages</structname> view.
+          <structname>pg_stat_log_messages</structname> view, as well as
+          per-backend log message statistics returned by
+          <function>pg_stat_get_backend_log_messages</function>.
          </para>
         </listitem>
         <listitem>
@@ -6263,7 +6289,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
        </para>
        <para>
         Resets statistics for a single backend with the specified process ID
-        to zero.
+        to zero. This does not affect the totals shown in the cumulative
+        statistics views.
        </para>
        <para>
         This function is restricted to superusers by default, but other users
