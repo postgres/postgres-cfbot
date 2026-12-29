@@ -182,11 +182,20 @@ UPDATE "my_table" SET "a" = 5;
    </para>
 
    <para>
-    Quoted identifiers can contain any character, except the character
-    with code zero.  (To include a double quote, write two double quotes.)
+    Quoted identifiers can contain any character, except the characters
+    noted below.  (To include a double quote, write two double quotes.)
     This allows constructing table or column names that would
     otherwise not be possible, such as ones containing spaces or
     ampersands.  The length limitation still applies.
+   </para>
+
+   <para>
+    Identifiers cannot contain the character with the code zero or ASCII
+    control characters, that is, the characters with codes 1 through 31 and
+    127, except that tab, newline, and carriage return are allowed.  This
+    applies to all identifiers, including delimited identifiers and
+    identifiers written with Unicode escapes (see below).  Attempting to use
+    such a character is an error.
    </para>
 
    <para>

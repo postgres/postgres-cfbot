@@ -307,7 +307,13 @@ base_yylex(YYSTYPE *lvalp, YYLTYPE *llocp, core_yyscan_t yyscanner)
 
 			if (cur_token == UIDENT)
 			{
-				/* It's an identifier, so truncate as appropriate */
+				/* It's an identifier, so check and truncate as appropriate */
+				ScannerCallbackState scbstate;
+
+				setup_scanner_errposition_callback(&scbstate, yyscanner, *llocp);
+				check_identifier_chars(lvalp->core_yystype.str, strlen(lvalp->core_yystype.str));
+				cancel_scanner_errposition_callback(&scbstate);
+
 				truncate_identifier(lvalp->core_yystype.str,
 									strlen(lvalp->core_yystype.str),
 									true);

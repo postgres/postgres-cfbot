@@ -25,6 +25,7 @@
 #include "commands/defrem.h"
 #include "nodes/makefuncs.h"
 #include "parser/parse_type.h"
+#include "parser/scansup.h"
 #include "utils/fmgrprotos.h"
 
 /*
@@ -249,7 +250,13 @@ defGetQualifiedName(DefElem *def)
 		case T_List:
 			return (List *) def->arg;
 		case T_String:
-			/* Allow quoted name for backwards compatibility */
+
+			/*
+			 * Allow quoted name for backwards compatibility.  A string
+			 * literal has not been checked by the lexer for characters not
+			 * allowed in identifiers, so do that here.
+			 */
+			check_identifier_chars(strVal(def->arg), strlen(strVal(def->arg)));
 			return list_make1(def->arg);
 		default:
 			ereport(ERROR,

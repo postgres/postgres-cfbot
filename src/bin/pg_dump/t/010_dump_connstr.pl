@@ -20,16 +20,16 @@ $ENV{PGCLIENTENCODING} = 'LATIN1';
 
 # Create database and user names covering the range of LATIN1
 # characters, for use in a connection string by pg_dumpall.  Skip ','
-# because of pg_regress --create-role, skip [\n\r] because pg_dumpall
+# because of pg_regress --create-role, skip characters that
+# are not allowed in identifiers, skip [\n\r] because pg_dumpall
 # does not allow them.  We also skip many ASCII letters, to keep the
 # total number of tested characters to what will fit in four names.
 # The odds of finding something interesting by testing all ASCII letters
 # seem too small to justify the cycles of testing a fifth name.
 my $dbname1 =
 	'regression'
-  . generate_ascii_string(1, 9)
-  . generate_ascii_string(11, 12)
-  . generate_ascii_string(14, 33)
+  . generate_ascii_string(9, 9)
+  . generate_ascii_string(32, 33)
   . (
 	$PostgreSQL::Test::Utils::windows_os
 	? ''
@@ -38,7 +38,8 @@ my $dbname1 =
   . generate_ascii_string(45, 54);
 my $dbname2 = 'regression' . generate_ascii_string(55, 65)    # skip 'B'-'W'
   . generate_ascii_string(88, 99)                             # skip 'd'-'w'
-  . generate_ascii_string(120, 149);
+  . generate_ascii_string(120, 126)
+  . generate_ascii_string(128, 149);
 my $dbname3 = 'regression' . generate_ascii_string(150, 202);
 my $dbname4 = 'regression' . generate_ascii_string(203, 255);
 

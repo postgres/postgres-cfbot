@@ -19,11 +19,10 @@ $ENV{PGCLIENTENCODING} = 'LATIN1';
 # run the utilities' --all options over them.  Skip characters not
 # allowed in database names.
 my $dbname1 =
-	generate_ascii_string(1, 9)
-  . generate_ascii_string(11, 12)
-  . generate_ascii_string(14, 63);    # contains '='
+  generate_ascii_string(9, 9) . generate_ascii_string(32, 63);  # contains '='
 my $dbname2 =
-  generate_ascii_string(67, 129);     # skip 64-66 to keep length to 63
+	generate_ascii_string(66, 126)
+  . generate_ascii_string(128, 129);    # skip 64-65 to keep length to 63
 my $dbname3 = generate_ascii_string(130, 192);
 my $dbname4 = generate_ascii_string(193, 255);
 

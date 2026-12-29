@@ -25,7 +25,7 @@ sub generate_db
 	my $dbname = $prefix;
 	for my $i ($from_char .. $to_char)
 	{
-		next if $i == 7 || $i == 10 || $i == 13;    # skip BEL, LF, and CR
+		next if grep { $_ == $i } (0 .. 8, 10 .. 31, 127);    # skip disallowed characters
 		$dbname = $dbname . sprintf('%c', $i);
 	}
 

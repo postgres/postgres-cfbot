@@ -773,11 +773,15 @@ other			.
 				}
 <xd>{xdstop}	{
 					char	   *ident;
+					ScannerCallbackState scbstate;
 
 					BEGIN(INITIAL);
 					if (yyextra->literallen == 0)
 						yyerror("zero-length delimited identifier");
 					ident = litbufdup(yyscanner);
+					setup_scanner_errposition_callback(&scbstate, yyscanner, *(yylloc));
+					check_identifier_chars(ident, yyextra->literallen);
+					cancel_scanner_errposition_callback(&scbstate);
 					if (yyextra->literallen >= NAMEDATALEN)
 						truncate_identifier(ident, yyextra->literallen, true);
 					yylval->str = ident;

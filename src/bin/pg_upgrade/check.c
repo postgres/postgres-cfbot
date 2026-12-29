@@ -38,6 +38,7 @@ static void check_new_cluster_subscription_configuration(void);
 static void check_old_cluster_for_valid_slots(void);
 static void check_old_cluster_subscription_state(void);
 static void check_old_cluster_global_names(ClusterInfo *cluster);
+static void check_old_cluster_identifiers(ClusterInfo *cluster);
 static void check_for_oldestxid_consistency(ClusterInfo *cluster);
 
 /*
@@ -596,6 +597,14 @@ check_and_dump_old_cluster(void)
 	 * the old cluster.
 	 */
 	get_db_rel_and_slot_infos(&old_cluster);
+
+	/*
+	 * Validate the identifiers (object names) in the old cluster.  Version 20
+	 * and later do not allow certain characters (such as control characters)
+	 * in identifiers when the object is created.
+	 */
+	if (GET_MAJOR_VERSION(old_cluster.major_version) < 2000)
+		check_old_cluster_identifiers(&old_cluster);
 
 	init_tablespaces();
 
@@ -2603,6 +2612,173 @@ check_old_cluster_global_names(ClusterInfo *cluster)
 				 "rename these objects.\n"
 				 "A list of all objects with invalid names is in the file:\n"
 				 "    %s", output_path);
+	}
+	else
+		check_ok();
+}
+
+/*
+ * Write a name to a report file, with control characters and backslashes
+ * shown as \xNN so that the report is readable and unambiguous.
+ */
+static void
+fprint_escaped_name(FILE *fp, const char *name)
+{
+	for (const unsigned char *p = (const unsigned char *) name; *p; p++)
+	{
+		if (*p == '\\' || *p < 0x20 || *p == 0x7F)
+			fprintf(fp, "\\x%02X", *p);
+		else
+			fputc(*p, fp);
+	}
+}
+
+/*
+ * Callback function for processing results of query for
+ * check_old_cluster_identifiers()'s UpgradeTask.  If the query returned any
+ * rows (i.e., the check failed), write the details to the report file.
+ */
+static void
+process_old_cluster_identifiers(DbInfo *dbinfo, PGresult *res, void *arg)
+{
+	UpgradeTaskReport *report = (UpgradeTaskReport *) arg;
+	int			ntups = PQntuples(res);
+	int			i_colname = PQfnumber(res, "colname");
+	int			i_ident = PQfnumber(res, "ident");
+	int			i_objdesc = PQfnumber(res, "objdesc");
+
+	if (ntups == 0)
+		return;
+
+	if (report->file == NULL &&
+		(report->file = fopen_priv(report->path, "w")) == NULL)
+		pg_fatal("could not open file \"%s\": %m", report->path);
+
+	fprintf(report->file, "In database: ");
+	fprint_escaped_name(report->file, dbinfo->db_name);
+	fprintf(report->file, "\n");
+
+	for (int rowno = 0; rowno < ntups; rowno++)
+	{
+		fprintf(report->file, "  ");
+		fprint_escaped_name(report->file, PQgetvalue(res, rowno, i_objdesc));
+		fprintf(report->file, ": %s = \"", PQgetvalue(res, rowno, i_colname));
+		fprint_escaped_name(report->file, PQgetvalue(res, rowno, i_ident));
+		fprintf(report->file, "\"\n");
+	}
+}
+
+/*
+ * check_old_cluster_identifiers()
+ *
+ * Raise an error if any identifier (object name) in the old cluster contains
+ * characters that are not allowed in identifiers.  See
+ * check_identifier_chars() in the backend.
+ *
+ * This inspects all columns of type "name" in all system catalogs, except
+ * pg_enum.enumlabel, since enum labels are not identifiers and are not
+ * restricted, and pg_pltemplate (removed in v13), which is not dumped.  It
+ * also inspects the columns of type text[] that contain identifiers.
+ *
+ * Shared catalogs (databases, roles, tablespaces, ...) are only checked in
+ * template1.  Checking them in every database would be wrong, because the
+ * databases can have different encodings, and a valid name could appear to
+ * contain disallowed characters when interpreted in another encoding.
+ *
+ * Note that this does not find identifiers inside stored expressions, queries,
+ * and function bodies, such as column aliases in views.  Those will only be
+ * detected when restoring the schema into the new cluster fails, or, for
+ * function bodies that are string literals, when the function is called.
+ */
+static void
+check_old_cluster_identifiers(ClusterInfo *cluster)
+{
+	UpgradeTaskReport report;
+	UpgradeTask *task;
+	PGconn	   *conn_template1;
+	PGresult   *cols;
+	PQExpBufferData query;
+
+	prep_status("Checking identifiers for invalid characters");
+
+	report.file = NULL;
+	snprintf(report.path, sizeof(report.path), "%s/%s",
+			 log_opts.basedir,
+			 "invalid_identifiers.txt");
+
+	/*
+	 * Find all columns containing identifiers in system catalogs.  These are
+	 * the same in all databases, so we only need to look in one.  The OID
+	 * condition excludes user tables that were moved to pg_catalog.
+	 */
+	conn_template1 = connectToServer(cluster, "template1");
+	cols = executeQueryOrDie(conn_template1,
+							 "SELECT c.relname, a.attname, c.relisshared, "
+							 "  a.atttypid = 'pg_catalog.text[]'::pg_catalog.regtype AS isarray "
+							 "FROM pg_catalog.pg_class c "
+							 "  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+							 "  JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+							 "WHERE n.nspname = 'pg_catalog' AND c.relkind = 'r' "
+							 "  AND c.oid < %u "
+							 "  AND a.attnum > 0 AND NOT a.attisdropped "
+							 "  AND ((a.atttypid = 'pg_catalog.name'::pg_catalog.regtype "
+							 "        AND NOT (c.relname = 'pg_enum' AND a.attname = 'enumlabel') "
+							 "        AND c.relname <> 'pg_pltemplate') "
+							 "       OR (c.relname = 'pg_proc' AND a.attname = 'proargnames') "
+							 "       OR (c.relname = 'pg_subscription' AND a.attname = 'subpublications')) "
+							 "ORDER BY 1, 2",
+							 FirstNormalObjectId);
+	PQfinish(conn_template1);
+
+	/* Build a query that checks all these columns */
+	initPQExpBuffer(&query);
+	for (int i = 0; i < PQntuples(cols); i++)
+	{
+		char	   *relname = PQgetvalue(cols, i, 0);
+		char	   *attname = PQgetvalue(cols, i, 1);
+		bool		isshared = (PQgetvalue(cols, i, 2)[0] == 't');
+		bool		isarray = (PQgetvalue(cols, i, 3)[0] == 't');
+		const char *objaddr;
+
+		/* Columns don't have their own OID, so identify them by table */
+		if (strcmp(relname, "pg_attribute") == 0)
+			objaddr = "'pg_catalog.pg_class'::pg_catalog.regclass, c.attrelid, c.attnum";
+		else
+			objaddr = "c.tableoid, c.oid, 0";
+
+		if (i > 0)
+			appendPQExpBufferStr(&query, " UNION ALL ");
+		appendPQExpBuffer(&query,
+						  "SELECT 'pg_catalog.%s.%s'::pg_catalog.text AS colname, "
+						  "  i.ident::pg_catalog.text AS ident, "
+						  "  pg_catalog.pg_describe_object(%s) AS objdesc "
+						  "FROM pg_catalog.%s c, LATERAL (SELECT %s(c.%s)) AS i(ident) "
+						  "WHERE i.ident ~ E'[\\\\x01-\\\\x08\\\\x0b-\\\\x0c\\\\x0e-\\\\x1f\\\\x7f]'",
+						  relname, attname,
+						  objaddr,
+						  relname, isarray ? "pg_catalog.unnest" : "", attname);
+
+		/* Check shared catalogs only once, see above */
+		if (isshared)
+			appendPQExpBufferStr(&query, " AND pg_catalog.current_database() = 'template1'");
+	}
+	PQclear(cols);
+
+	task = upgrade_task_create();
+	upgrade_task_add_step(task, query.data, process_old_cluster_identifiers,
+						  true, &report);
+	upgrade_task_run(task, cluster);
+	upgrade_task_free(task);
+	termPQExpBuffer(&query);
+
+	if (report.file)
+	{
+		fclose(report.file);
+		pg_log(PG_REPORT, "fatal");
+		pg_fatal("Your installation contains identifiers (object names) with invalid characters.\n"
+				 "To fix this, rename or re-create these objects.\n"
+				 "A list of all invalid identifiers is in the file:\n"
+				 "    %s", report.path);
 	}
 	else
 		check_ok();

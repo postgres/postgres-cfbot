@@ -57,6 +57,7 @@
 #include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "nodes/queryjumble.h"
+#include "parser/scansup.h"
 #include "storage/fd.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
@@ -444,6 +445,12 @@ check_valid_extension_name(const char *extensionname)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("invalid extension name: \"%s\"", extensionname),
 				 errdetail("Extension names must not contain directory separator characters.")));
+
+	/*
+	 * No characters that are not allowed in identifiers.  (Names that come
+	 * from a control file have not been through the lexer.)
+	 */
+	check_identifier_chars(extensionname, namelen);
 }
 
 static void
@@ -2049,6 +2056,12 @@ CreateExtensionInternal(char *extensionName,
 	if (control->schema != NULL)
 	{
 		ObjectAddress schemaAddress;
+
+		/*
+		 * The schema name from the control file has not been through the
+		 * lexer, so we need to check it for disallowed characters here.
+		 */
+		check_identifier_chars(control->schema, strlen(control->schema));
 
 		/*
 		 * The extension is not relocatable and the author gave us a schema

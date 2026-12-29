@@ -121,6 +121,29 @@ my ($code, $stdout, $stderr) =
 is($code, 3, 'error creating an extension that does not exist');
 like($stderr, qr/ERROR:  extension "invalid" is not available/);
 
+# Test with a control file whose schema name contains a character not allowed
+# in identifiers.
+my $ext_name3 = "test_ext_bad_schema";
+create_extension($ext_name3, $ext_dir);
+append_to_file("$ext_dir/extension/$ext_name3.control",
+	"relocatable = false\nschema = 'bad\\001schema'\n");
+($code, $stdout, $stderr) =
+  $node->psql('postgres', "CREATE EXTENSION $ext_name3");
+is($code, 3, 'error creating an extension with invalid schema name');
+like($stderr,
+	qr/ERROR:  identifier contains a character that is not allowed/);
+
+# Same for the name of a required extension.
+my $ext_name4 = "test_ext_bad_requires";
+create_extension($ext_name4, $ext_dir);
+append_to_file("$ext_dir/extension/$ext_name4.control",
+	"requires = 'bad\\001ext'\n");
+($code, $stdout, $stderr) =
+  $node->psql('postgres', "CREATE EXTENSION $ext_name4 CASCADE");
+is($code, 3, 'error creating an extension with invalid required extension name');
+like($stderr,
+	qr/ERROR:  identifier contains a character that is not allowed/);
+
 sub create_extension
 {
 	my ($ext_name, $ext_dir, $directory) = @_;

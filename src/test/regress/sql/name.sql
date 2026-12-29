@@ -53,6 +53,32 @@ SELECT c.f1 FROM NAME_TBL c WHERE c.f1 ~ '.*asdf.*';
 
 DROP TABLE NAME_TBL;
 
+
+--
+-- test characters not allowed in identifiers
+--
+
+CREATE TABLE "ab" (a int);
+CREATE TABLE U&"a\0008b" (a int);
+CREATE TABLE U&"a!001Fb" UESCAPE '!' (a int);
+CREATE TABLE U&"a\007Fb" (a int);
+CREATE TABLE U&"space\0020ok" (a int);
+DROP TABLE "space ok";
+
+-- these are allowed
+CREATE TABLE U&"a\0009b\000Ac\000Dd" (a int);
+DROP TABLE U&"a\0009b\000Ac\000Dd";
+
+-- checked before truncation
+CREATE TABLE U&"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\0008" (a int);
+
+-- string literal used as object name
+CREATE TYPE name_test_range AS RANGE (subtype = int4, multirange_type_name = E'a\bb');
+
+-- values of type name are not restricted
+SELECT E'a\bb'::name;
+
+
 DO $$
 DECLARE r text[];
 BEGIN
