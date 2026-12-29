@@ -1427,9 +1427,11 @@ pqConnectOptions2(PGconn *conn)
 
 	/*
 	 * If password was not given, try to look it up in password file.  Note
-	 * that the result might be different for each host/port pair.
+	 * that the result might be different for each host/port pair.  Cancel
+	 * requests don't authenticate, so they don't need a password.
 	 */
-	if (conn->pgpass == NULL || conn->pgpass[0] == '\0')
+	if (!conn->cancelRequest &&
+		(conn->pgpass == NULL || conn->pgpass[0] == '\0'))
 	{
 		/* If password file wasn't specified, use ~/PGPASSFILE */
 		if (conn->pgpassfile == NULL || conn->pgpassfile[0] == '\0')
