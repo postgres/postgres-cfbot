@@ -139,6 +139,9 @@ typedef struct PgFdwRelationInfo
 	 * representing the relation.
 	 */
 	int			relation_index;
+
+	/* RestrictInfo list for join relation, passed as fdw_restrictinfo */
+	List	   *restrictlist;
 } PgFdwRelationInfo;
 
 /*
