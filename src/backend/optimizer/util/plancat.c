@@ -457,6 +457,7 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 			info->indextlist = build_index_tlist(root, info, relation);
 
 			info->indrestrictinfo = NIL;	/* set later, in indxpath.c */
+			info->indpredclauses = NIL; /* set later, in indxpath.c */
 			info->predOK = false;	/* set later, in indxpath.c */
 			info->unique = index->indisunique;
 			info->nullsnotdistinct = index->indnullsnotdistinct;

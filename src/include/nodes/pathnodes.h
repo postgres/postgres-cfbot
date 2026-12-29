@@ -1419,6 +1419,13 @@ typedef struct IndexOptInfo
 	 */
 	List	   *indrestrictinfo;
 
+	/*
+	 * for a predOK partial index, the members of the parent relation's
+	 * baserestrictinfo list that prove the predicate, or NIL if we don't know
+	 * (set in check_index_predicates())
+	 */
+	List	   *indpredclauses;
+
 	/* true if index predicate matches query */
 	bool		predOK;
 	/* true if a unique index */
