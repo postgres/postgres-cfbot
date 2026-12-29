@@ -166,6 +166,7 @@ slashUsage(unsigned short int pager)
 	HELP0("  \\errverbose            show most recent error message at maximum verbosity\n");
 	HELP0("  \\g [(OPTIONS)] [FILE]  execute query (and send result to file or |pipe);\n"
 		  "                         \\g with no arguments is equivalent to a semicolon\n");
+	HELP0("  \\g (capture=VAR) |CMD  pipe result to command and store its output in VAR\n");
 	HELP0("  \\gdesc                 describe result of query, without executing it\n");
 	HELP0("  \\gexec                 execute query, then execute each value in its result\n");
 	HELP0("  \\gset [PREFIX]         execute query and store result in psql variables\n");

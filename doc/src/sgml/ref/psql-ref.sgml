@@ -2442,14 +2442,15 @@ Tue Oct 26 21:40:57 CEST 1999
         If parentheses appear after <literal>\g</literal>, they surround a
         space-separated list
         of <replaceable class="parameter">option</replaceable><literal>=</literal><replaceable class="parameter">value</replaceable>
-        formatting-option clauses, which are interpreted in the same way
-        as <literal>\pset</literal>
-        <replaceable class="parameter">option</replaceable>
-        <replaceable class="parameter">value</replaceable> commands, but take
-        effect only for the duration of this query.  In this list, spaces are
+        clauses that take effect only for this query.  In this list, spaces are
         not allowed around <literal>=</literal> signs, but are required
         between option clauses.
-        If <literal>=</literal><replaceable class="parameter">value</replaceable>
+        Except for <literal>capture</literal>, these clauses are interpreted
+        in the same way as <literal>\pset</literal>
+        <replaceable class="parameter">option</replaceable>
+        <replaceable class="parameter">value</replaceable> commands.
+        For formatting options, if
+        <literal>=</literal><replaceable class="parameter">value</replaceable>
         is omitted, the
         named <replaceable class="parameter">option</replaceable> is changed
         in the same way as for
@@ -2464,6 +2465,46 @@ Tue Oct 26 21:40:57 CEST 1999
         usual.  The file or command is written to only if the query
         successfully returns zero or more tuples, not if the query fails or
         is a non-data-returning SQL command.
+        </para>
+        <para>
+        With <literal>|</literal><replaceable class="parameter">command</replaceable>,
+        use <literal>capture=</literal><replaceable class="parameter">variable</replaceable>
+        to store the command's standard output in a single
+        <application>psql</application> variable.  This example converts
+        the query result to upper case and stores it in <varname>result</varname>.
+<programlisting>
+SELECT 'hello world'
+\g (format=unaligned tuples_only=on capture=result) | tr '[:lower:]' '[:upper:]'
+\echo :result
+HELLO WORLD
+</programlisting>
+        The command receives exactly the same input as it would without
+        <literal>capture</literal>, including the effects of any formatting
+        options.  There are no additional restrictions on the number of rows
+        or columns returned by the query.  If the query returns multiple
+        result sets, the command runs once for all of them.
+        </para>
+        <para>
+        The <literal>capture</literal> option can appear only once and
+        requires a variable name.  Variables that control
+        <application>psql</application>'s behavior cannot be used as targets.
+        </para>
+        <para>
+        As with backquote expansion, a single trailing newline is removed.
+        Empty output sets the variable to an empty string.  The output
+        must not contain a zero byte.  Standard error is unaffected.
+        </para>
+        <para>
+        If the query succeeds, the command's output is assigned to the
+        variable even if the command exits with a nonzero status.
+        A nonzero exit status alone does not set <varname>ERROR</varname>
+        to <literal>true</literal> or trigger <varname>ON_ERROR_STOP</varname>.
+        <varname>SHELL_ERROR</varname> and <varname>SHELL_EXIT_CODE</varname>
+        report the command's status as usual.  If a status variable is
+        used as the target, the captured output overwrites its status value.
+        A failure to store the output sets <varname>ERROR</varname> to
+        <literal>true</literal> and is an error for the purposes of
+        <varname>ON_ERROR_STOP</varname>.
         </para>
         <para>
         If the current query buffer is empty, the most recently sent query is

@@ -21,7 +21,7 @@
  * underscore.  Keep this in sync with the definition of variable_char in
  * psqlscan.l and psqlscanslash.l.
  */
-static bool
+bool
 valid_variable_name(const char *name)
 {
 	const unsigned char *ptr = (const unsigned char *) name;

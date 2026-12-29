@@ -72,6 +72,7 @@ struct _variable
 typedef struct _variable *VariableSpace;
 
 
+bool		valid_variable_name(const char *name);
 VariableSpace CreateVariableSpace(void);
 const char *GetVariable(VariableSpace space, const char *name);
 
