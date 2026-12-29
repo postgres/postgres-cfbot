@@ -510,6 +510,13 @@ typedef struct PgStatShared_Lock
 	PgStat_Lock stats;
 } PgStatShared_Lock;
 
+typedef struct PgStatShared_LogMsg
+{
+	/* lock protects ->stats */
+	LWLock		lock;
+	PgStat_LogMsgStats stats;
+} PgStatShared_LogMsg;
+
 typedef struct PgStatShared_SLRU
 {
 	/* lock protects ->stats */
@@ -640,7 +647,7 @@ typedef struct PgStat_ShmemControl
 	dshash_table_handle kind_hash_handles[PGSTAT_KIND_MAX + 1];
 	void	   *raw_kind_dsa_area[PGSTAT_KIND_MAX + 1];
 
-	/* Has the stats system already been shut down? Just a debugging check. */
+	/* Has the stats system already been shut down? */
 	bool		is_shutdown;
 
 	/*
@@ -670,6 +677,7 @@ typedef struct PgStat_ShmemControl
 	PgStatShared_Checkpointer checkpointer;
 	PgStatShared_IO io;
 	PgStatShared_Lock lock;
+	PgStatShared_LogMsg logmsg;
 	PgStatShared_SLRU slru;
 	PgStatShared_Wal wal;
 
@@ -711,6 +719,8 @@ typedef struct PgStat_Snapshot
 	PgStat_IO	io;
 
 	PgStat_Lock lock;
+
+	PgStat_LogMsgStats logmsg;
 
 	PgStat_SLRUStats slru[SLRU_NUM_ELEMENTS];
 
@@ -888,6 +898,15 @@ extern void pgstat_lock_init_shmem_cb(void *stats);
 extern void pgstat_lock_reset_all_cb(TimestampTz ts);
 extern void pgstat_lock_snapshot_cb(void);
 extern void pgstat_lock_per_backend_acc_cb(void *dst, void *entry);
+
+/*
+ * Functions in pgstat_logmsg.c
+ */
+
+extern void pgstat_logmsg_init_shmem_cb(void *stats);
+extern void pgstat_logmsg_reset_all_cb(TimestampTz ts);
+extern void pgstat_logmsg_snapshot_cb(void);
+extern void pgstat_logmsg_finish_cb(PgStat_StatsFileOp status);
 
 /*
  * Functions in pgstat_relation.c

@@ -278,7 +278,7 @@ typedef struct PgStat_TableXactStatus
  * ------------------------------------------------------------
  */
 
-#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBE
+#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBF
 
 typedef struct PgStat_ArchiverStats
 {
@@ -432,6 +432,59 @@ typedef struct PgStat_Lock
 	TimestampTz stat_reset_timestamp;
 	PgStat_LockEntry stats[LOCKTAG_LAST_TYPE + 1];
 } PgStat_Lock;
+
+/* ----------
+ * PgStat_LogMsgStats			Log message statistics
+ *
+ * Counts of server log messages grouped by (backend_type, database, user,
+ * severity level, SQLSTATE), capped at PGSTAT_LOGMSG_MAX_ENTRIES distinct
+ * combinations.  Messages for combinations that do not fit are counted in
+ * n_dropped.
+ *
+ * The entries form an index-based separate-chaining hash table living
+ * entirely inside this struct: heads[bucket] points to the first entry of a
+ * chain and each entry's "next" links the rest (-1 terminates).  Entries are
+ * allocated sequentially (entry i is live iff i < num_entries) and never
+ * evicted.  Links are array indices rather than pointers, so the struct
+ * remains valid when copied around by the fixed-amount stats machinery
+ * (snapshots and stats file persistence are raw copies).
+ *
+ * The struct is written to the stats file as is, so the capacity must not
+ * change in a minor release.  In particular, do not derive it from the number
+ * of error codes in errcodes.txt.  Note that the shared memory block, the
+ * backend-local snapshot, and the on-disk stats file all scale with it.
+ * ----------
+ */
+#define PGSTAT_LOGMSG_MAX_ENTRIES	16384
+
+/*
+ * What a message is counted under, besides the backend type, which is a
+ * property of the process rather than of the message.
+ */
+typedef struct PgStat_LogMsgKey
+{
+	Oid			dboid;
+	Oid			userid;
+	int32		elevel;
+	int32		sqlerrcode;
+} PgStat_LogMsgKey;
+
+typedef struct PgStat_LogMsgEntry
+{
+	int32		next;			/* next entry in bucket chain, or -1 */
+	BackendType backend_type;
+	PgStat_LogMsgKey key;
+	PgStat_Counter count;
+} PgStat_LogMsgEntry;
+
+typedef struct PgStat_LogMsgStats
+{
+	int32		num_entries;
+	PgStat_Counter n_dropped;
+	TimestampTz stat_reset_timestamp;
+	PgStat_LogMsgEntry entries[PGSTAT_LOGMSG_MAX_ENTRIES];
+	int32		heads[PGSTAT_LOGMSG_MAX_ENTRIES];
+} PgStat_LogMsgStats;
 
 typedef struct PgStat_StatDBEntry
 {
@@ -689,6 +742,15 @@ extern PgStat_Lock *pgstat_fetch_stat_backend_lock(ProcNumber procnum);
 extern void pgstat_lock_reset_backend_cb(ProcNumber procnum, TimestampTz ts);
 
 /*
+ * Functions in pgstat_logmsg.c
+ */
+
+/* value of pgstat_track_logmsg disabling log message tracking */
+#define PGSTAT_LOGMSG_TRACK_NONE	INT32_MAX
+
+extern void pgstat_count_logmsg(ErrorData *edata);
+
+/*
  * Functions in pgstat_database.c
  */
 
@@ -920,6 +982,7 @@ extern void pgstat_wal_reset_backend_cb(ProcNumber procnum, TimestampTz ts);
 /* GUC parameters */
 extern PGDLLIMPORT bool pgstat_track_counts;
 extern PGDLLIMPORT int pgstat_track_functions;
+extern PGDLLIMPORT int pgstat_track_logmsg;
 extern PGDLLIMPORT int pgstat_fetch_consistency;
 
 

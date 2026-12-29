@@ -2314,6 +2314,7 @@ PgStatShared_IO
 PgStatShared_IOBackendEntry
 PgStatShared_Lock
 PgStatShared_LockBackendEntry
+PgStatShared_LogMsg
 PgStatShared_PerBackendEntry
 PgStatShared_Relation
 PgStatShared_ReplSlot
@@ -2340,6 +2341,9 @@ PgStat_KindInfo
 PgStat_LocalState
 PgStat_Lock
 PgStat_LockEntry
+PgStat_LogMsgEntry
+PgStat_LogMsgKey
+PgStat_LogMsgStats
 PgStat_PendingDroppedStatsItem
 PgStat_PendingIO
 PgStat_PendingLock

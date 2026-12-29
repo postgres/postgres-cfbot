@@ -13,6 +13,7 @@ use File::Copy;
 my $node = PostgreSQL::Test::Cluster->new('primary');
 $node->init(allows_streaming => 1);
 $node->append_conf('postgresql.conf', "track_functions = 'all'");
+$node->append_conf('postgresql.conf', "track_log_messages = 'log'");
 $node->start;
 
 my $connect_db = 'postgres';
@@ -63,6 +64,10 @@ is(have_stats('relation', $dboid, $tableoid),
 
 # regular shutdown
 $node->stop();
+
+# the postmaster logs this after detaching from shared memory
+ok($node->log_contains("database system is shut down"),
+	"$sect: clean shutdown with track_log_messages enabled");
 
 # backup stats files
 my $statsfile = $PostgreSQL::Test::Utils::tmp_check . '/' . "discard_stats1";

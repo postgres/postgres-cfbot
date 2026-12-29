@@ -122,7 +122,8 @@ SELECT id, name, fixed_amount,
  11 | lock         | t            | f         | t
  12 | slru         | t            | f         | t
  13 | wal          | t            | f         | t
-(13 rows)
+ 14 | log_messages | t            | f         | t
+(14 rows)
 
 -- ensure that both seqscan and indexscan plans are allowed
 SET enable_seqscan TO on;
