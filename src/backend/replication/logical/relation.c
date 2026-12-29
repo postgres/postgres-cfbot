@@ -59,10 +59,11 @@ static Oid	FindLogicalRepLocalIndex(Relation localrel, LogicalRepRelation *remot
 									 AttrMap *attrMap, bool *idxisreplident);
 
 /*
- * Relcache invalidation callback for our relation map cache.
+ * Invalidate the relation map entries for the given local relation, or all
+ * entries if reloid is InvalidOid.
  */
 static void
-logicalrep_relmap_invalidate_cb(Datum arg, Oid reloid)
+logicalrep_relmap_invalidate(Oid reloid)
 {
 	LogicalRepRelMapEntry *entry;
 	HASH_SEQ_STATUS status;
@@ -85,6 +86,29 @@ logicalrep_relmap_invalidate_cb(Datum arg, Oid reloid)
 		if (reloid == InvalidOid || entry->localreloid == reloid)
 			entry->localrelvalid = false;
 	}
+}
+
+/*
+ * Relcache invalidation callback for our relation map cache.
+ */
+static void
+logicalrep_relmap_invalidate_cb(Datum arg, Oid reloid)
+{
+	logicalrep_relmap_invalidate(reloid);
+}
+
+/*
+ * Syscache invalidation callback for our relation map cache.
+ *
+ * Renaming a schema sends no relcache invalidation for the relations in it.
+ * The entries do not store the local schema, so invalidate all of them.
+ */
+static void
+logicalrep_relmap_namespace_invalidate_cb(Datum arg,
+										  SysCacheIdentifier cacheid,
+										  uint32 hashvalue)
+{
+	logicalrep_relmap_invalidate(InvalidOid);
 }
 
 /*
@@ -111,6 +135,9 @@ logicalrep_relmap_init(void)
 
 	/* Watch for invalidation events. */
 	CacheRegisterRelcacheCallback(logicalrep_relmap_invalidate_cb,
+								  (Datum) 0);
+	CacheRegisterSyscacheCallback(NAMESPACEOID,
+								  logicalrep_relmap_namespace_invalidate_cb,
 								  (Datum) 0);
 }
 
@@ -423,6 +450,14 @@ logicalrep_rel_open(LogicalRepRelId remoteid, LOCKMODE lockmode)
 		entry->localrel = table_open(relid, NoLock);
 		entry->localreloid = relid;
 
+		/*
+		 * Mark the entry valid now, not after the rebuild.  The steps below
+		 * can process invalidation messages, e.g., for a concurrent schema
+		 * rename, and we must not overwrite their effect.  If one arrives,
+		 * the entry stays invalid and is rebuilt the next time it is opened.
+		 */
+		entry->localrelvalid = true;
+
 		/* Check that the relation can be replicated into. */
 		CheckSubscriptionTargetRel(entry->localreloid, remoterel->relkind,
 								   remoterel->nspname, remoterel->relname);
@@ -486,8 +521,6 @@ logicalrep_rel_open(LogicalRepRelId remoteid, LOCKMODE lockmode)
 		entry->localindexoid = FindLogicalRepLocalIndex(entry->localrel, remoterel,
 														entry->attrmap,
 														&entry->idxisreplident);
-
-		entry->localrelvalid = true;
 	}
 
 	if (entry->state != SUBREL_STATE_READY)

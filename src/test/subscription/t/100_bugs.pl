@@ -452,6 +452,104 @@ foreach my $node ($node_publisher, $node_subscriber)
 	$node->safe_psql('postgres', "DROP TABLE tab_a, tab_b");
 }
 
+# The apply worker's cache must also be marked as out of date when a schema is
+# renamed.  That does not count as a change to the tables in the schema, so the
+# worker could keep writing rows to the old table.
+foreach my $node ($node_publisher, $node_subscriber)
+{
+	$node->safe_psql(
+		'postgres', qq(
+		CREATE SCHEMA sch_a;
+		CREATE SCHEMA sch_b;
+		CREATE TABLE sch_a.tab (v text);
+		CREATE TABLE sch_b.tab (v text);
+		ALTER TABLE sch_a.tab REPLICA IDENTITY FULL;
+		ALTER TABLE sch_b.tab REPLICA IDENTITY FULL;
+	));
+}
+# With REPLICA IDENTITY FULL, the worker opens the indexes of a table when it
+# caches that table.  This is used below to make the worker wait.
+$node_subscriber->safe_psql(
+	'postgres', qq(
+	CREATE INDEX tab_idx ON sch_a.tab (v);
+	CREATE INDEX tab_idx ON sch_b.tab (v);
+));
+$node_publisher->safe_psql('postgres',
+	"CREATE PUBLICATION pub1 FOR TABLE sch_a.tab, sch_b.tab");
+$node_subscriber->safe_psql('postgres',
+	"CREATE SUBSCRIPTION sub1 CONNECTION '$publisher_connstr' PUBLICATION pub1"
+);
+$node_subscriber->wait_for_subscription_sync($node_publisher, 'sub1');
+
+# Send a row, so that the table is cached.
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO sch_a.tab VALUES ('init')");
+$node_publisher->wait_for_catchup('sub1');
+
+# Swap the names of the two schemas, on the subscriber only.
+my $swap_schemas = qq(
+	BEGIN;
+	ALTER SCHEMA sch_a RENAME TO sch_tmp;
+	ALTER SCHEMA sch_b RENAME TO sch_a;
+	ALTER SCHEMA sch_tmp RENAME TO sch_b;
+	COMMIT;
+);
+$node_subscriber->safe_psql('postgres', $swap_schemas);
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO sch_a.tab VALUES ('swapped')");
+$node_publisher->wait_for_catchup('sub1');
+
+# The row must arrive in the table in the schema with the matching name.
+is( $node_subscriber->safe_psql('postgres', "SELECT v FROM sch_a.tab"),
+	'swapped',
+	'change is applied to the right table after swapping schema names');
+
+# Now swap the schemas while the worker is caching the table.  First swap the
+# names back, so that the worker has to look up the table again.
+$node_subscriber->safe_psql('postgres', $swap_schemas);
+
+# Lock the index, but not the table.  The worker finds the table by name, and
+# then waits for the index.
+my $index_oid = $node_subscriber->safe_psql('postgres',
+	"SELECT 'sch_a.tab_idx'::regclass::oid");
+my $index_lock = $node_subscriber->background_psql('postgres');
+$index_lock->query_safe(
+	"BEGIN; ALTER INDEX sch_a.tab_idx SET TABLESPACE pg_default;");
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO sch_a.tab VALUES ('wait')");
+$node_subscriber->poll_query_until('postgres',
+	"SELECT count(*) > 0 FROM pg_locks WHERE relation = $index_oid AND NOT granted"
+) or die "timed out waiting for the apply worker to wait for the index";
+
+# Swap the names while the worker waits, then let it continue.
+$node_subscriber->safe_psql('postgres', $swap_schemas);
+$index_lock->query_safe("ROLLBACK;");
+$index_lock->quit;
+$node_publisher->wait_for_catchup('sub1');
+
+# The row that waited goes to the table that the worker found before the swap.
+# The next one must arrive in the table in the schema with the matching name.
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO sch_a.tab VALUES ('final')");
+$node_publisher->wait_for_catchup('sub1');
+is( $node_subscriber->safe_psql(
+		'postgres', "SELECT count(*) FROM sch_b.tab WHERE v = 'wait'"),
+	'1',
+	'waiting change is applied to the table found before swapping schema names'
+);
+is( $node_subscriber->safe_psql(
+		'postgres', "SELECT count(*) FROM sch_a.tab WHERE v = 'final'"),
+	'1',
+	'change is applied to the right table after swapping schema names while the table is being cached'
+);
+
+$node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION sub1");
+$node_publisher->safe_psql('postgres', "DROP PUBLICATION pub1");
+foreach my $node ($node_publisher, $node_subscriber)
+{
+	$node->safe_psql('postgres', "DROP SCHEMA sch_a, sch_b CASCADE");
+}
+
 $node_publisher->stop('fast');
 $node_subscriber->stop('fast');
 
