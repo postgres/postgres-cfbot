@@ -815,6 +815,7 @@ OutputPluginWrite(struct LogicalDecodingContext *ctx, bool last_write)
 
 	ctx->write(ctx, ctx->write_location, ctx->write_xid, last_write);
 	ctx->prepared_write = false;
+	ctx->wrote_output = true;
 }
 
 /*
@@ -1222,11 +1223,15 @@ change_cb_wrapper(ReorderBuffer *cache, ReorderBufferTXN *txn,
 	ctx->write_location = change->lsn;
 
 	ctx->end_xact = false;
+	ctx->wrote_output = false;
 
 	ctx->callbacks.change_cb(ctx, txn, relation, change);
 
 	/* Pop the error context stack */
 	error_context_stack = errcallback.previous;
+
+	if (!ctx->wrote_output && ctx->update_progress != NULL)
+		OutputPluginUpdateProgress(ctx, false);
 }
 
 static void
@@ -1663,6 +1668,7 @@ stream_change_cb_wrapper(ReorderBuffer *cache, ReorderBufferTXN *txn,
 	ctx->write_location = change->lsn;
 
 	ctx->end_xact = false;
+	ctx->wrote_output = false;
 
 	/* in streaming mode, stream_change_cb is required */
 	if (ctx->callbacks.stream_change_cb == NULL)
@@ -1675,6 +1681,9 @@ stream_change_cb_wrapper(ReorderBuffer *cache, ReorderBufferTXN *txn,
 
 	/* Pop the error context stack */
 	error_context_stack = errcallback.previous;
+
+	if (!ctx->wrote_output && ctx->update_progress != NULL)
+		OutputPluginUpdateProgress(ctx, false);
 }
 
 static void

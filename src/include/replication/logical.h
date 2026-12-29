@@ -110,6 +110,8 @@ typedef struct LogicalDecodingContext
 	/* Are we processing the end LSN of a transaction? */
 	bool		end_xact;
 
+	bool		wrote_output;
+
 	/* Do we need to process any change in fast_forward mode? */
 	bool		processing_required;
 } LogicalDecodingContext;
