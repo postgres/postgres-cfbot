@@ -1946,8 +1946,14 @@ jsonb_int2(PG_FUNCTION_ARGS)
 	if (v.type != jbvNumeric)
 		return cannotCastJsonbValue(v.type, "smallint", fcinfo->context);
 
-	retValue = DirectFunctionCall1(numeric_int2,
-								   NumericGetDatum(v.val.numeric));
+	if (!DirectFunctionCall1Safe(numeric_int2,
+								 NumericGetDatum(v.val.numeric),
+								 fcinfo->context,
+								 &retValue))
+	{
+		PG_FREE_IF_COPY(in, 0);
+		PG_RETURN_NULL();
+	}
 
 	PG_FREE_IF_COPY(in, 0);
 
@@ -1973,8 +1979,14 @@ jsonb_int4(PG_FUNCTION_ARGS)
 	if (v.type != jbvNumeric)
 		return cannotCastJsonbValue(v.type, "integer", fcinfo->context);
 
-	retValue = DirectFunctionCall1(numeric_int4,
-								   NumericGetDatum(v.val.numeric));
+	if (!DirectFunctionCall1Safe(numeric_int4,
+								 NumericGetDatum(v.val.numeric),
+								 fcinfo->context,
+								 &retValue))
+	{
+		PG_FREE_IF_COPY(in, 0);
+		PG_RETURN_NULL();
+	}
 
 	PG_FREE_IF_COPY(in, 0);
 
@@ -2000,8 +2012,14 @@ jsonb_int8(PG_FUNCTION_ARGS)
 	if (v.type != jbvNumeric)
 		return cannotCastJsonbValue(v.type, "bigint", fcinfo->context);
 
-	retValue = DirectFunctionCall1(numeric_int8,
-								   NumericGetDatum(v.val.numeric));
+	if (!DirectFunctionCall1Safe(numeric_int8,
+								 NumericGetDatum(v.val.numeric),
+								 fcinfo->context,
+								 &retValue))
+	{
+		PG_FREE_IF_COPY(in, 0);
+		PG_RETURN_NULL();
+	}
 
 	PG_FREE_IF_COPY(in, 0);
 
@@ -2027,8 +2045,14 @@ jsonb_float4(PG_FUNCTION_ARGS)
 	if (v.type != jbvNumeric)
 		return cannotCastJsonbValue(v.type, "real", fcinfo->context);
 
-	retValue = DirectFunctionCall1(numeric_float4,
-								   NumericGetDatum(v.val.numeric));
+	if (!DirectFunctionCall1Safe(numeric_float4,
+								 NumericGetDatum(v.val.numeric),
+								 fcinfo->context,
+								 &retValue))
+	{
+		PG_FREE_IF_COPY(in, 0);
+		PG_RETURN_NULL();
+	}
 
 	PG_FREE_IF_COPY(in, 0);
 
@@ -2054,8 +2078,14 @@ jsonb_float8(PG_FUNCTION_ARGS)
 	if (v.type != jbvNumeric)
 		return cannotCastJsonbValue(v.type, "double precision", fcinfo->context);
 
-	retValue = DirectFunctionCall1(numeric_float8,
-								   NumericGetDatum(v.val.numeric));
+	if (!DirectFunctionCall1Safe(numeric_float8,
+								 NumericGetDatum(v.val.numeric),
+								 fcinfo->context,
+								 &retValue))
+	{
+		PG_FREE_IF_COPY(in, 0);
+		PG_RETURN_NULL();
+	}
 
 	PG_FREE_IF_COPY(in, 0);
 
