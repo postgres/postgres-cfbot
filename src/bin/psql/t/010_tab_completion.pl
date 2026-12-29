@@ -44,7 +44,11 @@ $node->safe_psql('postgres',
 	  . "CREATE TABLE mytab246 (f1 int, f2 text);\n"
 	  . "CREATE TABLE \"mixedName\" (f1 int, f2 text);\n"
 	  . "CREATE TYPE enum1 AS ENUM ('foo', 'bar', 'baz', 'BLACK');\n"
-	  . "CREATE PUBLICATION some_publication;\n");
+	  . "CREATE PUBLICATION some_publication;\n"
+	  . "CREATE ROLE regress_tab_role;\n"
+	  . "ALTER DATABASE postgres SET statement_timeout = 0;\n"
+	  . "ALTER ROLE regress_tab_role IN DATABASE postgres "
+	  . "SET search_path = public;\n");
 
 # In a VPATH build, we'll be started in the source directory, but we want
 # to run in the build directory so that we can use relative paths to
@@ -294,6 +298,15 @@ check_completion(
 	"enum labels are case sensitive");
 
 clear_line();
+
+# ALTER DATABASE ... RESET should offer only the database's own settings,
+# not settings made with ALTER ROLE ... IN DATABASE
+check_completion(
+	"ALTER DATABASE postgres RESET s\t",
+	qr|statement_timeout |,
+	"complete database-level setting in ALTER DATABASE RESET");
+
+clear_query();
 
 # check timezone name completion
 check_completion("SET timezone TO am\t",
