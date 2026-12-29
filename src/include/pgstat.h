@@ -486,6 +486,30 @@ typedef struct PgStat_LogMsgStats
 	int32		heads[PGSTAT_LOGMSG_MAX_ENTRIES];
 } PgStat_LogMsgStats;
 
+/* ----------
+ * PgStat_LogMsgBackendStats	Log message statistics of one process
+ *
+ * Every possible process has one of these in shared memory, so it only has
+ * room for a small number of combinations.  The backend type is the same for
+ * all of them and is not stored here.  Entry i is live iff i < num_entries.
+ * ----------
+ */
+#define PGSTAT_LOGMSG_BACKEND_ENTRIES	32
+
+typedef struct PgStat_LogMsgBackendEntry
+{
+	PgStat_LogMsgKey key;
+	PgStat_Counter count;
+} PgStat_LogMsgBackendEntry;
+
+typedef struct PgStat_LogMsgBackendStats
+{
+	int32		num_entries;
+	PgStat_Counter n_dropped;
+	TimestampTz stat_reset_timestamp;
+	PgStat_LogMsgBackendEntry entries[PGSTAT_LOGMSG_BACKEND_ENTRIES];
+} PgStat_LogMsgBackendStats;
+
 typedef struct PgStat_StatDBEntry
 {
 	PgStat_Counter xact_commit;

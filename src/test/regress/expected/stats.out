@@ -1520,6 +1520,12 @@ SET track_log_messages TO warning;
 -- backend type, database, user, severity level, and SQLSTATE.
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
 WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
 SELECT count >= 1 AS has_count, backend_type, elevel, sqlerrcode_name
   FROM pg_stat_log_messages
   WHERE sqlerrcode = 'ZZ042' AND user_name = current_user
@@ -1532,6 +1538,12 @@ SELECT count >= 1 AS has_count, backend_type, elevel, sqlerrcode_name
 -- Known SQLSTATEs must resolve to their condition name
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'division_by_zero'; END $$;
 WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
 SELECT count >= 1 AS has_count, sqlerrcode, sqlerrcode_name
   FROM pg_stat_log_messages
   WHERE sqlerrcode = '22012' AND elevel = 'WARNING'
@@ -1545,6 +1557,12 @@ SELECT count >= 1 AS has_count, sqlerrcode, sqlerrcode_name
 SET track_log_messages TO none;
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ043'; END $$;
 WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
 SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ043';
  count 
 -------
@@ -1570,12 +1588,40 @@ SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ042';
 
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
 WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
 SELECT count, stats_reset > :'logmsg_reset_ts'::timestamptz AS reset_ok
   FROM pg_stat_log_messages
   WHERE sqlerrcode = 'ZZ042' AND user_name = current_user;
  count | reset_ok 
 -------+----------
      1 | t
+(1 row)
+
+-- A process can count more combinations than fit in its per-backend entry
+SET client_min_messages TO error;
+DO $$
+BEGIN
+  FOR i IN 100..139 LOOP
+    RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZY' || i;
+  END LOOP;
+END $$;
+RESET client_min_messages;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
+ count | sum 
+-------+-----
+    40 |  40
 (1 row)
 
 -- Test log message statistics privileges: pg_read_all_stats is required

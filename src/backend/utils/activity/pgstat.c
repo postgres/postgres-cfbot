@@ -532,10 +532,18 @@ static const PgStat_KindInfo pgstat_kind_builtin_infos[PGSTAT_KIND_BUILTIN_SIZE]
 		.shared_data_off = offsetof(PgStatShared_LogMsg, stats),
 		.shared_data_len = sizeof(((PgStatShared_LogMsg *) 0)->stats),
 
+		.flush_static_cb = pgstat_logmsg_flush_cb,
 		.init_shmem_cb = pgstat_logmsg_init_shmem_cb,
 		.reset_all_cb = pgstat_logmsg_reset_all_cb,
 		.snapshot_cb = pgstat_logmsg_snapshot_cb,
 		.finish = pgstat_logmsg_finish_cb,
+
+		.per_backend_entry_size = sizeof(PgStatShared_LogMsgBackendEntry),
+		.per_backend_data_off = offsetof(PgStatShared_LogMsgBackendEntry, stats),
+		.per_backend_data_len = sizeof(PgStat_LogMsgBackendStats),
+		.per_backend_shared_lock_off = offsetof(PgStatShared_LogMsg, lock),
+		.per_backend_shared_generation_off = offsetof(PgStatShared_LogMsg, generation),
+		.per_backend_acc_cb = pgstat_logmsg_per_backend_acc_cb,
 	},
 };
 

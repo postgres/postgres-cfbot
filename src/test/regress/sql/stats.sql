@@ -702,6 +702,7 @@ SET track_log_messages TO warning;
 -- A message emitted to the server log must be counted, grouped by
 -- backend type, database, user, severity level, and SQLSTATE.
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
+SELECT pg_stat_force_next_flush();
 SELECT count >= 1 AS has_count, backend_type, elevel, sqlerrcode_name
   FROM pg_stat_log_messages
   WHERE sqlerrcode = 'ZZ042' AND user_name = current_user
@@ -709,6 +710,7 @@ SELECT count >= 1 AS has_count, backend_type, elevel, sqlerrcode_name
 
 -- Known SQLSTATEs must resolve to their condition name
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'division_by_zero'; END $$;
+SELECT pg_stat_force_next_flush();
 SELECT count >= 1 AS has_count, sqlerrcode, sqlerrcode_name
   FROM pg_stat_log_messages
   WHERE sqlerrcode = '22012' AND elevel = 'WARNING'
@@ -717,6 +719,7 @@ SELECT count >= 1 AS has_count, sqlerrcode, sqlerrcode_name
 -- track_log_messages = none disables counting
 SET track_log_messages TO none;
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ043'; END $$;
+SELECT pg_stat_force_next_flush();
 SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ043';
 SET track_log_messages TO warning;
 
@@ -727,9 +730,23 @@ SELECT stats_reset AS logmsg_reset_ts FROM pg_stat_log_messages
 SELECT pg_stat_reset_shared('log_messages');
 SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ042';
 DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
+SELECT pg_stat_force_next_flush();
 SELECT count, stats_reset > :'logmsg_reset_ts'::timestamptz AS reset_ok
   FROM pg_stat_log_messages
   WHERE sqlerrcode = 'ZZ042' AND user_name = current_user;
+
+-- A process can count more combinations than fit in its per-backend entry
+SET client_min_messages TO error;
+DO $$
+BEGIN
+  FOR i IN 100..139 LOOP
+    RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZY' || i;
+  END LOOP;
+END $$;
+RESET client_min_messages;
+SELECT pg_stat_force_next_flush();
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
 
 -- Test log message statistics privileges: pg_read_all_stats is required
 CREATE ROLE regress_stats_logmsg;

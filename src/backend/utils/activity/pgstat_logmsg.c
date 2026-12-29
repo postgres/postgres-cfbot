@@ -23,6 +23,12 @@
  * dshash) are used here: they all rely on process-local pointers or external
  * allocations.
  *
+ * Each process counts into its own small per-backend entry, so that processes
+ * logging at the same time do not contend with each other.  The big table
+ * holds the counts of exited processes, plus those of combinations that did
+ * not fit in the per-backend entry of a live one.  The pg_stat_log_messages
+ * view adds up the table and all active per-backend entries.
+ *
  * Copyright (c) 2001-2026, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
@@ -46,6 +52,9 @@ int			pgstat_track_logmsg = PGSTAT_LOGMSG_TRACK_NONE;
  * logged.
  */
 static bool pgstat_logmsg_counting = false;
+
+/* Counts not yet flushed to shared memory */
+static PgStat_LogMsgBackendStats PendingLogMsgStats;
 
 
 /*
@@ -133,16 +142,48 @@ pgstat_logmsg_add(PgStat_LogMsgStats *stats, BackendType backend_type,
 }
 
 /*
+ * Same as pgstat_logmsg_add(), for the entries of a single process.  Returns
+ * false, without counting anything, if there is no room for the combination.
+ */
+static bool
+pgstat_logmsg_backend_add(PgStat_LogMsgBackendStats *stats,
+						  const PgStat_LogMsgKey *key, PgStat_Counter count)
+{
+	PgStat_LogMsgBackendEntry *entry;
+
+	for (int i = 0; i < stats->num_entries; i++)
+	{
+		entry = &stats->entries[i];
+
+		if (pgstat_logmsg_key_equal(&entry->key, key))
+		{
+			entry->count += count;
+			return true;
+		}
+	}
+
+	if (stats->num_entries >= PGSTAT_LOGMSG_BACKEND_ENTRIES)
+		return false;
+
+	entry = &stats->entries[stats->num_entries++];
+	entry->key = *key;
+	entry->count = count;
+	return true;
+}
+
+/*
  * Count one message emitted to the server log.
  *
  * Called by EmitErrorReport() for messages with output_to_server set.  This
  * runs in any process type, possibly very early or very late in its
  * lifetime, so be careful about what infrastructure is relied upon here.
+ *
+ * The count is flushed right away if possible, because not all process types
+ * report their statistics regularly.
  */
 void
 pgstat_count_logmsg(ErrorData *edata)
 {
-	PgStatShared_LogMsg *shmem;
 	PgStat_LogMsgKey key;
 	int			sec_context;
 	int			elevel = edata->elevel;
@@ -184,17 +225,83 @@ pgstat_count_logmsg(ErrorData *edata)
 	key.elevel = elevel;
 	key.sqlerrcode = edata->sqlerrcode;
 
+	if (!pgstat_logmsg_backend_add(&PendingLogMsgStats, &key, 1))
+		PendingLogMsgStats.n_dropped++;
+
 	/*
-	 * An error can be reported before the LWLocks held by this process are
-	 * released, but blocking is safe here: nothing that can fail is ever done
-	 * while holding this lock.
+	 * Never wait for a lock here.  An error is reported before the LWLocks
+	 * held by this process are released, and those can include the ones
+	 * needed to flush: building a snapshot allocates memory while holding
+	 * them.
 	 */
-	shmem = &pgStatLocal.shmem->logmsg;
-	LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
-	pgstat_logmsg_add(&shmem->stats, MyBackendType, &key, 1);
-	LWLockRelease(&shmem->lock);
+	if (pgstat_logmsg_flush_cb(true))
+		pgstat_report_fixed = true;
 
 	pgstat_logmsg_counting = false;
+}
+
+/*
+ * Flush out locally pending log message statistics to the per-backend entry,
+ * or to the global stats for combinations that do not fit there.
+ *
+ * If nowait is true, this function returns true if some counts are still
+ * pending because a lock could not be acquired.  Otherwise, return false.
+ */
+bool
+pgstat_logmsg_flush_cb(bool nowait)
+{
+	PgStatShared_LogMsg *shmem = &pgStatLocal.shmem->logmsg;
+	PgStatShared_LogMsgBackendEntry *entry;
+	int			nleft = 0;
+
+	if (PendingLogMsgStats.num_entries == 0 &&
+		PendingLogMsgStats.n_dropped == 0)
+		return false;
+
+	entry = pgstat_lock_my_per_backend_entry(PGSTAT_KIND_LOGMSG, nowait);
+
+	if (entry == NULL)
+		return nowait;
+
+	entry->stats.n_dropped += PendingLogMsgStats.n_dropped;
+	PendingLogMsgStats.n_dropped = 0;
+
+	/* keep what does not fit at the start of the pending array */
+	for (int i = 0; i < PendingLogMsgStats.num_entries; i++)
+	{
+		PgStat_LogMsgBackendEntry *p = &PendingLogMsgStats.entries[i];
+
+		if (!pgstat_logmsg_backend_add(&entry->stats, &p->key, p->count))
+			PendingLogMsgStats.entries[nleft++] = *p;
+	}
+	PendingLogMsgStats.num_entries = nleft;
+
+	/* release this first, the global lock is always acquired before it */
+	LWLockRelease(&entry->header.lock);
+
+	if (nleft == 0)
+		return false;
+
+	if (!nowait)
+		LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
+	else if (!LWLockConditionalAcquire(&shmem->lock, LW_EXCLUSIVE))
+		return true;
+
+	/*
+	 * No need to increment the generation: these counts were never in a
+	 * per-backend entry, so a concurrent snapshot cannot count them twice.
+	 */
+	for (int i = 0; i < nleft; i++)
+	{
+		PgStat_LogMsgBackendEntry *p = &PendingLogMsgStats.entries[i];
+
+		pgstat_logmsg_add(&shmem->stats, MyBackendType, &p->key, p->count);
+	}
+	PendingLogMsgStats.num_entries = 0;
+
+	LWLockRelease(&shmem->lock);
+
+	return false;
 }
 
 /*
@@ -232,6 +339,7 @@ pgstat_logmsg_init_shmem_cb(void *stats)
 	PgStatShared_LogMsg *stats_shmem = (PgStatShared_LogMsg *) stats;
 
 	LWLockInitialize(&stats_shmem->lock, LWTRANCHE_PGSTATS_DATA);
+	stats_shmem->generation = 0;
 
 	/* mark all bucket chains as empty */
 	memset(stats_shmem->stats.heads, 0xFF, sizeof(stats_shmem->stats.heads));
@@ -242,6 +350,11 @@ pgstat_logmsg_reset_all_cb(TimestampTz ts)
 {
 	PgStatShared_LogMsg *shmem = &pgStatLocal.shmem->logmsg;
 
+	/*
+	 * Hold the kind lock while resetting both the global stats and active
+	 * entries. Transfers hold the same lock, so pre-reset counters cannot be
+	 * moved into the global stats after it is reset.
+	 */
 	LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
 	/*
@@ -254,18 +367,37 @@ pgstat_logmsg_reset_all_cb(TimestampTz ts)
 	memset(shmem->stats.heads, 0xFF, sizeof(shmem->stats.heads));
 	shmem->stats.stat_reset_timestamp = ts;
 
+	/* Reset all per-backend entries, since they contribute to the view */
+	for (ProcNumber procnum = 0; procnum < NumPerBackendStatSlots; procnum++)
+	{
+		PgStatShared_LogMsgBackendEntry *entry;
+
+		entry = (PgStatShared_LogMsgBackendEntry *) pgstat_get_per_backend_entry(PGSTAT_KIND_LOGMSG, procnum);
+
+		LWLockAcquire(&entry->header.lock, LW_EXCLUSIVE);
+		if (entry->header.backend_type != B_INVALID)
+		{
+			entry->stats.num_entries = 0;
+			entry->stats.n_dropped = 0;
+			entry->stats.stat_reset_timestamp = ts;
+		}
+		LWLockRelease(&entry->header.lock);
+	}
+
+	shmem->generation++;
+
 	LWLockRelease(&shmem->lock);
 }
 
+/*
+ * Build log message stats snapshot by aggregating global stats and all active
+ * per-backend entries.
+ */
 void
 pgstat_logmsg_snapshot_cb(void)
 {
-	PgStatShared_LogMsg *shmem = &pgStatLocal.shmem->logmsg;
-
-	LWLockAcquire(&shmem->lock, LW_SHARED);
-	memcpy(&pgStatLocal.snapshot.logmsg, &shmem->stats,
-		   sizeof(PgStat_LogMsgStats));
-	LWLockRelease(&shmem->lock);
+	pgstat_per_backend_snapshot(PGSTAT_KIND_LOGMSG,
+								&pgStatLocal.snapshot.logmsg);
 }
 
 /*
@@ -314,4 +446,23 @@ pgstat_logmsg_finish_cb(PgStat_StatsFileOp status)
 	if (!valid)
 		elog(WARNING, "discarding log message statistics with invalid number of entries %d",
 			 num_entries);
+}
+
+/*
+ * Accumulate one per-backend entry into a snapshot or the global stats.
+ */
+void
+pgstat_logmsg_per_backend_acc_cb(void *dst, void *entry)
+{
+	PgStat_LogMsgStats *stats = dst;
+	PgStatShared_LogMsgBackendEntry *e = entry;
+
+	for (int i = 0; i < e->stats.num_entries; i++)
+	{
+		PgStat_LogMsgBackendEntry *b = &e->stats.entries[i];
+
+		pgstat_logmsg_add(stats, e->header.backend_type, &b->key, b->count);
+	}
+
+	stats->n_dropped += e->stats.n_dropped;
 }
