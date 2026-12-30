@@ -584,22 +584,20 @@ toast_build_flattened_tuple(TupleDesc tupleDesc,
 	int			num_to_free;
 	int			i;
 	Datum		new_values[MaxTupleAttributeNumber];
+	bool		new_isnull[MaxTupleAttributeNumber];
 	void	   *freeable_values[MaxTupleAttributeNumber];
 
-	/*
-	 * We can pass the caller's isnull array directly to heap_form_tuple, but
-	 * we potentially need to modify the values array.
-	 */
 	Assert(numAttrs <= MaxTupleAttributeNumber);
 	memcpy(new_values, values, numAttrs * sizeof(Datum));
 
 	num_to_free = 0;
 	for (i = 0; i < numAttrs; i++)
 	{
-		/*
-		 * Look at non-null varlena attributes
-		 */
-		if (!isnull[i] && TupleDescCompactAttr(tupleDesc, i)->attlen == -1)
+		CompactAttribute *att = TupleDescCompactAttr(tupleDesc, i);
+
+		/* Don't fetch an old TOAST value for a dropped column. */
+		new_isnull[i] = isnull[i] || att->attisdropped;
+		if (!new_isnull[i] && att->attlen == -1)
 		{
 			varlena    *new_value;
 
@@ -616,7 +614,7 @@ toast_build_flattened_tuple(TupleDesc tupleDesc,
 	/*
 	 * Form the reconfigured tuple.
 	 */
-	new_tuple = heap_form_tuple(tupleDesc, new_values, isnull);
+	new_tuple = heap_form_tuple(tupleDesc, new_values, new_isnull);
 
 	/*
 	 * Free allocated temp values
