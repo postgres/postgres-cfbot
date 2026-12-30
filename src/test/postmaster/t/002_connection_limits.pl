@@ -9,6 +9,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use Time::HiRes qw(usleep);
 
 # Initialize the server with specific low connection limits
 my $node = PostgreSQL::Test::Cluster->new('primary');
@@ -74,6 +75,22 @@ sub connect_fails_wait
 	ok(1, "$test_name: client backend process exited");
 }
 
+# Wait for this session to process SIGHUP, even if the change is rejected.
+sub reload_and_wait
+{
+	my ($session) = @_;
+	my $query = 'SELECT pg_conf_load_time()';
+	my $before = $session->query_safe($query);
+
+	$node->reload;
+	for (1 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+	{
+		return if $session->query_safe($query) ne $before;
+		usleep(100_000);
+	}
+	die "timed out waiting for configuration reload";
+}
+
 # Restart the server to ensure that any backends launched for the
 # initialization steps are gone. Otherwise they could still be using
 # up connection slots and mess with our expectations.
@@ -94,6 +111,24 @@ connect_fails_wait(
 );
 
 push(@sessions, background_psql_as_user('regress_reserved'));
+
+# With two free slots, increasing the superuser reserve to two should
+# prevent even a member of pg_use_reserved_connections from connecting.
+$node->adjust_conf('postgresql.conf', 'superuser_reserved_connections', 2);
+reload_and_wait($sessions[0]);
+is($sessions[0]->query_safe('SHOW superuser_reserved_connections'),
+	'2', 'existing session sees the new superuser reserve');
+connect_fails_wait(
+	$node,
+	"dbname=postgres user=regress_reserved",
+	"increased superuser reserve",
+	expected_stderr =>
+	  qr/FATAL:  remaining connection slots are reserved for roles with the SUPERUSER attribute/
+);
+
+# Restore the original limit so the next reserved connection can succeed.
+$node->adjust_conf('postgresql.conf', 'superuser_reserved_connections', 1);
+reload_and_wait($sessions[0]);
 push(@sessions, background_psql_as_user('regress_reserved'));
 connect_fails_wait(
 	$node,
@@ -156,5 +191,54 @@ foreach my $socket (@raw_connections)
 {
 	$socket->close();
 }
+
+# The sum of the two reserves must be strictly less than max_connections.
+# Start with a configuration where even the default of 3 is too high.
+$node->adjust_conf('postgresql.conf', 'reserved_connections', 3);
+$node->restart;
+my $session = background_psql_as_user('regress_superuser');
+$node->adjust_conf('postgresql.conf', 'superuser_reserved_connections', 3);
+reload_and_wait($session);
+is($session->query_safe('SHOW superuser_reserved_connections'),
+	'1', 'invalid reload leaves existing session unchanged');
+is($node->safe_psql('postgres', 'SHOW superuser_reserved_connections'),
+	'1', 'invalid reload leaves new sessions unchanged');
+is($session->query_safe(
+		q{SELECT applied, error IS NOT NULL FROM pg_file_settings
+			WHERE name = 'superuser_reserved_connections'}),
+	'f|t', 'pg_file_settings reports the invalid reserve');
+
+# Removing the setting must not install the invalid default either.
+$node->adjust_conf('postgresql.conf', 'superuser_reserved_connections', undef);
+reload_and_wait($session);
+is($session->query_safe(
+		q{SELECT setting, reset_val, source FROM pg_settings
+			WHERE name = 'superuser_reserved_connections'}),
+	'1|1|configuration file', 'failed reset preserves value and source');
+is($session->query_safe(
+		q{SELECT count(*) FROM pg_file_settings
+			WHERE NOT applied AND error LIKE '%superuser_reserved_connections%'}),
+	'1', 'pg_file_settings reports the invalid default');
+
+# ALTER SYSTEM can stage a reserve that only fits after a restart.
+$session->query_safe('ALTER SYSTEM SET superuser_reserved_connections = 4');
+$session->query_safe('ALTER SYSTEM SET max_connections = 10');
+reload_and_wait($session);
+is($session->query_safe('SHOW superuser_reserved_connections'),
+	'1', 'reload uses the running max_connections');
+$session->quit;
+$node->restart;
+is($node->safe_psql('postgres', 'SHOW superuser_reserved_connections'),
+	'4', 'restart checks the reserve against the new max_connections');
+
+# Now the default fits, so removing the setting should succeed.
+$session = background_psql_as_user('regress_superuser');
+$session->query_safe('ALTER SYSTEM RESET superuser_reserved_connections');
+reload_and_wait($session);
+is($session->query_safe(
+		q{SELECT setting, reset_val, source FROM pg_settings
+			WHERE name = 'superuser_reserved_connections'}),
+	'3|3|default', 'valid reset restores the default and its source');
+$session->quit;
 
 done_testing();

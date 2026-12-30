@@ -75,6 +75,16 @@ check hook must *not* take any action based on the assumption that an
 assignment will occur.
 
 
+A built-in integer variable can also provide a check_reload function:
+	bool check_reload(int newvalue, int elevel)
+This checks a proposed value against settings fixed at server startup.
+It is called on configuration reload and by pg_file_settings, including
+when removing a setting would restore its boot value.  On failure, report
+the error at elevel and return false.  Check the combination separately
+at startup after processing all settings.  ALTER SYSTEM must be able to
+stage changes for the next restart, so it does not call this function.
+
+
 If an assign_hook is provided, it points to a function of the signature
 	void assign_hook(datatype newvalue, void *extra)
 where the type of "newvalue" matches the kind of variable, and "extra"
