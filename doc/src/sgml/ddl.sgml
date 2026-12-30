@@ -2400,6 +2400,14 @@ REVOKE ALL ON accounts FROM PUBLIC;
        a cast function, and such functions will be called with the privileges of
        the table owner.
       </para>
+      <para>
+       Also allows use of a table or view in the proof of a <literal>FOR
+       KEY</literal> join that is stored in a view, materialized view, rule,
+       SQL function body, or row-level security policy.  This requires the
+       privilege on the whole table or view, not just on specific columns.
+       Such a proof can prevent the owner from making changes that would
+       invalidate it, such as enabling row-level security.
+      </para>
      </listitem>
     </varlistentry>
 

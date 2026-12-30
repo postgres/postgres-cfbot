@@ -1529,11 +1529,12 @@ CacheInvalidateHeapTupleCommon(Relation relation,
 		Form_pg_constraint constrtup = (Form_pg_constraint) GETSTRUCT(tuple);
 
 		/*
-		 * Foreign keys are part of relcache entries, too, so send out an
-		 * inval for the table that the FK applies to.
+		 * Foreign keys and the OIDs of not-null and index constraints are
+		 * part of relcache entries, too, so send out an inval for the table
+		 * that the constraint applies to.  (Domain constraints have no
+		 * conrelid.)
 		 */
-		if (constrtup->contype == CONSTRAINT_FOREIGN &&
-			OidIsValid(constrtup->conrelid))
+		if (OidIsValid(constrtup->conrelid))
 		{
 			relationId = constrtup->conrelid;
 			databaseId = MyDatabaseId;

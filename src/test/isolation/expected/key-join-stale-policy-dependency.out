@@ -1,0 +1,11 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_drop_policy s2_alter_fk s1_commit
+step s1_begin: BEGIN;
+step s1_drop_policy: DROP POLICY pol ON key_join.guarded;
+step s2_alter_fk: 
+	ALTER TABLE key_join.orders
+		ALTER CONSTRAINT orders_customer_id_fkey NOT ENFORCED;
+ <waiting ...>
+step s1_commit: COMMIT;
+step s2_alter_fk: <... completed>

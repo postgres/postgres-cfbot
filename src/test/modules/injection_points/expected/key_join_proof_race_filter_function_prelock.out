@@ -1,0 +1,20 @@
+Parsed test spec with 3 sessions
+
+starting permutation: create_view drop_function release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_key, o.customer_id
+	FROM (SELECT id FROM key_join.customers
+		  WHERE id = key_join.filter_value()) c
+	LEFT JOIN key_join.orders o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step drop_function: 
+	DROP FUNCTION key_join.filter_value();
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-before-dependency-lock');
+	SELECT FROM injection_points_detach('key-join-before-dependency-lock');
+
+step create_view: <... completed>
+ERROR:  key join proof dependency function was concurrently dropped
+step drop_function: <... completed>

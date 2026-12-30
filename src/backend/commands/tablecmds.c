@@ -63,6 +63,7 @@
 #include "commands/comment.h"
 #include "commands/defrem.h"
 #include "commands/event_trigger.h"
+#include "commands/keyjoin.h"
 #include "commands/repack.h"
 #include "commands/sequence.h"
 #include "commands/tablecmds.h"
@@ -3630,6 +3631,15 @@ StoreCatalogInheritance1(Oid relationId, Oid parentOid,
 	ObjectAddress childobject,
 				parentobject;
 
+	/*
+	 * A non-partition child breaks FOR KEY proofs that rely on this parent
+	 * having no children, so wait for the transactions holding such proofs.
+	 */
+	if (!child_is_partition)
+		LockDatabaseObject(RelationRelationId, parentOid,
+						   KEYJOIN_INHERIT_SHAPE_OBJSUBID,
+						   AccessExclusiveLock);
+
 	/* store the pg_inherits row */
 	StoreSingleInheritance(relationId, parentOid, seqNumber);
 
@@ -3659,6 +3669,19 @@ StoreCatalogInheritance1(Oid relationId, Oid parentOid,
 	 * Mark the parent as having subclasses.
 	 */
 	SetRelationHasSubclass(parentOid, true);
+
+	/*
+	 * Revalidate stored key-join proofs that depend on this parent.  For
+	 * ordinary inheritance, an inh=true scan can now fan out via children that
+	 * do not enforce the parent's unique constraint, so
+	 * compute_key_join_relation_facts() will stop exposing that inherited
+	 * parent as a key-join base surface.  Partition attachment normally keeps
+	 * partitioned-parent proofs valid, but replay verifies that against the
+	 * visible catalog state.  CommandCounterIncrement makes the new pg_inherits
+	 * row and relhassubclass flag visible to has_subclass().
+	 */
+	CommandCounterIncrement();
+	RevalidateDependentKeyJoinObjectsOnRelation(parentOid);
 }
 
 /*
@@ -10496,6 +10519,13 @@ ATExecAddIndexConstraint(AlteredTableInfo *tab, Relation rel,
 
 	index_close(indexRel, NoLock);
 
+	/* FOR KEY proofs may rely on the index being checked immediately */
+	if (stmt->deferrable)
+	{
+		CommandCounterIncrement();
+		RevalidateDependentKeyJoinObjectsOnRelation(index_oid);
+	}
+
 	return address;
 }
 
@@ -13177,6 +13207,8 @@ ATExecAlterFKConstrEnforceability(List **wqueue, ATAlterConstraint *cmdcon,
 	if (currcon->conenforced != cmdcon->is_enforced)
 	{
 		AlterConstrUpdateConstraintEntry(cmdcon, conrel, contuple);
+		CommandCounterIncrement();
+		RevalidateDependentKeyJoinObjectsOnConstraint(conoid);
 		changed = true;
 	}
 
@@ -13707,6 +13739,8 @@ ATExecAlterConstrDeferrability(List **wqueue, ATAlterConstraint *cmdcon,
 		currcon->condeferred != cmdcon->initdeferred)
 	{
 		AlterConstrUpdateConstraintEntry(cmdcon, conrel, contuple);
+		CommandCounterIncrement();
+		RevalidateDependentKeyJoinObjectsOnConstraint(currcon->oid);
 		changed = true;
 
 		/*
@@ -20070,6 +20104,7 @@ ATExecSetRowSecurity(Relation rel, bool rls)
 	Relation	pg_class;
 	Oid			relid;
 	HeapTuple	tuple;
+	bool		prev_rls;
 
 	relid = RelationGetRelid(rel);
 
@@ -20081,6 +20116,7 @@ ATExecSetRowSecurity(Relation rel, bool rls)
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for relation %u", relid);
 
+	prev_rls = ((Form_pg_class) GETSTRUCT(tuple))->relrowsecurity;
 	((Form_pg_class) GETSTRUCT(tuple))->relrowsecurity = rls;
 	CatalogTupleUpdate(pg_class, &tuple->t_self, tuple);
 
@@ -20089,6 +20125,21 @@ ATExecSetRowSecurity(Relation rel, bool rls)
 
 	table_close(pg_class, RowExclusiveLock);
 	heap_freetuple(tuple);
+
+	/*
+	 * Revalidate stored key-join proofs that depend on this relation.  The
+	 * key-join base-fact computation refuses to expose facts for a relation
+	 * with row-level security enabled (parse_key_join.c), so flipping
+	 * relrowsecurity can leave a stored proof unprovable.  Revalidate
+	 * whenever the flag actually changes; for the off-to-on transition the
+	 * revalidation raises an error and aborts this DDL, while the on-to-off
+	 * transition is a no-op for proofs that were already valid.
+	 */
+	if (rls != prev_rls)
+	{
+		CommandCounterIncrement();
+		RevalidateDependentKeyJoinObjectsOnRelation(relid);
+	}
 }
 
 /*

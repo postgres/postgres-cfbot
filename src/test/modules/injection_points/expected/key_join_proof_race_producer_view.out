@@ -1,0 +1,21 @@
+Parsed test spec with 3 sessions
+
+starting permutation: create_view replace_inner release
+step create_view: 
+	CREATE VIEW key_join.consumer AS
+	SELECT c.id AS customer_id, o.id AS order_id,
+		   o.customer_id AS order_customer_id
+	FROM key_join.outer_customers_v c
+	JOIN key_join.orders_v o FOR KEY c (id) <- o (customer_id);
+ <waiting ...>
+step replace_inner: 
+	CREATE OR REPLACE VIEW key_join.inner_customers_v AS
+	SELECT id, visible FROM key_join.customers WHERE visible;
+ <waiting ...>
+step release: 
+	SELECT FROM injection_points_wakeup('key-join-after-proof-match');
+	SELECT FROM injection_points_detach('key-join-after-proof-match');
+
+step create_view: <... completed>
+step replace_inner: <... completed>
+ERROR:  key join from o to c cannot be proven

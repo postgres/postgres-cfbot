@@ -1,0 +1,13 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_alter_g s2_alter_f s1_commit
+step s1_begin: BEGIN;
+step s1_alter_g: ALTER FUNCTION key_join.g() STABLE;
+step s2_alter_f: ALTER FUNCTION key_join.f() IMMUTABLE;
+step s1_commit: COMMIT;
+
+starting permutation: s1_begin s1_alter_f s2_alter_g s1_commit
+step s1_begin: BEGIN;
+step s1_alter_f: ALTER FUNCTION key_join.f() STABLE;
+step s2_alter_g: ALTER FUNCTION key_join.g() IMMUTABLE;
+step s1_commit: COMMIT;

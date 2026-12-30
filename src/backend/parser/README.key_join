@@ -1,0 +1,161 @@
+src/backend/parser/README.key_join
+
+FOR KEY Joins
+=============
+
+This file gives a short overview of how FOR KEY joins work, followed by a
+glossary of the vocabulary used by the implementation.  The code lives
+mainly in parse_key_join.c, with dependency recording in
+catalog/dependency.c and the supporting node types in nodes/parsenodes.h.
+
+Overview
+--------
+
+A FOR KEY clause declares that one join input references another through a
+foreign key, so each referencing row is matched to its single referenced
+row.  It names a table reference exposed by each join operand, left operand
+first, and an arrow between them pointing from the referencing side to the
+referenced side:
+
+    a JOIN b FOR KEY a (x) -> b (y)      -- a references b
+    a JOIN b FOR KEY a (x) <- b (y)      -- b references a
+
+In the raw parse tree it is a JoinExpr whose keyJoin field holds a
+KeyJoinClause.
+
+transformAndValidateKeyJoin() (parse_key_join.c) handles it, called from the
+JoinExpr transformation in parse_clause.c alongside the ON and USING qual
+handlers, once both operands are transformed and their namespaces are
+available.  It:
+
+  1. Resolves each named table reference inside its own operand and the
+     named columns against that reference, maps them onto the operand's
+     surface, gathers facts about those surfaces from the catalog
+     (foreign-key, unique, and not-null constraints), and propagates them up
+     the query, deactivating any that a step invalidates.
+  2. Proves three things over the named columns: the referenced key values
+     are unique, every non-null referencing value is contained in them, and
+     referencing nulls cannot silently drop rows.  A failed proof rejects the
+     query here.
+  3. Generates the equality quals into JoinExpr.quals and replaces the raw
+     KeyJoinClause on JoinExpr.keyJoin with a KeyJoinNode carrying the proof's
+     direction, key positions, and catalog dependencies.
+
+The clause is not rewritten away: the join executes as an ordinary equijoin
+through the generated quals, while the retained KeyJoinNode records the
+proof.  When the query is stored (a view, policy, function body, and so on),
+its dependencies are recorded as DEPENDENCY_KEYJOIN so the join can be
+revalidated if a referenced object later changes.
+
+The relationship
+----------------
+
+referencing / referenced
+    The two sides of the relationship.  The referencing side holds the
+    foreign-key columns; the referenced side holds the unique columns they
+    point at.  The arrow direction in FOR KEY chooses which input is which.
+
+usable (key)
+    A constraint sound enough to ground a proof: a foreign key that is
+    enforced, validated, and non-deferrable, or a unique/primary key with
+    the matching properties.  Constraints that are NOT VALID or deferrable
+    are not usable.
+
+key identity
+    The (type, typmod, collation, equality operator) signature that a
+    referencing position and its referenced position must share for the
+    generated equality to be valid.
+
+key position (KeyJoinKeyPosition)
+    One column-component of a (possibly composite) key, together with the
+    surface type it exposes and the equality operator used at that position.
+
+containment
+    The property that every all-non-null referencing key value appears among
+    the referenced key values -- one of the conditions a proof establishes.
+
+Proving a key join
+------------------
+
+proof
+    The parse-time derivation that a key join is sound: referenced
+    uniqueness, containment of referencing values, and correct handling of
+    nulls.  The derivation is recomputed on demand; only the catalog objects
+    it relied on are stored (see "proof dependency").
+
+fact (KeyJoinFact)
+    One transient piece of evidence used while building a proof.  Four
+    kinds: unique, foreign-key, row-coverage, and not-null.
+
+surface
+    The set of columns a range-table entry exposes to the query level above
+    it.  "Surface facts" are the facts attached to that exposed set; they are
+    cached per RTE and computed on demand.
+
+row coverage (KJF_ROW_COVERAGE)
+    Evidence that every all-non-null referenced key value still reaches a
+    given point.  A filter below may drop referenced rows with the fact still
+    active only when the fact captures that filter and the proof makes the
+    referencing side drop the same rows; otherwise the fact goes inactive.
+
+proof filter (PARAM_KEYJOIN)
+    A filter condition captured in a restricted, canonical form.  These are
+    parser-private placeholders held only in transient surface facts; an
+    accepted key-join node stores dependencies, never these expressions.
+    A filter condition must not contain volatile functions.  This is judged
+    by how the functions in the condition and in their parameter defaults are
+    declared.  The condition is never planned, since that could execute its
+    functions as whoever runs the DDL.  A call that omits an argument of the
+    anycompatible family is rejected unless the default is an untyped literal,
+    because the planner may cast the default with a function that appears in no
+    stored expression.  Functions called inside another function's body are not
+    recorded, so changing one does not revalidate the proof.
+
+active / inactive fact
+    Whether a fact survived propagation.  An invalidated fact is not dropped
+    but kept inactive, stamped with a KeyJoinInactiveReason, so a later
+    rejection can explain why a needed fact was lost.
+
+propagation
+    Carrying facts upward through joins, grouping, and projection, marking
+    inactive any fact that a step invalidates (for example, DISTINCT or an
+    outer join can end row coverage).
+
+base-table vs derived proof
+    A proof grounded directly in base-table constraints, versus one carried
+    through views, subqueries, CTEs, or earlier key joins whose definitions
+    keep the needed facts visible.
+
+Storing and rechecking
+----------------------
+
+proof dependency (KeyJoinProofDependency)
+    A catalog object (constraint, relation, operator, or function) that a
+    proof relied on.  Recorded in pg_depend as DEPENDENCY_KEYJOIN so that
+    revalidation can find the stored joins a changed object affects; pg_dump
+    follows the same edges for restore order.  A relation dependency also
+    records whether the proof assumed the relation childless.
+
+privileges
+    Whoever stores a proof needs REFERENCES on every table and view it depends
+    on, and must own its functions, because the proof can block their owners'
+    later DDL.  Built-in functions and those of operator class members are
+    exempt.  This is checked for the current user, and only when the proof is
+    recorded, not at revalidation.
+
+revalidation / re-pin
+    Rechecking a stored join's proof after DDL: re-deriving its facts and
+    re-pinning its dependencies to equivalent catalog objects.  pg_depend,
+    not the stored tree, is the source of truth for dependencies.
+
+owner-aware replay
+    Re-deriving a stored proof by replaying the query as its original
+    derivation did -- honoring CTE ownership and outer references -- from the
+    stored tree's already-resolved OIDs, so it sees the objects the proof used
+    without depending on the current user's visibility.
+
+executable form
+    The parts of a stored key-join tree that actually run -- the equality
+    operators and rebuilt quals -- as distinct from the proof's catalog
+    evidence.  If revalidation changes the executable form, the operation is
+    rejected.

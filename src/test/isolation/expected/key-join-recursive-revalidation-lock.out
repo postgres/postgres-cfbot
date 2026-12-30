@@ -1,0 +1,20 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s3_begin s3_lock_orders s1_disable_rls s2_replace_dep s3_commit
+step s3_begin: BEGIN;
+step s3_lock_orders: LOCK TABLE key_join.orders IN ACCESS EXCLUSIVE MODE;
+step s1_disable_rls: 
+	SET deadlock_timeout = '10ms';
+	ALTER TABLE key_join.x DISABLE ROW LEVEL SECURITY;
+
+step s2_replace_dep: 
+	SET deadlock_timeout = '10s';
+	BEGIN;
+	ALTER VIEW key_join.dep SET (security_barrier = false);
+	CREATE OR REPLACE VIEW key_join.dep AS
+		SELECT c.region, c.id, (SELECT count(*) FROM key_join.x) AS marker
+		FROM key_join.customers c;
+	COMMIT;
+ <waiting ...>
+step s3_commit: COMMIT;
+step s2_replace_dep: <... completed>
