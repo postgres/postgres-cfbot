@@ -265,6 +265,12 @@ clean_stopword_intree(NODE *node, int *ladd, int *radd)
 	}
 	else
 	{
+		/*
+		 * Every summed distance below is clamped to MAXENTRYPOS, the largest
+		 * distance the parser accepts.  That keeps each operand in the range
+		 * 0 .. MAXENTRYPOS, so a sum of three of them cannot overflow an int,
+		 * and the result fits in the int16 distance field.
+		 */
 		NODE	   *res = node;
 		bool		isphrase;
 		int			ndistance,
@@ -294,7 +300,7 @@ clean_stopword_intree(NODE *node, int *ladd, int *radd)
 			 * corresponds to what TS_execute will do in non-stopword cases.
 			 */
 			if (isphrase)
-				*ladd = *radd = lladd + ndistance + rladd;
+				*ladd = *radd = Min(lladd + ndistance + rladd, MAXENTRYPOS);
 			else
 				*ladd = *radd = Max(lladd, rladd);
 			freetree(node);
@@ -307,7 +313,7 @@ clean_stopword_intree(NODE *node, int *ladd, int *radd)
 			if (isphrase)
 			{
 				/* operator's own distance must propagate to left */
-				*ladd = lladd + ndistance + rladd;
+				*ladd = Min(lladd + ndistance + rladd, MAXENTRYPOS);
 				*radd = rradd;
 			}
 			else
@@ -327,7 +333,7 @@ clean_stopword_intree(NODE *node, int *ladd, int *radd)
 			{
 				/* operator's own distance must propagate to right */
 				*ladd = lladd;
-				*radd = lradd + ndistance + rradd;
+				*radd = Min(lradd + ndistance + rradd, MAXENTRYPOS);
 			}
 			else
 			{
@@ -341,7 +347,9 @@ clean_stopword_intree(NODE *node, int *ladd, int *radd)
 		else if (isphrase)
 		{
 			/* Absorb appropriate corrections at this level */
-			node->valnode->qoperator.distance += lradd + rladd;
+			node->valnode->qoperator.distance =
+				Min(node->valnode->qoperator.distance + lradd + rladd,
+					MAXENTRYPOS);
 			/* Propagate up any unaccounted-for corrections */
 			*ladd = lladd;
 			*radd = rradd;

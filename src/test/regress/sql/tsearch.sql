@@ -380,6 +380,23 @@ SELECT to_tsquery('english', '((foo <-> a) <-> the) <-> bar');
 SELECT to_tsquery('english', 'foo <-> a <-> the <-> bar');
 SELECT phraseto_tsquery('english', 'PostgreSQL can be extended by the user in many ways');
 
+-- Distances summed when a stopword is removed must not wrap around
+SELECT to_tsquery('english', 'foo <8192> the <8192> bar');
+SELECT to_tsquery('english', 'foo <16384> the <16384> bar');
+SELECT to_tsquery('english', 'foo <16384> the <16384> the <16384> bar');
+SELECT to_tsquery('english', 'foo <16384> the <16384> bar')::text::tsquery;
+SELECT to_tsquery('english', 'foo <10000> the <10000> bar');
+
+-- Enough removed stopwords to overflow an int, if the sum for a subtree made
+-- only of stopwords is not limited too
+WITH RECURSIVE t(lvl, expr) AS (
+  SELECT 0, 'a'::text
+  UNION ALL
+  SELECT lvl + 1, '(' || expr || '<16384>' || expr || ')' FROM t WHERE lvl < 17
+)
+SELECT to_tsquery('english', 'cat<16384>' || expr || '<1>dog')
+  FROM t WHERE lvl = 17;
+
 
 SELECT ts_rank_cd(to_tsvector('english', '
 Day after day, day after day,
