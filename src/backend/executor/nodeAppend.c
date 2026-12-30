@@ -252,6 +252,7 @@ ExecInitAppend(Append *node, EState *estate, int eflags)
 	appendstate->as_nasyncremain = 0;
 	appendstate->as_needrequest = NULL;
 	appendstate->as_eventset = NULL;
+	appendstate->as_eventset_invalid = false;
 	appendstate->as_valid_asyncplans = NULL;
 
 	if (nasyncplans > 0)
@@ -1027,6 +1028,7 @@ ExecAppendAsyncEventWait(AppendState *node)
 
 	Assert(node->as_eventset == NULL);
 	node->as_eventset = CreateWaitEventSet(CurrentResourceOwner, nevents);
+	node->as_eventset_invalid = false;
 	ExecAsyncEventWait(node->as_asyncplans,
 					   node->as_asyncrequests,
 					   node->as_eventset,
@@ -1035,6 +1037,7 @@ ExecAppendAsyncEventWait(AppendState *node)
 					   WAIT_EVENT_APPEND_READY);
 	FreeWaitEventSet(node->as_eventset);
 	node->as_eventset = NULL;
+	node->as_eventset_invalid = false;
 }
 
 /* ----------------------------------------------------------------

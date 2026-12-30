@@ -13803,6 +13803,135 @@ ORDER BY distr1.i LIMIT 20;
 RESET enable_partitionwise_join;
 -- Clean up
 DROP TABLE distr1, distr2, base1, base2, base3, base4;
+-- Test cases where a SubPlan or InitPlan leaves an asynchronous request pending
+-- on the connection used by the outer query.  The local partition satisfies
+-- EXISTS while the request for the foreign partition is still in progress.
+CREATE TABLE async_sub_t0 AS SELECT k, 0 AS p FROM generate_series(1, 10) k;
+CREATE TABLE async_sub_t1 AS SELECT k, 1 AS p FROM generate_series(1, 10) k;
+CREATE TABLE async_sub_pt (k int, p int) PARTITION BY LIST (p);
+CREATE FOREIGN TABLE async_sub_p0 PARTITION OF async_sub_pt FOR VALUES IN (0)
+  SERVER loopback OPTIONS (table_name 'async_sub_t0', fetch_size '1');
+CREATE FOREIGN TABLE async_sub_p1 PARTITION OF async_sub_pt FOR VALUES IN (1)
+  SERVER loopback2 OPTIONS (table_name 'async_sub_t1', fetch_size '1');
+CREATE TABLE async_sub_ex (k int, p int) PARTITION BY LIST (p);
+CREATE FOREIGN TABLE async_sub_ex0 PARTITION OF async_sub_ex FOR VALUES IN (0)
+  SERVER loopback OPTIONS (table_name 'async_sub_t0', fetch_size '1');
+CREATE TABLE async_sub_ex1 PARTITION OF async_sub_ex FOR VALUES IN (1);
+INSERT INTO async_sub_ex1 VALUES (1, 1);
+-- SubPlan executed when checking the scan's quals
+SELECT count(*) FROM async_sub_pt a
+  WHERE CASE WHEN a.k > 0
+             THEN NOT EXISTS (SELECT 1 FROM async_sub_ex b WHERE b.k <= a.k)
+        END;
+ count 
+-------
+     0
+(1 row)
+
+-- InitPlan executed when evaluating query parameters
+SELECT count(*) FROM async_sub_p0
+  WHERE k > (SELECT CASE WHEN EXISTS (SELECT 1 FROM async_sub_ex) THEN 5 ELSE 0 END);
+ count 
+-------
+     5
+(1 row)
+
+BEGIN;
+DELETE FROM async_sub_p0
+  WHERE k > (SELECT CASE WHEN EXISTS (SELECT 1 FROM async_sub_ex) THEN 5 ELSE 0 END);
+SELECT count(*) FROM async_sub_p0;
+ count 
+-------
+     5
+(1 row)
+
+ROLLBACK;
+-- Test cases where a SubPlan consumes the result of a request that the outer
+-- Append or MergeAppend has already added to its WaitEventSet
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 5;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Aggregate
+   ->  Append
+         ->  Async Foreign Scan on async_sub_p0 a_1
+               Filter: ((SubPlan expr_1) > 5)
+               SubPlan expr_1
+                 ->  Aggregate
+                       ->  Append
+                             ->  Async Foreign Scan on async_sub_p0 b_1
+                             ->  Async Foreign Scan on async_sub_p1 b_2
+         ->  Async Foreign Scan on async_sub_p1 a_2
+               Filter: ((SubPlan expr_1) > 5)
+(11 rows)
+
+SELECT count(*) FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 5;
+ count 
+-------
+    14
+(1 row)
+
+-- Likewise, but with two partitions sharing each connection
+CREATE TABLE async_sub_t2 AS SELECT k, 2 AS p FROM generate_series(1, 10) k;
+CREATE TABLE async_sub_t3 AS SELECT k, 3 AS p FROM generate_series(1, 10) k;
+CREATE FOREIGN TABLE async_sub_p2 PARTITION OF async_sub_pt FOR VALUES IN (2)
+  SERVER loopback OPTIONS (table_name 'async_sub_t2', fetch_size '1');
+CREATE FOREIGN TABLE async_sub_p3 PARTITION OF async_sub_pt FOR VALUES IN (3)
+  SERVER loopback2 OPTIONS (table_name 'async_sub_t3', fetch_size '1');
+SELECT count(*) FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 5;
+ count 
+-------
+    32
+(1 row)
+
+SET enable_sort TO off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 30
+  ORDER BY k, p;
+                            QUERY PLAN                            
+------------------------------------------------------------------
+ Merge Append
+   Sort Key: a.k, a.p
+   ->  Async Foreign Scan on async_sub_p0 a_1
+         Filter: ((SubPlan expr_1) > 30)
+         SubPlan expr_1
+           ->  Aggregate
+                 ->  Append
+                       ->  Async Foreign Scan on async_sub_p0 b_1
+                       ->  Async Foreign Scan on async_sub_p1 b_2
+                       ->  Async Foreign Scan on async_sub_p2 b_3
+                       ->  Async Foreign Scan on async_sub_p3 b_4
+   ->  Async Foreign Scan on async_sub_p1 a_2
+         Filter: ((SubPlan expr_1) > 30)
+   ->  Async Foreign Scan on async_sub_p2 a_3
+         Filter: ((SubPlan expr_1) > 30)
+   ->  Async Foreign Scan on async_sub_p3 a_4
+         Filter: ((SubPlan expr_1) > 30)
+(17 rows)
+
+SELECT * FROM async_sub_pt a
+  WHERE (SELECT count(*) FROM async_sub_pt b WHERE b.k < a.k) > 30
+  ORDER BY k, p;
+ k  | p 
+----+---
+  9 | 0
+  9 | 1
+  9 | 2
+  9 | 3
+ 10 | 0
+ 10 | 1
+ 10 | 2
+ 10 | 3
+(8 rows)
+
+RESET enable_sort;
+-- Clean up
+DROP TABLE async_sub_pt, async_sub_ex, async_sub_t0, async_sub_t1,
+  async_sub_t2, async_sub_t3;
 ALTER SERVER loopback OPTIONS (DROP async_capable);
 ALTER SERVER loopback2 OPTIONS (DROP async_capable);
 -- ===================================================================

@@ -1534,6 +1534,8 @@ struct AppendState
 	Bitmapset  *as_needrequest; /* asynchronous plans needing a new request */
 	struct WaitEventSet *as_eventset;	/* WaitEventSet used to configure file
 										 * descriptor wait events */
+	bool		as_eventset_invalid;	/* true if as_eventset must be
+										 * discarded without waiting */
 	int			as_first_partial_plan;	/* Index of 'appendplans' containing
 										 * the first partial plan */
 	ParallelAppendState *as_pstate; /* parallel coordination info */
@@ -1578,6 +1580,8 @@ typedef struct MergeAppendState
 	Bitmapset  *ms_asyncpending;	/* async plans with an outstanding request */
 	struct WaitEventSet *ms_eventset;	/* WaitEventSet used to configure file
 										 * descriptor wait events */
+	bool		ms_eventset_invalid;	/* true if ms_eventset must be
+										 * discarded without waiting */
 } MergeAppendState;
 
 /* ----------------

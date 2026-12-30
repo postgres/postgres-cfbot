@@ -23,6 +23,8 @@ extern void ExecAsyncResponse(AsyncRequest *areq);
 extern void ExecAsyncRequestDone(AsyncRequest *areq, TupleTableSlot *result);
 extern void ExecAsyncRequestPending(AsyncRequest *areq);
 extern WaitEventSet *ExecAsyncGetRequestorEventSet(PlanState *requestor);
+extern void ExecAsyncInvalidateRequestorEventSet(PlanState *requestor);
+extern bool ExecAsyncIsRequestorEventSetInvalid(PlanState *requestor);
 extern void ExecAsyncEventWait(Bitmapset *asyncplans,
 							   AsyncRequest **asyncrequests,
 							   WaitEventSet *eventset,
