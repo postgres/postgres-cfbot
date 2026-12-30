@@ -600,3 +600,71 @@ SELECT DISTINCT y, x FROM distinct_tbl ORDER BY y;
 
 RESET enable_hashagg;
 DROP TABLE distinct_tbl;
+-- A set-returning function in the target list can run after DISTINCT ON or
+-- GROUP BY and repeat each key.  The planner must not treat the key as unique
+-- then, or it underestimates a filter on it.
+CREATE TABLE distinct_srf (k int);
+INSERT INTO distinct_srf SELECT (g % 100) + 1 FROM generate_series(1, 10000) g;
+ANALYZE distinct_srf;
+CREATE FUNCTION distinct_srf_est(query text) RETURNS int
+LANGUAGE plpgsql AS
+$$
+DECLARE
+    ln text;
+BEGIN
+    FOR ln IN EXECUTE format('EXPLAIN %s', query)
+    LOOP
+        RETURN substring(ln FROM ' rows=(\d+) ')::int;
+    END LOOP;
+END;
+$$;
+-- estimated rows of the outer scan: 1 would be wrong, 1000 are returned
+SELECT distinct_srf_est($$SELECT * FROM (SELECT DISTINCT ON (k) k, generate_series(1, 1000) AS e
+  FROM distinct_srf ORDER BY k OFFSET 0) s WHERE k = 1$$) > 100 AS srf_distinct_on;
+ srf_distinct_on 
+-----------------
+ t
+(1 row)
+
+SELECT distinct_srf_est($$SELECT * FROM (SELECT k, generate_series(1, 1000) AS e
+  FROM distinct_srf GROUP BY k OFFSET 0) s WHERE k = 1$$) > 100 AS srf_group_by;
+ srf_group_by 
+--------------
+ t
+(1 row)
+
+-- the key is unique if the set-returning functions run before DISTINCT ON,
+-- because one of them is a sort column or because there is no ORDER BY
+SELECT distinct_srf_est($$SELECT * FROM (SELECT DISTINCT ON (k) k, generate_series(1, 2) AS x,
+  generate_series(1, 1000) AS y
+  FROM distinct_srf GROUP BY k ORDER BY k, x OFFSET 0) s WHERE k = 1$$) = 1 AS srf_sort_column;
+ srf_sort_column 
+-----------------
+ t
+(1 row)
+
+SELECT distinct_srf_est($$SELECT * FROM (SELECT DISTINCT ON (k) k, generate_series(1, 1000) AS e
+  FROM distinct_srf GROUP BY k OFFSET 0) s WHERE k = 1$$) = 1 AS srf_no_order_by;
+ srf_no_order_by 
+-----------------
+ t
+(1 row)
+
+-- likewise if the set-returning function is the grouping column
+SELECT distinct_srf_est($$SELECT * FROM (SELECT generate_series(1, 1000) AS e
+  FROM distinct_srf GROUP BY e OFFSET 0) s WHERE e = 1$$) = 1 AS srf_group_key;
+ srf_group_key 
+---------------
+ t
+(1 row)
+
+-- without a set-returning function the key is still known to be unique
+SELECT distinct_srf_est($$SELECT * FROM (SELECT DISTINCT ON (k) k, 1 AS e
+  FROM distinct_srf ORDER BY k OFFSET 0) s WHERE k = 1$$) = 1 AS plain_distinct_on;
+ plain_distinct_on 
+-------------------
+ t
+(1 row)
+
+DROP FUNCTION distinct_srf_est(text);
+DROP TABLE distinct_srf;

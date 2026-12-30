@@ -245,6 +245,8 @@ static bool contain_placeholder_walker(Node *node, void *context);
 static Node *strip_all_phvs_mutator(Node *node, void *context);
 static void examine_simple_variable(PlannerInfo *root, Var *var,
 									VariableStatData *vardata);
+static bool srfs_follow_distinct(Query *query);
+static bool srfs_follow_grouping(Query *query);
 static void adjust_statstuple_for_grouping(PlannerInfo *subroot, Var *var,
 										   VariableStatData *vardata);
 static void examine_indexcol_variable(PlannerInfo *root, IndexOptInfo *index,
@@ -6242,7 +6244,8 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 			{
 				have_grouping = true;
 
-				if (list_length(subquery->distinctClause) == 1)
+				if (list_length(subquery->distinctClause) == 1 &&
+					!srfs_follow_distinct(subquery))
 					vardata->isunique = true;
 			}
 			else
@@ -6256,7 +6259,8 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 			{
 				have_grouping = true;
 
-				if (list_length(subquery->groupClause) == 1)
+				if (list_length(subquery->groupClause) == 1 &&
+					!srfs_follow_grouping(subquery))
 					vardata->isunique = true;
 			}
 			else if (!have_grouping)
@@ -6310,6 +6314,55 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 		 * maybe someday try to be smarter about VALUES.
 		 */
 	}
+}
+
+/*
+ * srfs_follow_distinct
+ *		Are the query's target-list SRFs evaluated after its DISTINCT step?
+ *
+ * If so, they can repeat each DISTINCT key in the query's output.
+ *
+ * This must match make_sort_input_target(): SRFs are postponed only if there
+ * is an ORDER BY, and only if none of them is in a sort/group column, since
+ * all of them have to be evaluated at the same plan step.
+ */
+static bool
+srfs_follow_distinct(Query *query)
+{
+	if (!query->hasTargetSRFs || query->sortClause == NIL)
+		return false;
+
+	foreach_node(TargetEntry, tle, query->targetList)
+	{
+		if (tle->ressortgroupref != 0 &&
+			expression_returns_set((Node *) tle->expr))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * srfs_follow_grouping
+ *		Are any of the query's target-list SRFs evaluated after its GROUP BY?
+ *
+ * If so, they can repeat each grouping key in the query's output.  Only SRFs
+ * within GROUP BY columns are evaluated before grouping.
+ */
+static bool
+srfs_follow_grouping(Query *query)
+{
+	if (!query->hasTargetSRFs)
+		return false;
+
+	foreach_node(TargetEntry, tle, query->targetList)
+	{
+		if (!targetIsInSortList(tle, InvalidOid, query->groupClause) &&
+			expression_returns_set((Node *) tle->expr))
+			return true;
+	}
+
+	return false;
 }
 
 /*
