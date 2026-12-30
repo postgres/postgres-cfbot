@@ -909,9 +909,9 @@ ExecInitParallelPlan(PlanState *planstate, EState *estate,
 
 		area_space = shm_toc_allocate(pcxt->toc, dsa_minsize);
 		shm_toc_insert(pcxt->toc, PARALLEL_KEY_DSA, area_space);
-		pei->area = dsa_create_in_place(area_space, dsa_minsize,
-										LWTRANCHE_PARALLEL_QUERY_DSA,
-										pcxt->seg);
+		pei->area = dsa_create_in_place_extended(area_space, dsa_minsize,
+												 LWTRANCHE_PARALLEL_QUERY_DSA,
+												 pcxt->seg, DSA_2MB_HUGEPAGES_TRY);
 
 		/*
 		 * Serialize parameters, if any, using DSA storage.  We don't dare use

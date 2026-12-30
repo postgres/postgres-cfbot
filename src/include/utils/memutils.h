@@ -108,26 +108,32 @@ extern void ProcessLogMemoryContextInterrupt(void);
  * Memory-context-type-specific functions
  */
 
+#define MCXT_2MB_HUGEPAGES_TRY		0x01
+
 /* aset.c */
 extern MemoryContext AllocSetContextCreateInternal(MemoryContext parent,
 												   const char *name,
 												   Size minContextSize,
 												   Size initBlockSize,
-												   Size maxBlockSize);
+												   Size maxBlockSize,
+												   int flags);
 
 /*
  * This wrapper macro exists to check for non-constant strings used as context
  * names; that's no longer supported.  (Use MemoryContextSetIdentifier if you
  * want to provide a variable identifier.)
  */
-#ifdef HAVE__BUILTIN_CONSTANT_P
 #define AllocSetContextCreate(parent, name, ...) \
+	AllocSetContextCreateExtended(parent, name, __VA_ARGS__, 0)
+
+#ifdef HAVE__BUILTIN_CONSTANT_P
+#define AllocSetContextCreateExtended(parent, name, ...) \
 	(StaticAssertExpr(__builtin_constant_p(name), \
 					  "memory context names must be constant strings"), \
 	 AllocSetContextCreateInternal(parent, name, __VA_ARGS__))
 #else
-#define AllocSetContextCreate \
-	AllocSetContextCreateInternal
+#define AllocSetContextCreateExtended(parent, name, ...) \
+	AllocSetContextCreateInternal(parent, name, __VA_ARGS__)
 #endif
 
 /* slab.c */
@@ -159,6 +165,9 @@ extern MemoryContext BumpContextCreate(MemoryContext parent,
 #define ALLOCSET_DEFAULT_MAXSIZE   (8 * 1024 * 1024)
 #define ALLOCSET_DEFAULT_SIZES \
 	ALLOCSET_DEFAULT_MINSIZE, ALLOCSET_DEFAULT_INITSIZE, ALLOCSET_DEFAULT_MAXSIZE
+
+#define ALLOCSET_2MB_HUGEPAGES_SIZES \
+	0, (2 * 1024 * 1024), ALLOCSET_DEFAULT_MAXSIZE
 
 /*
  * Recommended alloc parameters for "small" contexts that are never expected
