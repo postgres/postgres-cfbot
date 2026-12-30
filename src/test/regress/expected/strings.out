@@ -2577,6 +2577,28 @@ SELECT strpos('', '') AS "pos_1";
 (1 row)
 
 --
+-- test ends_with
+--
+SELECT ends_with('alphabet', 'bet') AS "t",
+       ends_with('alphabet', 'alphabet') AS "t",
+       ends_with('alphabet', '') AS "t",
+       ends_with('', '') AS "t",
+       ends_with('alphabet', 'alph') AS "f",
+       ends_with('bet', 'alphabet') AS "f",
+       ends_with('', 'a') AS "f";
+ t | t | t | t | f | f | f 
+---+---+---+---+---+---+---
+ t | t | t | t | f | f | f
+(1 row)
+
+SELECT ends_with('abc', NULL) IS NULL AS "t",
+       ends_with(NULL, 'abc') IS NULL AS "t";
+ t | t 
+---+---
+ t | t
+(1 row)
+
+--
 -- test replace
 --
 SELECT replace('abcdef', 'de', '45') AS "abc45f";

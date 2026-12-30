@@ -884,6 +884,21 @@ SELECT strpos('', 'xy') AS "pos_0";
 SELECT strpos('', '') AS "pos_1";
 
 --
+-- test ends_with
+--
+
+SELECT ends_with('alphabet', 'bet') AS "t",
+       ends_with('alphabet', 'alphabet') AS "t",
+       ends_with('alphabet', '') AS "t",
+       ends_with('', '') AS "t",
+       ends_with('alphabet', 'alph') AS "f",
+       ends_with('bet', 'alphabet') AS "f",
+       ends_with('', 'a') AS "f";
+
+SELECT ends_with('abc', NULL) IS NULL AS "t",
+       ends_with(NULL, 'abc') IS NULL AS "t";
+
+--
 -- test replace
 --
 SELECT replace('abcdef', 'de', '45') AS "abc45f";
