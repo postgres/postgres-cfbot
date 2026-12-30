@@ -3387,6 +3387,16 @@ FindDeletedTupleInLocalRel(Relation localrel,
 		return false;
 
 	/*
+	 * Detecting recently deleted tuples relies on scanning dead tuples via
+	 * SnapshotAny and inspecting their heap tuple headers and buffers (see
+	 * update_most_recent_deletion_info()), so restrict this to the heap
+	 * access method. Check the AM routine rather than the AM OID, so that an
+	 * AM reusing the heap handler still works.
+	 */
+	if (localrel->rd_tableam != GetHeapamTableAmRoutine())
+		return false;
+
+	/*
 	 * For conflict detection, we use the leader worker's
 	 * oldest_nonremovable_xid value instead of invoking
 	 * GetOldestNonRemovableTransactionId() or using the conflict detection
