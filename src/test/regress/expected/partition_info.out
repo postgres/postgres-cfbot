@@ -392,6 +392,20 @@ select tableoid::regclass, a from ptif_rebound order by a;
 (3 rows)
 
 drop table ptif_rebound;
+-- A list partition can have values that are distinct but compare equal
+create table ptif_equal (a numeric) partition by list (a);
+create table ptif_equal1 partition of ptif_equal for values in (1.0, 1.00);
+create table ptif_equal2 partition of ptif_equal for values in (0.5, 2.0);
+insert into ptif_equal values (0.50), (1), (2);
+select tableoid::regclass, a from ptif_equal order by a;
+  tableoid   |  a   
+-------------+------
+ ptif_equal2 | 0.50
+ ptif_equal1 |    1
+ ptif_equal2 |    2
+(3 rows)
+
+drop table ptif_equal;
 -- The memory for the bounds kept by a session is limited, and a table
 -- without partitions takes none
 \c -
