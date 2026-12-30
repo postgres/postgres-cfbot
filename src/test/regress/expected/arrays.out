@@ -2803,6 +2803,35 @@ SELECT trim_array(ARRAY[1, 2, 3], 10); -- fail
 ERROR:  number of elements to trim must be between 0 and 3
 SELECT trim_array(ARRAY[]::int[], 1); -- fail
 ERROR:  number of elements to trim must be between 0 and 0
+-- generate_subscripts() at the int32 limits of the lower/upper bounds
+SELECT generate_subscripts('[-2147483648:-2147483647]={1,2}'::int[], 1, true) LIMIT 3;
+ generate_subscripts 
+---------------------
+         -2147483647
+         -2147483648
+(2 rows)
+
+SELECT generate_subscripts('[-2147483648:-2147483647]={1,2}'::int[], 1) LIMIT 3;
+ generate_subscripts 
+---------------------
+         -2147483648
+         -2147483647
+(2 rows)
+
+SELECT generate_subscripts('[2147483645:2147483646]={1,2}'::int[], 1) LIMIT 3;
+ generate_subscripts 
+---------------------
+          2147483645
+          2147483646
+(2 rows)
+
+SELECT generate_subscripts('[2147483645:2147483646]={1,2}'::int[], 1, true) LIMIT 3;
+ generate_subscripts 
+---------------------
+          2147483646
+          2147483645
+(2 rows)
+
 -- array_shuffle
 SELECT array_shuffle('{1,2,3,4,5,6}'::int[]) <@ '{1,2,3,4,5,6}';
  ?column? 
