@@ -46,6 +46,7 @@
 	 (id) == PqMsg_ParameterDescription)
 
 
+static bool finishMessage(PGconn *conn, char id, int msgLength);
 static void handleFatalError(PGconn *conn);
 static void handleSyncLoss(PGconn *conn, char id, int msgLength);
 static int	getRowDescriptions(PGconn *conn, int msgLength);
@@ -454,28 +455,40 @@ pqParseInput3(PGconn *conn)
 					break;
 			}					/* switch on protocol character */
 		}
-		/* Successfully consumed this message */
-		if (conn->inCursor == conn->inStart + 5 + msgLength)
-		{
-			/* Normal case: parsing agrees with specified length */
-			pqParseDone(conn, conn->inCursor);
-		}
-		else if (conn->error_result && conn->status == CONNECTION_BAD)
-		{
-			/* The connection was abandoned and we already reported it */
-			return;
-		}
-		else
-		{
-			/* Trouble --- report it */
-			libpq_append_conn_error(conn, "message contents do not agree with length in message type \"%c\"", id);
-			/* build an error result holding the error message */
-			pqSaveErrorResult(conn);
+		if (!finishMessage(conn, id, msgLength))
 			conn->asyncStatus = PGASYNC_READY;
-			/* trust the specified message length as what to skip */
-			conn->inStart += 5 + msgLength;
-		}
 	}
+}
+
+/*
+ * finishMessage: mark the message that was just processed as consumed
+ *
+ * Returns false if an error was reported, either here or because the
+ * connection was abandoned while processing the message.
+ */
+static bool
+finishMessage(PGconn *conn, char id, int msgLength)
+{
+	if (conn->inCursor == conn->inStart + 5 + msgLength)
+	{
+		/* Normal case: parsing agrees with specified length */
+		pqParseDone(conn, conn->inCursor);
+		return true;
+	}
+
+	if (conn->error_result && conn->status == CONNECTION_BAD)
+	{
+		/* The connection was abandoned and we already reported it */
+		return false;
+	}
+
+	/* Trouble --- report it */
+	libpq_append_conn_error(conn, "message contents do not agree with length in message type \"%c\"", id);
+	/* build an error result holding the error message */
+	pqSaveErrorResult(conn);
+	/* trust the specified message length as what to skip */
+	conn->inStart += 5 + msgLength;
+	return false;
 }
 
 /*
@@ -956,6 +969,31 @@ pqGetErrorNotice3(PGconn *conn, bool isError)
 					sizeof(conn->last_sqlstate));
 		else if (id == PG_DIAG_STATEMENT_POSITION)
 			have_position = true;
+		else if (id == PG_DIAG_SEVERITY_NONLOCALIZED &&
+				 pqIsFatalSeverity(workBuf.data))
+		{
+			/*
+			 * A FATAL or PANIC from the server means the backend is going to
+			 * tear the connection down right after delivering this message.
+			 * Mark the connection bad immediately so callers that drain
+			 * results (PQexecFinish, PQexecStart's discard loop, etc.) stop
+			 * reading from the socket after receiving this result. Further
+			 * reads from the socket will receive an EOF, which would cause us
+			 * to incorrectly report this as an unexpected connection closure
+			 * by appending "server closed the connection unexpectedly ..." to
+			 * the server's own error message. We read SEVERITY_NONLOCALIZED
+			 * rather than SEVERITY so the check is independent of the
+			 * server's lc_messages setting.
+			 *
+			 * We do this regardless of "isError", i.e. even when the message
+			 * arrives while we are idle and is being delivered to the notice
+			 * processor rather than returned as a result.  A FATAL/PANIC
+			 * always means the connection is going away, so a client that
+			 * drains input (e.g. before sending its next command) can detect
+			 * the closure here instead of only when a later read hits EOF.
+			 */
+			conn->status = CONNECTION_BAD;
+		}
 	}
 
 	/*
@@ -2396,15 +2434,15 @@ pqFunctionCall3(PGconn *conn, Oid fnid,
 		}
 
 		/*
-		 * An error may have been triggered while processing the message, bail
-		 * out
+		 * If this reports an error we still need to read until ReadyForQuery,
+		 * which is when we return the error.
 		 */
-		if (conn->error_result && conn->status == CONNECTION_BAD)
-			return pqPrepareAsyncResult(conn);
-
-		/* Completed parsing this message, keep going */
-		pqParseDone(conn, conn->inStart + 5 + msgLength);
+		(void) finishMessage(conn, id, msgLength);
 		needInput = false;
+
+		/* No more messages will follow if the connection is broken now */
+		if (conn->status == CONNECTION_BAD)
+			return pqPrepareAsyncResult(conn);
 	}
 
 	/*

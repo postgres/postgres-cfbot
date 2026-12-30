@@ -88,16 +88,12 @@ step s2_init:
     SELECT 'init' FROM pg_create_logical_replication_slot('slot_creation_error', 'test_decoding');
  <waiting ...>
 step s1_terminate_s2: 
-    SELECT pg_terminate_backend(pid)
+    SELECT pg_terminate_backend(pid, 180000)
     FROM pg_stat_activity
     WHERE application_name = 'isolation/slot_creation_error/s2';
  <waiting ...>
 step s2_init: <... completed>
 FATAL:  terminating connection due to administrator command
-server closed the connection unexpectedly
-	This probably means the server terminated abnormally
-	before or while processing the request.
-
 step s1_terminate_s2: <... completed>
 pg_terminate_backend
 --------------------

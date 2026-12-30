@@ -12,8 +12,10 @@ step s1_cancel_s2 {
     WHERE application_name = 'isolation/slot_creation_error/s2';
 }
 
+# Wait for the backend to exit, because the slot is only dropped after the
+# FATAL error has been sent.
 step s1_terminate_s2 {
-    SELECT pg_terminate_backend(pid)
+    SELECT pg_terminate_backend(pid, 180000)
     FROM pg_stat_activity
     WHERE application_name = 'isolation/slot_creation_error/s2';
 }
