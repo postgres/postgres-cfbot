@@ -1763,9 +1763,31 @@ select * from upsert;
    9 | yellow trig modified
 (5 rows)
 
+-- EXPLAIN ANALYZE shouldn't count a row skipped by a trigger as inserted
+alter table upsert disable trigger user;
+create function upsert_skip_func()
+  returns trigger language plpgsql as
+$$ begin return null; end; $$;
+create trigger upsert_skip_trig before insert on upsert
+  for each row when (new.color = 'skip') execute procedure upsert_skip_func();
+explain (analyze, costs off, summary off, timing off, buffers off)
+insert into upsert values (1, 'conflict'), (10, 'skip'), (11, 'new')
+  on conflict (key) do nothing;
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Insert on upsert (actual rows=0.00 loops=1)
+   Conflict Resolution: NOTHING
+   Conflict Arbiter Indexes: upsert_pkey
+   Tuples Inserted: 1
+   Conflicting Tuples: 1
+   ->  Values Scan on "*VALUES*" (actual rows=3.00 loops=1)
+ Trigger upsert_skip_trig: calls=1
+(7 rows)
+
 drop table upsert;
 drop function upsert_before_func();
 drop function upsert_after_func();
+drop function upsert_skip_func();
 --
 -- Verify that triggers with transition tables are not allowed on
 -- views

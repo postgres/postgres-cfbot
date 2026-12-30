@@ -1480,6 +1480,12 @@ typedef struct ModifyTableState
 	 */
 	TupleTableSlot *mt_merge_pending_not_matched;
 
+	/*
+	 * Number of tuples inserted by INSERT; EXPLAIN ANALYZE shows this for
+	 * INSERT ... ON CONFLICT
+	 */
+	double		mt_inserted;
+
 	/* tuple counters for MERGE */
 	double		mt_merge_inserted;
 	double		mt_merge_updated;

@@ -4060,6 +4060,10 @@ INSERT INTO ftable SELECT * FROM generate_series(11, 31) i;
 INSERT INTO ftable VALUES (32);
 INSERT INTO ftable VALUES (33), (34);
 SELECT COUNT(*) FROM ftable;
+-- EXPLAIN ANALYZE should count only the rows the remote server inserted
+CREATE UNIQUE INDEX ON batch_table (x);
+EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF)
+INSERT INTO ftable VALUES (34), (35), (36) ON CONFLICT DO NOTHING;
 TRUNCATE batch_table;
 DROP FOREIGN TABLE ftable;
 
