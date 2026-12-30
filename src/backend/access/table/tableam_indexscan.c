@@ -6,13 +6,21 @@
  *
  * Table AMs can use these functions to implement xs_getnext_slot callbacks.
  * See access/tableam.h.  Most of these functions are for amgetbatch index
- * scans.  The scan's batch ring buffer is managed by the table AM.  The ring
- * buffer loads batches in index key space/index scan order.
+ * scans.  The scan's batch ring buffer is managed by the table AM, since it
+ * is closely tied to whatever mechanism the table AM uses to implement
+ * prefetching of table blocks (typically a read stream).
+ *
+ * The ring buffer loads batches in index key space/index scan order.  This
+ * allows the table AM to maintain an adequate prefetch distance: prefetching
+ * is thereby able to request table blocks referenced by index pages that are
+ * well ahead of the current scan position's index page.
  *
  * The functions for amgetbatch scans manage the ring buffer's lifecycle and
  * positional state, and help with certain aspects of resource management.
  * The table AM uses scanPos to return items from batches returned by
- * amgetbatch.
+ * amgetbatch.  Table AMs that support I/O prefetching of table blocks during
+ * index scans use prefetchPos to request table blocks well ahead of those
+ * that are of immediate interest to scanPos.
  *
  * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
  * Portions Copyright (c) 1994, Regents of the University of California
@@ -31,6 +39,9 @@
 #include "common/int.h"
 #include "lib/qunique.h"
 #include "utils/builtins.h"
+
+/* GUC storage */
+bool		debug_disable_indexscan_prefetch = false;
 
 static pg_always_inline void release_all_batches(IndexScanDesc scan,
 												 bool allow_cache);
@@ -56,6 +67,7 @@ tableam_index_batchscan_reset_slow(IndexScanDesc scan)
 	tableam_index_scanpos_count(scan);
 
 	batchringbuf->scanPos.valid = false;
+	batchringbuf->prefetchPos.valid = false;
 	batchringbuf->markPos.valid = false;
 
 	release_all_batches(scan, true);
@@ -160,7 +172,12 @@ tableam_index_batchscan_markpos(IndexScanDesc scan)
  * the current scanBatch when needed.
  *
  * We just discard all batches (other than markBatch/restored scanBatch),
- * except when markBatch is already the scan's current scanBatch.
+ * except when markBatch is already the scan's current scanBatch.  We always
+ * invalidate prefetchPos.  The table AM's prefetching state (e.g., its read
+ * stream) is reset by the caller (which calls this function as it resets that
+ * state).  This approach keeps things simple for table AMs: most code that
+ * deals with batches is thereby able to assume that scanPos never moves back
+ * to an earlier position.
  *
  * Note: This relies on the assumption that we already have a valid scanPos.
  * Table AMs must never call tableam_index_batchscan_reset between taking a
@@ -195,6 +212,9 @@ tableam_index_batchscan_restrpos(IndexScanDesc scan)
 	Assert(markPos->valid);
 	Assert(markPos->item >= markBatch->firstItem &&
 		   markPos->item <= markBatch->lastItem);
+
+	/* Always invalidate prefetchPos */
+	batchringbuf->prefetchPos.valid = false;
 
 	if (scanBatch == markBatch)
 	{
