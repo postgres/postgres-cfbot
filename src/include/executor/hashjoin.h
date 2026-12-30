@@ -165,6 +165,9 @@ typedef struct HashMemoryChunkData *HashMemoryChunk;
 /* tuples exceeding HASH_CHUNK_THRESHOLD bytes are put in their own chunk */
 #define HASH_CHUNK_THRESHOLD	(HASH_CHUNK_SIZE / 4)
 
+/* link tuples as they are added until this many buckets are in use */
+#define HJ_LINK_SWITCH_BUCKETS	512
+
 /*
  * For each batch of a Parallel Hash Join, we have a ParallelHashJoinBatch
  * object in shared memory to coordinate access to it.  Since they are
@@ -263,6 +266,7 @@ typedef struct ParallelHashJoinState
 	int			old_nbatch;		/* previous number of batches */
 	int			nbuckets;		/* number of buckets */
 	ParallelHashGrowth growth;	/* control batch/bucket growth */
+	bool		link_switched;	/* link tuples a chunk at a time? */
 	dsa_pointer chunk_work_queue;	/* chunk work queue */
 	int			nparticipants;
 	size_t		space_allowed;
@@ -379,6 +383,11 @@ typedef struct HashJoinTableData
 	ParallelHashJoinState *parallel_state;
 	ParallelHashJoinBatchAccessor *batches;
 	dsa_pointer current_chunk_shared;
+
+	/* linking a chunk at a time; see ExecHashLinkTuple() */
+	bool		link_deferred;	/* may there be unlinked tuples? */
+	int			link_switch_left;	/* buckets to fill before that */
+	size_t		link_from_used; /* offset of the first unlinked tuple */
 } HashJoinTableData;
 
 #endif							/* HASHJOIN_H */
