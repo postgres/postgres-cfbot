@@ -30,6 +30,9 @@ int			shared_memory_type = DEFAULT_SHARED_MEMORY_TYPE;
 
 shmem_startup_hook_type shmem_startup_hook = NULL;
 
+/* Set once this process has created or attached to shared memory */
+bool		shared_memory_initialized = false;
+
 static Size total_addin_request = 0;
 
 /*
@@ -109,6 +112,8 @@ AttachSharedMemoryStructs(void)
 	 */
 	if (shmem_startup_hook)
 		shmem_startup_hook();
+
+	shared_memory_initialized = true;
 }
 #endif
 
@@ -157,6 +162,8 @@ CreateSharedMemoryAndSemaphores(void)
 	 */
 	if (shmem_startup_hook)
 		shmem_startup_hook();
+
+	shared_memory_initialized = true;
 }
 
 /*
