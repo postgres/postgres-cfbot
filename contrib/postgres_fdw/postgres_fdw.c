@@ -17,10 +17,12 @@
 #include "access/htup_details.h"
 #include "access/sysattr.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "catalog/pg_opfamily.h"
 #include "commands/defrem.h"
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
+#include "commands/tablespace.h"
 #include "commands/vacuum.h"
 #include "executor/execAsync.h"
 #include "executor/instrument.h"
@@ -45,7 +47,9 @@
 #include "pgstat.h"
 #include "postgres_fdw.h"
 #include "statistics/statistics.h"
+#include "storage/buffile.h"
 #include "storage/latch.h"
+#include "tcop/pquery.h"
 #include "utils/builtins.h"
 #include "utils/float.h"
 #include "utils/fmgroids.h"
@@ -53,6 +57,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/sampling.h"
 #include "utils/selfuncs.h"
 #include "utils/timestamp.h"
@@ -109,6 +114,9 @@ enum FdwScanPrivateIndex
 	 * flattens rtables.
 	 */
 	FdwScanPrivateMinRTIndex,
+
+	/* Boolean indicating whether streaming_fetch mode is enabled */
+	FdwScanPrivateStreamingFetch,
 };
 
 /*
@@ -185,7 +193,7 @@ typedef struct PgFdwScanState
 	PGconn	   *conn;			/* connection for the scan */
 	PgFdwConnState *conn_state; /* extra per-connection state */
 	unsigned int cursor_number; /* quasi-unique ID for my cursor */
-	bool		cursor_exists;	/* have we created the cursor? */
+	bool		scan_in_progress;	/* is there a scan in progress? */
 	int			numParams;		/* number of parameters passed to query */
 	FmgrInfo   *param_flinfo;	/* output conversion functions for them */
 	List	   *param_exprs;	/* executable expressions for param values */
@@ -208,7 +216,51 @@ typedef struct PgFdwScanState
 	MemoryContext temp_cxt;		/* context for per-tuple temporary data */
 
 	int			fetch_size;		/* number of tuples per fetch */
+	/* for streaming_fetch mode */
+	bool		streaming_fetch;	/* use streaming_fetch mode? */
+	uint64		spool_id;		/* see PgFdwSpool; 0 if none */
 } PgFdwScanState;
+
+/*
+ * A spool holds what has been read of a streaming_fetch scan's result but
+ * not yet returned: whole PGresults while they fit in work_mem, then rows as
+ * text in a temporary file.  Rows are converted only when the scan returns
+ * them.
+ *
+ * Spools live in TopTransactionContext and are found by an ID that is never
+ * reused, so a connection can refer to one after its scan is gone (e.g. a
+ * cursor that failed in a subtransaction); its rows are then discarded.
+ */
+typedef struct PgFdwSpool
+{
+	uint64		id;				/* hash key; must be first */
+	MemoryContext cxt;			/* holds the spool's data and PGresults */
+	char	   *query;			/* the remote query, for error messages */
+	SubTransactionId subid;		/* subtransaction the scan began in */
+	Portal		portal;			/* ActivePortal when the scan began */
+	char	   *portal_name;	/* ... and its name */
+	bool		stream_done;	/* has the end of the result been read? */
+	bool		rows_lost;		/* did saving the result fail partway? */
+
+	/* saved PGresults, while they fit in work_mem */
+	List	   *results;		/* PGresults not yet fully returned */
+	int			result_row;		/* next row of linitial(results) */
+	Size		results_mem;	/* memory used by results */
+
+	/* rows saved beyond work_mem, which come after all of results' */
+	BufFile    *file;			/* owned by TopTransactionResourceOwner */
+	int			file_nfields;	/* number of values per row */
+	int64		file_rows_written;
+	int64		file_rows_read;
+	int			file_read_fileno;	/* where to read the next row */
+	pgoff_t		file_read_offset;
+	int			file_write_fileno;	/* where to write the next row */
+	pgoff_t		file_write_offset;
+} PgFdwSpool;
+
+/* All of the transaction's spools, by ID, in TopTransactionContext */
+static HTAB *spools = NULL;
+static uint64 last_spool_id = 0;
 
 /*
  * Execution state of a foreign insert/update/delete operation.
@@ -536,7 +588,9 @@ static void adjust_foreign_grouping_path_cost(PlannerInfo *root,
 static bool ec_member_matches_foreign(PlannerInfo *root, RelOptInfo *rel,
 									  EquivalenceClass *ec, EquivalenceMember *em,
 									  void *arg);
+static void prepare_query(ForeignScanState *node);
 static void create_cursor(ForeignScanState *node);
+static void reset_batch_state(PgFdwScanState *fsstate);
 static void fetch_more_data(ForeignScanState *node);
 static void close_cursor(PGconn *conn, unsigned int cursor_number,
 						 PgFdwConnState *conn_state);
@@ -640,6 +694,13 @@ static HeapTuple make_tuple_from_result_row(PGresult *res,
 											List *retrieved_attrs,
 											ForeignScanState *fsstate,
 											MemoryContext temp_context);
+static HeapTuple make_tuple_from_strings(const char **valstrs,
+										 int nvals,
+										 Relation rel,
+										 AttInMetadata *attinmeta,
+										 List *retrieved_attrs,
+										 ForeignScanState *fsstate,
+										 MemoryContext temp_context);
 static void conversion_error_callback(void *arg);
 static bool foreign_join_ok(PlannerInfo *root, RelOptInfo *joinrel,
 							JoinType jointype, RelOptInfo *outerrel, RelOptInfo *innerrel,
@@ -672,6 +733,23 @@ static void merge_fdw_options(PgFdwRelationInfo *fpinfo,
 							  const PgFdwRelationInfo *fpinfo_i);
 static int	get_batch_size_option(Relation rel);
 
+/* streaming_fetch mode support */
+static void init_scan(ForeignScanState *node);
+static bool scan_at_eof(PgFdwScanState *fsstate);
+static PGresult *fetch_stream_result(PgFdwConnState *conn_state,
+									 PgFdwSpool *spool);
+static void finish_stream(PgFdwConnState *conn_state, bool save);
+static bool is_active_scan(PgFdwScanState *fsstate);
+static void create_spool(PgFdwScanState *fsstate);
+static PgFdwSpool *find_spool(uint64 id, bool missing_ok);
+static void delete_spool(uint64 id);
+static void reset_spool(PgFdwScanState *fsstate);
+static bool spool_has_rows(PgFdwSpool *spool);
+static void fetch_spooled_rows(ForeignScanState *node, PgFdwSpool *spool);
+static void save_result(PgFdwSpool *spool, PGresult *res);
+static HeapTuple read_spooled_row(ForeignScanState *node, PgFdwSpool *spool);
+static bool scan_can_stream(PlannerInfo *root, RelOptInfo *foreignrel,
+							List *retrieved_attrs, List *fdw_scan_tlist);
 
 /*
  * Foreign-data wrapper handler function: return a struct with pointers
@@ -781,9 +859,12 @@ postgresGetForeignRelSize(PlannerInfo *root,
 	fpinfo->shippable_extensions = NIL;
 	fpinfo->fetch_size = 100;
 	fpinfo->async_capable = false;
+	fpinfo->streaming_fetch = false;
 
 	apply_server_options(fpinfo);
 	apply_table_options(fpinfo);
+	if (fpinfo->streaming_fetch)
+		fpinfo->async_capable = false;
 
 	/*
 	 * If the table or the server is configured to use remote estimates,
@@ -1374,6 +1455,7 @@ postgresGetForeignPlan(PlannerInfo *root,
 	StringInfoData sql;
 	bool		has_final_sort = false;
 	bool		has_limit = false;
+	bool		streaming_fetch;
 	ListCell   *lc;
 
 	/*
@@ -1539,6 +1621,9 @@ postgresGetForeignPlan(PlannerInfo *root,
 	/* Remember remote_exprs for possible use by postgresPlanDirectModify */
 	fpinfo->final_remote_exprs = remote_exprs;
 
+	streaming_fetch = fpinfo->streaming_fetch &&
+		scan_can_stream(root, foreignrel, retrieved_attrs, fdw_scan_tlist);
+
 	/*
 	 * Build the fdw_private list that will be available to the executor.
 	 * Items in the list must match order in enum FdwScanPrivateIndex.
@@ -1566,6 +1651,7 @@ postgresGetForeignPlan(PlannerInfo *root,
 	fdw_private = lappend(fdw_private, get_functions_data(root, foreignrel));
 	fdw_private = lappend(fdw_private,
 						  makeInteger(get_min_base_rti(root, foreignrel)));
+	fdw_private = lappend(fdw_private, makeBoolean(streaming_fetch));
 
 	/*
 	 * Create the ForeignScan node for the given relation.
@@ -1761,9 +1847,7 @@ postgresBeginForeignScan(ForeignScanState *node, int eflags)
 	 */
 	fsstate->conn = GetConnection(user, false, &fsstate->conn_state);
 
-	/* Assign a unique ID for my cursor */
-	fsstate->cursor_number = GetCursorNumber(fsstate->conn);
-	fsstate->cursor_exists = false;
+	fsstate->scan_in_progress = false;
 
 	/* Get private info created by planner functions. */
 	fsstate->query = strVal(list_nth(fsplan->fdw_private,
@@ -1772,6 +1856,12 @@ postgresBeginForeignScan(ForeignScanState *node, int eflags)
 												 FdwScanPrivateRetrievedAttrs);
 	fsstate->fetch_size = intVal(list_nth(fsplan->fdw_private,
 										  FdwScanPrivateFetchSize));
+	fsstate->streaming_fetch = boolVal(list_nth(fsplan->fdw_private,
+												FdwScanPrivateStreamingFetch));
+
+	/* Assign a unique ID for my cursor */
+	if (!fsstate->streaming_fetch)
+		fsstate->cursor_number = GetCursorNumber(fsstate->conn);
 
 	/* Create contexts for batches of tuples and per-tuple temp workspace. */
 	fsstate->batch_cxt = AllocSetContextCreate(estate->es_query_cxt,
@@ -1824,6 +1914,10 @@ postgresBeginForeignScan(ForeignScanState *node, int eflags)
 
 	/* Set the async-capable flag */
 	fsstate->async_capable = node->ss.ps.async_capable;
+
+	/* The spool records where the scan began (see PgFdwSpool) */
+	if (fsstate->streaming_fetch)
+		create_spool(fsstate);
 }
 
 /*
@@ -1843,8 +1937,13 @@ postgresIterateForeignScan(ForeignScanState *node)
 	 * already created the cursor before we get here, even if this is the
 	 * first call after Begin or ReScan.
 	 */
-	if (!fsstate->cursor_exists)
-		create_cursor(node);
+	if (!fsstate->scan_in_progress)
+	{
+		if (fsstate->streaming_fetch)
+			init_scan(node);
+		else
+			create_cursor(node);
+	}
 
 	/*
 	 * Get some more tuples, if we've run out.
@@ -1873,6 +1972,72 @@ postgresIterateForeignScan(ForeignScanState *node)
 }
 
 /*
+ * Can a streaming_fetch scan run without a cursor?  Not if it locks rows,
+ * including under a non-direct UPDATE or DELETE: a streamed query would lock
+ * every row up front, not just the ones fetched.  This must cover every case
+ * where deparseLockingClause() adds FOR UPDATE/SHARE; covering a few more
+ * (e.g. lower subquery rels) only costs an unneeded cursor.  Scans that fetch
+ * the remote ctid use a cursor too.
+ */
+static bool
+scan_can_stream(PlannerInfo *root, RelOptInfo *foreignrel,
+				List *retrieved_attrs, List *fdw_scan_tlist)
+{
+	List	   *vars;
+	ListCell   *lc;
+	int			relid = -1;
+
+	/* Does it lock rows?  Upper rels never do. */
+	if (!IS_UPPER_REL(foreignrel))
+	{
+		while ((relid = bms_next_member(foreignrel->relids, relid)) >= 0)
+		{
+			PlanRowMark *rc;
+
+			if (bms_is_member(relid, root->all_result_relids) &&
+				(root->parse->commandType == CMD_UPDATE ||
+				 root->parse->commandType == CMD_DELETE))
+				return false;
+
+			rc = get_plan_rowmark(root->rowMarks, relid);
+			if (rc && rc->strength != LCS_NONE)
+				return false;
+		}
+	}
+
+	/* Does it fetch ctid?  For a base rel, retrieved_attrs has attnos */
+	if (IS_SIMPLE_REL(foreignrel))
+		return !list_member_int(retrieved_attrs,
+								SelfItemPointerAttributeNumber);
+
+	/* For a join or upper rel, it has tlist positions; look at the Vars */
+	vars = pull_var_clause((Node *) fdw_scan_tlist,
+						   PVC_RECURSE_AGGREGATES |
+						   PVC_RECURSE_WINDOWFUNCS |
+						   PVC_RECURSE_PLACEHOLDERS);
+	foreach(lc, vars)
+	{
+		if (lfirst_node(Var, lc)->varattno == SelfItemPointerAttributeNumber)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Reset a scan's batch bookkeeping so the next fetch starts fresh.  The
+ * caller handles scan_in_progress.
+ */
+static void
+reset_batch_state(PgFdwScanState *fsstate)
+{
+	fsstate->tuples = NULL;
+	fsstate->num_tuples = 0;
+	fsstate->next_tuple = 0;
+	fsstate->fetch_ct_2 = 0;
+	fsstate->eof_reached = false;
+}
+
+/*
  * postgresReScanForeignScan
  *		Restart the scan.
  */
@@ -1883,8 +2048,8 @@ postgresReScanForeignScan(ForeignScanState *node)
 	char		sql[64];
 	PGresult   *res;
 
-	/* If we haven't created the cursor yet, nothing to do. */
-	if (!fsstate->cursor_exists)
+	/* If no scan is in progress, nothing to do. */
+	if (!fsstate->scan_in_progress)
 		return;
 
 	/*
@@ -1894,6 +2059,27 @@ postgresReScanForeignScan(ForeignScanState *node)
 	 */
 	Assert(!fsstate->async_capable || !fsstate->conn_state->pendingAreq ||
 		   fsstate->conn_state->pendingAreq->requestee != (PlanState *) node);
+
+	/*
+	 * A streaming_fetch scan can't be rewound.  Just rescan what we have in
+	 * memory if that is all it has read; otherwise re-run it from the start.
+	 */
+	if (fsstate->streaming_fetch)
+	{
+		PgFdwSpool *spool = find_spool(fsstate->spool_id, true);
+
+		if (node->ss.ps.chgParam == NULL && fsstate->fetch_ct_2 <= 1 &&
+			(spool == NULL || !spool_has_rows(spool)))
+		{
+			fsstate->next_tuple = 0;
+			return;
+		}
+		if (is_active_scan(fsstate))
+			finish_stream(fsstate->conn_state, false);
+		reset_batch_state(fsstate);
+		fsstate->scan_in_progress = false;
+		return;
+	}
 
 	/*
 	 * If any internal parameters affecting this node have changed, we'd
@@ -1906,7 +2092,7 @@ postgresReScanForeignScan(ForeignScanState *node)
 	 */
 	if (node->ss.ps.chgParam != NULL)
 	{
-		fsstate->cursor_exists = false;
+		fsstate->scan_in_progress = false;
 		snprintf(sql, sizeof(sql), "CLOSE c%u",
 				 fsstate->cursor_number);
 	}
@@ -1917,7 +2103,7 @@ postgresReScanForeignScan(ForeignScanState *node)
 					 fsstate->cursor_number);
 		else
 		{
-			fsstate->cursor_exists = false;
+			fsstate->scan_in_progress = false;
 			snprintf(sql, sizeof(sql), "CLOSE c%u",
 					 fsstate->cursor_number);
 		}
@@ -1955,10 +2141,20 @@ postgresEndForeignScan(ForeignScanState *node)
 	if (fsstate == NULL)
 		return;
 
-	/* Close the cursor if open, to prevent accumulation of cursors */
-	if (fsstate->cursor_exists)
-		close_cursor(fsstate->conn, fsstate->cursor_number,
-					 fsstate->conn_state);
+	/* Shut down the remote scan, if one is in progress */
+	if (fsstate->scan_in_progress)
+	{
+		if (fsstate->streaming_fetch)
+		{
+			if (is_active_scan(fsstate))
+				finish_stream(fsstate->conn_state, false);
+		}
+		else
+			close_cursor(fsstate->conn, fsstate->cursor_number,
+						 fsstate->conn_state);
+	}
+	delete_spool(fsstate->spool_id);
+	fsstate->spool_id = 0;
 
 	/* Release remote connection */
 	ReleaseConnection(fsstate->conn);
@@ -3239,9 +3435,14 @@ postgresExplainForeignScan(ForeignScanState *node, ExplainState *es)
 	if (es->verbose)
 	{
 		char	   *sql;
+		bool		streaming_fetch;
 
 		sql = strVal(list_nth(fdw_private, FdwScanPrivateSelectSql));
+		streaming_fetch = boolVal(list_nth(fdw_private,
+										   FdwScanPrivateStreamingFetch));
 		ExplainPropertyText("Remote SQL", sql, es);
+		if (streaming_fetch)
+			ExplainPropertyBool("Streaming Fetch", true, es);
 	}
 }
 
@@ -4047,22 +4248,23 @@ ec_member_matches_foreign(PlannerInfo *root, RelOptInfo *rel,
 }
 
 /*
- * Create cursor for node's query with current parameter values.
+ * Work common to create_cursor() and init_scan(): make the connection idle,
+ * and convert this scan's parameter values to text.
  */
 static void
-create_cursor(ForeignScanState *node)
+prepare_query(ForeignScanState *node)
 {
 	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
 	ExprContext *econtext = node->ss.ps.ps_ExprContext;
 	int			numParams = fsstate->numParams;
 	const char **values = fsstate->param_values;
-	PGconn	   *conn = fsstate->conn;
-	StringInfoData buf;
-	PGresult   *res;
 
 	/* First, process a pending asynchronous request, if any. */
 	if (fsstate->conn_state->pendingAreq)
 		process_pending_request(fsstate->conn_state->pendingAreq);
+
+	/* Likewise, finish any streaming_fetch scan using the connection. */
+	drain_active_scan(fsstate->conn_state);
 
 	/*
 	 * Construct array of query parameter values in text format.  We do the
@@ -4082,6 +4284,22 @@ create_cursor(ForeignScanState *node)
 
 		MemoryContextSwitchTo(oldcontext);
 	}
+}
+
+/*
+ * Create cursor for node's query with current parameter values.
+ */
+static void
+create_cursor(ForeignScanState *node)
+{
+	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
+	PGconn	   *conn = fsstate->conn;
+	int			numParams = fsstate->numParams;
+	const char **values = fsstate->param_values;
+	StringInfoData buf;
+	PGresult   *res;
+
+	prepare_query(node);
 
 	/* Construct the DECLARE CURSOR command */
 	initStringInfo(&buf);
@@ -4107,38 +4325,68 @@ create_cursor(ForeignScanState *node)
 		pgfdw_report_error(res, conn, fsstate->query);
 	PQclear(res);
 
-	/* Mark the cursor as created, and show no tuples have been retrieved */
-	fsstate->cursor_exists = true;
-	fsstate->tuples = NULL;
-	fsstate->num_tuples = 0;
-	fsstate->next_tuple = 0;
-	fsstate->fetch_ct_2 = 0;
-	fsstate->eof_reached = false;
+	/* Mark the scan as started, and show no tuples have been retrieved */
+	fsstate->scan_in_progress = true;
+	reset_batch_state(fsstate);
 
 	/* Clean up */
 	pfree(buf.data);
 }
 
 /*
- * Fetch some more rows from the node's cursor.
+ * Start the remote query for a streaming_fetch scan in chunked-rows mode;
+ * the counterpart of create_cursor().
+ */
+static void
+init_scan(ForeignScanState *node)
+{
+	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
+	PGconn	   *conn = fsstate->conn;
+
+	prepare_query(node);
+
+	/* Rows read from the new stream go to the scan's spool, emptied */
+	reset_spool(fsstate);
+
+	if (!PQsendQueryParams(conn, fsstate->query, fsstate->numParams,
+						   NULL, fsstate->param_values, NULL, NULL, 0))
+		pgfdw_report_error(NULL, conn, fsstate->query);
+
+	/* Receive the rows in chunks of fetch_size */
+	if (!PQsetChunkedRowsMode(conn, fsstate->fetch_size))
+	{
+		pgfdw_cancel_query(fsstate->conn, fsstate->conn_state);
+		pgfdw_report_error(NULL, conn, fsstate->query);
+	}
+
+	/* Mark the scan as started, and show no tuples have been retrieved */
+	fsstate->scan_in_progress = true;
+	reset_batch_state(fsstate);
+
+	/* Until the result is consumed, the connection belongs to our spool */
+	fsstate->conn_state->active_spool_id = fsstate->spool_id;
+}
+
+/*
+ * Fetch some more rows from the remote scan.
  */
 static void
 fetch_more_data(ForeignScanState *node)
 {
 	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
 	PGconn	   *conn = fsstate->conn;
-	PGresult   *res;
-	int			numrows;
+	PGresult   *res = NULL;
+	int			numrows = 0;
 	int			i;
 	MemoryContext oldcontext;
 
-	/*
-	 * We'll store the tuples in the batch_cxt.  First, flush the previous
-	 * batch.
-	 */
 	fsstate->tuples = NULL;
 	MemoryContextReset(fsstate->batch_cxt);
 	oldcontext = MemoryContextSwitchTo(fsstate->batch_cxt);
+
+	/* Count every fill of tuples[], whichever branch supplies it, for rescan */
+	if (fsstate->fetch_ct_2 < 2)
+		fsstate->fetch_ct_2++;
 
 	if (fsstate->async_capable)
 	{
@@ -4156,7 +4404,7 @@ fetch_more_data(ForeignScanState *node)
 		/* Reset per-connection state */
 		fsstate->conn_state->pendingAreq = NULL;
 	}
-	else
+	else if (!fsstate->streaming_fetch)
 	{
 		char		sql[64];
 
@@ -4169,36 +4417,582 @@ fetch_more_data(ForeignScanState *node)
 		if (PQresultStatus(res) != PGRES_TUPLES_OK)
 			pgfdw_report_error(res, conn, fsstate->query);
 	}
+	else
+	{
+		PgFdwSpool *spool = find_spool(fsstate->spool_id, false);
+
+		/* Don't read past rows that a failed drain consumed but never saved */
+		if (spool->rows_lost)
+		{
+			ereport(ERROR,
+					errcode(ERRCODE_INVALID_CURSOR_STATE),
+					errmsg("could not obtain all rows from remote server"),
+					errdetail("An earlier error interrupted reading the remote query's result."));
+		}
+
+		/*
+		 * Rows saved by a drain come first; then the stream itself.  If there
+		 * is neither, the stream has ended (our last chunk was full, so we
+		 * didn't know we were at EOF, and a drain then found only its end),
+		 * unless abort cleanup (e.g. ROLLBACK TO SAVEPOINT) canceled it.  At
+		 * the end of the stream, fetch_stream_result() returns NULL.
+		 */
+		if (spool_has_rows(spool))
+			fetch_spooled_rows(node, spool);
+		else if (is_active_scan(fsstate))
+			res = fetch_stream_result(fsstate->conn_state, spool);
+		else if (!spool->stream_done)
+			ereport(ERROR,
+					errcode(ERRCODE_INVALID_CURSOR_STATE),
+					errmsg("could not obtain remaining rows from remote server"),
+					errdetail("The remote query was canceled when a subtransaction was rolled back."));
+	}
 
 	/* Convert the data into HeapTuples */
-	numrows = PQntuples(res);
-	fsstate->tuples = palloc0_array(HeapTuple, numrows);
+	if (res != NULL)
+	{
+		numrows = PQntuples(res);
+		fsstate->tuples = palloc0_array(HeapTuple, numrows);
+		fsstate->num_tuples = numrows;
+		fsstate->next_tuple = 0;
+
+		for (i = 0; i < numrows; i++)
+		{
+			Assert(IsA(node->ss.ps.plan, ForeignScan));
+
+			fsstate->tuples[i] =
+				make_tuple_from_result_row(res, i,
+										   fsstate->rel,
+										   fsstate->attinmeta,
+										   fsstate->retrieved_attrs,
+										   node,
+										   fsstate->temp_cxt);
+		}
+
+		PQclear(res);
+
+		/*
+		 * After a partial streamed chunk, only the end of the stream is left;
+		 * consume it now so the connection is free.
+		 */
+		if (fsstate->streaming_fetch && numrows < fsstate->fetch_size &&
+			is_active_scan(fsstate))
+			drain_active_scan(fsstate->conn_state);
+	}
+
+	/*
+	 * A streaming_fetch scan is at EOF once its stream has ended and nothing
+	 * is saved (converting rows may itself have drained it).  Otherwise it is
+	 * EOF if we got fewer tuples than we asked for.
+	 */
+	if (fsstate->streaming_fetch)
+		fsstate->eof_reached = scan_at_eof(fsstate);
+	else
+		fsstate->eof_reached = (numrows < fsstate->fetch_size);
+
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Is a streaming_fetch scan at EOF: its stream has ended, and its spool has
+ * no rows left to return?
+ */
+static bool
+scan_at_eof(PgFdwScanState *fsstate)
+{
+	PgFdwSpool *spool = find_spool(fsstate->spool_id, true);
+
+	return spool != NULL && spool->stream_done &&
+		!spool_has_rows(spool) && !is_active_scan(fsstate);
+}
+
+/*
+ * Get the next chunked-rows-mode result of the stream on the connection,
+ * whose rows belong to the given spool.  Returns the result, or NULL once
+ * the end of the stream has been read.
+ */
+static PGresult *
+fetch_stream_result(PgFdwConnState *conn_state, PgFdwSpool *spool)
+{
+	PGconn	   *conn = conn_state->conn;
+	PGresult   *res;
+
+	res = pgfdw_get_next_result(conn);
+
+	if (!res || PQresultStatus(res) == PGRES_FATAL_ERROR)
+		pgfdw_report_error(res, conn, spool->query);
+
+	/*
+	 * PGRES_TUPLES_OK ends the stream: consume the final NULL, and the
+	 * connection is free again.
+	 */
+	if (PQresultStatus(res) == PGRES_TUPLES_OK)
+	{
+		/* Ensure that there are no tuples */
+		if (PQntuples(res) != 0)
+		{
+			int			ntuples = PQntuples(res);
+
+			PQclear(res);
+			elog(ERROR, "unexpected %d rows in final result of remote query",
+				 ntuples);
+		}
+		PQclear(res);
+		res = pgfdw_get_next_result(conn);
+
+		/* The end of the stream must be followed by a NULL result */
+		if (res != NULL)
+		{
+			ExecStatusType status = PQresultStatus(res);
+
+			PQclear(res);
+			elog(ERROR, "unexpected result from remote query: %s",
+				 PQresStatus(status));
+		}
+
+		conn_state->active_spool_id = 0;
+		spool->stream_done = true;
+		return NULL;
+	}
+
+	if (PQresultStatus(res) != PGRES_TUPLES_CHUNK)
+		pgfdw_report_error(res, conn, spool->query);
+
+	return res;
+}
+
+/*
+ * Return true if fsstate is the scan whose result the connection is
+ * currently carrying.
+ */
+static bool
+is_active_scan(PgFdwScanState *fsstate)
+{
+	return fsstate->streaming_fetch && fsstate->spool_id != 0 &&
+		fsstate->conn_state->active_spool_id == fsstate->spool_id;
+}
+
+/*
+ * Create the scan's spool when the scan begins, recording the subtransaction
+ * and portal it began in, and set its spool_id.
+ */
+static void
+create_spool(PgFdwScanState *fsstate)
+{
+	MemoryContext cxt;
+	PgFdwSpool *spool;
+	uint64		id;
+
+	if (spools == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(uint64);
+		ctl.entrysize = sizeof(PgFdwSpool);
+		ctl.hcxt = TopTransactionContext;
+		spools = hash_create("postgres_fdw spools", 16, &ctl,
+							 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	cxt = AllocSetContextCreate(TopTransactionContext,
+								"postgres_fdw spool",
+								ALLOCSET_DEFAULT_SIZES);
+	id = ++last_spool_id;
+	spool = hash_search(spools, &id, HASH_ENTER, NULL);
+	memset(spool, 0, sizeof(PgFdwSpool));
+	spool->id = id;
+	spool->cxt = cxt;
+	spool->query = MemoryContextStrdup(cxt, fsstate->query);
+	spool->subid = GetCurrentSubTransactionId();
+	spool->portal = ActivePortal;
+	if (ActivePortal)
+		spool->portal_name = MemoryContextStrdup(cxt, ActivePortal->name);
+
+	fsstate->spool_id = id;
+}
+
+/*
+ * Find a spool by ID.  If it doesn't exist (any more), return NULL if
+ * missing_ok, else error out: only abort cleanup deletes a spool that a scan
+ * still refers to, and then the scan should be gone too.
+ */
+static PgFdwSpool *
+find_spool(uint64 id, bool missing_ok)
+{
+	PgFdwSpool *spool = NULL;
+
+	if (spools != NULL && id != 0)
+		spool = hash_search(spools, &id, HASH_FIND, NULL);
+	if (spool == NULL && !missing_ok)
+		elog(ERROR, "streaming_fetch spool %" PRIu64 " not found", id);
+	return spool;
+}
+
+/*
+ * Delete a spool, and everything saved in it.  It's fine if it doesn't
+ * exist.  A connection may still be reading a result into it; that result
+ * will be discarded instead.
+ */
+static void
+delete_spool(uint64 id)
+{
+	PgFdwSpool *spool = find_spool(id, true);
+
+	if (spool == NULL)
+		return;
+	if (spool->file)
+		BufFileClose(spool->file);
+	MemoryContextDelete(spool->cxt);	/* frees the PGresults too */
+	hash_search(spools, &id, HASH_REMOVE, NULL);
+}
+
+/*
+ * Empty the scan's spool, ready for a new stream.
+ */
+static void
+reset_spool(PgFdwScanState *fsstate)
+{
+	PgFdwSpool *spool = find_spool(fsstate->spool_id, false);
+	ListCell   *lc;
+
+	foreach(lc, spool->results)
+		PQclear((PGresult *) lfirst(lc));
+	list_free(spool->results);
+	spool->results = NIL;
+	spool->result_row = 0;
+	spool->results_mem = 0;
+
+	if (spool->file)
+		BufFileClose(spool->file);
+	spool->file = NULL;
+	spool->file_rows_written = spool->file_rows_read = 0;
+	spool->file_read_fileno = spool->file_write_fileno = 0;
+	spool->file_read_offset = spool->file_write_offset = 0;
+
+	spool->stream_done = false;
+	spool->rows_lost = false;
+}
+
+/*
+ * Subtransaction end: delete the spools of scans that began in an aborted
+ * subtransaction, or whose portal has failed (e.g. a cursor from an outer
+ * level that failed while being read in it) or is gone.  At commit, spools
+ * just move to the parent subtransaction.
+ */
+void
+pgfdw_spools_at_subxact_end(bool isCommit, SubTransactionId mySubid,
+							SubTransactionId parentSubid)
+{
+	HASH_SEQ_STATUS status;
+	PgFdwSpool *spool;
+
+	if (spools == NULL)
+		return;
+
+	hash_seq_init(&status, spools);
+	while ((spool = hash_seq_search(&status)) != NULL)
+	{
+		bool		drop;
+
+		if (isCommit)
+		{
+			if (spool->subid == mySubid)
+				spool->subid = parentSubid;
+			continue;
+		}
+
+		drop = (spool->subid == mySubid);
+		if (!drop && spool->portal != NULL)
+		{
+			Portal		portal = GetPortalByName(spool->portal_name);
+
+			drop = (portal != spool->portal ||
+					portal->status == PORTAL_FAILED);
+		}
+		if (drop)
+			delete_spool(spool->id);
+	}
+}
+
+/*
+ * Transaction end: delete all spools.  Normally every scan has deleted its
+ * own by now.
+ */
+void
+pgfdw_spools_at_xact_end(void)
+{
+	HASH_SEQ_STATUS status;
+	PgFdwSpool *spool;
+
+	if (spools == NULL)
+		return;
+
+	/* Close the files; the memory goes with TopTransactionContext */
+	hash_seq_init(&status, spools);
+	while ((spool = hash_seq_search(&status)) != NULL)
+	{
+		if (spool->file)
+			BufFileClose(spool->file);
+	}
+	spools = NULL;
+}
+
+/*
+ * Does the spool have rows that haven't been returned yet?
+ */
+static bool
+spool_has_rows(PgFdwSpool *spool)
+{
+	return spool->results != NIL ||
+		spool->file_rows_read < spool->file_rows_written;
+}
+
+/*
+ * Return the next batch of up to fetch_size of the rows saved in the spool:
+ * first those in saved PGresults, then those in the file.  The rows are
+ * saved unconverted, so this is where they are converted, as part of the
+ * scan's own execution.
+ */
+static void
+fetch_spooled_rows(ForeignScanState *node, PgFdwSpool *spool)
+{
+	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
+	int			numrows = 0;
+
+	/* The tuples are built in the caller's context, batch_cxt */
+	fsstate->tuples = palloc0_array(HeapTuple, fsstate->fetch_size);
+	while (numrows < fsstate->fetch_size)
+	{
+		if (spool->results != NIL)
+		{
+			PGresult   *res = (PGresult *) linitial(spool->results);
+
+			if (spool->result_row < PQntuples(res))
+			{
+				fsstate->tuples[numrows++] =
+					make_tuple_from_result_row(res, spool->result_row++,
+											   fsstate->rel,
+											   fsstate->attinmeta,
+											   fsstate->retrieved_attrs,
+											   node,
+											   fsstate->temp_cxt);
+				continue;
+			}
+
+			/* Done with this PGresult */
+			spool->results = list_delete_first(spool->results);
+			spool->results_mem -= PQresultMemorySize(res->res);
+			spool->result_row = 0;
+			PQclear(res);
+		}
+		else if (spool->file_rows_read < spool->file_rows_written)
+			fsstate->tuples[numrows++] = read_spooled_row(node, spool);
+		else
+			break;
+	}
 	fsstate->num_tuples = numrows;
 	fsstate->next_tuple = 0;
 
-	for (i = 0; i < numrows; i++)
+	/* Close the file once everything in it has been returned */
+	if (!spool_has_rows(spool) && spool->file)
 	{
-		Assert(IsA(node->ss.ps.plan, ForeignScan));
+		BufFileClose(spool->file);
+		spool->file = NULL;
+		spool->file_rows_written = spool->file_rows_read = 0;
+	}
+}
 
-		fsstate->tuples[i] =
-			make_tuple_from_result_row(res, i,
-									   fsstate->rel,
-									   fsstate->attinmeta,
-									   fsstate->retrieved_attrs,
-									   node,
-									   fsstate->temp_cxt);
+/*
+ * Save one chunk of a stream's result in its spool, unconverted: keep the
+ * PGresult while the spool's results fit in work_mem; otherwise, and after
+ * the first spill so the rows stay in order, write its rows to the spool's
+ * file, each value as an int32 length (-1 for NULL) and that many bytes.
+ *
+ * The caller must make the spool's context and TopTransactionResourceOwner
+ * current, so that the PGresult and the file belong to the spool.
+ */
+static void
+save_result(PgFdwSpool *spool, PGresult *res)
+{
+	Size		size = PQresultMemorySize(res->res);
+	int			nfields = PQnfields(res);
+	int			ntuples = PQntuples(res);
+
+	if (spool->file == NULL &&
+		spool->results_mem + size <= (Size) work_mem * 1024)
+	{
+		spool->results = lappend(spool->results, res);
+		spool->results_mem += size;
+		return;
 	}
 
-	/* Update fetch_ct_2 */
-	if (fsstate->fetch_ct_2 < 2)
-		fsstate->fetch_ct_2++;
+	if (spool->file == NULL)
+	{
+		PrepareTempTablespaces();
+		spool->file = BufFileCreateTemp(false);
+		spool->file_nfields = nfields;
+	}
+	else if (nfields != spool->file_nfields)
+		elog(ERROR, "remote query result does not match the foreign table");
 
-	/* Must be EOF if we didn't get as many tuples as we asked for. */
-	fsstate->eof_reached = (numrows < fsstate->fetch_size);
+	if (BufFileSeek(spool->file, spool->file_write_fileno,
+					spool->file_write_offset, SEEK_SET) != 0)
+		elog(ERROR, "could not seek in postgres_fdw temporary file");
 
+	for (int i = 0; i < ntuples; i++)
+	{
+		for (int k = 0; k < nfields; k++)
+		{
+			int32		len;
+
+			len = PQgetisnull(res, i, k) ? -1 : PQgetlength(res, i, k);
+			BufFileWrite(spool->file, &len, sizeof(len));
+			if (len > 0)
+				BufFileWrite(spool->file, PQgetvalue(res, i, k), len);
+		}
+		spool->file_rows_written++;
+	}
+
+	BufFileTell(spool->file, &spool->file_write_fileno,
+				&spool->file_write_offset);
 	PQclear(res);
+}
 
+/*
+ * Read the next row from the spool's file, and convert it to a tuple.
+ */
+static HeapTuple
+read_spooled_row(ForeignScanState *node, PgFdwSpool *spool)
+{
+	PgFdwScanState *fsstate = (PgFdwScanState *) node->fdw_state;
+	int			nfields = spool->file_nfields;
+	const char **valstrs;
+	MemoryContext oldcontext;
+
+	if (BufFileSeek(spool->file, spool->file_read_fileno,
+					spool->file_read_offset, SEEK_SET) != 0)
+		elog(ERROR, "could not seek in postgres_fdw temporary file");
+
+	/* make_tuple_from_strings() resets temp_cxt when it's done */
+	oldcontext = MemoryContextSwitchTo(fsstate->temp_cxt);
+	valstrs = palloc_array(const char *, nfields);
+	for (int k = 0; k < nfields; k++)
+	{
+		int32		len;
+		char	   *val;
+
+		BufFileReadExact(spool->file, &len, sizeof(len));
+		if (len < 0)
+		{
+			valstrs[k] = NULL;
+			continue;
+		}
+		val = palloc(len + 1);
+		if (len > 0)
+			BufFileReadExact(spool->file, val, len);
+		val[len] = '\0';
+		valstrs[k] = val;
+	}
 	MemoryContextSwitchTo(oldcontext);
+
+	BufFileTell(spool->file, &spool->file_read_fileno,
+				&spool->file_read_offset);
+	spool->file_rows_read++;
+
+	return make_tuple_from_strings(valstrs, nfields,
+								   fsstate->rel,
+								   fsstate->attinmeta,
+								   fsstate->retrieved_attrs,
+								   node,
+								   fsstate->temp_cxt);
+}
+
+/*
+ * A connection can carry only one query result at a time.  Read the rest of
+ * the streaming_fetch result it is carrying, if any, so that it can be used
+ * for something else.  If save, keep the rows in their scan's spool, to be
+ * converted when the scan returns them; this may run in the middle of an
+ * unrelated statement, so it must not run user-defined code.  Otherwise, or
+ * if the scan and its spool are gone, throw the rows away.  We can't cancel
+ * the query instead, since that would abort the remote transaction.
+ */
+static void
+finish_stream(PgFdwConnState *conn_state, bool save)
+{
+	PgFdwSpool *spool;
+	MemoryContext oldcontext = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	bool		rows_already_lost = false;
+
+	if (conn_state->active_spool_id == 0)
+		return;
+
+	spool = find_spool(conn_state->active_spool_id, true);
+	if (spool == NULL)
+	{
+		/*
+		 * Abandoned result: read it to the end.  If it ends in an error, the
+		 * remote transaction is aborted, and the next command reports that.
+		 */
+		PGresult   *res;
+
+		while ((res = pgfdw_get_next_result(conn_state->conn)) != NULL)
+			PQclear(res);
+		conn_state->active_spool_id = 0;
+		return;
+	}
+
+	if (save)
+	{
+		/* Rows lost by an earlier failed drain stay lost */
+		rows_already_lost = spool->rows_lost;
+		/* The PGresults and the temp file must belong to the spool */
+		MemoryContextSwitchTo(spool->cxt);
+		CurrentResourceOwner = TopTransactionResourceOwner;
+	}
+
+	for (;;)
+	{
+		PGresult   *res;
+
+		CHECK_FOR_INTERRUPTS();
+
+		/*
+		 * An error before this chunk is saved loses rows, and may abort only
+		 * a subtransaction, leaving the scan readable at an outer level.
+		 */
+		if (save)
+			spool->rows_lost = true;
+
+		res = fetch_stream_result(conn_state, spool);	/* NULL at the end */
+		if (res != NULL)
+		{
+			if (save)
+				save_result(spool, res);
+			else
+				PQclear(res);
+		}
+
+		if (save)
+			spool->rows_lost = rows_already_lost;
+
+		if (res == NULL)
+			break;
+	}
+
+	CurrentResourceOwner = oldowner;
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/*
+ * Save the rest of the streaming_fetch result the connection is carrying, if
+ * any, so the connection can be used for something else.  Every path that
+ * sends a query must call this first.
+ */
+void
+drain_active_scan(PgFdwConnState *conn_state)
+{
+	finish_stream(conn_state, true);
 }
 
 /*
@@ -4424,6 +5218,9 @@ execute_foreign_modify(EState *estate,
 	/* First, process a pending asynchronous request, if any. */
 	if (fmstate->conn_state->pendingAreq)
 		process_pending_request(fmstate->conn_state->pendingAreq);
+
+	/* Likewise, finish any streaming_fetch scan using the connection. */
+	drain_active_scan(fmstate->conn_state);
 
 	/*
 	 * If the existing query was deparsed and prepared for a different number
@@ -4850,6 +5647,9 @@ execute_dml_stmt(ForeignScanState *node)
 	/* First, process a pending asynchronous request, if any. */
 	if (dmstate->conn_state->pendingAreq)
 		process_pending_request(dmstate->conn_state->pendingAreq);
+
+	/* Likewise, finish any streaming_fetch scan using the connection. */
+	drain_active_scan(dmstate->conn_state);
 
 	/*
 	 * Construct array of query parameter values in text format.
@@ -5343,6 +6143,7 @@ postgresAcquireSampleRowsFunc(Relation relation, int elevel,
 	ForeignServer *server;
 	UserMapping *user;
 	PGconn	   *conn;
+	PgFdwConnState *conn_state;
 	int			server_version_num;
 	PgFdwSamplingMethod method = ANALYZE_SAMPLE_AUTO;	/* auto is default */
 	double		sample_frac = -1.0;
@@ -5378,7 +6179,7 @@ postgresAcquireSampleRowsFunc(Relation relation, int elevel,
 	table = GetForeignTable(RelationGetRelid(relation));
 	server = GetForeignServer(table->serverid);
 	user = GetUserMapping(relation->rd_rel->relowner, table->serverid);
-	conn = GetConnection(user, false, NULL);
+	conn = GetConnection(user, false, &conn_state);
 
 	/* We'll need server version, so fetch it now. */
 	server_version_num = PQserverVersion(conn);
@@ -5528,7 +6329,7 @@ postgresAcquireSampleRowsFunc(Relation relation, int elevel,
 
 	deparseAnalyzeSql(&sql, relation, method, sample_frac, &astate.retrieved_attrs);
 
-	res = pgfdw_exec_query(conn, sql.data, NULL);
+	res = pgfdw_exec_query(conn, sql.data, conn_state);
 	if (PQresultStatus(res) != PGRES_COMMAND_OK)
 		pgfdw_report_error(res, conn, sql.data);
 	PQclear(res);
@@ -5579,7 +6380,7 @@ postgresAcquireSampleRowsFunc(Relation relation, int elevel,
 		 */
 
 		/* Fetch some rows */
-		res = pgfdw_exec_query(conn, fetch_sql, NULL);
+		res = pgfdw_exec_query(conn, fetch_sql, conn_state);
 		/* On error, report the original query, not the FETCH. */
 		if (PQresultStatus(res) != PGRES_TUPLES_OK)
 			pgfdw_report_error(res, conn, sql.data);
@@ -5597,7 +6398,7 @@ postgresAcquireSampleRowsFunc(Relation relation, int elevel,
 	}
 
 	/* Close the cursor, just to be tidy. */
-	close_cursor(conn, cursor_number, NULL);
+	close_cursor(conn, cursor_number, conn_state);
 
 	ReleaseConnection(conn);
 
@@ -7686,6 +8487,8 @@ apply_server_options(PgFdwRelationInfo *fpinfo)
 			(void) parse_int(defGetString(def), &fpinfo->fetch_size, 0, NULL);
 		else if (strcmp(def->defname, "async_capable") == 0)
 			fpinfo->async_capable = defGetBoolean(def);
+		else if (strcmp(def->defname, "streaming_fetch") == 0)
+			fpinfo->streaming_fetch = defGetBoolean(def);
 	}
 }
 
@@ -7709,6 +8512,8 @@ apply_table_options(PgFdwRelationInfo *fpinfo)
 			(void) parse_int(defGetString(def), &fpinfo->fetch_size, 0, NULL);
 		else if (strcmp(def->defname, "async_capable") == 0)
 			fpinfo->async_capable = defGetBoolean(def);
+		else if (strcmp(def->defname, "streaming_fetch") == 0)
+			fpinfo->streaming_fetch = defGetBoolean(def);
 	}
 }
 
@@ -7744,6 +8549,7 @@ merge_fdw_options(PgFdwRelationInfo *fpinfo,
 	fpinfo->use_remote_estimate = fpinfo_o->use_remote_estimate;
 	fpinfo->fetch_size = fpinfo_o->fetch_size;
 	fpinfo->async_capable = fpinfo_o->async_capable;
+	fpinfo->streaming_fetch = fpinfo_o->streaming_fetch;
 
 	/* Merge the table level options from either side of the join. */
 	if (fpinfo_i)
@@ -7775,6 +8581,11 @@ merge_fdw_options(PgFdwRelationInfo *fpinfo,
 		 */
 		fpinfo->async_capable = fpinfo_o->async_capable ||
 			fpinfo_i->async_capable;
+		fpinfo->streaming_fetch = fpinfo_o->streaming_fetch ||
+			fpinfo_i->streaming_fetch;
+		/* streaming_fetch and async execution are mutually exclusive */
+		if (fpinfo->streaming_fetch)
+			fpinfo->async_capable = false;
 	}
 }
 
@@ -8945,8 +9756,11 @@ fetch_more_data_begin(AsyncRequest *areq)
 	Assert(!fsstate->conn_state->pendingAreq);
 
 	/* Create the cursor synchronously. */
-	if (!fsstate->cursor_exists)
+	if (!fsstate->scan_in_progress)
 		create_cursor(node);
+
+	/* PQsendQuery() below doesn't drain a streaming_fetch scan; do it here */
+	drain_active_scan(fsstate->conn_state);
 
 	/* We will send this query, but not wait for the response. */
 	snprintf(sql, sizeof(sql), "FETCH %d FROM c%u",
@@ -9038,6 +9852,42 @@ make_tuple_from_result_row(PGresult *res,
 						   ForeignScanState *fsstate,
 						   MemoryContext temp_context)
 {
+	int			nfields = PQnfields(res);
+	const char **valstrs;
+	MemoryContext oldcontext;
+	int			j;
+
+	Assert(row < PQntuples(res));
+
+	/* make_tuple_from_strings() resets temp_context when it's done */
+	oldcontext = MemoryContextSwitchTo(temp_context);
+	valstrs = palloc_array(const char *, nfields);
+	for (j = 0; j < nfields; j++)
+		valstrs[j] = PQgetisnull(res, row, j) ? NULL : PQgetvalue(res, row, j);
+	MemoryContextSwitchTo(oldcontext);
+
+	return make_tuple_from_strings(valstrs, nfields, rel, attinmeta,
+								   retrieved_attrs, fsstate, temp_context);
+}
+
+/*
+ * Create a tuple from the textual values of one remote row, as received
+ * (valstrs[j] is the j'th column of the remote query's result, or NULL).
+ * The other arguments are as for make_tuple_from_result_row().
+ *
+ * This runs the columns' input functions, which can execute arbitrary code
+ * (e.g. a domain's CHECK constraints), so it must only be called while the
+ * scan itself is executing.
+ */
+static HeapTuple
+make_tuple_from_strings(const char **valstrs,
+						int nvals,
+						Relation rel,
+						AttInMetadata *attinmeta,
+						List *retrieved_attrs,
+						ForeignScanState *fsstate,
+						MemoryContext temp_context)
+{
 	HeapTuple	tuple;
 	TupleDesc	tupdesc;
 	Datum	   *values;
@@ -9048,8 +9898,6 @@ make_tuple_from_result_row(PGresult *res,
 	MemoryContext oldcontext;
 	ListCell   *lc;
 	int			j;
-
-	Assert(row < PQntuples(res));
 
 	/*
 	 * Do the following work in a temp context that we reset after each tuple.
@@ -9096,10 +9944,9 @@ make_tuple_from_result_row(PGresult *res,
 		const char *valstr;
 
 		/* fetch next column's textual value */
-		if (PQgetisnull(res, row, j))
-			valstr = NULL;
-		else
-			valstr = PQgetvalue(res, row, j);
+		if (j >= nvals)
+			elog(ERROR, "remote query result does not match the foreign table");
+		valstr = valstrs[j];
 
 		/*
 		 * convert value to internal representation
@@ -9138,10 +9985,10 @@ make_tuple_from_result_row(PGresult *res,
 	error_context_stack = errcallback.previous;
 
 	/*
-	 * Check we got the expected number of columns.  Note: j == 0 and
-	 * PQnfields == 1 is expected, since deparse emits a NULL if no columns.
+	 * Check we got the expected number of columns.  Note: j == 0 with a
+	 * single value is expected, since deparse emits a NULL if no columns.
 	 */
-	if (j > 0 && j != PQnfields(res))
+	if (j > 0 && j != nvals)
 		elog(ERROR, "remote query result does not match the foreign table");
 
 	/*
