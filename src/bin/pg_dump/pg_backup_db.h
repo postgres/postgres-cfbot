@@ -13,6 +13,7 @@
 
 extern int	ExecuteSqlCommandBuf(Archive *AHX, const char *buf, size_t bufLen);
 
+extern void ExecuteSqlCommand(Archive *AHX, const char *qry, const char *desc);
 extern void ExecuteSqlStatement(Archive *AHX, const char *query);
 extern PGresult *ExecuteSqlQuery(Archive *AHX, const char *query,
 								 ExecStatusType status);

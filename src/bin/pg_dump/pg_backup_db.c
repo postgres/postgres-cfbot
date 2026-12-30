@@ -20,6 +20,7 @@
 #include "common/connect.h"
 #include "common/string.h"
 #include "connectdb.h"
+#include "fe_utils/cancel.h"
 #include "parallel.h"
 #include "pg_backup_archiver.h"
 #include "pg_backup_db.h"
@@ -84,7 +85,7 @@ ReconnectToServer(ArchiveHandle *AH, const char *dbname)
 
 	/*
 	 * Note: we want to establish the new connection, and in particular update
-	 * ArchiveHandle's connCancel, before closing old connection.  Otherwise
+	 * ArchiveHandle's cancelConn, before closing old connection.  Otherwise
 	 * an ill-timed SIGINT could try to access a dead connection.
 	 */
 	AH->connection = NULL;		/* dodge error check in ConnectDatabaseAhx */
@@ -164,12 +165,11 @@ void
 DisconnectDatabase(Archive *AHX)
 {
 	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-	char		errbuf[1];
 
 	if (!AH->connection)
 		return;
 
-	if (AH->connCancel)
+	if (AH->cancelConn)
 	{
 		/*
 		 * If we have an active query, send a cancel before closing, ignoring
@@ -177,7 +177,11 @@ DisconnectDatabase(Archive *AHX)
 		 * helpful during pg_fatal().
 		 */
 		if (PQtransactionStatus(AH->connection) == PQTRANS_ACTIVE)
-			(void) PQcancel(AH->connCancel, errbuf, sizeof(errbuf));
+		{
+			LockCancelThread();
+			(void) PQcancelBlocking(AH->cancelConn);
+			UnlockCancelThread();
+		}
 
 		/*
 		 * Prevent signal handler from sending a cancel after this.
@@ -207,12 +211,12 @@ notice_processor(void *arg, const char *message)
 static void
 die_on_query_failure(ArchiveHandle *AH, const char *query)
 {
-	if (!is_cancel_in_progress())
-	{
-		pg_log_error("query failed: %s",
-					 PQerrorMessage(AH->connection));
-		pg_log_error_detail("Query was: %s", query);
-	}
+	/* Stay quiet if this is a result of our own cancellation. */
+	ExitIfCancelRequested();
+
+	pg_log_error("query failed: %s",
+				 PQerrorMessage(AH->connection));
+	pg_log_error_detail("Query was: %s", query);
 
 	exit_nicely(1);
 }
@@ -220,13 +224,7 @@ die_on_query_failure(ArchiveHandle *AH, const char *query)
 void
 ExecuteSqlStatement(Archive *AHX, const char *query)
 {
-	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-	PGresult   *res;
-
-	res = PQexec(AH->connection, query);
-	if (PQresultStatus(res) != PGRES_COMMAND_OK)
-		die_on_query_failure(AH, query);
-	PQclear(res);
+	PQclear(ExecuteSqlQuery(AHX, query, PGRES_COMMAND_OK));
 }
 
 PGresult *
@@ -235,6 +233,7 @@ ExecuteSqlQuery(Archive *AHX, const char *query, ExecStatusType status)
 	ArchiveHandle *AH = (ArchiveHandle *) AHX;
 	PGresult   *res;
 
+	ExitIfCancelRequested();
 	res = PQexec(AH->connection, query);
 	if (PQresultStatus(res) != status)
 		die_on_query_failure(AH, query);
@@ -267,15 +266,17 @@ ExecuteSqlQueryForSingleRow(Archive *fout, const char *query)
  * Convenience function to send a query.
  * Monitors result to detect COPY statements
  */
-static void
-ExecuteSqlCommand(ArchiveHandle *AH, const char *qry, const char *desc)
+void
+ExecuteSqlCommand(Archive *AHX, const char *qry, const char *desc)
 {
+	ArchiveHandle *AH = (ArchiveHandle *) AHX;
 	PGconn	   *conn = AH->connection;
 	PGresult   *res;
 
 #ifdef NOT_USED
 	fprintf(stderr, "Executing: '%s'\n\n", qry);
 #endif
+	ExitIfCancelRequested();
 	res = PQexec(conn, qry);
 
 	switch (PQresultStatus(res))
@@ -292,7 +293,7 @@ ExecuteSqlCommand(ArchiveHandle *AH, const char *qry, const char *desc)
 		default:
 			/* trouble */
 			warn_or_exit_horribly(AH, "%s: %sCommand was: %s",
-								  desc, PQerrorMessage(conn), qry);
+								  _(desc), PQerrorMessage(conn), qry);
 			break;
 	}
 
@@ -346,7 +347,7 @@ ExecuteSimpleCommands(ArchiveHandle *AH, const char *buf, size_t bufLen)
 					 * We've found the end of a statement. Send it and reset
 					 * the buffer.
 					 */
-					ExecuteSqlCommand(AH, AH->sqlparse.curCmd->data,
+					ExecuteSqlCommand((Archive *) AH, AH->sqlparse.curCmd->data,
 									  "could not execute query");
 					resetPQExpBuffer(AH->sqlparse.curCmd);
 				}
@@ -391,6 +392,8 @@ ExecuteSqlCommandBuf(Archive *AHX, const char *buf, size_t bufLen)
 
 	if (AH->outputKind == OUTPUT_COPYDATA)
 	{
+		ExitIfCancelRequested();
+
 		/*
 		 * COPY data.
 		 *
@@ -400,13 +403,8 @@ ExecuteSqlCommandBuf(Archive *AHX, const char *buf, size_t bufLen)
 		 */
 		if (AH->pgCopyIn &&
 			PQputCopyData(AH->connection, buf, bufLen) <= 0)
-		{
-			/* Stay quiet if this is a result of our own cancellation. */
-			if (!is_cancel_in_progress())
-				pg_log_error("error returned by PQputCopyData: %s",
-							 PQerrorMessage(AH->connection));
-			exit_nicely(1);
-		}
+			pg_fatal("error returned by PQputCopyData: %s",
+					 PQerrorMessage(AH->connection));
 	}
 	else if (AH->outputKind == OUTPUT_OTHERDATA)
 	{
@@ -426,14 +424,14 @@ ExecuteSqlCommandBuf(Archive *AHX, const char *buf, size_t bufLen)
 		 * string, but if it's not, we have to add a trailing null.
 		 */
 		if (buf[bufLen] == '\0')
-			ExecuteSqlCommand(AH, buf, "could not execute query");
+			ExecuteSqlCommand(AHX, buf, "could not execute query");
 		else
 		{
 			char	   *str = (char *) pg_malloc(bufLen + 1);
 
 			memcpy(str, buf, bufLen);
 			str[bufLen] = '\0';
-			ExecuteSqlCommand(AH, str, "could not execute query");
+			ExecuteSqlCommand(AHX, str, "could not execute query");
 			pg_free(str);
 		}
 	}
@@ -453,14 +451,10 @@ EndDBCopyMode(Archive *AHX, const char *tocEntryTag)
 	{
 		PGresult   *res;
 
+		ExitIfCancelRequested();
 		if (PQputCopyEnd(AH->connection, NULL) <= 0)
-		{
-			/* Stay quiet if this is a result of our own cancellation. */
-			if (!is_cancel_in_progress())
-				pg_log_error("error returned by PQputCopyEnd: %s",
-							 PQerrorMessage(AH->connection));
-			exit_nicely(1);
-		}
+			pg_fatal("error returned by PQputCopyEnd: %s",
+					 PQerrorMessage(AH->connection));
 
 		/* Check command status and return to normal libpq state */
 		res = PQgetResult(AH->connection);
@@ -481,17 +475,13 @@ EndDBCopyMode(Archive *AHX, const char *tocEntryTag)
 void
 StartTransaction(Archive *AHX)
 {
-	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-
-	ExecuteSqlCommand(AH, "BEGIN", "could not start database transaction");
+	ExecuteSqlCommand(AHX, "BEGIN", "could not start database transaction");
 }
 
 void
 CommitTransaction(Archive *AHX)
 {
-	ArchiveHandle *AH = (ArchiveHandle *) AHX;
-
-	ExecuteSqlCommand(AH, "COMMIT", "could not commit database transaction");
+	ExecuteSqlCommand(AHX, "COMMIT", "could not commit database transaction");
 }
 
 /*

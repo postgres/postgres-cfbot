@@ -5086,8 +5086,17 @@ initPopulateTable(PGconn *con, const char *table, int64 base,
 		if (PQputline(con, sql.data))
 			pg_fatal("PQputline failed");
 
+		/*
+		 * Abort the COPY ourselves, because the cancel request might fail or
+		 * arrive too late to do that.  Then we'd commit a partially filled
+		 * table.
+		 */
 		if (CancelRequested)
-			break;
+		{
+			PQputCopyEnd(con, "canceled by user");
+			res = PQgetResult(con);
+			pg_fatal("could not fill table \"%s\": %s", table, PQerrorMessage(con));
+		}
 
 		/*
 		 * If we want to stick with the original logging, print a message each
@@ -5346,7 +5355,7 @@ runInitSteps(const char *initialize_steps)
 	if ((con = doConnect()) == NULL)
 		pg_fatal("could not create connection for initialization");
 
-	setup_cancel_handler(NULL);
+	setup_cancel_handler(NULL, NULL);
 	SetCancelConn(con);
 
 	for (step = initialize_steps; *step != '\0'; step++)

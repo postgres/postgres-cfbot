@@ -393,6 +393,24 @@ test_cancel(PGconn *conn)
 		pg_fatal("unexpected cancel connection status: %s", PQcancelErrorMessage(cancelConn));
 	consume_query_cancel(conn);
 
+	/* test that PQcancelReset keeps the error if PQcancelCreate failed */
+	{
+		PGcancelConn *failedConn = PQcancelCreate(NULL);
+
+		PQcancelReset(failedConn);
+		if (PQcancelStatus(failedConn) != CONNECTION_BAD)
+			pg_fatal("PQcancelReset changed the status after PQcancelCreate failed");
+		if (PQcancelBlocking(failedConn))
+			pg_fatal("PQcancelBlocking succeeded after PQcancelCreate failed");
+		if (strstr(PQcancelErrorMessage(failedConn), "connection pointer is NULL") == NULL)
+			pg_fatal("PQcancelReset lost the error: %s",
+					 PQcancelErrorMessage(failedConn));
+		PQcancelFinish(failedConn);
+	}
+
+	/* PQcancelReset should accept NULL, like the other PQcancel functions */
+	PQcancelReset(NULL);
+
 	/*
 	 * test PQcancelReset works on the cancel connection and it can be reused
 	 * afterwards
@@ -448,6 +466,20 @@ test_cancel(PGconn *conn)
 	}
 	if (PQcancelStatus(cancelConn) != CONNECTION_OK)
 		pg_fatal("unexpected cancel connection status: %s", PQcancelErrorMessage(cancelConn));
+	consume_query_cancel(conn);
+
+	/* test that PQcancelReset allows a retry if sending the request failed */
+	PQcancelReset(cancelConn);
+	if (!PQcancelStart(cancelConn))
+		pg_fatal("bad cancel connection: %s", PQcancelErrorMessage(cancelConn));
+	if (PQcancelStart(cancelConn))
+		pg_fatal("PQcancelStart succeeded while already sending a request");
+	if (PQcancelStatus(cancelConn) != CONNECTION_BAD)
+		pg_fatal("unexpected cancel connection status after failure");
+	PQcancelReset(cancelConn);
+	send_cancellable_query(conn, monitorConn);
+	if (!PQcancelBlocking(cancelConn))
+		pg_fatal("failed to run PQcancelBlocking: %s", PQcancelErrorMessage(cancelConn));
 	consume_query_cancel(conn);
 
 	PQcancelFinish(cancelConn);
