@@ -278,7 +278,7 @@ typedef struct PgStat_TableXactStatus
  * ------------------------------------------------------------
  */
 
-#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBD
+#define PGSTAT_FILE_FORMAT_ID	0x01A5BCBF
 
 typedef struct PgStat_ArchiverStats
 {
@@ -393,6 +393,15 @@ typedef struct PgStat_BktypeIO
 	PgStat_Counter times[IOOBJECT_NUM_TYPES][IOCONTEXT_NUM_TYPES][IOOP_NUM_TYPES];
 } PgStat_BktypeIO;
 
+/*
+ * I/O statistics for one process, with an independent reset timestamp.
+ */
+typedef struct PgStat_BackendIO
+{
+	TimestampTz stat_reset_timestamp;
+	PgStat_BktypeIO stats;
+} PgStat_BackendIO;
+
 typedef struct PgStat_PendingIO
 {
 	uint64		bytes[IOOBJECT_NUM_TYPES][IOCONTEXT_NUM_TYPES][IOOP_NUM_TYPES];
@@ -423,6 +432,83 @@ typedef struct PgStat_Lock
 	TimestampTz stat_reset_timestamp;
 	PgStat_LockEntry stats[LOCKTAG_LAST_TYPE + 1];
 } PgStat_Lock;
+
+/* ----------
+ * PgStat_LogMsgStats			Log message statistics
+ *
+ * Counts of server log messages grouped by (backend_type, database, user,
+ * severity level, SQLSTATE), capped at PGSTAT_LOGMSG_MAX_ENTRIES distinct
+ * combinations.  Messages for combinations that do not fit are counted in
+ * n_dropped.
+ *
+ * The entries form an index-based separate-chaining hash table living
+ * entirely inside this struct: heads[bucket] points to the first entry of a
+ * chain and each entry's "next" links the rest (-1 terminates).  Entries are
+ * allocated sequentially (entry i is live iff i < num_entries) and never
+ * evicted.  Links are array indices rather than pointers, so the struct
+ * remains valid when copied around by the fixed-amount stats machinery
+ * (snapshots and stats file persistence are raw copies).
+ *
+ * The struct is written to the stats file as is, so the capacity must not
+ * change in a minor release.  In particular, do not derive it from the number
+ * of error codes in errcodes.txt.  Note that the shared memory block, the
+ * backend-local snapshot, and the on-disk stats file all scale with it.
+ * ----------
+ */
+#define PGSTAT_LOGMSG_MAX_ENTRIES	16384
+
+/*
+ * What a message is counted under, besides the backend type, which is a
+ * property of the process rather than of the message.
+ */
+typedef struct PgStat_LogMsgKey
+{
+	Oid			dboid;
+	Oid			userid;
+	int32		elevel;
+	int32		sqlerrcode;
+} PgStat_LogMsgKey;
+
+typedef struct PgStat_LogMsgEntry
+{
+	int32		next;			/* next entry in bucket chain, or -1 */
+	BackendType backend_type;
+	PgStat_LogMsgKey key;
+	PgStat_Counter count;
+} PgStat_LogMsgEntry;
+
+typedef struct PgStat_LogMsgStats
+{
+	int32		num_entries;
+	PgStat_Counter n_dropped;
+	TimestampTz stat_reset_timestamp;
+	PgStat_LogMsgEntry entries[PGSTAT_LOGMSG_MAX_ENTRIES];
+	int32		heads[PGSTAT_LOGMSG_MAX_ENTRIES];
+} PgStat_LogMsgStats;
+
+/* ----------
+ * PgStat_LogMsgBackendStats	Log message statistics of one process
+ *
+ * Every possible process has one of these in shared memory, so it only has
+ * room for a small number of combinations.  The backend type is the same for
+ * all of them and is not stored here.  Entry i is live iff i < num_entries.
+ * ----------
+ */
+#define PGSTAT_LOGMSG_BACKEND_ENTRIES	32
+
+typedef struct PgStat_LogMsgBackendEntry
+{
+	PgStat_LogMsgKey key;
+	PgStat_Counter count;
+} PgStat_LogMsgBackendEntry;
+
+typedef struct PgStat_LogMsgBackendStats
+{
+	int32		num_entries;
+	PgStat_Counter n_dropped;
+	TimestampTz stat_reset_timestamp;
+	PgStat_LogMsgBackendEntry entries[PGSTAT_LOGMSG_BACKEND_ENTRIES];
+} PgStat_LogMsgBackendStats;
 
 typedef struct PgStat_StatDBEntry
 {
@@ -588,36 +674,6 @@ typedef struct PgStat_WalStats
 	TimestampTz stat_reset_timestamp;
 } PgStat_WalStats;
 
-/* -------
- * PgStat_Backend		Backend statistics
- * -------
- */
-typedef struct PgStat_Backend
-{
-	TimestampTz stat_reset_timestamp;
-	PgStat_BktypeIO io_stats;
-	PgStat_WalCounters wal_counters;
-	PgStat_PendingLock lock_stats;
-} PgStat_Backend;
-
-/* ---------
- * PgStat_BackendPending	Non-flushed backend stats.
- * ---------
- */
-typedef struct PgStat_BackendPending
-{
-	/*
-	 * Backend statistics store the same amount of IO data as PGSTAT_KIND_IO.
-	 */
-	PgStat_PendingIO pending_io;
-
-	/*
-	 * Backend statistics store the same amount of lock data as
-	 * PGSTAT_KIND_LOCK.
-	 */
-	PgStat_PendingLock pending_lock;
-} PgStat_BackendPending;
-
 /*
  * Functions in pgstat.c
  */
@@ -629,6 +685,7 @@ extern void pgstat_before_server_shutdown(int code, Datum arg);
 
 /* Functions for backend initialization */
 extern void pgstat_initialize(void);
+extern void pgstat_set_my_backend_type(BackendType backend_type);
 
 /* Functions called from backends */
 extern long pgstat_report_stat(bool force);
@@ -653,30 +710,6 @@ extern bool pgstat_have_entry(PgStat_Kind kind, Oid dboid, uint64 objid);
 
 extern void pgstat_report_archiver(const char *xlog, bool failed);
 extern PgStat_ArchiverStats *pgstat_fetch_stat_archiver(void);
-
-/*
- * Functions in pgstat_backend.c
- */
-
-/* used by pgstat_io.c for I/O stats tracked in backends */
-extern void pgstat_count_backend_io_op_time(IOObject io_object,
-											IOContext io_context,
-											IOOp io_op,
-											instr_time io_time);
-extern void pgstat_count_backend_io_op(IOObject io_object,
-									   IOContext io_context,
-									   IOOp io_op, uint32 cnt,
-									   uint64 bytes);
-
-/* used by pgstat_lock.c for lock stats tracked in backends */
-extern void pgstat_count_backend_lock_waits(uint8 locktag_type, PgStat_Counter usecs);
-extern void pgstat_count_backend_lock_fastpath_exceeded(uint8 locktag_type);
-
-extern PgStat_Backend *pgstat_fetch_stat_backend(ProcNumber procNumber);
-extern PgStat_Backend *pgstat_fetch_stat_backend_by_pid(int pid,
-														BackendType *bktype);
-extern bool pgstat_tracks_backend_bktype(BackendType bktype);
-extern void pgstat_create_backend(ProcNumber procnum);
 
 /*
  * Functions in pgstat_bgwriter.c
@@ -708,6 +741,8 @@ extern void pgstat_count_io_op_time(IOObject io_object, IOContext io_context,
 									uint32 cnt, uint64 bytes);
 
 extern PgStat_IO *pgstat_fetch_stat_io(void);
+extern PgStat_BackendIO *pgstat_fetch_stat_backend_io(ProcNumber procnum);
+extern void pgstat_io_reset_backend_cb(ProcNumber procnum, TimestampTz ts);
 extern const char *pgstat_get_io_context_name(IOContext io_context);
 extern const char *pgstat_get_io_object_name(IOObject io_object);
 
@@ -727,6 +762,21 @@ extern void pgstat_count_lock_fastpath_exceeded(uint8 locktag_type);
 extern void pgstat_count_lock_waits(uint8 locktag_type,
 									PgStat_Counter usecs);
 extern PgStat_Lock *pgstat_fetch_stat_lock(void);
+extern PgStat_Lock *pgstat_fetch_stat_backend_lock(ProcNumber procnum);
+extern void pgstat_lock_reset_backend_cb(ProcNumber procnum, TimestampTz ts);
+
+/*
+ * Functions in pgstat_logmsg.c
+ */
+
+/* value of pgstat_track_logmsg disabling log message tracking */
+#define PGSTAT_LOGMSG_TRACK_NONE	INT32_MAX
+
+extern void pgstat_count_logmsg(ErrorData *edata);
+extern const char *pgstat_get_logmsg_errcode_name(int sqlerrcode);
+extern PgStat_LogMsgStats *pgstat_fetch_stat_logmsg(void);
+extern PgStat_LogMsgBackendStats *pgstat_fetch_stat_backend_logmsg(ProcNumber procnum);
+extern void pgstat_logmsg_reset_backend_cb(ProcNumber procnum, TimestampTz ts);
 
 /*
  * Functions in pgstat_database.c
@@ -949,6 +999,8 @@ extern void pgstat_execute_transactional_drops(int ndrops, struct xl_xact_stats_
 
 extern void pgstat_report_wal(bool force);
 extern PgStat_WalStats *pgstat_fetch_stat_wal(void);
+extern PgStat_WalStats *pgstat_fetch_stat_backend_wal(ProcNumber procnum);
+extern void pgstat_wal_reset_backend_cb(ProcNumber procnum, TimestampTz ts);
 
 
 /*
@@ -958,6 +1010,7 @@ extern PgStat_WalStats *pgstat_fetch_stat_wal(void);
 /* GUC parameters */
 extern PGDLLIMPORT bool pgstat_track_counts;
 extern PGDLLIMPORT int pgstat_track_functions;
+extern PGDLLIMPORT int pgstat_track_logmsg;
 extern PGDLLIMPORT int pgstat_fetch_consistency;
 
 

@@ -696,6 +696,83 @@ SELECT stats_reset AS wal_reset_ts FROM pg_stat_wal \gset
 SELECT pg_stat_reset_shared('wal');
 SELECT stats_reset > :'wal_reset_ts'::timestamptz FROM pg_stat_wal;
 
+-- Test log message statistics
+-- Counting is disabled by default, so enable it first.
+SET track_log_messages TO warning;
+-- A message emitted to the server log must be counted, grouped by
+-- backend type, database, user, severity level, and SQLSTATE.
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
+SELECT pg_stat_force_next_flush();
+SELECT count >= 1 AS has_count, backend_type, elevel, sqlerrcode_name
+  FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ042' AND user_name = current_user
+    AND database_name = current_database();
+
+-- Known SQLSTATEs must resolve to their condition name
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'division_by_zero'; END $$;
+SELECT pg_stat_force_next_flush();
+SELECT count >= 1 AS has_count, sqlerrcode, sqlerrcode_name
+  FROM pg_stat_log_messages
+  WHERE sqlerrcode = '22012' AND elevel = 'WARNING'
+    AND user_name = current_user AND backend_type = 'client backend';
+
+-- track_log_messages = none disables counting
+SET track_log_messages TO none;
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ043'; END $$;
+SELECT pg_stat_force_next_flush();
+SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ043';
+SET track_log_messages TO warning;
+
+-- Test that reset_shared with log_messages specified as the stats type
+-- works and that it reclaims entries for reuse
+SELECT stats_reset AS logmsg_reset_ts FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ042' AND user_name = current_user \gset
+SELECT pg_stat_reset_shared('log_messages');
+SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ042';
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
+SELECT pg_stat_force_next_flush();
+SELECT count, stats_reset > :'logmsg_reset_ts'::timestamptz AS reset_ok
+  FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ042' AND user_name = current_user;
+
+-- A process can count more combinations than fit in its per-backend entry
+SET client_min_messages TO error;
+DO $$
+BEGIN
+  FOR i IN 100..139 LOOP
+    RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZY' || i;
+  END LOOP;
+END $$;
+RESET client_min_messages;
+SELECT pg_stat_force_next_flush();
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
+
+-- The process itself only shows the ones in its per-backend entry
+SELECT count(*), min(backend_type) AS backend_type
+  FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+
+-- Resetting the statistics of the process does not affect the view
+SELECT pg_stat_reset_backend_stats(pg_backend_pid());
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
+
+-- Test log message statistics privileges: pg_read_all_stats is required
+CREATE ROLE regress_stats_logmsg;
+SET ROLE regress_stats_logmsg;
+SELECT count(*) FROM pg_stat_log_messages;
+SELECT pg_stat_get_log_messages_dropped();
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+RESET ROLE;
+GRANT pg_read_all_stats TO regress_stats_logmsg;
+SET ROLE regress_stats_logmsg;
+SELECT count(*) >= 0 AS ok FROM pg_stat_log_messages;
+SELECT pg_stat_get_log_messages_dropped() >= 0 AS ok;
+RESET ROLE;
+DROP ROLE regress_stats_logmsg;
+RESET track_log_messages;
+
 -- Test error case for reset_shared with unknown stats type
 SELECT pg_stat_reset_shared('unknown');
 
@@ -1029,9 +1106,11 @@ SELECT sum(evictions) + sum(reuses) + sum(extends) + sum(fsyncs) + sum(reads) + 
 SELECT :io_stats_post_reset < :io_stats_pre_reset;
 SELECT sum(evictions) + sum(reuses) + sum(extends) + sum(fsyncs) + sum(reads) + sum(writes) + sum(writebacks) + sum(hits) AS my_io_stats_post_reset
   FROM pg_stat_get_backend_io(pg_backend_pid()) \gset
--- pg_stat_reset_shared() did not reset backend IO stats
-SELECT :my_io_stats_pre_reset <= :my_io_stats_post_reset;
--- but pg_stat_reset_backend_stats() does
+-- pg_stat_reset_shared() also resets per-backend IO stats
+SELECT :my_io_stats_pre_reset > :my_io_stats_post_reset;
+SELECT bool_and(stats_reset IS NOT NULL) AS backend_io_reset_timestamp_set
+  FROM pg_stat_get_backend_io(pg_backend_pid());
+-- pg_stat_reset_backend_stats() also resets per-backend IO stats
 SELECT pg_stat_reset_backend_stats(pg_backend_pid());
 SELECT sum(evictions) + sum(reuses) + sum(extends) + sum(fsyncs) + sum(reads) + sum(writes) + sum(writebacks) + sum(hits) AS my_io_stats_post_backend_reset
   FROM pg_stat_get_backend_io(pg_backend_pid()) \gset
@@ -1040,8 +1119,9 @@ SELECT :my_io_stats_pre_reset > :my_io_stats_post_backend_reset;
 -- Check invalid input for pg_stat_get_backend_io()
 SELECT pg_stat_get_backend_io(NULL);
 SELECT pg_stat_get_backend_io(0);
--- Auxiliary processes return no data.
-SELECT pg_stat_get_backend_io(:checkpointer_pid);
+-- Auxiliary processes now return data
+SELECT count(*) > 0 AS checkpointer_has_io_stats
+  FROM pg_stat_get_backend_io(:checkpointer_pid);
 
 -- test BRIN index doesn't block HOT update
 CREATE TABLE brin_hot (

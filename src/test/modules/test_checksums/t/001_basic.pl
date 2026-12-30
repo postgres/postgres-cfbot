@@ -39,6 +39,14 @@ is($result, '1', 'ensure pg_control_init reports enabled state');
 # Enable data checksums and wait for the state transition to 'on'
 enable_data_checksums($node, wait => 'on');
 
+$result = $node->safe_psql(
+	'postgres', qq[
+	SELECT COALESCE(sum(reads), 0) + COALESCE(sum(hits), 0) > 0
+	FROM pg_catalog.pg_stat_io
+	WHERE backend_type = 'datachecksums worker'
+]);
+is($result, 't', 'checksums worker I/O is attributed to its backend type');
+
 # Run a dummy query just to make sure we can read back data
 $result = $node->safe_psql('postgres', "SELECT count(*) FROM t WHERE a > 1 ");
 is($result, '9999', 'ensure checksummed pages can be read back');

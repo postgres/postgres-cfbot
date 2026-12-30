@@ -539,6 +539,17 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
      </row>
 
      <row>
+      <entry><structname>pg_stat_log_messages</structname><indexterm><primary>pg_stat_log_messages</primary></indexterm></entry>
+      <entry>
+       One row for each combination of backend type, database, user,
+       severity level, and SQLSTATE code, showing counts of messages
+       emitted to the server log.
+       See <link linkend="monitoring-pg-stat-log-messages-view">
+       <structname>pg_stat_log_messages</structname></link> for details.
+      </entry>
+     </row>
+
+     <row>
       <entry><structname>pg_stat_replication_slots</structname><indexterm><primary>pg_stat_replication_slots</primary></indexterm></entry>
       <entry>One row per replication slot, showing statistics about the
        replication slot's usage. See
@@ -3710,6 +3721,166 @@ description | Waiting for a newly initialized WAL file to reach durable storage
   </table>
  </sect2>
 
+ <sect2 id="monitoring-pg-stat-log-messages-view">
+  <title><structname>pg_stat_log_messages</structname></title>
+
+  <indexterm>
+   <primary>pg_stat_log_messages</primary>
+  </indexterm>
+
+  <para>
+   The <structname>pg_stat_log_messages</structname> view has one row for
+   each distinct combination of backend type, database, user, severity
+   level, and SQLSTATE code, showing how many messages with that signature
+   have been emitted to the server log.  Message counting is disabled by
+   default and can be enabled by setting the
+   <xref linkend="guc-track-log-messages"/> parameter.
+  </para>
+
+  <para>
+   Only messages that are actually written to the server log are counted;
+   <xref linkend="guc-log-min-messages"/> therefore acts as a floor on what
+   can be tracked.  The <structfield>database_name</structfield> and
+   <structfield>user_name</structfield> columns are <literal>NULL</literal>
+   for messages emitted before a process has bound to a database or role,
+   for example authentication failures or messages from auxiliary
+   processes.
+  </para>
+
+  <para>
+   Messages emitted by the postmaster and the logging collector, as well as
+   those emitted by other processes very early during their startup or very
+   late during their exit, are not counted.  This includes the messages
+   enabled by <xref linkend="guc-log-disconnections"/> and the ones about
+   connections being received.
+  </para>
+
+  <para>
+   The number of distinct combinations tracked is limited to 16,384; once
+   that limit has been reached, messages for already-tracked
+   combinations continue to be counted while messages for new combinations
+   are silently dropped.  The number of messages dropped that way is
+   reported by the
+   <function>pg_stat_get_log_messages_dropped()</function> function.
+   Resetting these statistics with
+   <literal>pg_stat_reset_shared('log_messages')</literal> reclaims all
+   entries.
+  </para>
+
+  <table id="pg-stat-log-messages-view" xreflabel="pg_stat_log_messages">
+   <title><structname>pg_stat_log_messages</structname> View</title>
+   <tgroup cols="1">
+    <thead>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       Column Type
+      </para>
+      <para>
+       Description
+      </para></entry>
+     </row>
+    </thead>
+
+    <tbody>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>backend_type</structfield> <type>text</type>
+      </para>
+      <para>
+       Type of backend that emitted the message (e.g.
+       <literal>client backend</literal>, <literal>autovacuum worker</literal>)
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>database_oid</structfield> <type>oid</type>
+      </para>
+      <para>
+       OID of the database the emitting process was connected to, or NULL
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>database_name</structfield> <type>name</type>
+      </para>
+      <para>
+       Name of the database the emitting process was connected to, or NULL
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>user_oid</structfield> <type>oid</type>
+      </para>
+      <para>
+       OID of the user the emitting process was running as, or NULL
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>user_name</structfield> <type>name</type>
+      </para>
+      <para>
+       Name of the user the emitting process was running as, or NULL
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>elevel</structfield> <type>text</type>
+      </para>
+      <para>
+       Severity level of the message (e.g. <literal>WARNING</literal>,
+       <literal>ERROR</literal>, <literal>FATAL</literal>)
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>sqlerrcode</structfield> <type>text</type>
+      </para>
+      <para>
+       SQLSTATE error code of the message (e.g. <literal>40P01</literal>);
+       see <xref linkend="errcodes-appendix"/>
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>sqlerrcode_name</structfield> <type>text</type>
+      </para>
+      <para>
+       Condition name of the SQLSTATE error code (e.g.
+       <literal>deadlock_detected</literal>), or NULL if the code has no
+       standard name
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>count</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of messages emitted with this combination
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>stats_reset</structfield> <type>timestamp with time zone</type>
+      </para>
+      <para>
+       Time at which these statistics were last reset
+      </para></entry>
+     </row>
+    </tbody>
+   </tgroup>
+  </table>
+ </sect2>
+
  <sect2 id="monitoring-pg-stat-bgwriter-view">
   <title><structname>pg_stat_bgwriter</structname></title>
 
@@ -5814,12 +5985,6 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         Returns I/O statistics about the backend with the specified
         process ID. The output fields are exactly the same as the ones in the
         <structname>pg_stat_io</structname> view.
-       </para>
-       <para>
-        The function does not return I/O statistics for the checkpointer,
-        the background writer, the startup process and the autovacuum launcher
-        as they are already visible in the <structname>pg_stat_io</structname>
-        view and there is only one of each.
        </para></entry>
       </row>
 
@@ -5851,10 +6016,30 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         Returns lock statistics about the backend with the specified
         process ID. The output fields are exactly the same as the ones in the
         <structname>pg_stat_lock</structname> view.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry id="pg-stat-get-backend-log-messages" role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_stat_get_backend_log_messages</primary>
+        </indexterm>
+        <function>pg_stat_get_backend_log_messages</function> ( <type>integer</type> )
+        <returnvalue>setof record</returnvalue>
        </para>
        <para>
-        The function does not return lock statistics for the checkpointer,
-        the background writer, the startup process and the autovacuum launcher.
+        Returns statistics about the messages emitted to the server log by the
+        backend with the specified process ID. The output fields are the same
+        as the ones in the <structname>pg_stat_log_messages</structname> view,
+        except that there are no database and user names. At most 32
+        combinations of database, user, severity level, and SQLSTATE code are
+        tracked for each backend; messages for any further combinations are
+        only counted in the view.
+       </para>
+       <para>
+        This function is restricted to superusers and roles with privileges of
+        the <literal>pg_read_all_stats</literal> role by default, but other
+        users can be granted EXECUTE to run the function.
        </para></entry>
       </row>
 
@@ -5870,10 +6055,6 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         Returns WAL statistics about the backend with the specified
         process ID. The output fields are exactly the same as the ones in the
         <structname>pg_stat_wal</structname> view.
-       </para>
-       <para>
-        The function does not return WAL statistics for the checkpointer,
-        the background writer, the startup process and the autovacuum launcher.
        </para></entry>
       </row>
 
@@ -6025,13 +6206,24 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         <listitem>
          <para>
           <literal>io</literal>: Reset all the counters shown in the
-          <structname>pg_stat_io</structname> view.
+          <structname>pg_stat_io</structname> view, as well as per-backend
+          I/O statistics returned by <function>pg_stat_get_backend_io</function>.
          </para>
         </listitem>
         <listitem>
          <para>
           <literal>lock</literal>: Reset all the counters shown in the
-          <structname>pg_stat_lock</structname> view.
+          <structname>pg_stat_lock</structname> view, as well as per-backend
+          lock statistics returned by
+          <function>pg_stat_get_backend_lock</function>.
+         </para>
+        </listitem>
+        <listitem>
+         <para>
+          <literal>log_messages</literal>: Reset all the counters shown in the
+          <structname>pg_stat_log_messages</structname> view, as well as
+          per-backend log message statistics returned by
+          <function>pg_stat_get_backend_log_messages</function>.
          </para>
         </listitem>
         <listitem>
@@ -6049,7 +6241,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         <listitem>
          <para>
           <literal>wal</literal>: Reset all the counters shown in the
-          <structname>pg_stat_wal</structname> view.
+          <structname>pg_stat_wal</structname> view, as well as per-backend
+          WAL statistics returned by <function>pg_stat_get_backend_wal</function>.
          </para>
         </listitem>
         <listitem>
@@ -6096,7 +6289,8 @@ description | Waiting for a newly initialized WAL file to reach durable storage
        </para>
        <para>
         Resets statistics for a single backend with the specified process ID
-        to zero.
+        to zero. This does not affect the totals shown in the cumulative
+        statistics views.
        </para>
        <para>
         This function is restricted to superusers by default, but other users

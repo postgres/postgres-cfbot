@@ -1671,32 +1671,47 @@ Datum
 pg_stat_get_backend_io(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo;
-	BackendType bktype;
 	int			pid;
-	PgStat_Backend *backend_stats;
-	PgStat_BktypeIO *bktype_stats;
+	PGPROC	   *proc;
+	ProcNumber	procnum;
+	PgBackendStatus *beentry;
+	BackendType bktype;
+	PgStat_BackendIO *backend_io;
 
 	InitMaterializedSRF(fcinfo, 0);
 	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
 	pid = PG_GETARG_INT32(0);
-	backend_stats = pgstat_fetch_stat_backend_by_pid(pid, &bktype);
 
-	if (!backend_stats)
+	proc = BackendPidGetProc(pid);
+
+	if (!proc)
+		proc = AuxiliaryPidGetProc(pid);
+	if (!proc)
 		return (Datum) 0;
 
-	bktype_stats = &backend_stats->io_stats;
+	procnum = GetNumberFromPGProc(proc);
+	beentry = pgstat_get_beentry_by_proc_number(procnum);
+
+	if (!beentry || beentry->st_procpid != pid)
+		return (Datum) 0;
+
+	bktype = beentry->st_backendType;
+	backend_io = pgstat_fetch_stat_backend_io(procnum);
+
+	if (!backend_io)
+		return (Datum) 0;
 
 	/*
 	 * In Assert builds, we can afford an extra loop through all of the
 	 * counters (in pg_stat_io_build_tuples()), checking that only expected
 	 * stats are non-zero, since it keeps the non-Assert code cleaner.
 	 */
-	Assert(pgstat_bktype_io_stats_valid(bktype_stats, bktype));
+	Assert(pgstat_bktype_io_stats_valid(&backend_io->stats, bktype));
 
-	/* save tuples with data from this PgStat_BktypeIO */
-	pg_stat_io_build_tuples(rsinfo, bktype_stats, bktype,
-							backend_stats->stat_reset_timestamp);
+	pg_stat_io_build_tuples(rsinfo, &backend_io->stats, bktype,
+							backend_io->stat_reset_timestamp);
+
 	return (Datum) 0;
 }
 
@@ -1769,19 +1784,33 @@ Datum
 pg_stat_get_backend_wal(PG_FUNCTION_ARGS)
 {
 	int			pid;
-	PgStat_Backend *backend_stats;
-	PgStat_WalCounters bktype_stats;
+	PGPROC	   *proc;
+	ProcNumber	procnum;
+	PgBackendStatus *beentry;
+	PgStat_WalStats *wal_stats;
 
 	pid = PG_GETARG_INT32(0);
-	backend_stats = pgstat_fetch_stat_backend_by_pid(pid, NULL);
 
-	if (!backend_stats)
+	proc = BackendPidGetProc(pid);
+
+	if (!proc)
+		proc = AuxiliaryPidGetProc(pid);
+	if (!proc)
 		PG_RETURN_NULL();
 
-	bktype_stats = backend_stats->wal_counters;
+	procnum = GetNumberFromPGProc(proc);
+	beentry = pgstat_get_beentry_by_proc_number(procnum);
 
-	/* save tuples with data from this PgStat_WalCounters */
-	return (pg_stat_wal_build_tuple(bktype_stats, backend_stats->stat_reset_timestamp));
+	if (!beentry || beentry->st_procpid != pid)
+		PG_RETURN_NULL();
+
+	wal_stats = pgstat_fetch_stat_backend_wal(procnum);
+
+	if (!wal_stats)
+		PG_RETURN_NULL();
+
+	return (pg_stat_wal_build_tuple(wal_stats->wal_counters,
+									wal_stats->stat_reset_timestamp));
 }
 
 /*
@@ -1858,21 +1887,167 @@ pg_stat_get_backend_lock(PG_FUNCTION_ARGS)
 {
 	int			pid;
 	ReturnSetInfo *rsinfo;
-	PgStat_Backend *backend_stats;
+	PGPROC	   *proc;
+	ProcNumber	procnum;
+	PgBackendStatus *beentry;
+	PgStat_Lock *lock_stats;
 
 	InitMaterializedSRF(fcinfo, 0);
 	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
 	pid = PG_GETARG_INT32(0);
-	backend_stats = pgstat_fetch_stat_backend_by_pid(pid, NULL);
 
-	if (!backend_stats)
+	proc = BackendPidGetProc(pid);
+
+	if (!proc)
+		proc = AuxiliaryPidGetProc(pid);
+	if (!proc)
 		return (Datum) 0;
 
-	pg_stat_lock_build_tuples(rsinfo, backend_stats->lock_stats.stats,
-							  backend_stats->stat_reset_timestamp);
+	procnum = GetNumberFromPGProc(proc);
+	beentry = pgstat_get_beentry_by_proc_number(procnum);
+
+	if (!beentry || beentry->st_procpid != pid)
+		return (Datum) 0;
+
+	lock_stats = pgstat_fetch_stat_backend_lock(procnum);
+
+	if (!lock_stats)
+		return (Datum) 0;
+
+	pg_stat_lock_build_tuples(rsinfo, lock_stats->stats,
+							  lock_stats->stat_reset_timestamp);
 
 	return (Datum) 0;
+}
+
+/*
+ * Helper routine for the functions returning log message statistics, filling
+ * a result tuplestore with one tuple for one combination.
+ */
+static void
+pg_stat_log_messages_put_tuple(ReturnSetInfo *rsinfo, BackendType backend_type,
+							   const PgStat_LogMsgKey *key,
+							   PgStat_Counter count,
+							   TimestampTz stat_reset_timestamp)
+{
+#define PG_STAT_LOG_MESSAGES_COLS	8
+	Datum		values[PG_STAT_LOG_MESSAGES_COLS] = {0};
+	bool		nulls[PG_STAT_LOG_MESSAGES_COLS] = {0};
+	const char *errcode_name = pgstat_get_logmsg_errcode_name(key->sqlerrcode);
+
+	values[0] = CStringGetTextDatum(GetBackendTypeDesc(backend_type));
+
+	if (OidIsValid(key->dboid))
+		values[1] = ObjectIdGetDatum(key->dboid);
+	else
+		nulls[1] = true;
+
+	if (OidIsValid(key->userid))
+		values[2] = ObjectIdGetDatum(key->userid);
+	else
+		nulls[2] = true;
+
+	values[3] = CStringGetTextDatum(error_severity(key->elevel));
+	values[4] = CStringGetTextDatum(unpack_sql_state(key->sqlerrcode));
+
+	if (errcode_name)
+		values[5] = CStringGetTextDatum(errcode_name);
+	else
+		nulls[5] = true;
+
+	values[6] = Int64GetDatum(count);
+
+	if (stat_reset_timestamp != 0)
+		values[7] = TimestampTzGetDatum(stat_reset_timestamp);
+	else
+		nulls[7] = true;
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+/*
+ * Returns statistics about server log messages.
+ */
+Datum
+pg_stat_get_log_messages(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo *rsinfo;
+	PgStat_LogMsgStats *stats;
+
+	InitMaterializedSRF(fcinfo, 0);
+	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	stats = pgstat_fetch_stat_logmsg();
+
+	for (int i = 0; i < stats->num_entries; i++)
+	{
+		PgStat_LogMsgEntry *entry = &stats->entries[i];
+
+		pg_stat_log_messages_put_tuple(rsinfo, entry->backend_type,
+									   &entry->key, entry->count,
+									   stats->stat_reset_timestamp);
+	}
+
+	return (Datum) 0;
+}
+
+/*
+ * Returns statistics about server log messages of a backend with given PID.
+ */
+Datum
+pg_stat_get_backend_log_messages(PG_FUNCTION_ARGS)
+{
+	int			pid;
+	ReturnSetInfo *rsinfo;
+	PGPROC	   *proc;
+	ProcNumber	procnum;
+	PgBackendStatus *beentry;
+	PgStat_LogMsgBackendStats *stats;
+
+	InitMaterializedSRF(fcinfo, 0);
+	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	pid = PG_GETARG_INT32(0);
+
+	proc = BackendPidGetProc(pid);
+
+	if (!proc)
+		proc = AuxiliaryPidGetProc(pid);
+	if (!proc)
+		return (Datum) 0;
+
+	procnum = GetNumberFromPGProc(proc);
+	beentry = pgstat_get_beentry_by_proc_number(procnum);
+
+	if (!beentry || beentry->st_procpid != pid)
+		return (Datum) 0;
+
+	stats = pgstat_fetch_stat_backend_logmsg(procnum);
+
+	if (!stats)
+		return (Datum) 0;
+
+	for (int i = 0; i < stats->num_entries; i++)
+	{
+		PgStat_LogMsgBackendEntry *entry = &stats->entries[i];
+
+		pg_stat_log_messages_put_tuple(rsinfo, beentry->st_backendType,
+									   &entry->key, entry->count,
+									   stats->stat_reset_timestamp);
+	}
+
+	return (Datum) 0;
+}
+
+/*
+ * Returns the number of log messages that could not be attributed to a
+ * combination in the log message statistics.
+ */
+Datum
+pg_stat_get_log_messages_dropped(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64(pgstat_fetch_stat_logmsg()->n_dropped);
 }
 
 /*
@@ -2096,6 +2271,7 @@ pg_stat_reset_shared(PG_FUNCTION_ARGS)
 		pgstat_reset_of_kind(PGSTAT_KIND_CHECKPOINTER);
 		pgstat_reset_of_kind(PGSTAT_KIND_IO);
 		pgstat_reset_of_kind(PGSTAT_KIND_LOCK);
+		pgstat_reset_of_kind(PGSTAT_KIND_LOGMSG);
 		XLogPrefetchResetStats();
 		pgstat_reset_of_kind(PGSTAT_KIND_SLRU);
 		pgstat_reset_of_kind(PGSTAT_KIND_WAL);
@@ -2115,6 +2291,8 @@ pg_stat_reset_shared(PG_FUNCTION_ARGS)
 		pgstat_reset_of_kind(PGSTAT_KIND_IO);
 	else if (strcmp(target, "lock") == 0)
 		pgstat_reset_of_kind(PGSTAT_KIND_LOCK);
+	else if (strcmp(target, "log_messages") == 0)
+		pgstat_reset_of_kind(PGSTAT_KIND_LOGMSG);
 	else if (strcmp(target, "recovery_prefetch") == 0)
 		XLogPrefetchResetStats();
 	else if (strcmp(target, "slru") == 0)
@@ -2125,7 +2303,7 @@ pg_stat_reset_shared(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("unrecognized reset target: \"%s\"", target),
-				 errhint("Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"lock\", \"recovery_prefetch\", \"slru\", or \"wal\".")));
+				 errhint("Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"lock\", \"log_messages\", \"recovery_prefetch\", \"slru\", or \"wal\".")));
 
 	PG_RETURN_VOID();
 }
@@ -2173,8 +2351,8 @@ Datum
 pg_stat_reset_backend_stats(PG_FUNCTION_ARGS)
 {
 	PGPROC	   *proc;
-	PgBackendStatus *beentry;
 	ProcNumber	procNumber;
+	TimestampTz ts;
 	int			backend_pid = PG_GETARG_INT32(0);
 
 	proc = BackendPidGetProc(backend_pid);
@@ -2188,15 +2366,15 @@ pg_stat_reset_backend_stats(PG_FUNCTION_ARGS)
 
 	procNumber = GetNumberFromPGProc(proc);
 
-	beentry = pgstat_get_beentry_by_proc_number(procNumber);
-	if (!beentry)
-		PG_RETURN_VOID();
-
-	/* Check if the backend type tracks statistics */
-	if (!pgstat_tracks_backend_bktype(beentry->st_backendType))
-		PG_RETURN_VOID();
-
-	pgstat_reset(PGSTAT_KIND_BACKEND, InvalidOid, procNumber);
+	/*
+	 * Accumulate the backend's WAL, lock, I/O and log message stats into the
+	 * global stats, then zero the entries.
+	 */
+	ts = GetCurrentTimestamp();
+	pgstat_wal_reset_backend_cb(procNumber, ts);
+	pgstat_lock_reset_backend_cb(procNumber, ts);
+	pgstat_io_reset_backend_cb(procNumber, ts);
+	pgstat_logmsg_reset_backend_cb(procNumber, ts);
 
 	PG_RETURN_VOID();
 }

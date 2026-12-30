@@ -115,14 +115,14 @@ SELECT id, name, fixed_amount,
   4 | function     | f            | f         | t
   5 | replslot     | f            | t         | t
   6 | subscription | f            | t         | t
-  7 | backend      | f            | t         | f
-  8 | archiver     | t            | f         | t
-  9 | bgwriter     | t            | f         | t
- 10 | checkpointer | t            | f         | t
- 11 | io           | t            | f         | t
- 12 | lock         | t            | f         | t
- 13 | slru         | t            | f         | t
- 14 | wal          | t            | f         | t
+  7 | archiver     | t            | f         | t
+  8 | bgwriter     | t            | f         | t
+  9 | checkpointer | t            | f         | t
+ 10 | io           | t            | f         | t
+ 11 | lock         | t            | f         | t
+ 12 | slru         | t            | f         | t
+ 13 | wal          | t            | f         | t
+ 14 | log_messages | t            | f         | t
 (14 rows)
 
 -- ensure that both seqscan and indexscan plans are allowed
@@ -1513,10 +1513,176 @@ SELECT stats_reset > :'wal_reset_ts'::timestamptz FROM pg_stat_wal;
  t
 (1 row)
 
+-- Test log message statistics
+-- Counting is disabled by default, so enable it first.
+SET track_log_messages TO warning;
+-- A message emitted to the server log must be counted, grouped by
+-- backend type, database, user, severity level, and SQLSTATE.
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
+WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT count >= 1 AS has_count, backend_type, elevel, sqlerrcode_name
+  FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ042' AND user_name = current_user
+    AND database_name = current_database();
+ has_count |  backend_type  | elevel  | sqlerrcode_name 
+-----------+----------------+---------+-----------------
+ t         | client backend | WARNING | 
+(1 row)
+
+-- Known SQLSTATEs must resolve to their condition name
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'division_by_zero'; END $$;
+WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT count >= 1 AS has_count, sqlerrcode, sqlerrcode_name
+  FROM pg_stat_log_messages
+  WHERE sqlerrcode = '22012' AND elevel = 'WARNING'
+    AND user_name = current_user AND backend_type = 'client backend';
+ has_count | sqlerrcode | sqlerrcode_name  
+-----------+------------+------------------
+ t         | 22012      | division_by_zero
+(1 row)
+
+-- track_log_messages = none disables counting
+SET track_log_messages TO none;
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ043'; END $$;
+WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ043';
+ count 
+-------
+     0
+(1 row)
+
+SET track_log_messages TO warning;
+-- Test that reset_shared with log_messages specified as the stats type
+-- works and that it reclaims entries for reuse
+SELECT stats_reset AS logmsg_reset_ts FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ042' AND user_name = current_user \gset
+SELECT pg_stat_reset_shared('log_messages');
+ pg_stat_reset_shared 
+----------------------
+ 
+(1 row)
+
+SELECT count(*) FROM pg_stat_log_messages WHERE sqlerrcode = 'ZZ042';
+ count 
+-------
+     0
+(1 row)
+
+DO $$ BEGIN RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZZ042'; END $$;
+WARNING:  logmsg stats test
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT count, stats_reset > :'logmsg_reset_ts'::timestamptz AS reset_ok
+  FROM pg_stat_log_messages
+  WHERE sqlerrcode = 'ZZ042' AND user_name = current_user;
+ count | reset_ok 
+-------+----------
+     1 | t
+(1 row)
+
+-- A process can count more combinations than fit in its per-backend entry
+SET client_min_messages TO error;
+DO $$
+BEGIN
+  FOR i IN 100..139 LOOP
+    RAISE WARNING 'logmsg stats test' USING ERRCODE = 'ZY' || i;
+  END LOOP;
+END $$;
+RESET client_min_messages;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
+ count | sum 
+-------+-----
+    40 |  40
+(1 row)
+
+-- The process itself only shows the ones in its per-backend entry
+SELECT count(*), min(backend_type) AS backend_type
+  FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+ count |  backend_type  
+-------+----------------
+    32 | client backend
+(1 row)
+
+-- Resetting the statistics of the process does not affect the view
+SELECT pg_stat_reset_backend_stats(pg_backend_pid());
+ pg_stat_reset_backend_stats 
+-----------------------------
+ 
+(1 row)
+
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*), sum(count) FROM pg_stat_log_messages
+  WHERE sqlerrcode LIKE 'ZY1%' AND user_name = current_user;
+ count | sum 
+-------+-----
+    40 |  40
+(1 row)
+
+-- Test log message statistics privileges: pg_read_all_stats is required
+CREATE ROLE regress_stats_logmsg;
+SET ROLE regress_stats_logmsg;
+SELECT count(*) FROM pg_stat_log_messages;
+ERROR:  permission denied for view pg_stat_log_messages
+SELECT pg_stat_get_log_messages_dropped();
+ERROR:  permission denied for function pg_stat_get_log_messages_dropped
+SELECT count(*) FROM pg_stat_get_backend_log_messages(pg_backend_pid());
+ERROR:  permission denied for function pg_stat_get_backend_log_messages
+RESET ROLE;
+GRANT pg_read_all_stats TO regress_stats_logmsg;
+SET ROLE regress_stats_logmsg;
+SELECT count(*) >= 0 AS ok FROM pg_stat_log_messages;
+ ok 
+----
+ t
+(1 row)
+
+SELECT pg_stat_get_log_messages_dropped() >= 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+RESET ROLE;
+DROP ROLE regress_stats_logmsg;
+RESET track_log_messages;
 -- Test error case for reset_shared with unknown stats type
 SELECT pg_stat_reset_shared('unknown');
 ERROR:  unrecognized reset target: "unknown"
-HINT:  Target must be "archiver", "bgwriter", "checkpointer", "io", "lock", "recovery_prefetch", "slru", or "wal".
+HINT:  Target must be "archiver", "bgwriter", "checkpointer", "io", "lock", "log_messages", "recovery_prefetch", "slru", or "wal".
 -- Test that reset works for pg_stat_database and pg_stat_database_conflicts
 -- Since pg_stat_database stats_reset starts out as NULL, reset it once first so that we
 -- have a baseline for comparison. The same for pg_stat_database_conflicts as it shares
@@ -2177,14 +2343,21 @@ SELECT :io_stats_post_reset < :io_stats_pre_reset;
 
 SELECT sum(evictions) + sum(reuses) + sum(extends) + sum(fsyncs) + sum(reads) + sum(writes) + sum(writebacks) + sum(hits) AS my_io_stats_post_reset
   FROM pg_stat_get_backend_io(pg_backend_pid()) \gset
--- pg_stat_reset_shared() did not reset backend IO stats
-SELECT :my_io_stats_pre_reset <= :my_io_stats_post_reset;
+-- pg_stat_reset_shared() also resets per-backend IO stats
+SELECT :my_io_stats_pre_reset > :my_io_stats_post_reset;
  ?column? 
 ----------
  t
 (1 row)
 
--- but pg_stat_reset_backend_stats() does
+SELECT bool_and(stats_reset IS NOT NULL) AS backend_io_reset_timestamp_set
+  FROM pg_stat_get_backend_io(pg_backend_pid());
+ backend_io_reset_timestamp_set 
+--------------------------------
+ t
+(1 row)
+
+-- pg_stat_reset_backend_stats() also resets per-backend IO stats
 SELECT pg_stat_reset_backend_stats(pg_backend_pid());
  pg_stat_reset_backend_stats 
 -----------------------------
@@ -2210,11 +2383,13 @@ SELECT pg_stat_get_backend_io(0);
 ------------------------
 (0 rows)
 
--- Auxiliary processes return no data.
-SELECT pg_stat_get_backend_io(:checkpointer_pid);
- pg_stat_get_backend_io 
-------------------------
-(0 rows)
+-- Auxiliary processes now return data
+SELECT count(*) > 0 AS checkpointer_has_io_stats
+  FROM pg_stat_get_backend_io(:checkpointer_pid);
+ checkpointer_has_io_stats 
+---------------------------
+ t
+(1 row)
 
 -- test BRIN index doesn't block HOT update
 CREATE TABLE brin_hot (

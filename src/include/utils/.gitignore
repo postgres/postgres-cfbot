@@ -3,6 +3,7 @@
 /guc_tables.inc.c
 /probes.h
 /errcodes.h
+/errcodes_names.h
 /header-stamp
 /pgstat_wait_event.c
 /wait_event_funcs_data.c
