@@ -1114,4 +1114,132 @@ $standby2->wait_for_log(
 
 $h->quit;
 
+##################################################
+# Test that when update_local_synced_slot() advances a synced slot via local
+# decoding, it does not publish a newer remote catalog_xmin than what was
+# saved locally. Otherwise hot standby feedback lets the primary remove
+# catalog tuples still needed by the synced slot, leading to invalidation
+# ('rows_removed') after a standby restart and slot loss after promotion.
+##################################################
+
+# Drop the subscription and its synced slot so that the test slot below is the
+# only logical slot contributing to standby2's hot standby feedback.
+$subscriber1->safe_psql('postgres', 'DROP SUBSCRIPTION regress_mysub1;');
+$primary->adjust_conf('postgresql.conf', 'synchronized_standby_slots', "''");
+$primary->reload;
+
+$standby2->append_conf('postgresql.conf', "wal_receiver_status_interval = '1s'\n");
+$standby2->reload;
+$standby2->safe_psql('postgres', "SELECT pg_sync_replication_slots();");
+
+# Wait for the primary's physical slot to clear its old catalog_xmin feedback.
+$primary->poll_query_until('postgres',
+	q{SELECT catalog_xmin IS NULL FROM pg_replication_slots WHERE slot_name = 'sb2_slot';}
+) or die "Timed out waiting for sb2_slot catalog_xmin to clear";
+
+# Create a failover logical slot and sync it once so standby2 has a persistent
+# copy.
+$primary->safe_psql('postgres',
+	q{SELECT pg_create_logical_replication_slot('catalog_xmin_slot', 'test_decoding', false, false, true);}
+);
+$primary->wait_for_replay_catchup($standby2);
+$standby2->safe_psql('postgres', "SELECT pg_sync_replication_slots();");
+
+is( $standby2->safe_psql(
+		'postgres',
+		q{SELECT synced AND NOT temporary FROM pg_replication_slots WHERE slot_name = 'catalog_xmin_slot';}
+	),
+	't',
+	'catalog_xmin_slot is synced and persistent on standby2');
+
+# Wait for initial catalog_xmin feedback from standby2.
+$primary->poll_query_until('postgres',
+	q{SELECT catalog_xmin IS NOT NULL FROM pg_replication_slots WHERE slot_name = 'sb2_slot';}
+) or die "Timed out waiting for initial catalog_xmin feedback on sb2_slot";
+
+# Advance the primary's failover slot in multiple steps with catalog churn and
+# running-xacts records. standby2 has no serialized snapshot at the new
+# restart_lsn, so the next sync advances its copy via local decoding, leaving
+# the locally saved catalog_xmin behind the remote slot's catalog_xmin.
+my $churn_sql = '';
+for my $i (1 .. 20)
+{
+	$churn_sql .= q{
+		CREATE TABLE churn (a int);
+		DROP TABLE churn;
+		SELECT pg_log_standby_snapshot();
+		SELECT count(*) FROM pg_logical_slot_get_changes('catalog_xmin_slot', NULL, NULL);
+	};
+}
+$primary->safe_psql('postgres', $churn_sql);
+$primary->wait_for_replay_catchup($standby2);
+
+my $remote_xmin = $primary->safe_psql('postgres',
+	q{SELECT catalog_xmin::text::bigint FROM pg_replication_slots WHERE slot_name = 'catalog_xmin_slot';}
+);
+
+# Advance standby2's synced copy via local decoding.
+$standby2->safe_psql('postgres', "SELECT pg_sync_replication_slots();");
+
+my $saved_xmin = $standby2->safe_psql('postgres',
+	q{SELECT catalog_xmin::text::bigint FROM pg_replication_slots WHERE slot_name = 'catalog_xmin_slot';}
+);
+
+# Wait for two hot standby feedback messages after pg_sync_replication_slots()
+# returns so that the second message is guaranteed to have computed horizons
+# strictly after the sync completed, then wait for sb2_slot on the primary to
+# reflect it.
+$log_offset = -s $standby2->logfile;
+$standby2->wait_for_log(qr/sending hot standby feedback/, $log_offset);
+$log_offset = -s $standby2->logfile;
+$standby2->wait_for_log(
+	qr/sending hot standby feedback xmin \d+ epoch \d+ catalog_xmin (\d+)/,
+	$log_offset);
+
+my $feedback_log = slurp_file($standby2->logfile, $log_offset);
+my ($sent_catalog_xmin) =
+  $feedback_log =~ /sending hot standby feedback xmin \d+ epoch \d+ catalog_xmin (\d+)/;
+ok(defined $sent_catalog_xmin && $sent_catalog_xmin > 0,
+	'standby2 sent post-sync hot standby feedback with valid catalog_xmin');
+
+$primary->poll_query_until('postgres',
+	"SELECT catalog_xmin::text::bigint >= $sent_catalog_xmin FROM pg_replication_slots WHERE slot_name = 'sb2_slot';"
+) or die "Timed out waiting for sb2_slot catalog_xmin to reach $sent_catalog_xmin";
+
+my $published_xmin = $primary->safe_psql('postgres',
+	q{SELECT catalog_xmin::text::bigint FROM pg_replication_slots WHERE slot_name = 'sb2_slot';}
+);
+
+cmp_ok($saved_xmin, '<', $remote_xmin,
+	'local decoding leaves synced catalog_xmin older than remote catalog_xmin'
+);
+cmp_ok($published_xmin, '<=', $saved_xmin,
+	'published catalog_xmin does not exceed locally saved catalog_xmin');
+
+# Verify that catalog tuples needed by the synced slot survive VACUUM on the
+# primary and that the slot remains valid after a standby restart and usable
+# after promotion.
+$standby2->stop;
+
+$primary->safe_psql('postgres',
+	'VACUUM pg_catalog.pg_class, pg_catalog.pg_attribute, pg_catalog.pg_type, pg_catalog.pg_depend;'
+);
+
+$standby2->start;
+$primary->wait_for_replay_catchup($standby2);
+
+is( $standby2->safe_psql(
+		'postgres',
+		q{SELECT coalesce(invalidation_reason, 'none') FROM pg_replication_slots WHERE slot_name = 'catalog_xmin_slot';}
+	),
+	'none',
+	'synced slot is not invalidated by catalog VACUUM on primary');
+
+$standby2->promote;
+($result, $stdout, $stderr) = $standby2->psql('postgres',
+	q{SELECT count(*) FROM pg_logical_slot_get_changes('catalog_xmin_slot', NULL, NULL);}
+);
+is($result, 0, 'synced failover slot remains usable after promotion')
+  or diag($stderr);
+
 done_testing();

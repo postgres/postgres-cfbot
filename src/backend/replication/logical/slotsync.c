@@ -344,6 +344,17 @@ update_local_synced_slot(RemoteSlot *remote_slot, Oid remote_dbid)
 			slot->data.restart_lsn = remote_slot->restart_lsn;
 			slot->data.confirmed_flush = remote_slot->confirmed_lsn;
 			slot->data.catalog_xmin = remote_slot->catalog_xmin;
+
+			/*
+			 * Clear any stale candidate values left behind by a previously
+			 * interrupted local-decoding sync; otherwise a subsequent
+			 * LogicalConfirmReceivedLocation() could apply them and move
+			 * restart_lsn or catalog_xmin backward.
+			 */
+			slot->candidate_catalog_xmin = InvalidTransactionId;
+			slot->candidate_xmin_lsn = InvalidXLogRecPtr;
+			slot->candidate_restart_lsn = InvalidXLogRecPtr;
+			slot->candidate_restart_valid = InvalidXLogRecPtr;
 			SpinLockRelease(&slot->mutex);
 
 			updated_xmin_or_lsn = true;
@@ -448,11 +459,16 @@ update_local_synced_slot(RemoteSlot *remote_slot, Oid remote_dbid)
 	 * advance. We do not take ProcArrayLock or similar since we only advance
 	 * xmin here and there's not much harm done by a concurrent computation
 	 * missing that.
+	 *
+	 * Publish the catalog_xmin saved above, rather than the remote slot's.
+	 * Local decoding may leave the saved value older than the remote slot's
+	 * catalog_xmin. Publishing the newer remote value could cause the primary
+	 * to remove catalog tuples that are still needed locally.
 	 */
 	if (updated_xmin_or_lsn)
 	{
 		SpinLockAcquire(&slot->mutex);
-		slot->effective_catalog_xmin = remote_slot->catalog_xmin;
+		slot->effective_catalog_xmin = slot->data.catalog_xmin;
 		SpinLockRelease(&slot->mutex);
 
 		ReplicationSlotsComputeRequiredXmin(false);
