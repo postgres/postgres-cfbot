@@ -22,6 +22,7 @@
 
 #include "common.h"
 #include "psqlscanslash.h"
+#include "settings.h"
 
 #include "common/logging.h"
 #include "fe_utils/conditional.h"
@@ -875,6 +876,9 @@ evaluate_backtick(PsqlScanState state)
 			pg_log_error("%s: %m", cmd);
 			error = true;
 		}
+		else if (exit_code != 0 && pset.cur_cmd_interactive && !pset.quiet)
+			pg_log_info("shell command returned status %d",
+						wait_result_to_exit_code(exit_code));
 	}
 
 	if (PQExpBufferDataBroken(cmd_output))
