@@ -3277,7 +3277,9 @@ AlterSubscriptionOwner_internal(Relation rel, HeapTuple tup, Oid newOwnerId)
 		 * wait for the subscription lock while holding a lock on the table. A
 		 * worker launched after this point cannot do either, as it blocks in
 		 * InitializeLogRepWorker() on the subscription lock and stays there
-		 * until this transaction ends.
+		 * until this transaction ends. Parallel apply workers don't take that
+		 * lock, but they are only launched by a running leader apply worker
+		 * and are stopped before the leader detaches.
 		 *
 		 * Stopping the workers does no harm, as they would be restarted on an
 		 * ownership change via maybe_reread_subscription() anyway. If the
