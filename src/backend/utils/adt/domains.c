@@ -196,6 +196,8 @@ domain_check_input(Datum value, bool isnull, DomainIOData *my_extra,
 								 errmsg("value for domain %s violates check constraint \"%s\"",
 										format_type_be(my_extra->domain_type),
 										con->name),
+								 errdetail("The value must satisfy the check constraint expression %s.",
+										   con->check_expr_string),
 								 errdomainconstraint(my_extra->domain_type,
 													 con->name)));
 						goto fail;
