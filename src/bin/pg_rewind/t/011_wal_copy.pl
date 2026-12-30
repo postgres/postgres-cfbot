@@ -69,6 +69,11 @@ ok(!defined($new_timeline_wal_seg_stat),
 $node_standby->stop();
 $node_primary->stop();
 
+# Create a temporary WAL file on the source, which should not be copied.
+my $temp_wal_file = 'xlogtemp.1234';
+append_to_file($node_standby->data_dir . "/pg_wal/$temp_wal_file",
+	'in standby');
+
 # Cross-check how WAL segments are handled:
 # - The "corrupted" segment generated before the point of divergence is
 #   copied.
@@ -89,6 +94,11 @@ command_checks_all(
 		qr/pg_wal\/$new_timeline_wal_seg \(COPY\)/,
 	],
 	'run pg_rewind');
+
+# Check this while the target is still stopped, as crash recovery would remove
+# the file.
+ok( !-e $node_primary->data_dir . "/pg_wal/$temp_wal_file",
+	"temporary WAL file $temp_wal_file is not copied to the target");
 
 # Verify that the first WAL segment of the new timeline now exists in
 # target.

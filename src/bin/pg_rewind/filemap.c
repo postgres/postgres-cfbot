@@ -743,6 +743,45 @@ decide_wal_file_action(const char *fname, XLogSegNo last_common_segno,
 }
 
 /*
+ * Check whether an entry is a file located directly in pg_wal/ that we do not
+ * recognize as one of the server's own.
+ *
+ * Users may keep files of their own there, such as a placeholder that can be
+ * deleted to free up space when the disk fills up.  These are local to each
+ * server, so they should be neither copied nor removed.  The server's
+ * temporary files are deliberately not recognized either, as they are of no
+ * use to another server.
+ *
+ * Directories are never ignored, because recovery may depend on what they
+ * contain.  For example, one of them could be used as a WAL archive.  Files
+ * inside them must not be ignored either, or removing a directory that exists
+ * only in the target would fail as it would not be empty.
+ *
+ * Note: this needs to be kept in sync with the files that the server stores
+ * directly in pg_wal/.  Any file missing here is silently ignored.
+ */
+static bool
+is_unknown_wal_dir_file(const file_entry_t *entry)
+{
+	const char *name;
+
+	if (strncmp(entry->path, XLOGDIR "/", strlen(XLOGDIR "/")) != 0)
+		return false;
+	name = entry->path + strlen(XLOGDIR "/");
+
+	/* Consider only regular files, and nothing inside a subdirectory */
+	if (first_dir_separator(name) != NULL ||
+		(entry->source_exists && entry->source_type != FILE_TYPE_REGULAR) ||
+		(entry->target_exists && entry->target_type != FILE_TYPE_REGULAR))
+		return false;
+
+	return !IsXLogFileName(name) &&
+		!IsPartialXLogFileName(name) &&
+		!IsTLHistoryFileName(name) &&
+		!IsBackupHistoryFileName(name);
+}
+
+/*
  * Decide what action to perform to a file.
  */
 static file_action_t
@@ -770,6 +809,17 @@ decide_file_action(file_entry_t *entry, XLogSegNo last_common_segno)
 			return FILE_ACTION_REMOVE;
 		else
 			return FILE_ACTION_NONE;
+	}
+
+	/*
+	 * Leave alone any other files in pg_wal/ that do not belong to the
+	 * server: do not copy them from the source, and do not remove them from
+	 * the target.
+	 */
+	if (is_unknown_wal_dir_file(entry))
+	{
+		pg_log_debug("unknown file \"%s\" ignored", path);
+		return FILE_ACTION_NONE;
 	}
 
 	/*

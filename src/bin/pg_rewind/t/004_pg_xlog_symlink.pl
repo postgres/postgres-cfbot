@@ -48,6 +48,13 @@ sub run_test
 
 	primary_psql('CHECKPOINT');
 
+	# Create a file that the server does not know about in pg_wal/ of each
+	# node.  These should be left alone.
+	my $test_standby_datadir = $node_standby->data_dir;
+	append_to_file "$primary_xlogdir/tst_primary_wal_file", "in primary";
+	append_to_file "$test_standby_datadir/pg_wal/tst_standby_wal_file",
+	  "in standby";
+
 	RewindTest::promote_standby();
 
 	# Insert a row in the old primary. This causes the primary and standby
@@ -68,6 +75,11 @@ in primary, before promotion
 in standby, after promotion
 ),
 		'table content');
+
+	ok(-f "$primary_xlogdir/tst_primary_wal_file",
+		"unknown file in pg_wal/ is not removed from the target");
+	ok(!-e "$primary_xlogdir/tst_standby_wal_file",
+		"unknown file in pg_wal/ is not copied from the source");
 
 	RewindTest::clean_rewind_test();
 	return;
