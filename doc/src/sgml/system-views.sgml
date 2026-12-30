@@ -2803,6 +2803,12 @@ SELECT * FROM pg_locks pl LEFT JOIN pg_prepared_xacts ppx
     </tbody>
    </tgroup>
   </table>
+
+  <para>
+   By default, the <structname>pg_replication_origin_status</structname> view
+   can be read only by superusers or roles with privileges of the
+   <literal>pg_read_all_stats</literal> role.
+  </para>
  </sect1>
 
  <sect1 id="view-pg-replication-slots">
