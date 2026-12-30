@@ -118,6 +118,16 @@
  */
 #define MAX_SEND_SIZE (XLOG_BLCKSZ * 16)
 
+/*
+ * Flush buffered logical decoding output once this many bytes have
+ * accumulated, or this many milliseconds after the last flush.  The latter
+ * keeps a slowly decoded record reaching the subscriber, which disconnects
+ * after wal_receiver_timeout without data.
+ */
+#define WALSENDER_FLUSH_THRESHOLD	(64 * 1024)
+#define WALSENDER_FLUSH_DELAY_MS	1
+#define WALSENDER_REPLY_CHECK_INTERVAL_MS	1000
+
 /* Array of WalSnds in shared memory */
 WalSndCtlData *WalSndCtl = NULL;
 
@@ -189,6 +199,10 @@ static XLogRecPtr sendTimeLineValidUpto = InvalidXLogRecPtr;
  * MyWalSnd->sentPtr.  (Actually, this is the next WAL location to send.)
  */
 static XLogRecPtr sentPtr = InvalidXLogRecPtr;
+
+/* Output queued by WalSndWriteData() since its last flush, and its time. */
+static size_t logical_send_pending_bytes = 0;
+static TimestampTz logical_last_flush = 0;
 
 /* Buffers for constructing outgoing messages and processing reply messages. */
 static StringInfoData output_message;
@@ -307,6 +321,8 @@ static void ProcessStandbyHSFeedbackMessage(void);
 static void ProcessStandbyPSRequestMessage(void);
 static void ProcessRepliesIfAny(void);
 static void ProcessPendingWrites(void);
+static bool WalSndFlushLogicalOutput(TimestampTz now);
+static bool WalSndReplyCheckDue(TimestampTz now);
 static void WalSndKeepalive(bool requestReply, XLogRecPtr writePtr);
 static void WalSndKeepaliveIfNecessary(void);
 static void WalSndCheckTimeOut(void);
@@ -388,6 +404,9 @@ WalSndErrorCleanup(void)
 
 	xlogreader = NULL;
 	logical_decoding_ctx = NULL;
+
+	logical_send_pending_bytes = 0;
+	logical_last_flush = 0;
 
 	if (MyReplicationSlot != NULL)
 		ReplicationSlotRelease();
@@ -1381,6 +1400,9 @@ CreateReplicationSlot(CreateReplicationSlotCmd *cmd)
 		 */
 		EnsureLogicalDecodingEnabled();
 
+		logical_send_pending_bytes = 0;
+		logical_last_flush = 0;
+
 		/* See the comment in create_logical_replication_slot() */
 		Assert(RecoveryInProgress() || IsLogicalDecodingEnabled());
 
@@ -1549,6 +1571,9 @@ StartLogicalReplication(StartReplicationCmd *cmd)
 
 	ReplicationSlotAcquire(cmd->slotname, true, true);
 
+	logical_send_pending_bytes = 0;
+	logical_last_flush = 0;
+
 	/*
 	 * Force a disconnect, so that the decoding code doesn't need to care
 	 * about an eventual switch from running in recovery, to running in a
@@ -1651,18 +1676,54 @@ WalSndPrepareWrite(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xi
 	pq_sendint64(ctx->out, 0);	/* sendtime */
 }
 
+static bool
+WalSndFlushLogicalOutput(TimestampTz now)
+{
+	bool		had_logical = (logical_send_pending_bytes > 0 &&
+							   pq_is_send_pending());
+	bool		pending;
+
+	if (pq_flush_if_writable() != 0)
+		WalSndShutdown();
+
+	pending = pq_is_send_pending();
+	logical_send_pending_bytes = 0;
+	if (had_logical && !pending)
+		logical_last_flush = now;
+
+	return pending;
+}
+
+static bool
+WalSndReplyCheckDue(TimestampTz now)
+{
+	long		interval = WALSENDER_REPLY_CHECK_INTERVAL_MS;
+
+	if (wal_sender_timeout > 0)
+	{
+		if (now < TimestampTzPlusMilliseconds(last_reply_timestamp,
+											  wal_sender_timeout / 2))
+			return false;
+
+		interval = Min(interval, wal_sender_timeout / 8);
+		interval = Max(interval, 1);
+	}
+
+	return TimestampDifferenceExceeds(last_processing, now, interval);
+}
+
 /*
  * LogicalDecodingContext 'write' callback.
  *
- * Actually write out data previously prepared by WalSndPrepareWrite out to
- * the network. Take as long as needed, but process replies from the other
- * side and check timeouts during that.
+ * Buffer the prepared message instead of sending every change on its own.
+ * WalSndLoop() flushes the remainder when the record ends.
  */
 static void
 WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 				bool last_write)
 {
 	TimestampTz now;
+	bool		reply_due;
 
 	/*
 	 * Fill the send timestamp last, so that it is taken as late as possible.
@@ -1676,24 +1737,32 @@ WalSndWriteData(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xid,
 		   tmpbuf.data, sizeof(int64));
 
 	/* output previously gathered data in a CopyData packet */
+	if (!pq_is_send_pending())
+		logical_send_pending_bytes = 0;
 	pq_putmessage_noblock(PqMsg_CopyData, ctx->out->data, ctx->out->len);
+	logical_send_pending_bytes += ctx->out->len + 1 + sizeof(uint32);
 
 	CHECK_FOR_INTERRUPTS();
 
-	/* Try to flush pending output to the client */
-	if (pq_flush_if_writable() != 0)
-		WalSndShutdown();
+	reply_due = WalSndReplyCheckDue(now);
 
-	/* Try taking fast path unless we get too close to walsender timeout. */
-	if (now < TimestampTzPlusMilliseconds(last_reply_timestamp,
-										  wal_sender_timeout / 2) &&
-		!pq_is_send_pending())
+	/*
+	 * Flush at the end of a transaction too: COMMIT and PREPARE are written
+	 * before the transaction is cleaned up, and that can take a while.
+	 */
+	if (ctx->end_xact ||
+		logical_send_pending_bytes >= WALSENDER_FLUSH_THRESHOLD ||
+		reply_due ||
+		TimestampDifferenceExceeds(logical_last_flush, now,
+								   WALSENDER_FLUSH_DELAY_MS))
 	{
-		return;
+		/*
+		 * If output remains, apply backpressure.  Near the timeout, also run
+		 * the slow path to process replies and check timeouts.
+		 */
+		if (WalSndFlushLogicalOutput(now) || reply_due)
+			ProcessPendingWrites();
 	}
-
-	/* If we have pending write here, go to slow path */
-	ProcessPendingWrites();
 }
 
 /*
@@ -1821,12 +1890,16 @@ WalSndUpdateProgress(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId 
 	{
 		WalSndKeepalive(false, lsn);
 
-		/* Try to flush pending output to the client */
-		if (pq_flush_if_writable() != 0)
-			WalSndShutdown();
+		if (WalSndFlushLogicalOutput(now))
+			pending_writes = true;
+	}
 
-		/* If we have pending write here, make sure it's actually flushed */
-		if (pq_is_send_pending())
+	if (!end_xact &&
+		logical_send_pending_bytes > 0 &&
+		TimestampDifferenceExceeds(logical_last_flush, now,
+								   WALSENDER_FLUSH_DELAY_MS))
+	{
+		if (WalSndFlushLogicalOutput(now))
 			pending_writes = true;
 	}
 
@@ -1837,9 +1910,7 @@ WalSndUpdateProgress(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId 
 	 * for large transactions where we don't send any changes to the
 	 * downstream and the receiver can timeout due to that.
 	 */
-	if (pending_writes || (!end_xact &&
-						   now >= TimestampTzPlusMilliseconds(last_reply_timestamp,
-															  wal_sender_timeout / 2)))
+	if (pending_writes || (!end_xact && WalSndReplyCheckDue(now)))
 		ProcessPendingWrites();
 }
 
@@ -4553,6 +4624,8 @@ WalSndKeepalive(bool requestReply, XLogRecPtr writePtr)
 	pq_sendbyte(&output_message, requestReply ? 1 : 0);
 
 	/* ... and send it wrapped in CopyData */
+	if (!pq_is_send_pending())
+		logical_send_pending_bytes = 0;
 	pq_putmessage_noblock(PqMsg_CopyData, output_message.data, output_message.len);
 
 	/* Set local flag */
