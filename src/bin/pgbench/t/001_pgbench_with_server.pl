@@ -217,6 +217,28 @@ my $nthreads = 2;
 	$nthreads = 1 if $stderr =~ m/threads are not supported on this platform/;
 }
 
+# Concurrent workers must not lose per-script transaction counts.
+{
+	my ($stdout, $stderr);
+	my $ok = $node->run_log(
+		[
+			'pgbench', '-n', '-c', '4', '-j', "$nthreads", '-t', '1000',
+			'-b', 'select-only', '-b', 'select-only@0', '-b', 'select-only@3',
+		],
+		'>' => \$stdout,
+		'2>' => \$stderr);
+	ok($ok, 'parallel per-script counts command succeeds');
+	is($stderr, '', 'parallel per-script counts have no errors');
+	like($stdout, qr{^number of transactions actually processed: 4000/4000\b}m,
+		'parallel overall count is complete');
+	my @counts = ($stdout =~ /^ - (\d+) transactions /mg);
+	is(scalar @counts, 3, 'three per-script counts reported');
+	is($counts[1], 0, 'zero-weight script was not selected');
+	my $sum = 0;
+	$sum += $_ for @counts;
+	is($sum, 4000, 'per-script counts sum to the overall count');
+}
+
 # run custom scripts
 $node->pgbench(
 	"-t 100 -c 1 -j $nthreads -M prepared -n",
@@ -1847,6 +1869,21 @@ $node->pgbench(
 
 # Clean up
 $node->safe_psql('postgres', 'DROP TABLE counter;');
+
+# Check that failures and retries are counted for the correct command.
+$node->pgbench(
+	"-n -r -c 4 -j $nthreads -t 50 --max-tries=3",
+	0,
+	[
+		qr{failed transactions: 200\b},
+		qr{total number of retries: 400\b},
+		qr{\s0\s+0 SELECT 1;},
+		qr{\s200\s+400 DO \$\$}
+	],
+	[qr{^$}],
+	'per-command failures and retries across threads',
+	{ '001_command_stats' =>
+	  q{SELECT 1; DO $$ BEGIN RAISE serialization_failure; END $$;} });
 
 # Test --continue-on-error
 $node->safe_psql('postgres', 'CREATE TABLE unique_table(i int unique);');
