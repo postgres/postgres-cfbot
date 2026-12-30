@@ -1283,6 +1283,10 @@ PostgreSQL documentation
           statistics for indexes, and constraints other than validated check
           and not-null constraints.
           Pre-data items include all other data definition items.
+          The contents of extension configuration tables (see
+          <xref linkend="extend-extensions-config-tables"/>) are also
+          dumped in the pre-data section, so that objects created later can
+          depend on them.
          </para>
        </listitem>
      </varlistentry>

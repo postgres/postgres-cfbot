@@ -1032,6 +1032,12 @@ SET LOCAL search_path TO @extschema@, pg_temp;
      and restore.
     </para>
 
+    <para>
+     The contents of configuration tables are dumped in the pre-data section,
+     right after the extension is created, so that objects created later can
+     safely depend on them.
+    </para>
+
    <indexterm>
     <primary>pg_extension_config_dump</primary>
    </indexterm>
