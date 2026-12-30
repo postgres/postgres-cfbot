@@ -292,7 +292,7 @@ ExecuteSqlCommand(ArchiveHandle *AH, const char *qry, const char *desc)
 		default:
 			/* trouble */
 			warn_or_exit_horribly(AH, "%s: %sCommand was: %s",
-								  desc, PQerrorMessage(conn), qry);
+								  _(desc), PQerrorMessage(conn), qry);
 			break;
 	}
 
