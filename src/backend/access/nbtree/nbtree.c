@@ -262,19 +262,32 @@ btgetbatch(IndexScanDesc scan, IndexScanBatch priorbatch, ScanDirection dir)
 
 	/*
 	 * When the just-read page already ended the scan in either/both scan
-	 * directions, mark its batch accordingly.  A scheduled primitive index
-	 * scan only continues the scan in the current scan direction.
+	 * directions, mark its batch accordingly.  A page without a sibling in
+	 * some direction always ends the scan in that direction.  A scheduled
+	 * primitive index scan only continues the scan in the current scan
+	 * direction.
 	 */
 	if (batch)
 	{
 		BTBatchData *btbatch = BTBatchGetData(scan, batch);
 
-		if (!btbatch->moreRight &&
+		if ((!btbatch->moreRight || btbatch->nextPage == P_NONE) &&
 			!(so->needPrimScan && ScanDirectionIsForward(dir)))
 			batch->knownEndForward = true;
-		if (!btbatch->moreLeft &&
+		if ((!btbatch->moreLeft || btbatch->prevPage == P_NONE) &&
 			!(so->needPrimScan && ScanDirectionIsBackward(dir)))
 			batch->knownEndBackward = true;
+
+		/*
+		 * The table AM won't call here again when batch is known to be the
+		 * last one in the current scan direction, so _bt_next won't get the
+		 * chance to end a parallel scan.  Do so now, to keep other workers
+		 * from reading pages past the end of the scan.
+		 */
+		if (scan->parallel_scan != NULL &&
+			(ScanDirectionIsForward(dir) ?
+			 batch->knownEndForward : batch->knownEndBackward))
+			_bt_parallel_done(scan);
 	}
 
 	return batch;
