@@ -46,6 +46,7 @@
 	 (id) == PqMsg_ParameterDescription)
 
 
+static bool finishMessage(PGconn *conn, char id, int msgLength);
 static void handleFatalError(PGconn *conn);
 static void handleSyncLoss(PGconn *conn, char id, int msgLength);
 static int	getRowDescriptions(PGconn *conn, int msgLength);
@@ -454,28 +455,40 @@ pqParseInput3(PGconn *conn)
 					break;
 			}					/* switch on protocol character */
 		}
-		/* Successfully consumed this message */
-		if (conn->inCursor == conn->inStart + 5 + msgLength)
-		{
-			/* Normal case: parsing agrees with specified length */
-			pqParseDone(conn, conn->inCursor);
-		}
-		else if (conn->error_result && conn->status == CONNECTION_BAD)
-		{
-			/* The connection was abandoned and we already reported it */
-			return;
-		}
-		else
-		{
-			/* Trouble --- report it */
-			libpq_append_conn_error(conn, "message contents do not agree with length in message type \"%c\"", id);
-			/* build an error result holding the error message */
-			pqSaveErrorResult(conn);
+		if (!finishMessage(conn, id, msgLength))
 			conn->asyncStatus = PGASYNC_READY;
-			/* trust the specified message length as what to skip */
-			conn->inStart += 5 + msgLength;
-		}
 	}
+}
+
+/*
+ * finishMessage: mark the message that was just processed as consumed
+ *
+ * Returns false if an error was reported, either here or because the
+ * connection was abandoned while processing the message.
+ */
+static bool
+finishMessage(PGconn *conn, char id, int msgLength)
+{
+	if (conn->inCursor == conn->inStart + 5 + msgLength)
+	{
+		/* Normal case: parsing agrees with specified length */
+		pqParseDone(conn, conn->inCursor);
+		return true;
+	}
+
+	if (conn->error_result && conn->status == CONNECTION_BAD)
+	{
+		/* The connection was abandoned and we already reported it */
+		return false;
+	}
+
+	/* Trouble --- report it */
+	libpq_append_conn_error(conn, "message contents do not agree with length in message type \"%c\"", id);
+	/* build an error result holding the error message */
+	pqSaveErrorResult(conn);
+	/* trust the specified message length as what to skip */
+	conn->inStart += 5 + msgLength;
+	return false;
 }
 
 /*
@@ -2396,15 +2409,15 @@ pqFunctionCall3(PGconn *conn, Oid fnid,
 		}
 
 		/*
-		 * An error may have been triggered while processing the message, bail
-		 * out
+		 * If this reports an error we still need to read until ReadyForQuery,
+		 * which is when we return the error.
 		 */
-		if (conn->error_result && conn->status == CONNECTION_BAD)
-			return pqPrepareAsyncResult(conn);
-
-		/* Completed parsing this message, keep going */
-		pqParseDone(conn, conn->inStart + 5 + msgLength);
+		(void) finishMessage(conn, id, msgLength);
 		needInput = false;
+
+		/* No more messages will follow if the connection is broken now */
+		if (conn->status == CONNECTION_BAD)
+			return pqPrepareAsyncResult(conn);
 	}
 
 	/*
