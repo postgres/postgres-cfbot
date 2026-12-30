@@ -255,6 +255,7 @@ static List *make_pathkeys_for_window(PlannerInfo *root, WindowClause *wc,
 static PathTarget *make_sort_input_target(PlannerInfo *root,
 										  PathTarget *final_target,
 										  bool *have_postponed_srfs);
+static bool is_sort_input_value(Expr *expr);
 static void adjust_paths_for_srfs(PlannerInfo *root, RelOptInfo *rel,
 								  List *targets, List *targets_contain_srfs);
 static void add_paths_to_grouping_rel(PlannerInfo *root, RelOptInfo *input_rel,
@@ -6654,6 +6655,17 @@ make_pathkeys_for_window(PlannerInfo *root, WindowClause *wc,
 	return window_pathkeys;
 }
 
+/* Per-column workspace for make_sort_input_target() */
+typedef struct SortInputCol
+{
+	Expr	   *expr;
+	Index		sortgroupref;
+	bool		is_srf;
+	bool		postpone;
+	bool		have_cost;		/* whether cost below is populated */
+	QualCost	cost;
+} SortInputCol;
+
 /*
  * make_sort_input_target
  *	  Generate appropriate PathTarget for initial input to Sort step.
@@ -6688,6 +6700,8 @@ make_pathkeys_for_window(PlannerInfo *root, WindowClause *wc,
  * to have to evaluate the expressions for every row anyway), or if there are
  * any volatile or set-returning expressions (since once we've put in a
  * projection at all, it won't cost any more to postpone more stuff).
+ * If there is a LIMIT and we're adding a projection anyway, we also postpone
+ * plain columns whose inputs already pass through the Sort.
  *
  * Another issue that could potentially be considered here is that
  * evaluating tlist expressions could result in data that's either wider
@@ -6727,9 +6741,8 @@ make_sort_input_target(PlannerInfo *root,
 {
 	Query	   *parse = root->parse;
 	PathTarget *input_target;
+	SortInputCol *cols;
 	int			ncols;
-	bool	   *col_is_srf;
-	bool	   *postpone_col;
 	bool		have_srf;
 	bool		have_volatile;
 	bool		have_expensive;
@@ -6747,14 +6760,17 @@ make_sort_input_target(PlannerInfo *root,
 
 	/* Inspect tlist and collect per-column information */
 	ncols = list_length(final_target->exprs);
-	col_is_srf = palloc0_array(bool, ncols);
-	postpone_col = palloc0_array(bool, ncols);
+	cols = palloc0_array(SortInputCol, ncols);
 	have_srf = have_volatile = have_expensive = have_srf_sortcols = false;
 
 	i = 0;
 	foreach(lc, final_target->exprs)
 	{
+		SortInputCol *col = &cols[i];
 		Expr	   *expr = (Expr *) lfirst(lc);
+
+		col->expr = expr;
+		col->sortgroupref = get_pathtarget_sortgroupref(final_target, i);
 
 		/*
 		 * If the column has a sortgroupref, assume it has to be evaluated
@@ -6764,7 +6780,7 @@ make_sort_input_target(PlannerInfo *root,
 		 * only be Vars anyway.  There don't seem to be any cases where it
 		 * would be worth the trouble to double-check.
 		 */
-		if (get_pathtarget_sortgroupref(final_target, i) == 0)
+		if (col->sortgroupref == 0)
 		{
 			/*
 			 * Check for SRF or volatile functions.  Check the SRF case first
@@ -6774,13 +6790,13 @@ make_sort_input_target(PlannerInfo *root,
 				expression_returns_set((Node *) expr))
 			{
 				/* We'll decide below whether these are postponable */
-				col_is_srf[i] = true;
+				col->is_srf = true;
 				have_srf = true;
 			}
 			else if (contain_volatile_functions((Node *) expr))
 			{
 				/* Unconditionally postpone */
-				postpone_col[i] = true;
+				col->postpone = true;
 				have_volatile = true;
 			}
 			else
@@ -6790,18 +6806,17 @@ make_sort_input_target(PlannerInfo *root,
 				 * when set_pathtarget_cost_width() just did it.  Refactor to
 				 * allow sharing the work?
 				 */
-				QualCost	cost;
-
-				cost_qual_eval_node(&cost, (Node *) expr, root);
+				cost_qual_eval_node(&col->cost, (Node *) expr, root);
+				col->have_cost = true;
 
 				/*
 				 * We arbitrarily define "expensive" as "more than 10X
 				 * cpu_operator_cost".  Note this will take in any PL function
 				 * with default cost.
 				 */
-				if (cost.per_tuple > 10 * cpu_operator_cost)
+				if (col->cost.per_tuple > 10 * cpu_operator_cost)
 				{
-					postpone_col[i] = true;
+					col->postpone = true;
 					have_expensive = true;
 				}
 			}
@@ -6839,47 +6854,118 @@ make_sort_input_target(PlannerInfo *root,
 	 */
 	*have_postponed_srfs = postpone_srfs;
 
-	/*
-	 * Construct the sort-input target, taking all non-postponable columns and
-	 * then adding Vars, PlaceHolderVars, Aggrefs, and WindowFuncs found in
-	 * the postponable ones.
-	 */
-	input_target = create_empty_pathtarget();
+	/* Collect postponable columns */
 	postponable_cols = NIL;
-
-	i = 0;
-	foreach(lc, final_target->exprs)
+	for (i = 0; i < ncols; i++)
 	{
-		Expr	   *expr = (Expr *) lfirst(lc);
+		SortInputCol *col = &cols[i];
 
-		if (postpone_col[i] || (postpone_srfs && col_is_srf[i]))
-			postponable_cols = lappend(postponable_cols, expr);
-		else
-			add_column_to_pathtarget(input_target, expr,
-									 get_pathtarget_sortgroupref(final_target, i));
-
-		i++;
+		if (postpone_srfs && col->is_srf)
+			col->postpone = true;
+		if (col->postpone)
+			postponable_cols = lappend(postponable_cols, col->expr);
 	}
 
 	/*
-	 * Pull out all the Vars, Aggrefs, and WindowFuncs mentioned in
-	 * postponable columns, and add them to the sort-input target if not
-	 * already present.  (Some might be there already.)  We mustn't
-	 * deconstruct Aggrefs or WindowFuncs here, since the projection node
-	 * would be unable to recompute them.
+	 * Pull out all the Vars, PlaceHolderVars, Aggrefs, GroupingFuncs, and
+	 * WindowFuncs mentioned in postponable columns.  We mustn't deconstruct
+	 * Aggrefs or WindowFuncs here, since the projection node would be unable
+	 * to recompute them.
 	 */
 	postponable_vars = pull_var_clause((Node *) postponable_cols,
 									   PVC_INCLUDE_AGGREGATES |
 									   PVC_INCLUDE_WINDOWFUNCS |
 									   PVC_INCLUDE_PLACEHOLDERS);
-	add_new_columns_to_pathtarget(input_target, postponable_vars);
+
+	if (!postpone_srfs &&
+		(parse->limitCount || root->tuple_fraction > 0))
+	{
+		List	   *sort_inputs = list_copy(postponable_vars);
+
+		/* Values the Sort carries anyway */
+		for (i = 0; i < ncols; i++)
+		{
+			SortInputCol *col = &cols[i];
+
+			if (!col->postpone && is_sort_input_value(col->expr))
+				sort_inputs = lappend(sort_inputs, col->expr);
+		}
+
+		/* Postpone plain columns computable from those */
+		for (i = 0; i < ncols; i++)
+		{
+			SortInputCol *col = &cols[i];
+			List	   *col_vars;
+			bool		available = true;
+
+			if (col->postpone || col->sortgroupref != 0 || col->is_srf ||
+				is_sort_input_value(col->expr))
+				continue;
+
+			col_vars = pull_var_clause((Node *) col->expr,
+									   PVC_INCLUDE_AGGREGATES |
+									   PVC_INCLUDE_WINDOWFUNCS |
+									   PVC_INCLUDE_PLACEHOLDERS);
+			foreach(lc, col_vars)
+			{
+				if (!list_member(sort_inputs, lfirst(lc)))
+				{
+					available = false;
+					break;
+				}
+			}
+			list_free(col_vars);
+
+			if (available)
+				col->postpone = true;
+		}
+
+		list_free(sort_inputs);
+	}
+
+	/* Construct sort-input target, accumulating cost and width as we go */
+	input_target = create_empty_pathtarget();
+
+	for (i = 0; i < ncols; i++)
+	{
+		SortInputCol *col = &cols[i];
+
+		if (col->postpone)
+			continue;
+		add_column_to_pathtarget(input_target, col->expr, col->sortgroupref);
+		add_pathtarget_expr_cost_width(root, input_target, (Node *) col->expr,
+									   col->have_cost ? &col->cost : NULL);
+	}
+
+	foreach(lc, postponable_vars)
+	{
+		Node	   *var = (Node *) lfirst(lc);
+
+		if (list_member(input_target->exprs, var))
+			continue;
+		add_column_to_pathtarget(input_target, (Expr *) var, 0);
+		add_pathtarget_expr_cost_width(root, input_target, var, NULL);
+	}
 
 	/* clean up cruft */
 	list_free(postponable_vars);
 	list_free(postponable_cols);
 
-	/* XXX this represents even more redundant cost calculation ... */
-	return set_pathtarget_cost_width(root, input_target);
+	return input_target;
+}
+
+/*
+ * is_sort_input_value
+ *	  Is expr a leaf node type that pull_var_clause() returns here?
+ */
+static bool
+is_sort_input_value(Expr *expr)
+{
+	return IsA(expr, Var) ||
+		IsA(expr, PlaceHolderVar) ||
+		IsA(expr, Aggref) ||
+		IsA(expr, GroupingFunc) ||
+		IsA(expr, WindowFunc);
 }
 
 /*
