@@ -9,6 +9,10 @@ SET pg_plan_advice.advice = 'SEQ_SCAN()';
 EXPLAIN (COSTS OFF) SELECT 1;
 SET pg_plan_advice.advice = 'NESTED_LOOP_PLAIN()';
 EXPLAIN (COSTS OFF, FORMAT JSON) SELECT 1;
+SET pg_plan_advice.advice = 'NESTED_LOOP()';
+EXPLAIN (COSTS OFF) SELECT 1;
+SET pg_plan_advice.advice = 'MERGE_JOIN()';
+EXPLAIN (COSTS OFF) SELECT 1;
 SET pg_plan_advice.advice = 'JOIN_ORDER()';
 
 -- Test assorted variations in capitalization, whitespace, and which parts of
