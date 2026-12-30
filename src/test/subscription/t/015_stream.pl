@@ -292,6 +292,65 @@ $result =
   $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM test_tab_2");
 is($result, qq(10000), 'data replicated to subscriber after dropping index');
 
+# Verify that spawning a new parallel apply worker does not hang when a
+# concurrent transaction holds AccessExclusiveLock on the subscription while
+# waiting for a lock held by another parallel apply worker (otherwise the new
+# worker blocks on the subscription lock while the leader waits on a latch).
+my $pub_session = $node_publisher->background_psql('postgres');
+
+$offset = -s $node_subscriber->logfile;
+
+$pub_session->query_safe(
+	q{
+BEGIN;
+INSERT INTO test_tab (a) SELECT i FROM generate_series(3, 5000) s(i);
+});
+
+$node_subscriber->wait_for_log(
+	qr/DEBUG: ( [A-Z0-9]+:)? applied [0-9]+ changes in the streaming chunk/,
+	$offset);
+
+my $sub_session = $node_subscriber->background_psql('postgres');
+$sub_session->query_until(
+	qr/lock_sub/, q{
+\echo lock_sub
+BEGIN;
+ALTER SUBSCRIPTION tap_sub SET (synchronous_commit = off);
+LOCK TABLE test_tab IN ACCESS EXCLUSIVE MODE;
+});
+
+my $lock_waiting = q{
+	SELECT count(*) = 1 FROM pg_locks
+	WHERE relation = 'test_tab'::regclass
+	  AND mode = 'AccessExclusiveLock' AND NOT granted};
+$node_subscriber->poll_query_until('postgres', $lock_waiting)
+  or die "timed out waiting for LOCK TABLE to wait on parallel apply worker";
+
+$node_publisher->safe_psql(
+	'postgres', q{
+BEGIN;
+INSERT INTO test_tab (a) SELECT i FROM generate_series(5001, 10000) s(i);
+COMMIT;
+});
+
+$pub_session->query_safe('COMMIT');
+ok($pub_session->quit, 'close publisher session');
+
+$sub_session->query_safe('COMMIT');
+ok($sub_session->quit,
+	'concurrent subscription DDL and LOCK TABLE completed without hanging');
+
+$node_publisher->wait_for_catchup($appname);
+
+$result =
+  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM test_tab");
+is($result, qq(10000),
+	'both streamed transactions applied with concurrent subscription lock');
+
+# Clean up test data from test_tab.
+$node_publisher->safe_psql('postgres', "DELETE FROM test_tab WHERE a > 2");
+$node_publisher->wait_for_catchup($appname);
+
 # Test serializing changes to files and notify the parallel apply worker to
 # apply them at the end of the transaction.
 $node_subscriber->append_conf('postgresql.conf',
