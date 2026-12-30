@@ -122,3 +122,19 @@ ALTER DEFAULT PRIVILEGES FOR ROLE regress_dep_user1
   GRANT SELECT ON TABLES TO regress_dep_user2;
 DROP OWNED BY regress_dep_user1, regress_dep_user2;
 DROP USER regress_dep_user1, regress_dep_user2;
+
+-- A role that was granted privileges on a table's row type or a composite
+-- type, and then owned it for a while, can be dropped
+CREATE USER regress_dep_user1;
+CREATE USER regress_dep_user2;
+CREATE TABLE deptest3 (a int);
+CREATE TYPE deptest_t3 AS (a int);
+GRANT USAGE ON TYPE deptest3, deptest_t3 TO regress_dep_user1;
+ALTER TABLE deptest3 OWNER TO regress_dep_user1;
+ALTER TABLE deptest3 OWNER TO regress_dep_user2;
+ALTER TYPE deptest_t3 OWNER TO regress_dep_user1;
+ALTER TYPE deptest_t3 OWNER TO regress_dep_user2;
+DROP USER regress_dep_user1;
+DROP TABLE deptest3;
+DROP TYPE deptest_t3;
+DROP USER regress_dep_user2;
