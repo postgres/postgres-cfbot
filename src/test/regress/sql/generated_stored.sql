@@ -880,5 +880,93 @@ UPDATE gtest_rule SET a = 100;
 SELECT * FROM gtest_rule;
 DROP TABLE gtest_rule;
 
+-- ALTER COLUMN ... SET EXPRESSION on one table of an inheritance hierarchy is
+-- only allowed if no constraint or index has to be rebuilt in the others too
+CREATE TABLE gtest35 (
+  a int,
+  b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 100),
+  c int GENERATED ALWAYS AS (a * 2) STORED NOT NULL,
+  d int GENERATED ALWAYS AS (a * 2) STORED,
+  e int GENERATED ALWAYS AS (a * 2) STORED,
+  f int GENERATED ALWAYS AS (a * 2) STORED,
+  UNIQUE (a, e)
+) PARTITION BY RANGE (a);
+CREATE INDEX gtest35_f_idx ON gtest35 (f);
+CREATE TABLE gtest35_1 PARTITION OF gtest35 FOR VALUES FROM (0) TO (10);
+ALTER TABLE gtest35_1 ADD CONSTRAINT gtest35_1_d_check CHECK (d < 100);
+CREATE INDEX gtest35_1_d_idx ON gtest35_1 (d);
+INSERT INTO gtest35 (a) VALUES (1), (2);
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ALTER TABLE gtest35_1 ALTER COLUMN c SET EXPRESSION AS (a * 3);  -- error, inherited NOT NULL
+ALTER TABLE gtest35_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, only local objects
+ALTER TABLE gtest35_1 ALTER COLUMN e SET EXPRESSION AS (a * 3);  -- error, attached unique index
+ALTER TABLE ONLY gtest35_1 ALTER COLUMN f SET EXPRESSION AS (a * 3);  -- error, attached index
+ALTER TABLE ONLY gtest35 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- ok, partitions keep their CHECK
+ALTER TABLE ONLY gtest35 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- error, NOT NULL
+ALTER TABLE ONLY gtest35 ALTER COLUMN e SET EXPRESSION AS (a * 4);  -- error, partitioned unique index
+ALTER TABLE ONLY gtest35 ALTER COLUMN f SET EXPRESSION AS (a * 4);  -- error, partitioned index
+ALTER TABLE gtest35
+  ALTER COLUMN b SET EXPRESSION AS (a * 5),
+  ALTER COLUMN c SET EXPRESSION AS (a * 5),
+  ALTER COLUMN e SET EXPRESSION AS (a * 5),
+  ALTER COLUMN f SET EXPRESSION AS (a * 5);  -- ok, recurses
+SELECT * FROM gtest35 ORDER BY a;
+\d gtest35_1
+CREATE TABLE gtest36 (a int, b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 100), c int GENERATED ALWAYS AS (a * 2) STORED CHECK (c < 100) NO INHERIT);
+CREATE INDEX gtest36_c_idx ON gtest36 (c);
+CREATE TABLE gtest36_1 (d int GENERATED ALWAYS AS (a * 2) STORED CHECK (d < 100)) INHERITS (gtest36);
+-- a table with two parents
+CREATE TABLE gtest37 (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (a * 2) STORED CHECK (c < 100) NOT NULL);
+CREATE TABLE gtest36_2 () INHERITS (gtest36, gtest37);
+INSERT INTO gtest36 (a) VALUES (1);
+INSERT INTO gtest36_1 (a) VALUES (2);
+INSERT INTO gtest36_2 (a) VALUES (3);
+ALTER TABLE gtest36_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ALTER TABLE gtest36_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, d is not inherited
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- error, CHECK
+ALTER TABLE ONLY gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- ok, CHECK and index are not inherited
+ALTER TABLE gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 5);  -- ok, CHECK is inherited from gtest36 only
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, NOT NULL is inherited from gtest37
+ALTER TABLE gtest37 ALTER COLUMN c DROP NOT NULL;
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, CHECK is inherited from gtest37
+SELECT tableoid::regclass, a, b, c FROM gtest36 ORDER BY a;
+SELECT conrelid::regclass, conname, conislocal, coninhcount FROM pg_constraint
+  WHERE conrelid IN ('gtest36'::regclass, 'gtest36_1'::regclass, 'gtest36_2'::regclass) ORDER BY 1, 2;
+DROP TABLE gtest36_1, gtest36_2;
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 6);  -- ok, no child tables left
+SELECT * FROM gtest36;
+DROP TABLE gtest35, gtest36, gtest37;
+-- foreign keys that a partition has on its own, referencing partitioned tables
+CREATE TABLE gtest38_pk (x int PRIMARY KEY) PARTITION BY RANGE (x);
+CREATE TABLE gtest38_pk1 PARTITION OF gtest38_pk FOR VALUES FROM (0) TO (100);
+INSERT INTO gtest38_pk VALUES (0);
+CREATE TABLE gtest38 (
+  a int PRIMARY KEY,
+  b int GENERATED ALWAYS AS (a * 2) STORED,
+  c int GENERATED ALWAYS AS (a * 2) STORED,
+  d int GENERATED ALWAYS AS (a * 2) STORED REFERENCES gtest38_pk
+) PARTITION BY RANGE (a);
+CREATE TABLE gtest38_1 PARTITION OF gtest38 FOR VALUES FROM (0) TO (10);
+INSERT INTO gtest38 (a) VALUES (0);
+ALTER TABLE gtest38_1 ADD CONSTRAINT gtest38_1_b_fkey FOREIGN KEY (b) REFERENCES gtest38_pk;
+ALTER TABLE gtest38_1 ADD CONSTRAINT gtest38_1_c_fkey FOREIGN KEY (c) REFERENCES gtest38;
+ALTER TABLE gtest38_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- ok
+ALTER TABLE gtest38_1 ALTER COLUMN c SET EXPRESSION AS (a * 3);  -- ok
+ALTER TABLE gtest38_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- error, inherited foreign key
+ALTER TABLE ONLY gtest38 ALTER COLUMN d SET EXPRESSION AS (a * 4);  -- ok, recreated in the partition too
+SELECT conname, confrelid::regclass, conislocal, coninhcount FROM pg_constraint
+  WHERE conrelid = 'gtest38_1'::regclass AND contype = 'f' ORDER BY 1;
+INSERT INTO gtest38 (a) VALUES (1);  -- fails
+DROP TABLE gtest38, gtest38_pk;
+-- ONLY on a partitioned table with an index, without and with something to index
+CREATE TABLE gtest39 (a int, b int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a);
+CREATE INDEX ON gtest39 (b);
+CREATE TABLE gtest39_1 PARTITION OF gtest39 FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (a);
+ALTER TABLE ONLY gtest39 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- ok
+CREATE TABLE gtest39_11 PARTITION OF gtest39_1 FOR VALUES FROM (0) TO (10);
+ALTER TABLE ONLY gtest39 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- error
+DROP TABLE gtest39;
+
+
 -- sanity check of system catalog
 SELECT attrelid, attname, attgenerated FROM pg_attribute WHERE attgenerated NOT IN ('', 's', 'v');

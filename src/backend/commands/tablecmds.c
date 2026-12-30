@@ -553,7 +553,7 @@ static ObjectAddress ATExecSetIdentity(Relation rel, const char *colName,
 									   Node *def, LOCKMODE lockmode, bool recurse, bool recursing);
 static ObjectAddress ATExecDropIdentity(Relation rel, const char *colName, bool missing_ok, LOCKMODE lockmode,
 										bool recurse, bool recursing);
-static ObjectAddress ATExecSetExpression(AlteredTableInfo *tab, Relation rel, const char *colName,
+static ObjectAddress ATExecSetExpression(List *wqueue, AlteredTableInfo *tab, Relation rel, const char *colName,
 										 Node *newExpr, LOCKMODE lockmode);
 static void ATPrepDropExpression(Relation rel, AlterTableCmd *cmd, bool recurse, bool recursing, LOCKMODE lockmode);
 static ObjectAddress ATExecDropExpression(Relation rel, const char *colName, bool missing_ok, LOCKMODE lockmode);
@@ -681,6 +681,7 @@ static ObjectAddress ATExecAlterColumnType(AlteredTableInfo *tab, Relation rel,
 static void RememberAllDependentForRebuilding(AlteredTableInfo *tab, AlterTableType subtype,
 											  Relation rel, AttrNumber attnum, const char *colName);
 static void RememberWholeRowDependentForRebuilding(AlteredTableInfo *tab, AlterTableType subtype, Relation rel);
+static void CheckSetExpressionRebuild(List *wqueue, AlteredTableInfo *tab, Relation rel, const char *colName);
 static void RememberConstraintForRebuilding(Oid conoid, AlteredTableInfo *tab);
 static void RememberIndexForRebuilding(Oid indoid, AlteredTableInfo *tab);
 static void RememberStatisticsForRebuilding(Oid stxoid, AlteredTableInfo *tab);
@@ -5498,7 +5499,7 @@ ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 									   cmd->recurse, false, false, lockmode);
 			break;
 		case AT_SetExpression:
-			address = ATExecSetExpression(tab, rel, cmd->name, cmd->def, lockmode);
+			address = ATExecSetExpression(*wqueue, tab, rel, cmd->name, cmd->def, lockmode);
 			break;
 		case AT_DropExpression:
 			address = ATExecDropExpression(rel, cmd->name, cmd->missing_ok, lockmode);
@@ -9278,7 +9279,7 @@ ATExecDropIdentity(Relation rel, const char *colName, bool missing_ok, LOCKMODE 
  * Return the address of the affected column.
  */
 static ObjectAddress
-ATExecSetExpression(AlteredTableInfo *tab, Relation rel, const char *colName,
+ATExecSetExpression(List *wqueue, AlteredTableInfo *tab, Relation rel, const char *colName,
 					Node *newExpr, LOCKMODE lockmode)
 {
 	HeapTuple	tuple;
@@ -9361,6 +9362,9 @@ ATExecSetExpression(AlteredTableInfo *tab, Relation rel, const char *colName,
 	 * recreate the objects.
 	 */
 	RememberWholeRowDependentForRebuilding(tab, AT_SetExpression, rel);
+
+	/* ... and make sure that we will be able to do that. */
+	CheckSetExpressionRebuild(wqueue, tab, rel, colName);
 
 	/*
 	 * Drop the dependency records of the GENERATED expression, in particular
@@ -16618,6 +16622,406 @@ RememberWholeRowDependentForRebuilding(AlteredTableInfo *tab, AlterTableType sub
 
 	systable_endscan(indscan);
 	table_close(pg_index, AccessShareLock);
+}
+
+/*
+ * Subroutine for CheckSetExpressionRebuild: is SET EXPRESSION being executed
+ * on the given table by the current command?
+ */
+static bool
+SetExpressionIsQueued(List *wqueue, Oid relid)
+{
+	foreach_ptr(AlteredTableInfo, tab, wqueue)
+	{
+		if (tab->relid == relid)
+			return tab->subcmds[AT_PASS_SET_EXPRESSION] != NIL;
+	}
+
+	return false;
+}
+
+/*
+ * Subroutine for CheckSetExpressionRebuild: does the given parent table of an
+ * inheritance child have the constraint that the child's constraint "contup"
+ * would be inherited from?
+ */
+static bool
+ParentHasInheritedConstraint(Oid parentid, HeapTuple contup)
+{
+	Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(contup);
+	HeapTuple	parenttup;
+	bool		result = false;
+
+	if (con->contype == CONSTRAINT_NOTNULL)
+	{
+		char	   *attname = get_attname(con->conrelid,
+										  extractNotNullColumn(contup), false);
+
+		/* Not-null constraints are matched by column, not by name */
+		parenttup = findNotNullConstraint(parentid, attname);
+		if (HeapTupleIsValid(parenttup))
+			result = !((Form_pg_constraint) GETSTRUCT(parenttup))->connoinherit;
+	}
+	else
+	{
+		Oid			parentcon = get_relation_constraint_oid(parentid,
+															NameStr(con->conname),
+															true);
+
+		parenttup = SearchSysCache1(CONSTROID, ObjectIdGetDatum(parentcon));
+		if (HeapTupleIsValid(parenttup))
+		{
+			Form_pg_constraint pcon = (Form_pg_constraint) GETSTRUCT(parenttup);
+
+			result = (pcon->contype == con->contype && !pcon->connoinherit);
+			ReleaseSysCache(parenttup);
+		}
+	}
+
+	return result;
+}
+
+/*
+ * Subroutine for CheckSetExpressionRebuild: does the given foreign key exist
+ * only because another foreign key of the same table references a partitioned
+ * table?  There is one such row for each partition of the referenced table.
+ */
+static bool
+IsReferencedSideForeignKey(Form_pg_constraint con)
+{
+	HeapTuple	parenttup;
+	bool		result;
+
+	if (con->contype != CONSTRAINT_FOREIGN || !OidIsValid(con->conparentid))
+		return false;
+
+	parenttup = SearchSysCache1(CONSTROID, ObjectIdGetDatum(con->conparentid));
+	if (!HeapTupleIsValid(parenttup))
+		elog(ERROR, "cache lookup failed for constraint %u", con->conparentid);
+	result = ((Form_pg_constraint) GETSTRUCT(parenttup))->conrelid == con->conrelid;
+	ReleaseSysCache(parenttup);
+
+	return result;
+}
+
+/*
+ * Subroutine for CheckSetExpressionRebuild: get the partitions of the given
+ * table, at any level, that are pending detach and therefore ignored by
+ * commands on the table.  Partitions below those are not included.
+ */
+static List *
+GetPartitionsPendingDetach(Oid relid)
+{
+	List	   *result = NIL;
+
+	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		return NIL;
+
+	foreach_oid(tableid, find_all_inheritors(relid, NoLock, NULL))
+	{
+		TransactionId detached_xmin = InvalidTransactionId;
+		List	   *visible;
+		List	   *all;
+
+		if (get_rel_relkind(tableid) != RELKIND_PARTITIONED_TABLE)
+			continue;
+
+		visible = find_inheritance_children_extended(tableid, true, NoLock,
+													 NULL, &detached_xmin);
+		if (!TransactionIdIsValid(detached_xmin))
+			continue;
+
+		all = find_inheritance_children_extended(tableid, false, NoLock,
+												 NULL, NULL);
+		result = list_concat(result, list_difference_oid(all, visible));
+	}
+
+	return result;
+}
+
+/*
+ * Subroutine for CheckSetExpressionRebuild: does the given table have a
+ * foreign key that is inherited, at any level, from the foreign key "conoid"?
+ */
+static bool
+HasForeignKeyInheritedFrom(Oid relid, Oid conoid)
+{
+	bool		result = false;
+	Relation	conrel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	conrel = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyInit(&key,
+				Anum_pg_constraint_conrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relid));
+	scan = systable_beginscan(conrel, ConstraintRelidTypidNameIndexId, true,
+							  NULL, 1, &key);
+	while (!result && HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tuple);
+		Oid			ancestor = con->conparentid;
+
+		if (con->contype != CONSTRAINT_FOREIGN)
+			continue;
+
+		while (OidIsValid(ancestor) && !result)
+		{
+			HeapTuple	contup;
+
+			if (ancestor == conoid)
+				result = true;
+			contup = SearchSysCache1(CONSTROID, ObjectIdGetDatum(ancestor));
+			if (!HeapTupleIsValid(contup))
+				elog(ERROR, "cache lookup failed for constraint %u", ancestor);
+			ancestor = ((Form_pg_constraint) GETSTRUCT(contup))->conparentid;
+			ReleaseSysCache(contup);
+		}
+	}
+	systable_endscan(scan);
+	table_close(conrel, AccessShareLock);
+
+	return result;
+}
+
+/*
+ * Subroutine for CheckSetExpressionRebuild: does the given partitioned table
+ * have a partition, at any level, that indexes are built on?
+ */
+static bool
+HasPartitionWithStorage(Oid relid)
+{
+	foreach_oid(partid, find_all_inheritors(relid, NoLock, NULL))
+	{
+		if (get_rel_relkind(partid) == RELKIND_RELATION)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Subroutine for ATExecSetExpression: throw an error if a constraint or index
+ * that was remembered for rebuilding can't be rebuilt correctly, because it
+ * is tied to an object of a parent or child table that this command does not
+ * alter.
+ *
+ * An inherited constraint is dropped by ATPostAlterTypeCleanup(), but it is
+ * only recreated when the constraint of the parent table is; so if the parent
+ * table is not altered as well, the constraint would be lost (or, if it's
+ * also locally defined, no longer be marked as inherited).  An index that is
+ * attached to an index of the parent table can't even be dropped.
+ *
+ * In the other direction, recreating a partitioned index or an inheritable
+ * constraint recurses to the child tables, even if ONLY was specified.  Child
+ * tables that are not altered would get new indexes that are never filled,
+ * because index builds are left to the table rewrite, which doesn't happen
+ * for them.  And they'd count one more parent for a constraint that they
+ * already have, so that it couldn't be dropped anymore.  (That is not a
+ * problem for CHECK constraints of partitions, see
+ * MergeWithExistingConstraint(), nor for foreign keys, because those of the
+ * partitions are dropped along with the parent's.)
+ *
+ * Even without ONLY, a partition that is pending detach is not altered.  Its
+ * attached indexes and inherited foreign keys are dropped along with those of
+ * the parent table, but recreating them skips the partition, so it would lose
+ * them.  We have to look at all levels of the partition tree here, because
+ * dropping the objects of this table drops those of all levels.  The same
+ * goes for a foreign key of another partitioned table that references this
+ * one.
+ */
+static void
+CheckSetExpressionRebuild(List *wqueue, AlteredTableInfo *tab, Relation rel,
+						  const char *colName)
+{
+	Oid			relid = RelationGetRelid(rel);
+	List	   *parents = NIL;
+	List	   *children;
+	List	   *indexes;
+	ObjectAddress object = InvalidObjectAddress;
+	Oid			badparent = InvalidOid;
+	Oid			badpending = InvalidOid;
+	Relation	inhrel;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	if (tab->changedConstraintOids == NIL && tab->changedIndexOids == NIL)
+		return;
+
+	/* Find the parents that are not altered by this command. */
+	inhrel = table_open(InheritsRelationId, AccessShareLock);
+	ScanKeyInit(&key,
+				Anum_pg_inherits_inhrelid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(relid));
+	scan = systable_beginscan(inhrel, InheritsRelidSeqnoIndexId, true,
+							  NULL, 1, &key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Oid			parentid = ((Form_pg_inherits) GETSTRUCT(tuple))->inhparent;
+
+		if (!SetExpressionIsQueued(wqueue, parentid))
+			parents = lappend_oid(parents, parentid);
+	}
+	systable_endscan(scan);
+	table_close(inhrel, AccessShareLock);
+
+	/*
+	 * Likewise for the children.  Depending on ONLY, either all of them are
+	 * altered or none, so looking at one is enough.  This does not include a
+	 * partition that is pending detach; we look for that separately.
+	 */
+	children = find_inheritance_children(relid, NoLock);
+	if (children != NIL && SetExpressionIsQueued(wqueue, linitial_oid(children)))
+		children = NIL;
+
+	indexes = list_copy(tab->changedIndexOids);
+
+	foreach_oid(conoid, tab->changedConstraintOids)
+	{
+		Form_pg_constraint con;
+		bool		bad = false;
+
+		/* A preceding ALTER TYPE might have dropped it already */
+		tuple = SearchSysCache1(CONSTROID, ObjectIdGetDatum(conoid));
+		if (!HeapTupleIsValid(tuple))
+			continue;
+		con = (Form_pg_constraint) GETSTRUCT(tuple);
+
+		if (IsReferencedSideForeignKey(con))
+		{
+			/* goes along with another foreign key, which is checked itself */
+		}
+		else if (con->contype == CONSTRAINT_FOREIGN)
+		{
+			/* This might be a foreign key of another table */
+			if (con->conrelid == relid && con->coninhcount > 0 && parents != NIL)
+			{
+				badparent = linitial_oid(parents);
+				bad = true;
+			}
+			else
+			{
+				/* The partition has no such foreign key if it was added later */
+				foreach_oid(partid, GetPartitionsPendingDetach(con->conrelid))
+				{
+					if (HasForeignKeyInheritedFrom(partid, conoid))
+					{
+						badpending = partid;
+						bad = true;
+						break;
+					}
+				}
+			}
+		}
+		else if (con->conrelid != relid)
+		{
+			/* constraint of another table, not affected by our hierarchy */
+		}
+		else if (con->contype == CONSTRAINT_PRIMARY ||
+				 con->contype == CONSTRAINT_UNIQUE ||
+				 con->contype == CONSTRAINT_EXCLUSION)
+		{
+			/* what matters is the index */
+			indexes = lappend_oid(indexes, con->conindid);
+		}
+		else
+		{
+			if (con->coninhcount > 0)
+			{
+				foreach_oid(parentid, parents)
+				{
+					if (rel->rd_rel->relispartition ||
+						ParentHasInheritedConstraint(parentid, tuple))
+					{
+						badparent = parentid;
+						bad = true;
+						break;
+					}
+				}
+			}
+
+			if (children != NIL && !con->connoinherit &&
+				(con->contype == CONSTRAINT_NOTNULL ||
+				 (con->contype == CONSTRAINT_CHECK &&
+				  rel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)))
+				bad = true;
+		}
+
+		ReleaseSysCache(tuple);
+
+		if (bad)
+		{
+			ObjectAddressSet(object, ConstraintRelationId, conoid);
+			break;
+		}
+	}
+
+	if (!OidIsValid(object.objectId) && indexes != NIL)
+	{
+		List	   *pending = GetPartitionsPendingDetach(relid);
+
+		foreach_oid(indexid, indexes)
+		{
+			if (parents != NIL && get_rel_relispartition(indexid))
+				badparent = linitial_oid(parents);
+			else if (get_rel_relkind(indexid) != RELKIND_PARTITIONED_INDEX)
+				continue;
+			else if (children == NIL || !HasPartitionWithStorage(relid))
+			{
+				if (pending == NIL)
+					continue;
+
+				/* is there an index in one of those partitions to lose? */
+				foreach_oid(childid, find_all_inheritors(indexid, NoLock, NULL))
+				{
+					Oid			tableid = IndexGetRelation(childid, true);
+
+					if (list_member_oid(pending, tableid))
+					{
+						badpending = tableid;
+						break;
+					}
+				}
+				if (!OidIsValid(badpending))
+					continue;
+			}
+
+			ObjectAddressSet(object, RelationRelationId, indexid);
+			break;
+		}
+	}
+
+	if (!OidIsValid(object.objectId))
+		return;
+
+	if (OidIsValid(badparent))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot alter generation expression of column \"%s\" of relation \"%s\" because inherited objects depend on it",
+						colName, RelationGetRelationName(rel)),
+				 errdetail("%s is inherited from table \"%s\", which is not altered by this command.",
+						   getObjectDescription(&object, false),
+						   get_rel_name(badparent))));
+	else if (OidIsValid(badpending))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot alter generation expression of column \"%s\" of relation \"%s\" because partition \"%s\" is pending detach",
+						colName, RelationGetRelationName(rel), get_rel_name(badpending)),
+				 errdetail("%s cannot be rebuilt for that partition.",
+						   getObjectDescription(&object, false)),
+				 errhint("Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.")));
+	else
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("ALTER TABLE / SET EXPRESSION must be applied to child tables too"),
+				 errdetail("%s depends on column \"%s\" and cannot be rebuilt for the parent table alone.",
+						   getObjectDescription(&object, false),
+						   colName),
+				 errhint("Do not specify the ONLY keyword.")));
 }
 
 /*

@@ -1725,6 +1725,184 @@ SELECT * FROM gtest_rule;
 (1 row)
 
 DROP TABLE gtest_rule;
+-- ALTER COLUMN ... SET EXPRESSION on one table of an inheritance hierarchy is
+-- only allowed if no constraint or index has to be rebuilt in the others too
+CREATE TABLE gtest35 (
+  a int,
+  b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 100),
+  c int GENERATED ALWAYS AS (a * 2) STORED NOT NULL,
+  d int GENERATED ALWAYS AS (a * 2) STORED,
+  e int GENERATED ALWAYS AS (a * 2) STORED,
+  f int GENERATED ALWAYS AS (a * 2) STORED,
+  UNIQUE (a, e)
+) PARTITION BY RANGE (a);
+CREATE INDEX gtest35_f_idx ON gtest35 (f);
+CREATE TABLE gtest35_1 PARTITION OF gtest35 FOR VALUES FROM (0) TO (10);
+ALTER TABLE gtest35_1 ADD CONSTRAINT gtest35_1_d_check CHECK (d < 100);
+CREATE INDEX gtest35_1_d_idx ON gtest35_1 (d);
+INSERT INTO gtest35 (a) VALUES (1), (2);
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ERROR:  cannot alter generation expression of column "b" of relation "gtest35_1" because inherited objects depend on it
+DETAIL:  constraint gtest35_b_check on table gtest35_1 is inherited from table "gtest35", which is not altered by this command.
+ALTER TABLE gtest35_1 ALTER COLUMN c SET EXPRESSION AS (a * 3);  -- error, inherited NOT NULL
+ERROR:  cannot alter generation expression of column "c" of relation "gtest35_1" because inherited objects depend on it
+DETAIL:  constraint gtest35_c_not_null on table gtest35_1 is inherited from table "gtest35", which is not altered by this command.
+ALTER TABLE gtest35_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, only local objects
+ALTER TABLE gtest35_1 ALTER COLUMN e SET EXPRESSION AS (a * 3);  -- error, attached unique index
+ERROR:  cannot alter generation expression of column "e" of relation "gtest35_1" because inherited objects depend on it
+DETAIL:  index gtest35_1_a_e_key is inherited from table "gtest35", which is not altered by this command.
+ALTER TABLE ONLY gtest35_1 ALTER COLUMN f SET EXPRESSION AS (a * 3);  -- error, attached index
+ERROR:  cannot alter generation expression of column "f" of relation "gtest35_1" because inherited objects depend on it
+DETAIL:  index gtest35_1_f_idx is inherited from table "gtest35", which is not altered by this command.
+ALTER TABLE ONLY gtest35 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- ok, partitions keep their CHECK
+NOTICE:  merging constraint "gtest35_b_check" with inherited definition
+ALTER TABLE ONLY gtest35 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- error, NOT NULL
+ERROR:  ALTER TABLE / SET EXPRESSION must be applied to child tables too
+DETAIL:  constraint gtest35_c_not_null on table gtest35 depends on column "c" and cannot be rebuilt for the parent table alone.
+HINT:  Do not specify the ONLY keyword.
+ALTER TABLE ONLY gtest35 ALTER COLUMN e SET EXPRESSION AS (a * 4);  -- error, partitioned unique index
+ERROR:  ALTER TABLE / SET EXPRESSION must be applied to child tables too
+DETAIL:  index gtest35_a_e_key depends on column "e" and cannot be rebuilt for the parent table alone.
+HINT:  Do not specify the ONLY keyword.
+ALTER TABLE ONLY gtest35 ALTER COLUMN f SET EXPRESSION AS (a * 4);  -- error, partitioned index
+ERROR:  ALTER TABLE / SET EXPRESSION must be applied to child tables too
+DETAIL:  index gtest35_f_idx depends on column "f" and cannot be rebuilt for the parent table alone.
+HINT:  Do not specify the ONLY keyword.
+ALTER TABLE gtest35
+  ALTER COLUMN b SET EXPRESSION AS (a * 5),
+  ALTER COLUMN c SET EXPRESSION AS (a * 5),
+  ALTER COLUMN e SET EXPRESSION AS (a * 5),
+  ALTER COLUMN f SET EXPRESSION AS (a * 5);  -- ok, recurses
+SELECT * FROM gtest35 ORDER BY a;
+ a | b  | c  | d | e  | f  
+---+----+----+---+----+----
+ 1 |  5 |  5 | 3 |  5 |  5
+ 2 | 10 | 10 | 6 | 10 | 10
+(2 rows)
+
+\d gtest35_1
+                   Table "generated_stored_tests.gtest35_1"
+ Column |  Type   | Collation | Nullable |              Default               
+--------+---------+-----------+----------+------------------------------------
+ a      | integer |           |          | 
+ b      | integer |           |          | generated always as (a * 5) stored
+ c      | integer |           | not null | generated always as (a * 5) stored
+ d      | integer |           |          | generated always as (a * 3) stored
+ e      | integer |           |          | generated always as (a * 5) stored
+ f      | integer |           |          | generated always as (a * 5) stored
+Partition of: gtest35 FOR VALUES FROM (0) TO (10)
+Indexes:
+    "gtest35_1_a_e_key" UNIQUE CONSTRAINT, btree (a, e)
+    "gtest35_1_d_idx" btree (d)
+    "gtest35_1_f_idx" btree (f)
+Check constraints:
+    "gtest35_1_d_check" CHECK (d < 100)
+    "gtest35_b_check" CHECK (b < 100)
+
+CREATE TABLE gtest36 (a int, b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 100), c int GENERATED ALWAYS AS (a * 2) STORED CHECK (c < 100) NO INHERIT);
+CREATE INDEX gtest36_c_idx ON gtest36 (c);
+CREATE TABLE gtest36_1 (d int GENERATED ALWAYS AS (a * 2) STORED CHECK (d < 100)) INHERITS (gtest36);
+-- a table with two parents
+CREATE TABLE gtest37 (a int, b int GENERATED ALWAYS AS (a * 2) STORED, c int GENERATED ALWAYS AS (a * 2) STORED CHECK (c < 100) NOT NULL);
+CREATE TABLE gtest36_2 () INHERITS (gtest36, gtest37);
+NOTICE:  merging multiple inherited definitions of column "a"
+NOTICE:  merging multiple inherited definitions of column "b"
+NOTICE:  merging multiple inherited definitions of column "c"
+INSERT INTO gtest36 (a) VALUES (1);
+INSERT INTO gtest36_1 (a) VALUES (2);
+INSERT INTO gtest36_2 (a) VALUES (3);
+ALTER TABLE gtest36_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ERROR:  cannot alter generation expression of column "b" of relation "gtest36_1" because inherited objects depend on it
+DETAIL:  constraint gtest36_b_check on table gtest36_1 is inherited from table "gtest36", which is not altered by this command.
+ALTER TABLE gtest36_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, d is not inherited
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- error, CHECK
+ERROR:  ALTER TABLE / SET EXPRESSION must be applied to child tables too
+DETAIL:  constraint gtest36_b_check on table gtest36 depends on column "b" and cannot be rebuilt for the parent table alone.
+HINT:  Do not specify the ONLY keyword.
+ALTER TABLE ONLY gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- ok, CHECK and index are not inherited
+ALTER TABLE gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 5);  -- ok, CHECK is inherited from gtest36 only
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, NOT NULL is inherited from gtest37
+ERROR:  cannot alter generation expression of column "c" of relation "gtest36_2" because inherited objects depend on it
+DETAIL:  constraint gtest37_c_not_null on table gtest36_2 is inherited from table "gtest37", which is not altered by this command.
+ALTER TABLE gtest37 ALTER COLUMN c DROP NOT NULL;
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, CHECK is inherited from gtest37
+ERROR:  cannot alter generation expression of column "c" of relation "gtest36_2" because inherited objects depend on it
+DETAIL:  constraint gtest37_c_check on table gtest36_2 is inherited from table "gtest37", which is not altered by this command.
+SELECT tableoid::regclass, a, b, c FROM gtest36 ORDER BY a;
+ tableoid  | a | b  | c 
+-----------+---+----+---
+ gtest36   | 1 |  5 | 4
+ gtest36_1 | 2 | 10 | 4
+ gtest36_2 | 3 | 15 | 6
+(3 rows)
+
+SELECT conrelid::regclass, conname, conislocal, coninhcount FROM pg_constraint
+  WHERE conrelid IN ('gtest36'::regclass, 'gtest36_1'::regclass, 'gtest36_2'::regclass) ORDER BY 1, 2;
+ conrelid  |      conname      | conislocal | coninhcount 
+-----------+-------------------+------------+-------------
+ gtest36   | gtest36_b_check   | t          |           0
+ gtest36   | gtest36_c_check   | t          |           0
+ gtest36_1 | gtest36_1_d_check | t          |           0
+ gtest36_1 | gtest36_b_check   | f          |           1
+ gtest36_2 | gtest36_b_check   | f          |           1
+ gtest36_2 | gtest37_c_check   | f          |           1
+(6 rows)
+
+DROP TABLE gtest36_1, gtest36_2;
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 6);  -- ok, no child tables left
+SELECT * FROM gtest36;
+ a | b | c 
+---+---+---
+ 1 | 6 | 4
+(1 row)
+
+DROP TABLE gtest35, gtest36, gtest37;
+-- foreign keys that a partition has on its own, referencing partitioned tables
+CREATE TABLE gtest38_pk (x int PRIMARY KEY) PARTITION BY RANGE (x);
+CREATE TABLE gtest38_pk1 PARTITION OF gtest38_pk FOR VALUES FROM (0) TO (100);
+INSERT INTO gtest38_pk VALUES (0);
+CREATE TABLE gtest38 (
+  a int PRIMARY KEY,
+  b int GENERATED ALWAYS AS (a * 2) STORED,
+  c int GENERATED ALWAYS AS (a * 2) STORED,
+  d int GENERATED ALWAYS AS (a * 2) STORED REFERENCES gtest38_pk
+) PARTITION BY RANGE (a);
+CREATE TABLE gtest38_1 PARTITION OF gtest38 FOR VALUES FROM (0) TO (10);
+INSERT INTO gtest38 (a) VALUES (0);
+ALTER TABLE gtest38_1 ADD CONSTRAINT gtest38_1_b_fkey FOREIGN KEY (b) REFERENCES gtest38_pk;
+ALTER TABLE gtest38_1 ADD CONSTRAINT gtest38_1_c_fkey FOREIGN KEY (c) REFERENCES gtest38;
+ALTER TABLE gtest38_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- ok
+ALTER TABLE gtest38_1 ALTER COLUMN c SET EXPRESSION AS (a * 3);  -- ok
+ALTER TABLE gtest38_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- error, inherited foreign key
+ERROR:  cannot alter generation expression of column "d" of relation "gtest38_1" because inherited objects depend on it
+DETAIL:  constraint gtest38_d_fkey on table gtest38_1 is inherited from table "gtest38", which is not altered by this command.
+ALTER TABLE ONLY gtest38 ALTER COLUMN d SET EXPRESSION AS (a * 4);  -- ok, recreated in the partition too
+SELECT conname, confrelid::regclass, conislocal, coninhcount FROM pg_constraint
+  WHERE conrelid = 'gtest38_1'::regclass AND contype = 'f' ORDER BY 1;
+      conname       |  confrelid  | conislocal | coninhcount 
+--------------------+-------------+------------+-------------
+ gtest38_1_b_fkey   | gtest38_pk  | t          |           0
+ gtest38_1_b_fkey_1 | gtest38_pk1 | f          |           1
+ gtest38_1_c_fkey   | gtest38     | t          |           0
+ gtest38_1_c_fkey_1 | gtest38_1   | f          |           1
+ gtest38_d_fkey     | gtest38_pk  | f          |           1
+(5 rows)
+
+INSERT INTO gtest38 (a) VALUES (1);  -- fails
+ERROR:  insert or update on table "gtest38_1" violates foreign key constraint "gtest38_1_b_fkey"
+DETAIL:  Key (b)=(3) is not present in table "gtest38_pk".
+DROP TABLE gtest38, gtest38_pk;
+-- ONLY on a partitioned table with an index, without and with something to index
+CREATE TABLE gtest39 (a int, b int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a);
+CREATE INDEX ON gtest39 (b);
+CREATE TABLE gtest39_1 PARTITION OF gtest39 FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (a);
+ALTER TABLE ONLY gtest39 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- ok
+CREATE TABLE gtest39_11 PARTITION OF gtest39_1 FOR VALUES FROM (0) TO (10);
+ALTER TABLE ONLY gtest39 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- error
+ERROR:  ALTER TABLE / SET EXPRESSION must be applied to child tables too
+DETAIL:  index gtest39_b_idx depends on column "b" and cannot be rebuilt for the parent table alone.
+HINT:  Do not specify the ONLY keyword.
+DROP TABLE gtest39;
 -- sanity check of system catalog
 SELECT attrelid, attname, attgenerated FROM pg_attribute WHERE attgenerated NOT IN ('', 's', 'v');
  attrelid | attname | attgenerated 

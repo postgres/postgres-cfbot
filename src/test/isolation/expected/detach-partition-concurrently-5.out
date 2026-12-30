@@ -1,0 +1,86 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2snitch s1b s1s s2detach s1cancel s1noop s1c s2index s2fk s2onlyfk s2addfk s2check s2final s2index s2fk s2list
+step s2snitch: INSERT INTO d5_pid SELECT pg_backend_pid();
+step s1b: BEGIN;
+step s1s: SELECT count(*) FROM d5_part, d5_ref;
+count
+-----
+    0
+(1 row)
+
+step s2detach: ALTER TABLE d5_part1 DETACH PARTITION d5_part11 CONCURRENTLY; <waiting ...>
+step s1cancel: SELECT pg_cancel_backend(pid) FROM d5_pid; <waiting ...>
+step s2detach: <... completed>
+ERROR:  canceling statement due to user request
+step s1cancel: <... completed>
+pg_cancel_backend
+-----------------
+t                
+(1 row)
+
+step s1noop: 
+step s1c: COMMIT;
+step s2index: ALTER TABLE d5_part ALTER COLUMN b SET EXPRESSION AS (a * 3);
+ERROR:  cannot alter generation expression of column "b" of relation "d5_part" because partition "d5_part11" is pending detach
+step s2fk: ALTER TABLE d5_part ALTER COLUMN c SET EXPRESSION AS (a * 3);
+ERROR:  cannot alter generation expression of column "c" of relation "d5_part" because partition "d5_part11" is pending detach
+step s2onlyfk: ALTER TABLE ONLY d5_part ALTER COLUMN c SET EXPRESSION AS (a * 3);
+ERROR:  cannot alter generation expression of column "c" of relation "d5_part" because partition "d5_part11" is pending detach
+step s2addfk: ALTER TABLE d5_part ADD CONSTRAINT d5_late FOREIGN KEY (d) REFERENCES d5_pk;
+step s2check: ALTER TABLE d5_part ALTER COLUMN d SET EXPRESSION AS (a * 3);
+step s2final: ALTER TABLE d5_part1 DETACH PARTITION d5_part11 FINALIZE;
+step s2index: ALTER TABLE d5_part ALTER COLUMN b SET EXPRESSION AS (a * 3);
+step s2fk: ALTER TABLE d5_part ALTER COLUMN c SET EXPRESSION AS (a * 3);
+step s2list: SELECT conrelid::regclass, conname, contype, coninhcount FROM pg_constraint
+					  WHERE conrelid IN ('d5_part11'::regclass, 'd5_ref1'::regclass)
+					  AND contype <> 'n' ORDER BY conrelid::regclass::text, conname;
+conrelid |conname        |contype|coninhcount
+---------+---------------+-------+-----------
+d5_part11|d5_part11_pkey |p      |          0
+d5_part11|d5_part_c_fkey |f      |          0
+d5_part11|d5_part_d_check|c      |          0
+d5_ref1  |d5_ref_a_b_fkey|f      |          1
+(4 rows)
+
+
+starting permutation: s2snitch s1b s1s s2detachref s1cancel s1noop s1c s2index s2fk s2finalref s2index s2list
+step s2snitch: INSERT INTO d5_pid SELECT pg_backend_pid();
+step s1b: BEGIN;
+step s1s: SELECT count(*) FROM d5_part, d5_ref;
+count
+-----
+    0
+(1 row)
+
+step s2detachref: ALTER TABLE d5_ref DETACH PARTITION d5_ref1 CONCURRENTLY; <waiting ...>
+step s1cancel: SELECT pg_cancel_backend(pid) FROM d5_pid; <waiting ...>
+step s2detachref: <... completed>
+ERROR:  canceling statement due to user request
+step s1cancel: <... completed>
+pg_cancel_backend
+-----------------
+t                
+(1 row)
+
+step s1noop: 
+step s1c: COMMIT;
+step s2index: ALTER TABLE d5_part ALTER COLUMN b SET EXPRESSION AS (a * 3);
+ERROR:  cannot alter generation expression of column "b" of relation "d5_part" because partition "d5_ref1" is pending detach
+step s2fk: ALTER TABLE d5_part ALTER COLUMN c SET EXPRESSION AS (a * 3);
+step s2finalref: ALTER TABLE d5_ref DETACH PARTITION d5_ref1 FINALIZE;
+step s2index: ALTER TABLE d5_part ALTER COLUMN b SET EXPRESSION AS (a * 3);
+step s2list: SELECT conrelid::regclass, conname, contype, coninhcount FROM pg_constraint
+					  WHERE conrelid IN ('d5_part11'::regclass, 'd5_ref1'::regclass)
+					  AND contype <> 'n' ORDER BY conrelid::regclass::text, conname;
+conrelid |conname          |contype|coninhcount
+---------+-----------------+-------+-----------
+d5_part11|d5_part11_pkey   |p      |          1
+d5_part11|d5_part_c_fkey   |f      |          1
+d5_part11|d5_part_d_check  |c      |          1
+d5_ref1  |d5_ref_a_b_fkey  |f      |          0
+d5_ref1  |d5_ref_a_b_fkey_4|f      |          1
+d5_ref1  |d5_ref_a_b_fkey_5|f      |          1
+d5_ref1  |d5_ref_a_b_fkey_6|f      |          1
+(7 rows)
+
