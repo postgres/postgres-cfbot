@@ -932,7 +932,25 @@ CREATE PUBLICATION testpub8 FOR TABLE testpub_rf_tbl7 WHERE (y > 100);
 ALTER TABLE testpub_rf_tbl7 ALTER COLUMN y SET EXPRESSION AS (x * testpub_rf_func2());
 ERROR:  ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables that are part of a publication
 DETAIL:  Column "y" of relation "testpub_rf_tbl7" is a virtual generated column.
+-- fail - virtual generated column is referenced by row filter
+ALTER TABLE testpub_rf_tbl7 ALTER COLUMN y TYPE bigint;
+ERROR:  cannot alter type of a column used by a publication WHERE clause
+DETAIL:  publication of table testpub_rf_tbl7 in publication testpub8 depends on column "y".
+ALTER TABLE testpub_rf_tbl7 DROP COLUMN y;
+ERROR:  cannot drop column y of table testpub_rf_tbl7 because other objects depend on it
+DETAIL:  publication of table testpub_rf_tbl7 in publication testpub8 depends on column y of table testpub_rf_tbl7
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
 RESET client_min_messages;
+\dRp+ testpub8
+                                                             Publication testpub8
+          Owner           | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root | Description 
+--------------------------+------------+---------------+---------+---------+---------+-----------+-------------------+----------+-------------
+ regress_publication_user | f          | f             | t       | t       | t       | t         | none              | f        | 
+Tables:
+    "public.testpub_rf_tbl7" WHERE (y > 100)
+
+ALTER TABLE testpub_rf_tbl7 DROP COLUMN y CASCADE;
+NOTICE:  drop cascades to publication of table testpub_rf_tbl7 in publication testpub8
 DROP TABLE testpub_rf_tbl1;
 DROP TABLE testpub_rf_tbl2;
 DROP TABLE testpub_rf_tbl3;
@@ -1034,6 +1052,13 @@ DETAIL:  Column used in the publication WHERE expression is not part of the repl
 ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_nopk WHERE (c > 99);
 -- ok - "c" is part of REPLICA IDENTITY INDEX
 UPDATE rf_tbl_abcd_nopk SET a = 1;
+-- Case 5. Virtual generated column
+ALTER TABLE rf_tbl_abcd_pk ADD COLUMN vg int GENERATED ALWAYS AS (d * 2) VIRTUAL;
+ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_pk WHERE (vg > 99);
+-- fail - "d" is not in REPLICA IDENTITY INDEX
+UPDATE rf_tbl_abcd_pk SET a = 1;
+ERROR:  cannot update table "rf_tbl_abcd_pk"
+DETAIL:  Column used in the publication WHERE expression is not part of the replica identity.
 -- Tests for partitioned table
 -- set PUBLISH_VIA_PARTITION_ROOT to false and test row filter for partitioned
 -- table
@@ -1051,6 +1076,10 @@ UPDATE rf_tbl_abcd_part_pk SET a = 1;
 ALTER PUBLICATION testpub6 SET (PUBLISH_VIA_PARTITION_ROOT=1);
 -- ok - can use row filter for partitioned table
 ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (a > 99);
+-- ok - "a" is a PK col
+UPDATE rf_tbl_abcd_part_pk SET a = 1;
+ALTER TABLE rf_tbl_abcd_part_pk ADD COLUMN vg int GENERATED ALWAYS AS (a * 2) VIRTUAL;
+ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (vg > 99);
 -- ok - "a" is a PK col
 UPDATE rf_tbl_abcd_part_pk SET a = 1;
 -- fail - cannot set PUBLISH_VIA_PARTITION_ROOT to false if any row filter is
@@ -1077,6 +1106,13 @@ ALTER PUBLICATION testpub6 SET (PUBLISH_VIA_PARTITION_ROOT=1);
 -- ok - can use row filter for partitioned table
 ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (b > 99);
 -- fail - "b" is not in REPLICA IDENTITY INDEX
+UPDATE rf_tbl_abcd_part_pk SET a = 1;
+ERROR:  cannot update table "rf_tbl_abcd_part_pk_1"
+DETAIL:  Column used in the publication WHERE expression is not part of the replica identity.
+ALTER TABLE rf_tbl_abcd_part_pk ADD COLUMN vg2 int GENERATED ALWAYS AS (b * 2) VIRTUAL;
+ALTER TABLE rf_tbl_abcd_part_pk_1 ALTER COLUMN vg2 SET EXPRESSION AS (a * 2);
+ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (vg2 > 99);
+-- fail - parent's generation expression uses "b", which is not in PK
 UPDATE rf_tbl_abcd_part_pk SET a = 1;
 ERROR:  cannot update table "rf_tbl_abcd_part_pk_1"
 DETAIL:  Column used in the publication WHERE expression is not part of the replica identity.

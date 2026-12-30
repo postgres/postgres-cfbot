@@ -470,7 +470,12 @@ SET client_min_messages = 'ERROR';
 CREATE TABLE testpub_rf_tbl7 (id int PRIMARY KEY, x int, y int GENERATED ALWAYS AS (x * 111) VIRTUAL);
 CREATE PUBLICATION testpub8 FOR TABLE testpub_rf_tbl7 WHERE (y > 100);
 ALTER TABLE testpub_rf_tbl7 ALTER COLUMN y SET EXPRESSION AS (x * testpub_rf_func2());
+-- fail - virtual generated column is referenced by row filter
+ALTER TABLE testpub_rf_tbl7 ALTER COLUMN y TYPE bigint;
+ALTER TABLE testpub_rf_tbl7 DROP COLUMN y;
 RESET client_min_messages;
+\dRp+ testpub8
+ALTER TABLE testpub_rf_tbl7 DROP COLUMN y CASCADE;
 
 DROP TABLE testpub_rf_tbl1;
 DROP TABLE testpub_rf_tbl2;
@@ -563,6 +568,12 @@ ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_nopk WHERE (c > 99);
 -- ok - "c" is part of REPLICA IDENTITY INDEX
 UPDATE rf_tbl_abcd_nopk SET a = 1;
 
+-- Case 5. Virtual generated column
+ALTER TABLE rf_tbl_abcd_pk ADD COLUMN vg int GENERATED ALWAYS AS (d * 2) VIRTUAL;
+ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_pk WHERE (vg > 99);
+-- fail - "d" is not in REPLICA IDENTITY INDEX
+UPDATE rf_tbl_abcd_pk SET a = 1;
+
 -- Tests for partitioned table
 
 -- set PUBLISH_VIA_PARTITION_ROOT to false and test row filter for partitioned
@@ -579,6 +590,10 @@ UPDATE rf_tbl_abcd_part_pk SET a = 1;
 ALTER PUBLICATION testpub6 SET (PUBLISH_VIA_PARTITION_ROOT=1);
 -- ok - can use row filter for partitioned table
 ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (a > 99);
+-- ok - "a" is a PK col
+UPDATE rf_tbl_abcd_part_pk SET a = 1;
+ALTER TABLE rf_tbl_abcd_part_pk ADD COLUMN vg int GENERATED ALWAYS AS (a * 2) VIRTUAL;
+ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (vg > 99);
 -- ok - "a" is a PK col
 UPDATE rf_tbl_abcd_part_pk SET a = 1;
 -- fail - cannot set PUBLISH_VIA_PARTITION_ROOT to false if any row filter is
@@ -601,6 +616,11 @@ ALTER PUBLICATION testpub6 SET (PUBLISH_VIA_PARTITION_ROOT=1);
 -- ok - can use row filter for partitioned table
 ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (b > 99);
 -- fail - "b" is not in REPLICA IDENTITY INDEX
+UPDATE rf_tbl_abcd_part_pk SET a = 1;
+ALTER TABLE rf_tbl_abcd_part_pk ADD COLUMN vg2 int GENERATED ALWAYS AS (b * 2) VIRTUAL;
+ALTER TABLE rf_tbl_abcd_part_pk_1 ALTER COLUMN vg2 SET EXPRESSION AS (a * 2);
+ALTER PUBLICATION testpub6 SET TABLE rf_tbl_abcd_part_pk WHERE (vg2 > 99);
+-- fail - parent's generation expression uses "b", which is not in PK
 UPDATE rf_tbl_abcd_part_pk SET a = 1;
 
 DROP PUBLICATION testpub6;

@@ -325,6 +325,7 @@ pub_rf_contains_invalid_column(Oid pubid, Relation relation, List *ancestors,
 	if (!rfisnull)
 	{
 		rf_context	context = {0};
+		Relation	pubrel = relation;
 		Node	   *rfnode;
 		Bitmapset  *bms = NULL;
 
@@ -338,6 +339,19 @@ pub_rf_contains_invalid_column(Oid pubid, Relation relation, List *ancestors,
 
 		context.bms_replident = bms;
 		rfnode = stringToNode(TextDatumGetCString(rfdatum));
+
+		/*
+		 * Expand virtual generated columns using the published relation's
+		 * generation expressions, matching pgoutput_row_filter_init().
+		 */
+		if (publish_as_relid != relid)
+			pubrel = table_open(publish_as_relid, AccessShareLock);
+
+		rfnode = expand_generated_columns_in_expr(rfnode, pubrel, 1);
+
+		if (publish_as_relid != relid)
+			table_close(pubrel, AccessShareLock);
+
 		result = contain_invalid_rfcolumn_walker(rfnode, &context);
 	}
 
@@ -717,6 +731,7 @@ TransformPubWhereClauses(List *tables, const char *queryString,
 	{
 		ParseNamespaceItem *nsitem;
 		Node	   *whereclause = NULL;
+		Node	   *expanded_whereclause;
 		ParseState *pstate;
 		PublicationRelInfo *pri = (PublicationRelInfo *) lfirst(lc);
 
@@ -756,13 +771,16 @@ TransformPubWhereClauses(List *tables, const char *queryString,
 		/* Fix up collation information */
 		assign_expr_collations(pstate, whereclause);
 
-		whereclause = expand_generated_columns_in_expr(whereclause, pri->relation, 1);
-
 		/*
-		 * We allow only simple expressions in row filters. See
+		 * We allow only simple expressions in row filters. Expand virtual
+		 * generated columns only for validation so that references to virtual
+		 * generated columns are preserved in the catalog. See
 		 * check_simple_rowfilter_expr_walker.
 		 */
-		check_simple_rowfilter_expr(whereclause, pstate);
+		expanded_whereclause = expand_generated_columns_in_expr(whereclause,
+																pri->relation,
+																1);
+		check_simple_rowfilter_expr(expanded_whereclause, pstate);
 
 		free_parsestate(pstate);
 
