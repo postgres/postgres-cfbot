@@ -81,7 +81,8 @@ RelationGetPartitionDesc(Relation rel, bool omit_detached)
 	 * either, so we can use the cached descriptor too in that case.
 	 */
 	if (likely(rel->rd_partdesc &&
-			   (!rel->rd_partdesc->detached_exist || !omit_detached ||
+			   (!OidIsValid(rel->rd_partdesc->detached_oid) ||
+				!omit_detached ||
 				!ActiveSnapshotSet())))
 		return rel->rd_partdesc;
 
@@ -139,7 +140,7 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 	PartitionBoundSpec **boundspecs = NULL;
 	Oid		   *oids = NULL;
 	bool	   *is_leaf = NULL;
-	bool		detached_exist;
+	Oid			detached_oid;
 	bool		is_omit;
 	TransactionId detached_xmin;
 	ListCell   *cell;
@@ -159,11 +160,9 @@ retry:
 	 * or removed concurrently, whatever this function returns will be
 	 * accurate as of some well-defined point in time.
 	 */
-	detached_exist = false;
-	detached_xmin = InvalidTransactionId;
 	inhoids = find_inheritance_children_extended(RelationGetRelid(rel),
 												 omit_detached, NoLock,
-												 &detached_exist,
+												 &detached_oid,
 												 &detached_xmin);
 
 	nparts = list_length(inhoids);
@@ -324,7 +323,8 @@ retry:
 	partdesc = (PartitionDescData *)
 		MemoryContextAllocZero(new_pdcxt, sizeof(PartitionDescData));
 	partdesc->nparts = nparts;
-	partdesc->detached_exist = detached_exist;
+	partdesc->detached_oid = detached_oid;
+	partdesc->detached_xmin = detached_xmin;
 	/* If there are no partitions, the rest of the partdesc can stay zero */
 	if (nparts > 0)
 	{
@@ -356,17 +356,12 @@ retry:
 	}
 
 	/*
-	 * Are we working with the partdesc that omits the detached partition, or
-	 * the one that includes it?
-	 *
-	 * Note that if a partition was found by the catalog's scan to have been
-	 * detached, but the pg_inherit tuple saying so was not visible to the
-	 * active snapshot (find_inheritance_children_extended will not have set
-	 * detached_xmin in that case), we consider there to be no "omittable"
-	 * detached partitions.
+	 * A pending detach does not imply that the partition was omitted.
+	 * Use the same visibility test as find_inheritance_children_extended()
+	 * to decide which descriptor to cache.
 	 */
-	is_omit = omit_detached && detached_exist && ActiveSnapshotSet() &&
-		TransactionIdIsValid(detached_xmin);
+	is_omit = omit_detached && OidIsValid(detached_oid) && ActiveSnapshotSet() &&
+		!XidInMVCCSnapshot(detached_xmin, GetActiveSnapshot());
 
 	/*
 	 * We have a fully valid partdesc.  Reparent it so that it has the right

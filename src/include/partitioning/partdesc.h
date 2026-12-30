@@ -29,7 +29,7 @@
 typedef struct PartitionDescData
 {
 	int			nparts;			/* Number of partitions */
-	bool		detached_exist; /* Are there any detached partitions? */
+	Oid			detached_oid;	/* detach-pending child, or InvalidOid */
 	Oid		   *oids;			/* Array of 'nparts' elements containing
 								 * partition OIDs in order of their bounds */
 	bool	   *is_leaf;		/* Array of 'nparts' elements storing whether
@@ -55,6 +55,7 @@ typedef struct PartitionDescData
 	 * boundinfo->datums array.
 	 */
 	int			last_found_count;
+	TransactionId detached_xmin;	/* xmin of detached_oid's pg_inherits row */
 } PartitionDescData;
 
 
