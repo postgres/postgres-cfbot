@@ -5982,9 +5982,19 @@ InitializeLogRepWorker(void)
 	 * Lock the subscription to prevent it from being concurrently dropped,
 	 * then re-verify its existence. After the initialization, the worker will
 	 * be terminated gracefully if the subscription is dropped.
+	 *
+	 * Skip parallel apply workers, as they are started and stopped by the
+	 * leader apply worker, which is stopped before the subscription is
+	 * dropped and cannot restart until the drop finishes. Waiting for the
+	 * subscription lock here could also cause an undetected deadlock if a
+	 * concurrent session holds an exclusive lock on the subscription while
+	 * waiting for a lock held by another parallel apply worker (which in turn
+	 * waits for the leader), because the leader waits for the new parallel
+	 * apply worker on a latch in pa_wait_for_xact_state().
 	 */
-	LockSharedObject(SubscriptionRelationId, MyLogicalRepWorker->subid, 0,
-					 AccessShareLock);
+	if (!am_parallel_apply_worker())
+		LockSharedObject(SubscriptionRelationId, MyLogicalRepWorker->subid, 0,
+						 AccessShareLock);
 
 	/*
 	 * Keep us informed about subscription or role changes. Note that the
