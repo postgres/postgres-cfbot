@@ -95,6 +95,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
@@ -301,8 +302,8 @@ static void CreateReplicationSlot(CreateReplicationSlotCmd *cmd);
 static void DropReplicationSlot(DropReplicationSlotCmd *cmd);
 static void StartReplication(StartReplicationCmd *cmd);
 static void StartLogicalReplication(StartReplicationCmd *cmd);
-static void ProcessStandbyMessage(void);
-static void ProcessStandbyReplyMessage(void);
+static bool ProcessStandbyMessage(void);
+static bool ProcessStandbyReplyMessage(void);
 static void ProcessStandbyHSFeedbackMessage(void);
 static void ProcessStandbyPSRequestMessage(void);
 static void ProcessRepliesIfAny(void);
@@ -327,6 +328,13 @@ static void WalSndSegmentOpen(XLogReaderState *state, XLogSegNo nextSegNo,
 							  TimeLineID *tli_p);
 
 
+/* FATAL bypasses WalSndErrorCleanup().  Signal before slot cleanup can wait. */
+static void
+WalSndWakeWaiters(int code, Datum arg)
+{
+	SyncRepWakeFromList();
+}
+
 /* Initialize walsender process before entering the main command loop */
 void
 InitWalSender(void)
@@ -338,6 +346,7 @@ InitWalSender(void)
 
 	/* need resource owner for e.g. basebackups */
 	CreateAuxProcessResourceOwner();
+	before_shmem_exit(WalSndWakeWaiters, 0);
 
 	/*
 	 * Let postmaster know that we're a WAL sender. Once we've declared us as
@@ -379,6 +388,7 @@ void
 WalSndErrorCleanup(void)
 {
 	LWLockReleaseAll();
+	SyncRepWakeFromList();
 	ConditionVariableCancelSleep();
 	pgstat_report_wait_end();
 	pgaio_error_cleanup();
@@ -1719,7 +1729,7 @@ WalSndHandleConfigReload(void)
 	 * of sync standbys or changing the standby names).
 	 */
 	if (!am_cascading_walsender)
-		SyncRepReleaseWaiters();
+		SyncRepReleaseWaiters(false);
 }
 
 /*
@@ -2378,6 +2388,7 @@ ProcessRepliesIfAny(void)
 	int			maxmsglen;
 	int			r;
 	bool		received = false;
+	bool		recomputeLSN = false;
 
 	last_processing = GetCurrentTimestamp();
 
@@ -2390,6 +2401,20 @@ ProcessRepliesIfAny(void)
 	{
 		pq_startmsgread();
 		r = pq_getbyte_if_available(&firstchar);
+
+		/*
+		 * Sample the input before waking the previous reply's waiters.
+		 * Otherwise more replies can arrive while we set their latches,
+		 * delaying our return to sending WAL.  Wake even on EOF or no data,
+		 * before taking the slot control lock or waiting for a message body.
+		 */
+		SyncRepWakeFromList();
+		if (recomputeLSN)
+		{
+			ReplicationSlotsComputeRequiredLSN();
+			recomputeLSN = false;
+		}
+
 		if (r < 0)
 		{
 			/* unexpected error or EOF */
@@ -2442,7 +2467,7 @@ ProcessRepliesIfAny(void)
 				 * packet.
 				 */
 			case PqMsg_CopyData:
-				ProcessStandbyMessage();
+				recomputeLSN = ProcessStandbyMessage();
 				received = true;
 				break;
 
@@ -2485,9 +2510,10 @@ ProcessRepliesIfAny(void)
 }
 
 /*
- * Process a status update message received from standby.
+ * Process a message from the standby.  Return true if the caller must
+ * recompute the oldest required LSN after waking synchronous waiters.
  */
-static void
+static bool
 ProcessStandbyMessage(void)
 {
 	char		msgtype;
@@ -2500,8 +2526,7 @@ ProcessStandbyMessage(void)
 	switch (msgtype)
 	{
 		case PqReplMsg_StandbyStatusUpdate:
-			ProcessStandbyReplyMessage();
-			break;
+			return ProcessStandbyReplyMessage();
 
 		case PqReplMsg_HotStandbyFeedback:
 			ProcessStandbyHSFeedbackMessage();
@@ -2517,13 +2542,16 @@ ProcessStandbyMessage(void)
 					 errmsg("unexpected message type \"%c\"", msgtype)));
 			proc_exit(0);
 	}
+
+	return false;
 }
 
 /*
  * Remember that a walreceiver just confirmed receipt of lsn `lsn`.
+ * Return true if the caller must recompute the oldest required LSN.
  */
-static void
-PhysicalConfirmReceivedLocation(XLogRecPtr lsn)
+static bool
+PhysicalConfirmReceivedLocation(XLogRecPtr lsn, bool deferRecompute)
 {
 	bool		changed = false;
 	ReplicationSlot *slot = MyReplicationSlot;
@@ -2539,8 +2567,14 @@ PhysicalConfirmReceivedLocation(XLogRecPtr lsn)
 
 	if (changed)
 	{
+		/*
+		 * Publish the slot position and notify logical senders before the
+		 * next read can fail.  Only the scan that takes the slot control lock
+		 * can wait until after we have signaled the committers.
+		 */
 		ReplicationSlotMarkDirty();
-		ReplicationSlotsComputeRequiredLSN();
+		if (!deferRecompute)
+			ReplicationSlotsComputeRequiredLSN();
 		PhysicalWakeupLogicalWalSnd();
 	}
 
@@ -2550,14 +2584,18 @@ PhysicalConfirmReceivedLocation(XLogRecPtr lsn)
 	 * to give wrong information in a statistics view - we'll just potentially
 	 * be more conservative in removing files.
 	 */
+	return changed && deferRecompute;
 }
 
 /*
  * Regular reply from standby advising of WAL locations on standby server.
+ * See ProcessStandbyMessage() for the return value.
  */
-static void
+static bool
 ProcessStandbyReplyMessage(void)
 {
+	bool		wakePending = false;
+	bool		recomputeLSN = false;
 	XLogRecPtr	writePtr,
 				flushPtr,
 				applyPtr;
@@ -2648,18 +2686,21 @@ ProcessStandbyReplyMessage(void)
 	}
 
 	if (!am_cascading_walsender)
-		SyncRepReleaseWaiters();
+		wakePending = SyncRepReleaseWaiters(MyWalSnd->kind == REPLICATION_KIND_PHYSICAL);
 
-	/*
-	 * Advance our local xmin horizon when the client confirmed a flush.
-	 */
+	/* Advance the replication slot when the client confirmed a flush. */
 	if (MyReplicationSlot && XLogRecPtrIsValid(flushPtr))
 	{
 		if (SlotIsLogical(MyReplicationSlot))
 			LogicalConfirmReceivedLocation(flushPtr);
 		else
-			PhysicalConfirmReceivedLocation(flushPtr);
+			recomputeLSN = PhysicalConfirmReceivedLocation(flushPtr, wakePending);
 	}
+
+	if (wakePending)
+		INJECTION_POINT("syncrep-before-wake", NULL);
+
+	return recomputeLSN;
 }
 
 /* compute new replication slot xmin horizon if needed */
@@ -4057,7 +4098,10 @@ static void
 WalSndShmemInit(void *arg)
 {
 	for (int i = 0; i < NUM_SYNC_REP_WAIT_MODE; i++)
+	{
 		dlist_init(&(WalSndCtl->SyncRepQueue[i]));
+		pg_atomic_init_u64(&(WalSndCtl->lsn[i]), 0);
+	}
 
 	for (int i = 0; i < max_wal_senders; i++)
 	{
