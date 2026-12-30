@@ -46,9 +46,308 @@ typedef struct PartitionDirectoryEntry
 	PartitionDesc pd;
 } PartitionDirectoryEntry;
 
+/*
+ * Backend-local records of partition bounds.
+ *
+ * Every change to the set of partitions of a table invalidates its relcache
+ * entry, and the next use of the table builds its partition descriptor again.
+ * Looking up each partition's pg_class row is cheap then, as most of them are
+ * still in the syscache, but converting every relpartbound from its text form
+ * and sorting all the bounds is not.  So after building a descriptor we keep
+ * a copy of its bounds, along with the identity (xmin and TID) of the
+ * pg_class row that each partition's bound was read from.  The next build
+ * looks up the row of every partition as always, but if it is the same row
+ * that the record was made from, it takes the bound from the record.
+ *
+ * A record is never trusted on its own.  Which partitions there are comes
+ * from pg_inherits, and which bound each one has comes from the row that was
+ * just looked up; the record only saves converting the same row again.  Hence
+ * records need no invalidation, and it does not matter whether invalidation
+ * messages arrive, or are lost in a cache reset, while a descriptor is built.
+ *
+ * funccache.c recognizes an unchanged pg_proc row in the same way.  In-place
+ * updates, as done by VACUUM and ANALYZE, keep both xmin and TID, but never
+ * change relpartbound.  Row versions made by the same transaction have the
+ * same xmin and different TIDs; a VACUUM FULL of pg_class could give one of
+ * them the TID that another had, but a partition cannot get a different bound
+ * without ATTACH PARTITION, which first builds a descriptor that does not
+ * have the partition, and that makes us forget it.
+ *
+ * While a descriptor is being built, the build owns the table's record: it is
+ * taken out of the hash table and lives in the build's memory context.  So
+ * an error just loses the record, and a build nested inside another one
+ * (which could happen if a support function of the partition key used the
+ * table) cannot free the record that the outer one is using.
+ *
+ * The records of a backend are limited to PARTDESC_RECORDS_MAX_SIZE bytes in
+ * total, except that the last one stored is always kept.  Beyond that, those
+ * of the tables whose descriptors were built least recently are dropped.  The
+ * record of a dropped table is harmless, and goes away in the same manner.
+ */
+#define PARTDESC_RECORDS_MAX_SIZE	(4 * 1024 * 1024)
+
+/* A partition in a PartDescRecord */
+typedef struct PartDescRecordItem
+{
+	Oid			partoid;
+	TransactionId xmin;			/* identity of its pg_class row */
+	ItemPointerData tid;
+	int			index;			/* canonical index in the record's boundinfo */
+} PartDescRecordItem;
+
+typedef struct PartDescRecord
+{
+	Oid			parent;
+	MemoryContext cxt;			/* holds this struct and all it points to */
+	Size		size;			/* memory allocated in cxt */
+	dlist_node	lru_node;
+	int			nparts;
+	PartDescRecordItem *items;	/* sorted by partoid */
+	PartitionBoundInfo boundinfo;
+} PartDescRecord;
+
+typedef struct PartDescRecordEntry
+{
+	Oid			parent;			/* hash key */
+	PartDescRecord *rec;
+} PartDescRecordEntry;
+
+static HTAB *PartDescRecords = NULL;
+static dlist_head PartDescRecordsLRU = DLIST_STATIC_INIT(PartDescRecordsLRU);
+static Size PartDescRecordsSize = 0;
+
 static PartitionDesc RelationBuildPartitionDesc(Relation rel,
 												bool omit_detached);
 
+/*
+ * PartDescRecordTake
+ *		Take the record of a table out of the hash table, if there is one.
+ *
+ * The caller becomes its owner: it is moved to the current memory context.
+ */
+static PartDescRecord *
+PartDescRecordTake(Oid parent)
+{
+	PartDescRecordEntry *entry;
+	PartDescRecord *rec;
+
+	if (PartDescRecords == NULL)
+		return NULL;
+	entry = hash_search(PartDescRecords, &parent, HASH_FIND, NULL);
+	if (entry == NULL)
+		return NULL;
+
+	rec = entry->rec;
+	dlist_delete(&rec->lru_node);
+	PartDescRecordsSize -= rec->size;
+	hash_search(PartDescRecords, &parent, HASH_REMOVE, NULL);
+	MemoryContextSetParent(rec->cxt, CurrentMemoryContext);
+
+	return rec;
+}
+
+/*
+ * PartDescRecordPut
+ *		Put a record into the hash table, as the most recently used one, and
+ *		drop the least recently used ones if there is too much in it.
+ */
+static void
+PartDescRecordPut(PartDescRecord *rec)
+{
+	PartDescRecordEntry *entry;
+	PartDescRecord *other;
+	bool		found;
+
+	/* A nested build may have stored a record of the same table */
+	other = PartDescRecordTake(rec->parent);
+	if (other != NULL)
+		MemoryContextDelete(other->cxt);
+
+	if (PartDescRecords == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(PartDescRecordEntry);
+		ctl.hcxt = CacheMemoryContext;
+		PartDescRecords = hash_create("partition descriptor records", 16, &ctl,
+									  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	entry = hash_search(PartDescRecords, &rec->parent, HASH_ENTER, &found);
+	Assert(!found);
+
+	/* No errors are possible from here on */
+	entry->rec = rec;
+	MemoryContextSetParent(rec->cxt, CacheMemoryContext);
+	dlist_push_head(&PartDescRecordsLRU, &rec->lru_node);
+	PartDescRecordsSize += rec->size;
+
+	while (PartDescRecordsSize > PARTDESC_RECORDS_MAX_SIZE)
+	{
+		PartDescRecord *victim = dlist_tail_element(PartDescRecord, lru_node,
+													&PartDescRecordsLRU);
+
+		if (victim == rec)
+			break;
+		dlist_delete(&victim->lru_node);
+		PartDescRecordsSize -= victim->size;
+		hash_search(PartDescRecords, &victim->parent, HASH_REMOVE, NULL);
+		MemoryContextDelete(victim->cxt);
+	}
+}
+
+/*
+ * PartDescRecordMake
+ *		Make a record, in the current memory context, of the bounds of a
+ *		descriptor being built.
+ *
+ * items[] is sorted by OID and complete but for the canonical indexes, which
+ * are in mapping[].
+ */
+static PartDescRecord *
+PartDescRecordMake(Oid parent, PartDescRecordItem *items, int nparts,
+				   int *mapping, PartitionBoundInfo boundinfo,
+				   PartitionKey key)
+{
+	PartDescRecord *rec;
+	MemoryContext cxt;
+	MemoryContext oldcxt;
+
+	cxt = AllocSetContextCreate(CurrentMemoryContext,
+								"partition descriptor record",
+								ALLOCSET_SMALL_SIZES);
+	oldcxt = MemoryContextSwitchTo(cxt);
+	rec = palloc_object(PartDescRecord);
+	rec->parent = parent;
+	rec->cxt = cxt;
+	rec->nparts = nparts;
+	rec->items = palloc_array(PartDescRecordItem, nparts);
+	for (int i = 0; i < nparts; i++)
+	{
+		Assert(i == 0 || items[i].partoid >= items[i - 1].partoid);
+		rec->items[i] = items[i];
+		rec->items[i].index = mapping[i];
+	}
+	rec->boundinfo = partition_bounds_copy(boundinfo, key);
+	rec->size = MemoryContextMemAllocated(cxt, false);
+	MemoryContextSwitchTo(oldcxt);
+
+	return rec;
+}
+
+/*
+ * PartDescRecordLookup
+ *		Find the partition of item in a record, if the record was made from
+ *		the same pg_class row, and return its canonical index there, or -1.
+ *
+ * *pos keeps the position in the record between calls, which must be in OID
+ * order.  It moves past the partition returned, so that an index is never
+ * returned twice, even if a corrupt pg_inherits lists a partition twice.
+ */
+static int
+PartDescRecordLookup(PartDescRecord *rec, int *pos, PartDescRecordItem *item)
+{
+	PartDescRecordItem *known;
+
+	if (rec == NULL)
+		return -1;
+	while (*pos < rec->nparts && rec->items[*pos].partoid < item->partoid)
+		(*pos)++;
+	if (*pos >= rec->nparts)
+		return -1;
+	known = &rec->items[*pos];
+	if (known->partoid != item->partoid || known->xmin != item->xmin ||
+		!ItemPointerEquals(&known->tid, &item->tid))
+		return -1;
+	(*pos)++;
+
+	return known->index;
+}
+
+/*
+ * PartDescCreateBounds
+ *		Create the PartitionBoundInfo and mapping of a descriptor being built.
+ *
+ * known[] has the canonical index in the record of the partitions whose bound
+ * is taken from there, and -1 for the others, whose boundspecs[] are set.
+ * *reusable tells if the result can be recorded.
+ */
+static PartitionBoundInfo
+PartDescCreateBounds(PartDescRecord *rec, int *known, int nknown,
+					 PartitionBoundSpec **boundspecs, int nparts,
+					 PartitionKey key, int **mapping, bool *reusable)
+{
+	PartitionBoundsHint hint;
+	PartitionBoundInfo boundinfo;
+	PartitionBoundSpec **ordered_specs;
+	int		   *ordered_mapping;
+	int		   *order;
+	int		   *slot;
+	int			n = 0;
+
+	hint.prev = NULL;
+	hint.nprev = 0;
+	hint.prev_index = NULL;
+
+	if (nknown == 0)
+	{
+		boundinfo = partition_bounds_create_hinted(boundspecs, nparts, key,
+												   mapping, &hint);
+		*reusable = hint.reusable;
+		return boundinfo;
+	}
+
+	/*
+	 * The known partitions have to come first, in the canonical order of the
+	 * record.  order[] has the original position of each.
+	 */
+	slot = palloc_array(int, rec->nparts);
+	for (int i = 0; i < rec->nparts; i++)
+		slot[i] = -1;
+	for (int i = 0; i < nparts; i++)
+	{
+		if (known[i] >= 0)
+			slot[known[i]] = i;
+	}
+	order = palloc_array(int, nparts);
+	hint.prev = rec->boundinfo;
+	hint.nprev = nknown;
+	hint.prev_index = palloc_array(int, nknown);
+	for (int i = 0; i < rec->nparts; i++)
+	{
+		if (slot[i] >= 0)
+		{
+			hint.prev_index[n] = i;
+			order[n++] = slot[i];
+		}
+	}
+	Assert(n == nknown);
+	for (int i = 0; i < nparts; i++)
+	{
+		if (known[i] < 0)
+			order[n++] = i;
+	}
+	Assert(n == nparts);
+
+	ordered_specs = palloc_array(PartitionBoundSpec *, nparts);
+	for (int i = 0; i < nparts; i++)
+		ordered_specs[i] = boundspecs[order[i]];
+	boundinfo = partition_bounds_create_hinted(ordered_specs, nparts, key,
+											   &ordered_mapping, &hint);
+	*mapping = palloc_array(int, nparts);
+	for (int i = 0; i < nparts; i++)
+		(*mapping)[order[i]] = ordered_mapping[i];
+	*reusable = hint.reusable;
+
+	pfree(slot);
+	pfree(order);
+	pfree(hint.prev_index);
+	pfree(ordered_specs);
+	pfree(ordered_mapping);
+
+	return boundinfo;
+}
 
 /*
  * RelationGetPartitionDesc -- get partition descriptor, if relation is partitioned
@@ -150,6 +449,14 @@ RelationBuildPartitionDesc(Relation rel, bool omit_detached)
 	MemoryContext new_pdcxt;
 	MemoryContext oldcxt;
 	int		   *mapping;
+	PartDescRecord *rec;
+	int			recpos;
+	PartDescRecordItem *items = NULL;
+	int		   *known = NULL;
+	int			nknown;
+
+	/* The bounds of the last descriptor we built for this table, if kept */
+	rec = PartDescRecordTake(RelationGetRelid(rel));
 
 retry:
 
@@ -174,28 +481,48 @@ retry:
 		oids = palloc_array(Oid, nparts);
 		is_leaf = palloc_array(bool, nparts);
 		boundspecs = palloc_array(PartitionBoundSpec *, nparts);
+		items = palloc_array(PartDescRecordItem, nparts);
+		known = palloc_array(int, nparts);
 	}
 
-	/* Collect bound spec nodes for each partition. */
+	/*
+	 * Collect bound spec nodes for each partition, except for those whose
+	 * bound is known from the record.
+	 */
+	recpos = 0;
+	nknown = 0;
 	i = 0;
 	foreach(cell, inhoids)
 	{
 		Oid			inhrelid = lfirst_oid(cell);
 		HeapTuple	tuple;
 		PartitionBoundSpec *boundspec = NULL;
+		bool		is_default;
+
+		known[i] = -1;
+		items[i].partoid = inhrelid;
 
 		/* Try fetching the tuple from the catcache, for speed. */
 		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(inhrelid));
 		if (HeapTupleIsValid(tuple))
 		{
-			Datum		datum;
-			bool		isnull;
+			items[i].xmin = HeapTupleHeaderGetRawXmin(tuple->t_data);
+			items[i].tid = tuple->t_self;
+			is_leaf[i] = (((Form_pg_class) GETSTRUCT(tuple))->relkind !=
+						  RELKIND_PARTITIONED_TABLE);
+			known[i] = PartDescRecordLookup(rec, &recpos, &items[i]);
 
-			datum = SysCacheGetAttr(RELOID, tuple,
-									Anum_pg_class_relpartbound,
-									&isnull);
-			if (!isnull)
-				boundspec = stringToNode(TextDatumGetCString(datum));
+			if (known[i] < 0)
+			{
+				Datum		datum;
+				bool		isnull;
+
+				datum = SysCacheGetAttr(RELOID, tuple,
+										Anum_pg_class_relpartbound,
+										&isnull);
+				if (!isnull)
+					boundspec = stringToNode(TextDatumGetCString(datum));
+			}
 			ReleaseSysCache(tuple);
 		}
 
@@ -222,7 +549,7 @@ retry:
 		 * because table_open below reads invalidation messages.)  We protect
 		 * against this by retrying find_inheritance_children_extended().
 		 */
-		if (boundspec == NULL)
+		if (boundspec == NULL && known[i] < 0)
 		{
 			Relation	pg_class;
 			SysScanDesc scan;
@@ -250,6 +577,10 @@ retry:
 									 RelationGetDescr(pg_class), &isnull);
 				if (!isnull)
 					boundspec = stringToNode(TextDatumGetCString(datum));
+				items[i].xmin = HeapTupleHeaderGetRawXmin(tuple->t_data);
+				items[i].tid = tuple->t_self;
+				is_leaf[i] = (((Form_pg_class) GETSTRUCT(tuple))->relkind !=
+							  RELKIND_PARTITIONED_TABLE);
 			}
 			systable_endscan(scan);
 			table_close(pg_class, AccessShareLock);
@@ -275,18 +606,27 @@ retry:
 			}
 		}
 
-		/* Sanity checks. */
-		if (!boundspec)
-			elog(ERROR, "missing relpartbound for relation %u", inhrelid);
-		if (!IsA(boundspec, PartitionBoundSpec))
-			elog(ERROR, "invalid relpartbound for relation %u", inhrelid);
+		if (known[i] >= 0)
+		{
+			nknown++;
+			is_default = (known[i] == rec->boundinfo->default_index);
+		}
+		else
+		{
+			/* Sanity checks. */
+			if (!boundspec)
+				elog(ERROR, "missing relpartbound for relation %u", inhrelid);
+			if (!IsA(boundspec, PartitionBoundSpec))
+				elog(ERROR, "invalid relpartbound for relation %u", inhrelid);
+			is_default = boundspec->is_default;
+		}
 
 		/*
 		 * If the PartitionBoundSpec says this is the default partition, its
 		 * OID should match pg_partitioned_table.partdefid; if not, the
 		 * catalog is corrupt.
 		 */
-		if (boundspec->is_default)
+		if (is_default)
 		{
 			Oid			partdefid;
 
@@ -298,7 +638,6 @@ retry:
 
 		/* Save results. */
 		oids[i] = inhrelid;
-		is_leaf[i] = (get_rel_relkind(inhrelid) != RELKIND_PARTITIONED_TABLE);
 		boundspecs[i] = boundspec;
 		++i;
 	}
@@ -307,8 +646,30 @@ retry:
 	 * Create PartitionBoundInfo and mapping, working in the caller's context.
 	 * This could fail, but we haven't done any damage if so.
 	 */
-	if (nparts > 0)
-		boundinfo = partition_bounds_create(boundspecs, nparts, partkey, &mapping);
+	if (nparts > 0 && nknown == nparts && rec->nparts == nparts)
+	{
+		/* No partition was added, removed or changed */
+		boundinfo = rec->boundinfo;
+		mapping = known;
+		PartDescRecordPut(rec);
+	}
+	else
+	{
+		if (nparts > 0)
+		{
+			bool		reusable;
+
+			boundinfo = PartDescCreateBounds(rec, known, nknown, boundspecs,
+											 nparts, partkey, &mapping,
+											 &reusable);
+			if (reusable)
+				PartDescRecordPut(PartDescRecordMake(RelationGetRelid(rel),
+													 items, nparts, mapping,
+													 boundinfo, partkey));
+		}
+		if (rec != NULL)
+			MemoryContextDelete(rec->cxt);
+	}
 
 	/*
 	 * Now build the actual relcache partition descriptor, copying all the

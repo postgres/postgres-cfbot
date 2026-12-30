@@ -1,0 +1,219 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1build s2add s1route
+step s1build: 
+  INSERT INTO pdr_range VALUES (5);
+  INSERT INTO pdr_list VALUES (5);
+  SELECT count(*) FROM pdr_hash;
+
+count
+-----
+    0
+(1 row)
+
+step s2add: 
+  CREATE TABLE pdr_range_x1 PARTITION OF pdr_range FOR VALUES FROM (900) TO (1000);
+  CREATE TABLE pdr_range_x2 PARTITION OF pdr_range FOR VALUES FROM (700) TO (800);
+  CREATE TABLE pdr_range_x3 PARTITION OF pdr_range FOR VALUES FROM (500) TO (600);
+  CREATE TABLE pdr_list_x1 PARTITION OF pdr_list FOR VALUES IN (90);
+  CREATE TABLE pdr_list_x2 PARTITION OF pdr_list FOR VALUES IN (70);
+  CREATE TABLE pdr_list_x3 PARTITION OF pdr_list FOR VALUES IN (50);
+  CREATE TABLE pdr_hash_x31 PARTITION OF pdr_hash FOR VALUES WITH (MODULUS 32, REMAINDER 31);
+  CREATE TABLE pdr_hash_x27 PARTITION OF pdr_hash FOR VALUES WITH (MODULUS 32, REMAINDER 27);
+  CREATE TABLE pdr_hash_x23 PARTITION OF pdr_hash FOR VALUES WITH (MODULUS 32, REMAINDER 23);
+
+step s1route: 
+  INSERT INTO pdr_range VALUES (950), (750), (550), (195);
+  INSERT INTO pdr_list VALUES (90), (70), (50), (19);
+  INSERT INTO pdr_hash SELECT g FROM generate_series(1, 200) g;
+  SELECT tableoid::regclass, a FROM pdr_range WHERE a >= 195 ORDER BY a;
+  SELECT tableoid::regclass, a FROM pdr_list WHERE a >= 19 ORDER BY a;
+  SELECT count(*) FROM pdr_hash;
+  SELECT count(*) FROM pdr_hash WHERE satisfies_hash_partition('pdr_hash'::regclass, 32, 23, a) <> (tableoid = 'pdr_hash_x23'::regclass);
+
+tableoid    |  a
+------------+---
+pdr_range_19|195
+pdr_range_x3|550
+pdr_range_x2|750
+pdr_range_x1|950
+(4 rows)
+
+tableoid   | a
+-----------+--
+pdr_list_19|19
+pdr_list_x3|50
+pdr_list_x2|70
+pdr_list_x1|90
+(4 rows)
+
+count
+-----
+  200
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+
+starting permutation: s1build s2move s1moved s1movedold s1movedcheck
+step s1build: 
+  INSERT INTO pdr_range VALUES (5);
+  INSERT INTO pdr_list VALUES (5);
+  SELECT count(*) FROM pdr_hash;
+
+count
+-----
+    0
+(1 row)
+
+step s2move: 
+  ALTER TABLE pdr_range DETACH PARTITION pdr_range_1;
+  ALTER TABLE pdr_range ATTACH PARTITION pdr_range_1 FOR VALUES FROM (2000) TO (3000);
+
+step s1moved: INSERT INTO pdr_range VALUES (2500);
+step s1movedold: INSERT INTO pdr_range VALUES (15);
+ERROR:  no partition of relation "pdr_range" found for row
+step s1movedcheck: 
+  SELECT tableoid::regclass, a FROM pdr_range WHERE a IN (15, 2500) ORDER BY a;
+
+tableoid   |   a
+-----------+----
+pdr_range_1|2500
+(1 row)
+
+
+starting permutation: s1both s2reparent s1reparented s2rebound s1rebound
+step s1both: 
+  SELECT count(*) FROM pdr_range;
+  SELECT count(*) FROM pdr_range2;
+
+count
+-----
+    0
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step s2reparent: 
+  ALTER TABLE pdr_range DETACH PARTITION pdr_range_1;
+  ALTER TABLE pdr_range2 ATTACH PARTITION pdr_range_1 FOR VALUES FROM (10) TO (20);
+
+step s1reparented: 
+  INSERT INTO pdr_range2 VALUES (15);
+  SELECT count(*) FROM pdr_range;
+  SELECT tableoid::regclass, a FROM pdr_range2 ORDER BY a;
+
+count
+-----
+    0
+(1 row)
+
+tableoid   | a
+-----------+--
+pdr_range_1|15
+(1 row)
+
+step s2rebound: 
+  ALTER TABLE pdr_range2 DETACH PARTITION pdr_range_1;
+  DELETE FROM pdr_range_1;
+  ALTER TABLE pdr_range2 ATTACH PARTITION pdr_range_1 FOR VALUES FROM (3000) TO (4000);
+
+step s1rebound: 
+  INSERT INTO pdr_range2 VALUES (3500);
+  SELECT tableoid::regclass, a FROM pdr_range2 ORDER BY a;
+
+tableoid   |   a
+-----------+----
+pdr_range_1|3500
+(1 row)
+
+
+starting permutation: s1both s2reparent s1range2only s2back s1back s2moveempty s1moved s1movedcheck
+step s1both: 
+  SELECT count(*) FROM pdr_range;
+  SELECT count(*) FROM pdr_range2;
+
+count
+-----
+    0
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step s2reparent: 
+  ALTER TABLE pdr_range DETACH PARTITION pdr_range_1;
+  ALTER TABLE pdr_range2 ATTACH PARTITION pdr_range_1 FOR VALUES FROM (10) TO (20);
+
+step s1range2only: INSERT INTO pdr_range2 VALUES (15);
+step s2back: 
+  ALTER TABLE pdr_range2 DETACH PARTITION pdr_range_1;
+  ALTER TABLE pdr_range ATTACH PARTITION pdr_range_1 FOR VALUES FROM (10) TO (20);
+
+step s1back: 
+  SELECT count(*) FROM pdr_range;
+  SELECT count(*) FROM pdr_range2;
+
+count
+-----
+    1
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step s2moveempty: 
+  ALTER TABLE pdr_range DETACH PARTITION pdr_range_1;
+  DELETE FROM pdr_range_1;
+  ALTER TABLE pdr_range ATTACH PARTITION pdr_range_1 FOR VALUES FROM (2000) TO (3000);
+
+step s1moved: INSERT INTO pdr_range VALUES (2500);
+step s1movedcheck: 
+  SELECT tableoid::regclass, a FROM pdr_range WHERE a IN (15, 2500) ORDER BY a;
+
+tableoid   |   a
+-----------+----
+pdr_range_1|2500
+(1 row)
+
+
+starting permutation: s1both s2drop s1begin s2lock s1commit s2unlock s1count
+step s1both: 
+  SELECT count(*) FROM pdr_range;
+  SELECT count(*) FROM pdr_range2;
+
+count
+-----
+    0
+(1 row)
+
+count
+-----
+    0
+(1 row)
+
+step s2drop: DROP TABLE pdr_range;
+step s1begin: 
+  BEGIN;
+  SET LOCAL lock_timeout = '10ms';
+  INSERT INTO pdr_plain VALUES (1);
+
+step s2lock: BEGIN; LOCK TABLE pg_class IN ACCESS EXCLUSIVE MODE;
+step s1commit: COMMIT;
+step s2unlock: COMMIT;
+step s1count: SELECT count(*) FROM pdr_plain;
+count
+-----
+    1
+(1 row)
+

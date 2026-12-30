@@ -2188,10 +2188,14 @@ ParserState
 PartClauseInfo
 PartClauseMatchStatus
 PartClauseTarget
+PartDescRecord
+PartDescRecordEntry
+PartDescRecordItem
 PartialFileSetState
 PartitionBoundInfo
 PartitionBoundInfoData
 PartitionBoundSpec
+PartitionBoundsHint
 PartitionCmd
 PartitionDesc
 PartitionDescData
