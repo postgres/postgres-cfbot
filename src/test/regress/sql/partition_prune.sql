@@ -1611,3 +1611,47 @@ select * from (select a, b from phv_boolpart) t
   group by grouping sets (a, b);
 
 drop table phv_boolpart;
+
+-- Initial pruning keeps only the second partition.  Route rows to the
+-- third partition, whose columns are in a different physical order.
+create table prune_move (pkey int, payload int) partition by list (pkey);
+create table prune_move_1 partition of prune_move for values in (1);
+create table prune_move_2 partition of prune_move for values in (2);
+create table prune_move_3 (payload int, pkey int);
+alter table prune_move attach partition prune_move_3 for values in (3);
+insert into prune_move values (2, 20);
+
+prepare prune_move_update(int) as
+  update prune_move set pkey = 3 where pkey = $1
+  returning pkey, payload;
+execute prune_move_update(2);
+deallocate prune_move_update;
+
+prepare prune_move_merge(int, int) as
+  merge into prune_move t using (values (30)) s(payload)
+  on t.pkey = $1 and t.payload = s.payload
+  when not matched then insert values ($2, s.payload)
+  returning t.pkey, t.payload;
+execute prune_move_merge(2, 3);
+deallocate prune_move_merge;
+drop table prune_move;
+
+-- The pruned partition has a dropped column, so its UPDATE target column
+-- number is invalid for the first initialized partition.
+create table md (pkey int, payload text) partition by list (pkey);
+create table md_1 (d1 int, pkey int, payload text);
+alter table md_1 drop column d1;
+alter table md attach partition md_1 for values in (1);
+create table md_2 partition of md for values in (2);
+create table md_3 (payload text, pkey int);
+alter table md attach partition md_3 for values in (3);
+insert into md values (2, 'two');
+prepare m_md(int, int) as
+  merge into md t using (values ('three')) s(payload)
+  on t.pkey = $1 and t.payload = s.payload
+  when matched then update set payload = s.payload
+  when not matched then insert values ($2, s.payload)
+  returning t.pkey, t.payload;
+execute m_md(2, 3);
+deallocate m_md;
+drop table md;

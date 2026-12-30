@@ -27,7 +27,4 @@ extern ModifyTableState *ExecInitModifyTable(ModifyTable *node, EState *estate, 
 extern void ExecEndModifyTable(ModifyTableState *node);
 extern void ExecReScanModifyTable(ModifyTableState *node);
 
-extern void ExecInitMergeTupleSlots(ModifyTableState *mtstate,
-									ResultRelInfo *resultRelInfo);
-
 #endif							/* NODEMODIFYTABLE_H */
