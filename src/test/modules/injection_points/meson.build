@@ -30,6 +30,7 @@ injection_points_isolation = [
   'basic',
   'brin_summarize_insert',
   'inplace',
+  'partition-desc-build',
   'reindex_concurrently_deferred',
   'reindex_concurrently_toast',
   'repack',

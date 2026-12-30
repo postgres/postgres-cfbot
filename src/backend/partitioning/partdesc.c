@@ -24,6 +24,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/hsearch.h"
+#include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -498,6 +499,8 @@ retry:
 		HeapTuple	tuple;
 		PartitionBoundSpec *boundspec = NULL;
 		bool		is_default;
+
+		INJECTION_POINT("partition-desc-read-bound", NULL);
 
 		known[i] = -1;
 		items[i].partoid = inhrelid;

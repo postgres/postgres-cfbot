@@ -1,0 +1,164 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1error s2touch s1insert s1rollback s1detach s1records s1insert s1records s2check
+step s1error: 
+	SELECT count(*) FROM pdb;
+	SELECT FROM injection_points_attach('partition-desc-read-bound', 'error');
+
+count
+-----
+    0
+(1 row)
+
+step s2touch: 
+	ALTER TABLE pdb1 SET (fillfactor = 50);
+	ALTER TABLE pdb ALTER a SET STATISTICS 10;
+
+step s1insert: 
+	BEGIN ISOLATION LEVEL REPEATABLE READ;
+	INSERT INTO pdb VALUES (25);
+	COMMIT;
+
+ERROR:  error triggered for injection point partition-desc-read-bound
+step s1rollback: ROLLBACK;
+step s1detach: SELECT FROM injection_points_detach('partition-desc-read-bound');
+step s1records: 
+	SELECT count(*) FROM pg_backend_memory_contexts
+	  WHERE name = 'partition descriptor record';
+
+count
+-----
+    0
+(1 row)
+
+step s1insert: 
+	BEGIN ISOLATION LEVEL REPEATABLE READ;
+	INSERT INTO pdb VALUES (25);
+	COMMIT;
+
+step s1records: 
+	SELECT count(*) FROM pg_backend_memory_contexts
+	  WHERE name = 'partition descriptor record';
+
+count
+-----
+    1
+(1 row)
+
+step s2check: SELECT count(*) FROM pdb3;
+count
+-----
+    1
+(1 row)
+
+
+starting permutation: s2use s3pid s3detach s2cancel s2commit s1first s2touch s2begin s3xid s1insert s2move s3wake s1rollback s1again s2check
+step s2use: BEGIN; SELECT count(*) FROM pdb;
+count
+-----
+    0
+(1 row)
+
+step s3pid: INSERT INTO pdb_pid VALUES (pg_backend_pid());
+step s3detach: ALTER TABLE pdb DETACH PARTITION pdb3 CONCURRENTLY; <waiting ...>
+step s2cancel: SELECT pg_cancel_backend(pid), pg_sleep(0.01) FROM pdb_pid;
+pg_cancel_backend|pg_sleep
+-----------------+--------
+t                |        
+(1 row)
+
+step s3detach: <... completed>
+ERROR:  canceling statement due to user request
+step s2commit: COMMIT; TRUNCATE pdb_pid;
+step s1first: 
+	BEGIN ISOLATION LEVEL REPEATABLE READ;
+	INSERT INTO pdb VALUES (25);
+	ROLLBACK;
+	INSERT INTO pdb_pid VALUES (pg_backend_pid());
+	SELECT FROM injection_points_attach('partition-desc-read-bound', 'wait');
+
+step s2touch: 
+	ALTER TABLE pdb1 SET (fillfactor = 50);
+	ALTER TABLE pdb ALTER a SET STATISTICS 10;
+
+step s2begin: BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1 AS snap;
+snap
+----
+   1
+(1 row)
+
+step s3xid: SELECT pg_current_xact_id() IS NOT NULL AS assigned;
+assigned
+--------
+t       
+(1 row)
+
+step s1insert: 
+	BEGIN ISOLATION LEVEL REPEATABLE READ;
+	INSERT INTO pdb VALUES (25);
+	COMMIT;
+ <waiting ...>
+step s2move: 
+	ALTER TABLE pdb DETACH PARTITION pdb3 FINALIZE;
+	ALTER TABLE pdb ATTACH PARTITION pdb3 FOR VALUES FROM (200) TO (300);
+	DO $$
+	BEGIN
+		FOR i IN 1..1000 LOOP
+			EXECUTE format('CREATE TABLE pdb_flood.t%s (a int, b text)', i);
+		END LOOP;
+	END
+	$$;
+	COMMIT;
+
+step s3wake: 
+	SELECT FROM injection_points_detach('partition-desc-read-bound');
+	SELECT FROM injection_points_wakeup('partition-desc-read-bound');
+
+step s1insert: <... completed>
+ERROR:  no partition of relation "pdb" found for row
+step s1rollback: ROLLBACK;
+step s1again: INSERT INTO pdb VALUES (26);
+ERROR:  no partition of relation "pdb" found for row
+step s2check: SELECT count(*) FROM pdb3;
+count
+-----
+    0
+(1 row)
+
+
+starting permutation: s1temp s1first s2touch s1insert s2terminate s2check
+step s1temp: CREATE TEMP TABLE pdb_temp (a int);
+step s1first: 
+	BEGIN ISOLATION LEVEL REPEATABLE READ;
+	INSERT INTO pdb VALUES (25);
+	ROLLBACK;
+	INSERT INTO pdb_pid VALUES (pg_backend_pid());
+	SELECT FROM injection_points_attach('partition-desc-read-bound', 'wait');
+
+step s2touch: 
+	ALTER TABLE pdb1 SET (fillfactor = 50);
+	ALTER TABLE pdb ALTER a SET STATISTICS 10;
+
+step s1insert: 
+	BEGIN ISOLATION LEVEL REPEATABLE READ;
+	INSERT INTO pdb VALUES (25);
+	COMMIT;
+ <waiting ...>
+step s2terminate: SELECT pg_terminate_backend(pid, 10000) FROM pdb_pid;
+pg_terminate_backend
+--------------------
+t                   
+(1 row)
+
+step s1insert: <... completed>
+FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+
+step s2check: SELECT count(*) FROM pdb3;
+count
+-----
+    0
+(1 row)
+
