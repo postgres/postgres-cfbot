@@ -633,6 +633,8 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
 
 		/* We're switching to a new heap block, so count it */
 		hscan->xs_blkswitch_count++;
+		if (index_only && scan->instrument)
+			scan->instrument->ntableblockfetches++;
 
 		/*
 		 * Drop the slot's pin on the old heap block (if any) before we pin
