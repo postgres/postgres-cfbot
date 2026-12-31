@@ -29,6 +29,7 @@ test_install_data += files(
 injection_points_isolation = [
   'basic',
   'brin_summarize_insert',
+  'cic_reset_unique',
   'inplace',
   'reindex_concurrently_deferred',
   'reindex_concurrently_toast',
@@ -67,6 +68,7 @@ tests += {
       'portal_bind',
       'reindex_conc',
       'vacuum',
+      'cic_reset_snapshots',
     ],
     'regress_args': ['--dlpath', meson.project_build_root() / 'src/test/regress'],
     # The injection points are cluster-wide, so disable installcheck
