@@ -37,6 +37,7 @@
 #include "catalog/pg_enum.h"
 #include "catalog/storage.h"
 #include "commands/async.h"
+#include "commands/explain_running.h"
 #include "commands/tablecmds.h"
 #include "commands/trigger.h"
 #include "common/pg_prng.h"
@@ -218,6 +219,7 @@ typedef struct TransactionStateData
 	bool		parallelChildXact;	/* is any parent transaction parallel? */
 	bool		chain;			/* start a new block after this one */
 	bool		topXidLogged;	/* for a subxact: is top-level XID logged? */
+	QueryDesc  *queryDesc;		/* my current QueryDesc */
 	struct TransactionStateData *parent;	/* back link to parent */
 } TransactionStateData;
 
@@ -251,6 +253,7 @@ static TransactionStateData TopTransactionStateData = {
 	.state = TRANS_DEFAULT,
 	.blockState = TBLOCK_DEFAULT,
 	.topXidLogged = false,
+	.queryDesc = NULL,
 };
 
 /*
@@ -936,6 +939,27 @@ GetCurrentTransactionNestLevel(void)
 	return s->nestingLevel;
 }
 
+/*
+ * SetCurrentQueryDesc
+ */
+void
+SetCurrentQueryDesc(QueryDesc *queryDesc)
+{
+	TransactionState s = CurrentTransactionState;
+
+	s->queryDesc = queryDesc;
+}
+
+/*
+ * GetCurrentQueryDesc
+ */
+QueryDesc *
+GetCurrentQueryDesc(void)
+{
+	TransactionState s = CurrentTransactionState;
+
+	return s->queryDesc;
+}
 
 /*
  *	TransactionIdIsCurrentTransactionId
@@ -2969,6 +2993,13 @@ AbortTransaction(void)
 
 	/* Reset snapshot export state. */
 	SnapBuildResetExportedSnapshotState();
+
+	/*
+	 * Reset current QueryDesc, and discard any unfulfilled plan logging
+	 * request since no query is executing any longer.
+	 */
+	SetCurrentQueryDesc(NULL);
+	LogQueryPlanAtExecutorExit(NULL);
 
 	/*
 	 * If this xact has started any unfinished parallel operation, clean up
@@ -5433,6 +5464,15 @@ AbortSubTransaction(void)
 	 */
 
 	/*
+	 * Revert to the parent's QueryDesc, since this subxact's QueryDesc may
+	 * point to executor state already freed by AtSubAbort_Portals(). Then
+	 * hand any unfulfilled plan logging request over to the query running in
+	 * the parent transaction level, if any; otherwise discard it.
+	 */
+	SetCurrentQueryDesc(s->parent->queryDesc);
+	LogQueryPlanAtExecutorExit(s->parent->queryDesc);
+
+	/*
 	 * If this subxact has started any unfinished parallel operation, clean up
 	 * its workers and exit parallel mode.  Don't warn about leaked resources.
 	 */
@@ -5587,6 +5627,12 @@ PushTransaction(void)
 	s->parallelModeLevel = 0;
 	s->parallelChildXact = (p->parallelModeLevel != 0 || p->parallelChildXact);
 	s->topXidLogged = false;
+
+	/*
+	 * Inherit the outer query's descriptor so plan logging can still see it
+	 * after entering the subtransaction, before any inner query starts.
+	 */
+	s->queryDesc = p->queryDesc;
 
 	CurrentTransactionState = s;
 
