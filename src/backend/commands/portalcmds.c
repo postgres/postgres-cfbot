@@ -303,12 +303,33 @@ PortalCleanup(Portal portal)
 
 			/* We must make the portal's resource owner current */
 			saveResourceOwner = CurrentResourceOwner;
-			if (portal->resowner)
-				CurrentResourceOwner = portal->resowner;
+			PG_TRY();
+			{
+				if (portal->resowner)
+					CurrentResourceOwner = portal->resowner;
 
-			ExecutorFinish(queryDesc);
-			ExecutorEnd(queryDesc);
-			FreeQueryDesc(queryDesc);
+				ExecutorFinish(queryDesc);
+				ExecutorEnd(queryDesc);
+				FreeQueryDesc(queryDesc);
+			}
+			PG_CATCH();
+			{
+				/*
+				 * The portal no longer has a usable executor, so it must not
+				 * stay READY: if the error is confined to a subtransaction,
+				 * an outer-level portal would survive and could be run or
+				 * held again.  Mark it failed, and note that it was used in
+				 * this subtransaction so that AtSubAbort_Portals releases its
+				 * remaining resources.
+				 */
+				portal->activeSubid = GetCurrentSubTransactionId();
+				MarkPortalFailed(portal);
+
+				CurrentResourceOwner = saveResourceOwner;
+
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
 
 			CurrentResourceOwner = saveResourceOwner;
 		}
