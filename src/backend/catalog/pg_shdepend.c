@@ -433,8 +433,8 @@ changeDependencyOnTablespace(Oid classId, Oid objectId, Oid newTablespaceId)
 	else
 		shdepDropDependency(sdepRel,
 							classId, objectId, 0, true,
-							InvalidOid, InvalidOid,
-							SHARED_DEPENDENCY_INVALID);
+							TableSpaceRelationId, InvalidOid,
+							SHARED_DEPENDENCY_TABLESPACE);
 
 	table_close(sdepRel, RowExclusiveLock);
 }
