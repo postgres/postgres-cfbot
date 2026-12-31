@@ -803,13 +803,29 @@ clause_selectivity_ext(PlannerInfo *root,
 	}
 	else if (is_notclause(clause))
 	{
+		Node	   *arg = (Node *) get_notclausearg((Expr *) clause);
+
 		/* inverse of the selectivity of the underlying clause */
 		s1 = 1.0 - clause_selectivity_ext(root,
-										  (Node *) get_notclausearg((Expr *) clause),
+										  arg,
 										  varRelid,
 										  jointype,
 										  sjinfo,
 										  use_extended_stats);
+
+		/*
+		 * "x IS NOT DISTINCT FROM y" is NOT of a DistinctExpr.  As a semijoin
+		 * or antijoin clause, its estimate so far is that of "x = y", the
+		 * fraction of outer rows having a non-null match.  Add the outer rows
+		 * whose input is null and that can match an inner null.
+		 */
+		if (IsA(arg, DistinctExpr) &&
+			treat_as_join_clause(root, arg, rinfo, varRelid, sjinfo) &&
+			(sjinfo->jointype == JOIN_SEMI || sjinfo->jointype == JOIN_ANTI))
+		{
+			s1 += distinctnullsel(root, ((DistinctExpr *) arg)->args, sjinfo);
+			CLAMP_PROBABILITY(s1);
+		}
 	}
 	else if (is_andclause(clause))
 	{
@@ -860,11 +876,22 @@ clause_selectivity_ext(PlannerInfo *root,
 		/*
 		 * DistinctExpr has the same representation as OpExpr, but the
 		 * contained operator is "=" not "<>", so we must negate the result.
-		 * This estimation method doesn't give the right behavior for nulls,
-		 * but it's better than doing nothing.
+		 * First add the fraction of rows having both inputs null, which "="
+		 * does not count.  We don't do that for semijoins and antijoins,
+		 * where the "=" estimate is not a fraction of row pairs; see the NOT
+		 * case above for those.
 		 */
 		if (IsA(clause, DistinctExpr))
+		{
+			if (sjinfo == NULL ||
+				(sjinfo->jointype != JOIN_SEMI &&
+				 sjinfo->jointype != JOIN_ANTI))
+			{
+				s1 += distinctnullsel(root, opclause->args, sjinfo);
+				CLAMP_PROBABILITY(s1);
+			}
 			s1 = 1.0 - s1;
+		}
 	}
 	else if (is_funcclause(clause))
 	{
