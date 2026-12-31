@@ -691,6 +691,29 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 															&loccontext);
 						}
 						break;
+					case T_JsonExpr:
+						{
+							/*
+							 * A JsonExpr's collation is determined solely by
+							 * its RETURNING type.  The context item, path
+							 * specification, PASSING arguments and ON EMPTY /
+							 * ON ERROR expressions don't contribute to it, so
+							 * process each of them independently.
+							 */
+							JsonExpr   *expr = (JsonExpr *) node;
+
+							assign_expr_collations(context->pstate,
+												   expr->formatted_expr);
+							assign_expr_collations(context->pstate,
+												   expr->path_spec);
+							assign_list_collations(context->pstate,
+												   expr->passing_values);
+							assign_expr_collations(context->pstate,
+												   (Node *) expr->on_empty);
+							assign_expr_collations(context->pstate,
+												   (Node *) expr->on_error);
+						}
+						break;
 					default:
 
 						/*
