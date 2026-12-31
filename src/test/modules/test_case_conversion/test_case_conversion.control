@@ -1,0 +1,4 @@
+comment = 'tests for caller-buffer case conversion'
+default_version = '1.0'
+module_pathname = '$libdir/test_case_conversion'
+relocatable = true

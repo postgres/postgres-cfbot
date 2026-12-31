@@ -810,17 +810,19 @@ icu_to_uchar(UChar **buff_uchar, const char *buff, size_t nbytes)
 /*
  * Convert a string of UChars into the database encoding.
  *
- * The source string at buff_uchar is of length len_uchar (it needn't be
- * nul-terminated)
+ * The source string at buff_uchar is of length len_uchar
+ * (it needn't be nul-terminated)
  *
- * If the result length is less than destsize, the NUL-terminated result is
- * stored in dest. Otherwise the contents of dest are undefined.
+ * The function's result is the number of bytes generated (not counting
+ * nul).  If destsize is greater than that length, the result is
+ * nul-terminated; an exactly-sized destination contains only result bytes.
  */
 static size_t
 icu_from_uchar(char *dest, size_t destsize, const UChar *buff_uchar, int32_t len_uchar)
 {
 	UErrorCode	status;
 	int32_t		len_result;
+	int32_t		dest_capacity;
 
 	init_icu_converter();
 
@@ -832,14 +834,16 @@ icu_from_uchar(char *dest, size_t destsize, const UChar *buff_uchar, int32_t len
 				(errmsg("%s failed: %s", "ucnv_fromUChars",
 						u_errorName(status))));
 
-	if (len_result + 1 > destsize)
+	if (len_result > destsize)
 		return len_result;
 
+	dest_capacity = len_result;
+	if (len_result < destsize)
+		dest_capacity++;
 	status = U_ZERO_ERROR;
-	len_result = ucnv_fromUChars(icu_converter, dest, len_result + 1,
+	len_result = ucnv_fromUChars(icu_converter, dest, dest_capacity,
 								 buff_uchar, len_uchar, &status);
-	if (U_FAILURE(status) ||
-		status == U_STRING_NOT_TERMINATED_WARNING)
+	if (U_FAILURE(status))
 		ereport(ERROR,
 				(errmsg("%s failed: %s", "ucnv_fromUChars",
 						u_errorName(status))));

@@ -49,15 +49,31 @@ Datum
 lower(PG_FUNCTION_ARGS)
 {
 	text	   *in_string = PG_GETARG_TEXT_PP(0);
-	char	   *out_string;
+	const char *src = VARDATA_ANY(in_string);
+	size_t		srclen = VARSIZE_ANY_EXHDR(in_string);
+	size_t		dstsize = srclen;
 	text	   *result;
+	size_t		needed;
 
-	out_string = str_tolower(VARDATA_ANY(in_string),
-							 VARSIZE_ANY_EXHDR(in_string),
+	result = palloc(VARHDRSZ + dstsize);
+	needed = str_tolower_buf(VARDATA(result), dstsize, src, srclen,
 							 PG_GET_COLLATION());
-	result = cstring_to_text(out_string);
-	pfree(out_string);
 
+	if (needed > MaxAllocSize - VARHDRSZ)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("result of lower() is too large")));
+
+	if (needed > dstsize)
+	{
+		dstsize = needed;
+		result = repalloc(result, VARHDRSZ + dstsize);
+		needed = str_tolower_buf(VARDATA(result), dstsize, src, srclen,
+								 PG_GET_COLLATION());
+		Assert(needed <= dstsize);
+	}
+
+	SET_VARSIZE(result, VARHDRSZ + needed);
 	PG_RETURN_TEXT_P(result);
 }
 
@@ -80,15 +96,31 @@ Datum
 upper(PG_FUNCTION_ARGS)
 {
 	text	   *in_string = PG_GETARG_TEXT_PP(0);
-	char	   *out_string;
+	const char *src = VARDATA_ANY(in_string);
+	size_t		srclen = VARSIZE_ANY_EXHDR(in_string);
+	size_t		dstsize = srclen;
 	text	   *result;
+	size_t		needed;
 
-	out_string = str_toupper(VARDATA_ANY(in_string),
-							 VARSIZE_ANY_EXHDR(in_string),
+	result = palloc(VARHDRSZ + dstsize);
+	needed = str_toupper_buf(VARDATA(result), dstsize, src, srclen,
 							 PG_GET_COLLATION());
-	result = cstring_to_text(out_string);
-	pfree(out_string);
 
+	if (needed > MaxAllocSize - VARHDRSZ)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("result of upper() is too large")));
+
+	if (needed > dstsize)
+	{
+		dstsize = needed;
+		result = repalloc(result, VARHDRSZ + dstsize);
+		needed = str_toupper_buf(VARDATA(result), dstsize, src, srclen,
+								 PG_GET_COLLATION());
+		Assert(needed <= dstsize);
+	}
+
+	SET_VARSIZE(result, VARHDRSZ + needed);
 	PG_RETURN_TEXT_P(result);
 }
 

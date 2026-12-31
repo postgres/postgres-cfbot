@@ -23,6 +23,16 @@ extern char *str_toupper(const char *buff, size_t nbytes, Oid collid);
 extern char *str_initcap(const char *buff, size_t nbytes, Oid collid);
 extern char *str_casefold(const char *buff, size_t nbytes, Oid collid);
 
+/*
+ * Return the required result length, excluding NUL.  NUL-terminate the
+ * result only when that length is less than dstsize.  If the returned length
+ * exceeds dstsize, the contents of dst must not be used.
+ */
+extern size_t str_tolower_buf(char *dst, size_t dstsize,
+							  const char *src, size_t srclen, Oid collid);
+extern size_t str_toupper_buf(char *dst, size_t dstsize,
+							  const char *src, size_t srclen, Oid collid);
+
 extern char *asc_tolower(const char *buff, size_t nbytes);
 extern char *asc_toupper(const char *buff, size_t nbytes);
 extern char *asc_initcap(const char *buff, size_t nbytes);
