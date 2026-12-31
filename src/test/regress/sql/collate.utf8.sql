@@ -11,6 +11,13 @@ SELECT getdatabaseencoding() <> 'UTF8' AS skip_test \gset
 
 SET client_encoding TO UTF8;
 
+-- These UTF-8 literals exercise the byte-oriented BMH path directly.
+SELECT val LIKE '%αβγ%' AS greek_match,
+       val LIKE '%猫犬鳥%' AS cjk_match
+FROM (VALUES ('xαβγx'), ('x猫犬鳥x'), ('xαβ犬x')) AS v(val)
+ORDER BY val COLLATE "C";
+
+
 --
 -- Test builtin "C"
 --
