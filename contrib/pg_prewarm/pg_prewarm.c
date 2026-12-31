@@ -16,6 +16,8 @@
 #include <unistd.h>
 
 #include "access/relation.h"
+#include "access/toast_internals.h"
+#include "catalog/dependency.h"
 #include "catalog/index.h"
 #include "fmgr.h"
 #include "miscadmin.h"
@@ -44,6 +46,9 @@ typedef enum
 
 static PGIOAlignedBlock blockbuffer;
 
+static int64 prewarm_relation(Relation rel, PrewarmType ptype,
+							  ForkNumber forkNumber, int64 first_block, int64 last_block);
+
 /*
  * pg_prewarm(regclass, mode text, fork text,
  *			  first_block int8, last_block int8)
@@ -51,10 +56,12 @@ static PGIOAlignedBlock blockbuffer;
  * The first argument is the relation to be prewarmed; the second controls
  * how prewarming is done; legal options are 'prefetch', 'read', and 'buffer'.
  * The third is the name of the relation fork to be prewarmed.  The fourth
- * and fifth arguments specify the first and last block to be prewarmed.
- * If the fourth argument is NULL, it will be taken as 0; if the fifth argument
- * is NULL, it will be taken as the number of blocks in the relation.  The
- * return value is the number of blocks successfully prewarmed.
+ * and fifth arguments specify the first and last block to be prewarmed.  The
+ * sixth argument specifies whether to prewarm the relation's TOAST table and
+ * its indexes together.  If the fourth argument is NULL, it will be taken as 0;
+ * if the fifth argument is NULL, it will be taken as the number of blocks in
+ * the relation.  The return value is the number of blocks successfully
+ * prewarmed.
  */
 Datum
 pg_prewarm(PG_FUNCTION_ARGS)
@@ -64,9 +71,9 @@ pg_prewarm(PG_FUNCTION_ARGS)
 	text	   *type;
 	int64		first_block;
 	int64		last_block;
+	bool		include_toast;
 	int64		nblocks;
 	int64		blocks_done = 0;
-	int64		block;
 	Relation	rel;
 	ForkNumber	forkNumber;
 	char	   *forkString;
@@ -111,8 +118,8 @@ pg_prewarm(PG_FUNCTION_ARGS)
 	forkNumber = forkname_to_number(forkString);
 
 	/*
-	 * Open relation and check privileges.  If the relation is an index, we
-	 * must check the privileges on its parent table instead.
+	 * Open relation and check privileges.  If the relation is an index or
+	 * TOAST table, we must check the privileges on its parent table instead.
 	 */
 	relkind = get_rel_relkind(relOid);
 	if (relkind == RELKIND_INDEX ||
@@ -123,6 +130,21 @@ pg_prewarm(PG_FUNCTION_ARGS)
 		/* Lock table before index to avoid deadlock. */
 		if (OidIsValid(privOid))
 			LockRelationOid(privOid, AccessShareLock);
+	}
+	else if (relkind == RELKIND_TOASTVALUE)
+	{
+		privOid = ToastGetRelation(relOid);
+
+		/*
+		 * Lock table before TOAST table to avoid deadlock.
+		 * Note most objects created during initdb don't have pg_depend entries,
+		 * so we can't find the owning table.  Fall back to checking privileges
+		 * on the TOAST table.
+		 */
+		if (OidIsValid(privOid))
+			LockRelationOid(privOid, AccessShareLock);
+		else
+			privOid = relOid;
 	}
 	else
 		privOid = relOid;
@@ -135,16 +157,28 @@ pg_prewarm(PG_FUNCTION_ARGS)
 	 * with the wrong parent table OID, in which case we must ERROR.  It's
 	 * possible that such a race would change the outcome of
 	 * get_rel_relkind(), too, but the worst case scenario there is that we'll
-	 * check privileges on the index instead of its parent table, which isn't
-	 * too terrible.
+	 * check privileges on the index or TOAST table instead of its parent
+	 * table, which isn't too terrible.
 	 */
-	if (!OidIsValid(privOid) ||
-		(privOid != relOid &&
-		 privOid != IndexGetRelation(relOid, true)))
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_TABLE),
-				 errmsg("could not find parent table of index \"%s\"",
-						RelationGetRelationName(rel))));
+	if (relkind == RELKIND_INDEX ||
+		relkind == RELKIND_PARTITIONED_INDEX)
+	{
+		if (!OidIsValid(privOid) ||
+			privOid != IndexGetRelation(relOid, true))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_TABLE),
+					 errmsg("could not find parent table of index \"%s\"",
+							RelationGetRelationName(rel))));
+	}
+	else if (relkind == RELKIND_TOASTVALUE)
+	{
+		if (privOid != relOid &&
+			privOid != ToastGetRelation(relOid))
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_TABLE),
+					 errmsg("could not find parent table of TOAST table \"%s\"",
+							RelationGetRelationName(rel))));
+	}
 
 	aclresult = pg_class_aclcheck(privOid, GetUserId(), ACL_SELECT);
 	if (aclresult != ACLCHECK_OK)
@@ -190,7 +224,90 @@ pg_prewarm(PG_FUNCTION_ARGS)
 							(nblocks - 1))));
 	}
 
+	if (PG_ARGISNULL(5))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("include_toast cannot be null")));
+	include_toast = PG_GETARG_BOOL(5);
+
+	if (include_toast)
+	{
+		/*
+		 * We don't check relkind here.  Relations that cannot have a TOAST
+		 * table just have InvalidOid in reltoastrelid, so the TOAST
+		 * processing below is simply a no-op for them.
+		 */
+
+		if (forkNumber != MAIN_FORKNUM)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("include_toast can only be used with the \"main\" fork")));
+
+		if (!PG_ARGISNULL(3) || !PG_ARGISNULL(4))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("include_toast cannot be used with first_block or last_block")));
+	}
+
 	/* Now we're ready to do the real work. */
+	blocks_done = prewarm_relation(rel, ptype, forkNumber, first_block,
+								   last_block);
+
+	if (include_toast && OidIsValid(rel->rd_rel->reltoastrelid))
+	{
+		Relation	toastrel;
+		Relation   *toastidxs;
+		int			num_indexes;
+
+		/* lock order: parent (already held) -> TOAST -> its indexes */
+		toastrel = relation_open(rel->rd_rel->reltoastrelid, AccessShareLock);
+		toast_open_indexes(toastrel, AccessShareLock, &toastidxs, &num_indexes);
+
+		nblocks = RelationGetNumberOfBlocksInFork(toastrel, MAIN_FORKNUM);
+		blocks_done += prewarm_relation(toastrel, ptype, MAIN_FORKNUM,
+										0, nblocks - 1);
+
+		/*
+		 * During REINDEX CONCURRENTLY, multiple valid TOAST indexes can exist.
+		 * It's unlikely that pg_prewarm runs during reindex, but if this
+		 * happens, we prewarm all valid indexes.  A TOAST index is much smaller
+		 * than its TOAST table, so this should be fine.
+		 */
+		for (int i = 0; i < num_indexes; i++)
+		{
+			if (!toastidxs[i]->rd_index->indisvalid)
+				continue;
+			nblocks = RelationGetNumberOfBlocksInFork(toastidxs[i], MAIN_FORKNUM);
+			blocks_done += prewarm_relation(toastidxs[i], ptype, MAIN_FORKNUM,
+											0, nblocks - 1);
+		}
+
+		toast_close_indexes(toastidxs, num_indexes, AccessShareLock);
+		relation_close(toastrel, AccessShareLock);
+	}
+
+	/* Close relation, release locks. */
+	relation_close(rel, AccessShareLock);
+
+	if (privOid != relOid)
+		UnlockRelationOid(privOid, AccessShareLock);
+
+	PG_RETURN_INT64(blocks_done);
+}
+
+/*
+ * prewarm_relation
+ *
+ * 	The workhorse function for pg_prewarm().  The caller is responsible for
+ * 	opening and closing the relation.
+ */
+static int64
+prewarm_relation(Relation rel, PrewarmType ptype, ForkNumber forkNumber,
+				 int64 first_block, int64 last_block)
+{
+	int64		blocks_done = 0;
+	int64		block;
+
 	if (ptype == PREWARM_PREFETCH)
 	{
 #ifdef USE_PREFETCH
@@ -270,12 +387,5 @@ pg_prewarm(PG_FUNCTION_ARGS)
 		Assert(read_stream_next_buffer(stream, NULL) == InvalidBuffer);
 		read_stream_end(stream);
 	}
-
-	/* Close relation, release locks. */
-	relation_close(rel, AccessShareLock);
-
-	if (privOid != relOid)
-		UnlockRelationOid(privOid, AccessShareLock);
-
-	PG_RETURN_INT64(blocks_done);
+	return blocks_done;
 }

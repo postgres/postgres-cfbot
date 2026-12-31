@@ -25,7 +25,8 @@
 <synopsis>
 pg_prewarm(regclass, mode text default 'buffer', fork text default 'main',
            first_block int8 default null,
-           last_block int8 default null) RETURNS int8
+           last_block int8 default null,
+           include_toast bool default false) RETURNS int8
 </synopsis>
 
   <para>
@@ -35,8 +36,12 @@ pg_prewarm(regclass, mode text default 'buffer', fork text default 'main',
    The fourth argument is the first block number to prewarm
    (<literal>NULL</literal> is accepted as a synonym for zero).  The fifth
    argument is the last block number to prewarm (<literal>NULL</literal>
-   means prewarm through the last block in the relation).  The return value
-   is the number of blocks prewarmed.
+   means prewarm through the last block in the relation).  The sixth argument
+   specifies whether to prewarm the relation's TOAST table and its indexes
+   together.  A <literal>true</literal> value can only be used with the
+   <literal>main</literal> fork, and requires the fourth and fifth arguments to
+   be <literal>NULL</literal>.  It has no effect on relations that do not have a
+   TOAST table.  The return value is the number of blocks prewarmed.
   </para>
 
   <para>
