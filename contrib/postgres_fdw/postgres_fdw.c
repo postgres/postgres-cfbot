@@ -7282,7 +7282,10 @@ foreign_join_ok(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 	 * Add other quals to fpinfo->remote_conds if they are shippable, else to
 	 * fpinfo->local_conds.  In an inner join it's okay to execute conditions
 	 * either locally or remotely; the same is true for pushed-down conditions
-	 * at an outer join.
+	 * at an outer join.  But a semi-join is deparsed as an EXISTS() subquery
+	 * that evaluates all its quals, so, as with outer-join quals, they must
+	 * all be shippable.  Pseudoconstant quals are exempt, as they're handled
+	 * by a gating Result node above the join.
 	 *
 	 * Note we might return failure after having already scribbled on
 	 * fpinfo->remote_conds and fpinfo->local_conds.  That's okay because we
@@ -7306,6 +7309,8 @@ foreign_join_ok(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 		{
 			if (is_remote_clause)
 				fpinfo->remote_conds = lappend(fpinfo->remote_conds, rinfo);
+			else if (jointype == JOIN_SEMI && !rinfo->pseudoconstant)
+				return false;
 			else
 				fpinfo->local_conds = lappend(fpinfo->local_conds, rinfo);
 		}
