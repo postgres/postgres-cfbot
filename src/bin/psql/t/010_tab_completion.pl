@@ -347,6 +347,21 @@ check_completion(
 
 clear_query();
 
+# check CREATE INDEX options following the index expression list.
+check_completion(
+	"CREATE INDEX idx ON tab1 (c1) W\t\t",
+	qr/WHERE +WITH \(/,
+	"list options after a CREATE INDEX key list");
+
+clear_query();
+
+check_completion(
+	"CREATE INDEX idx ON tab1 (c1) NULLS \t\t",
+	qr/DISTINCT +NOT DISTINCT/,
+	"list CREATE INDEX NULLS options");
+
+clear_query();
+
 # check VersionedQuery infrastructure
 check_completion(
 	"DROP PUBLIC\t \t\t",
