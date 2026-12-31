@@ -381,6 +381,21 @@ my %tests = (
 		},
 	},
 
+	'ALTER DEFAULT PRIVILEGES (global)' => {
+		create_order => 12,
+		create_sql =>
+		  'ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO regress_dump_test_role;',
+		regexp => qr/^
+			\QALTER DEFAULT PRIVILEGES \E.*\QGRANT SELECT ON TABLES TO regress_dump_test_role;\E
+			\n/xm,
+		like => {
+			%full_runs,
+			schema_only => 1,
+			section_post_data => 1,
+		},
+		unlike => { no_privs => 1, },
+	},
+
 	'CREATE ROLE regress_dump_test_role' => {
 		create_order => 1,
 		create_sql => 'CREATE ROLE regress_dump_test_role;',
