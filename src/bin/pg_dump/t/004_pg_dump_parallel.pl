@@ -42,7 +42,9 @@ insert into ths select (x%10), x from generate_series(1,1000) x;
 create table tht (en digit, data int, unique(en, data)) partition by hash(en);
 create table tht_p1 partition of tht for values with (modulus 3, remainder 0);
 create table tht_p2 partition of tht for values with (modulus 3, remainder 1);
-create table tht_p3 partition of tht for values with (modulus 3, remainder 2);
+-- a partition whose column order differs from its parent's
+create table tht_p3 (data int, en digit);
+alter table tht attach partition tht_p3 for values with (modulus 3, remainder 2);
 insert into tht select (x%10)::text::digit, x from generate_series(1,1000) x;
 	});
 

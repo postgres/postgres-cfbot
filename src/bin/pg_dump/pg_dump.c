@@ -2555,6 +2555,17 @@ dumpTableData_insert(Archive *fout, const void *dcontext)
 				i;
 	int			rows_per_statement = dopt->dump_inserts;
 	int			rows_this_statement = 0;
+	bool		via_root;
+	bool		column_names;
+
+	/*
+	 * When load-via-partition-root is set or forced, the INSERTs target the
+	 * root table, whose column order can differ from the partition's, so the
+	 * column names must be given in that case too.
+	 */
+	via_root = tbinfo->ispartition &&
+		(dopt->load_via_partition_root || forcePartitionRootLoad(tbinfo));
+	column_names = dopt->column_inserts || via_root;
 
 	/* Temporary allows to access to foreign tables to dump data */
 	if (tbinfo->relkind == RELKIND_FOREIGN_TABLE)
@@ -2574,7 +2585,7 @@ dumpTableData_insert(Archive *fout, const void *dcontext)
 	{
 		if (tbinfo->attisdropped[i])
 			continue;
-		if (tbinfo->attgenerated[i] && dopt->column_inserts)
+		if (tbinfo->attgenerated[i] && column_names)
 			continue;
 		if (nfields > 0)
 			appendPQExpBufferStr(q, ", ");
@@ -2624,9 +2635,7 @@ dumpTableData_insert(Archive *fout, const void *dcontext)
 			 * table name for the partition table, so that we can reload data
 			 * through the root table.
 			 */
-			if (tbinfo->ispartition &&
-				(dopt->load_via_partition_root ||
-				 forcePartitionRootLoad(tbinfo)))
+			if (via_root)
 				targettab = getRootTableInfo(tbinfo);
 			else
 				targettab = tbinfo;
@@ -2642,7 +2651,7 @@ dumpTableData_insert(Archive *fout, const void *dcontext)
 			else
 			{
 				/* append the list of column names if required */
-				if (dopt->column_inserts)
+				if (column_names)
 				{
 					appendPQExpBufferChar(insertStmt, '(');
 					for (int field = 0; field < nfields; field++)
