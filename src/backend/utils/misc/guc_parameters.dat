@@ -67,6 +67,15 @@
   assign_hook => 'assign_application_name',
 },
 
+{ name => 'archive_async_max', type => 'int', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVING',
+  short_desc => 'Sets the maximum number of WAL files in flight for asynchronous archiving.',
+  long_desc => 'Used by asynchronous archive modules and by persistent archive_command. Ignored by synchronous archive_file_cb modules.',
+  variable => 'XLogArchiveAsyncMax',
+  boot_val => '8',
+  min => '1',
+  max => '64',
+},
+
 { name => 'archive_cleanup_command', type => 'string', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVE_RECOVERY',
   short_desc => 'Sets the shell command that will be executed at every restart point.',
   variable => 'archiveCleanupCommand',
@@ -79,6 +88,14 @@
   variable => 'XLogArchiveCommand',
   boot_val => '""',
   show_hook => 'show_archive_command',
+},
+
+{ name => 'archive_command_persistent', type => 'bool', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVING',
+  short_desc => 'Runs archive_command as a long-lived process fed over stdin.',
+  long_desc => 'When on, PostgreSQL starts archive_command once and feeds it ready WAL file names. The command must not contain %f or %p placeholders.',
+  variable => 'XLogArchiveCommandPersistent',
+  boot_val => 'false',
+  check_hook => 'check_archive_command_persistent',
 },
 
 { name => 'archive_library', type => 'string', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVING',

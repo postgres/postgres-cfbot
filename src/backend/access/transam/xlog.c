@@ -125,6 +125,8 @@ int			XLOGbuffers = -1;
 int			XLogArchiveTimeout = 0;
 int			XLogArchiveMode = ARCHIVE_MODE_OFF;
 char	   *XLogArchiveCommand = NULL;
+bool		XLogArchiveCommandPersistent = false;
+int			XLogArchiveAsyncMax = 8;
 bool		EnableHotStandby = false;
 bool		fullPageWrites = true;
 bool		wal_log_hints = false;
@@ -5457,6 +5459,24 @@ show_archive_command(void)
 		return XLogArchiveCommand;
 	else
 		return "(disabled)";
+}
+
+bool
+check_archive_command_persistent(bool *newval, void **extra, GucSource source)
+{
+#ifdef WIN32
+	if (*newval)
+	{
+		GUC_check_errcode(ERRCODE_FEATURE_NOT_SUPPORTED);
+		GUC_check_errmsg("\"archive_command_persistent\" is not supported on Windows");
+		return false;
+	}
+#else
+	(void) newval;
+#endif
+	(void) extra;
+	(void) source;
+	return true;
 }
 
 /*
