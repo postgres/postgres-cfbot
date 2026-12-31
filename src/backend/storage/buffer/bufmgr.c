@@ -2860,13 +2860,13 @@ ExtendBufferedRelShared(BufferManagerRelation bmr,
 		LockRelationForExtension(bmr.rel, ExclusiveLock);
 
 	/*
-	 * If requested, invalidate size cache, so that smgrnblocks asks the
+	 * If requested, invalidate size cache, so that smgrextendpos asks the
 	 * kernel.
 	 */
 	if (flags & EB_CLEAR_SIZE_CACHE)
 		BMR_GET_SMGR(bmr)->smgr_cached_nblocks[fork] = InvalidBlockNumber;
 
-	first_block = smgrnblocks(BMR_GET_SMGR(bmr), fork);
+	first_block = smgrextendpos(BMR_GET_SMGR(bmr), fork);
 
 	/*
 	 * Now that we have the accurate relation size, check if the caller wants

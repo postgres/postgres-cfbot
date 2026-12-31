@@ -29,6 +29,7 @@
 #include "access/xlogutils.h"
 #include "commands/tablespace.h"
 #include "common/file_utils.h"
+#include "common/hashfn.h"
 #include "miscadmin.h"
 #include "pg_trace.h"
 #include "pgstat.h"
@@ -39,6 +40,7 @@
 #include "storage/relfilelocator.h"
 #include "storage/smgr.h"
 #include "storage/sync.h"
+#include "utils/injection_point.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
@@ -86,7 +88,34 @@ StaticAssertDecl(RELSEG_SIZE > 0 && RELSEG_SIZE <= INT_MAX,
  * entries for inactive segments, however; as soon as we find a partial
  * segment, we assume that any subsequent segments are inactive.
  *
- * The entire MdfdVec array is palloc'd in the MdCxt memory context.
+ * Opening segment N that way opens every segment before it as well.  A
+ * backend that does not keep the relation open repeats that in each
+ * transaction, which is expensive when it reaches into large relations at
+ * random, for instance to write out dirty buffers of relations it is not
+ * otherwise using.  Reads and writes of existing blocks therefore open only
+ * the target segment; we call such a segment detached.  WAL replay still
+ * opens segments in sequence, since the segments in between may have to be
+ * created or padded.  So does extension, unless a detached segment shows that
+ * the segments before the one to extend are full: only the last active
+ * segment can be partly filled, so all segments before one that is not empty
+ * are full.  That matters because extension runs with the relation extension
+ * lock held, and often with a buffer lock held as well.
+ *
+ * A detached open fails, with the error a sequential open reports, if the
+ * target segment is missing.  A block beyond the end of the relation, which
+ * only a corrupt reference such as a bad index entry reaches, is read or
+ * written as one beyond the end of the last segment would be.
+ *
+ * A fork's detached segments are kept in md_detached_segs, a hash table keyed
+ * by segment number, not in md_seg_fds, so md_seg_fds remains the gap-free
+ * array that mdnblocks(), mdtruncate() and the sync functions work on.  Every
+ * detached segment has a segment number of at least md_num_open_segs; when
+ * md_seg_fds grows to reach one, _mdfd_openseg() moves its descriptor over
+ * instead of opening the file again.  Inserting or deleting an entry can move
+ * other entries, so a pointer to a detached segment is valid only until a
+ * segment of the fork is next opened or closed.
+ *
+ * All of these are palloc'd in the MdCxt memory context.
  */
 
 typedef struct _MdfdVec
@@ -94,6 +123,26 @@ typedef struct _MdfdVec
 	File		mdfd_vfd;		/* fd number in fd.c's pool */
 	BlockNumber mdfd_segno;		/* segment number, from 0 */
 } MdfdVec;
+
+/* An entry in a fork's hash table of detached segments */
+typedef struct MdDetachedSeg
+{
+	MdfdVec		vec;			/* the segment; vec.mdfd_segno is the key */
+	char		status;			/* hash entry status */
+} MdDetachedSeg;
+
+#define SH_PREFIX			mdds
+#define SH_ELEMENT_TYPE		MdDetachedSeg
+#define SH_KEY_TYPE			BlockNumber
+#define SH_KEY				vec.mdfd_segno
+#define SH_HASH_KEY(tb, key)	murmurhash32(key)
+#define SH_EQUAL(tb, a, b)	((a) == (b))
+#define SH_SCOPE			static inline
+#define SH_DECLARE
+#define SH_DEFINE
+#include "lib/simplehash.h"
+
+#define MD_DETACHED_INITIAL_SIZE	8
 
 static MemoryContext MdCxt;		/* context for all MdfdVec objects */
 
@@ -158,6 +207,13 @@ static MdPathStr _mdfd_segpath(SMgrRelation reln, ForkNumber forknum,
 							   BlockNumber segno);
 static MdfdVec *_mdfd_openseg(SMgrRelation reln, ForkNumber forknum,
 							  BlockNumber segno, int oflags);
+static MdfdVec *_mdfd_detached_lookup(SMgrRelation reln, ForkNumber forknum,
+									  BlockNumber segno);
+static MdfdVec *_mdfd_detached_open(SMgrRelation reln, ForkNumber forknum,
+									BlockNumber segno, int oflags);
+static MdfdVec *_mdfd_detached_extend(SMgrRelation reln, ForkNumber forknum,
+									  BlockNumber segno);
+static void _mdfd_detached_closeall(SMgrRelation reln, ForkNumber forknum);
 static MdfdVec *_mdfd_getseg(SMgrRelation reln, ForkNumber forknum,
 							 BlockNumber blkno, bool skipFsync, int behavior);
 static BlockNumber _mdnblocks(SMgrRelation reln, ForkNumber forknum,
@@ -714,7 +770,10 @@ mdopen(SMgrRelation reln)
 {
 	/* mark it not open */
 	for (int forknum = 0; forknum <= MAX_FORKNUM; forknum++)
+	{
 		reln->md_num_open_segs[forknum] = 0;
+		reln->md_detached_segs[forknum] = NULL;
+	}
 }
 
 /*
@@ -724,6 +783,14 @@ void
 mdclose(SMgrRelation reln, ForkNumber forknum)
 {
 	int			nopensegs = reln->md_num_open_segs[forknum];
+
+	/* close and forget any detached segments */
+	if (reln->md_detached_segs[forknum] != NULL)
+	{
+		_mdfd_detached_closeall(reln, forknum);
+		mdds_destroy(reln->md_detached_segs[forknum]);
+		reln->md_detached_segs[forknum] = NULL;
+	}
 
 	/* No work if already closed */
 	if (nopensegs == 0)
@@ -1285,6 +1352,49 @@ mdnblocks(SMgrRelation reln, ForkNumber forknum)
 }
 
 /*
+ * mdextendpos() -- Get the block number at which to extend a relation.
+ *
+ * This is the number of blocks in the relation, as mdnblocks() returns, but
+ * found without opening all segments if possible.  If the highest detached
+ * segment is not empty, the segments before it are full, so start from there.
+ * An empty one may be an inactive segment left by truncation, which says
+ * nothing about the segments before it.
+ */
+BlockNumber
+mdextendpos(SMgrRelation reln, ForkNumber forknum)
+{
+	mdds_hash  *detached = reln->md_detached_segs[forknum];
+	MdfdVec    *v;
+	BlockNumber segno;
+	BlockNumber nblocks;
+
+	if (InRecovery || detached == NULL || detached->members == 0)
+		return mdnblocks(reln, forknum);
+
+	segno = reln->md_detached_max[forknum];
+	v = _mdfd_detached_lookup(reln, forknum, segno);
+	Assert(v != NULL);
+	nblocks = _mdnblocks(reln, forknum, v);
+	if (nblocks == 0)
+		return mdnblocks(reln, forknum);
+
+	/* As in mdnblocks(), a full segment may be followed by another one. */
+	while (nblocks == ((BlockNumber) RELSEG_SIZE))
+	{
+		segno++;
+		v = _mdfd_detached_open(reln, forknum, segno, 0);
+		if (v == NULL)
+			return segno * ((BlockNumber) RELSEG_SIZE);
+		nblocks = _mdnblocks(reln, forknum, v);
+	}
+
+	if (nblocks > ((BlockNumber) RELSEG_SIZE))
+		elog(FATAL, "segment too big");
+
+	return segno * ((BlockNumber) RELSEG_SIZE) + nblocks;
+}
+
+/*
  * mdtruncate() -- Truncate relation to specified number of blocks.
  *
  * Guaranteed not to allocate memory, so it can be used in a critical section.
@@ -1316,6 +1426,12 @@ mdtruncate(SMgrRelation reln, ForkNumber forknum,
 	}
 	if (nblocks == curnblk)
 		return;					/* no work */
+
+	/*
+	 * The loop below works on md_seg_fds only, so any detached segments still
+	 * open are not needed by it.  Close them.
+	 */
+	_mdfd_detached_closeall(reln, forknum);
 
 	/*
 	 * Truncate segments, starting at the last one. Starting at the end makes
@@ -1711,17 +1827,31 @@ static MdfdVec *
 _mdfd_openseg(SMgrRelation reln, ForkNumber forknum, BlockNumber segno,
 			  int oflags)
 {
+	mdds_hash  *detached = reln->md_detached_segs[forknum];
+	MdDetachedSeg *entry = NULL;
 	MdfdVec    *v;
-	File		fd;
-	MdPathStr	fullpath;
+	File		fd = -1;
+	bool		adopt;
 
-	fullpath = _mdfd_segpath(reln, forknum, segno);
+	/*
+	 * If the segment is open as a detached segment, take that descriptor over
+	 * instead of opening the file again.
+	 */
+	if (detached != NULL)
+		entry = mdds_lookup(detached, segno);
+	adopt = (entry != NULL);
+	if (!adopt)
+	{
+		MdPathStr	fullpath;
 
-	/* open the file */
-	fd = PathNameOpenFile(fullpath.str, _mdfd_open_flags() | oflags);
+		fullpath = _mdfd_segpath(reln, forknum, segno);
 
-	if (fd < 0)
-		return NULL;
+		/* open the file */
+		fd = PathNameOpenFile(fullpath.str, _mdfd_open_flags() | oflags);
+
+		if (fd < 0)
+			return NULL;
+	}
 
 	/*
 	 * Segments are always opened in order from lowest to highest, so we must
@@ -1731,10 +1861,23 @@ _mdfd_openseg(SMgrRelation reln, ForkNumber forknum, BlockNumber segno,
 
 	_fdvec_resize(reln, forknum, segno + 1);
 
+	/*
+	 * Remove the detached entry only now that there is room in md_seg_fds, so
+	 * that an allocation failure above cannot lose track of the file.
+	 */
+	if (adopt)
+	{
+		fd = entry->vec.mdfd_vfd;
+		mdds_delete_item(detached, entry);
+	}
+
 	/* fill the entry */
 	v = &reln->md_seg_fds[forknum][segno];
 	v->mdfd_vfd = fd;
 	v->mdfd_segno = segno;
+
+	if (adopt)
+		INJECTION_POINT("md-detached-adopt", NULL);
 
 	Assert(_mdnblocks(reln, forknum, v) <= ((BlockNumber) RELSEG_SIZE));
 
@@ -1772,9 +1915,43 @@ _mdfd_getseg(SMgrRelation reln, ForkNumber forknum, BlockNumber blkno,
 		return v;
 	}
 
+	/*
+	 * Likewise if it is open as a detached segment.  Extension can use one
+	 * only if the segments before it are known to be full.  Otherwise it
+	 * opens the segments in sequence below, which checks, and where allowed
+	 * pads, each segment before the target.  _mdfd_openseg() moves the
+	 * detached segments it comes across into md_seg_fds.
+	 */
+	if (behavior & EXTENSION_CREATE)
+		v = _mdfd_detached_extend(reln, forknum, targetseg);
+	else
+		v = _mdfd_detached_lookup(reln, forknum, targetseg);
+	if (v != NULL)
+		return v;
+
 	/* The caller only wants the segment if we already had it open. */
 	if (behavior & EXTENSION_DONT_OPEN)
 		return NULL;
+
+	/*
+	 * When the caller is accessing a block it expects to exist, and the
+	 * target segment lies beyond the next one in sequence, open just the
+	 * target segment.  If the open fails, fall through to the loop below,
+	 * which reports the error.
+	 *
+	 * WAL replay (InRecovery) never does this, since it may have to create or
+	 * pad the segments in between.  Other processes may during recovery, for
+	 * instance backends in hot standby and I/O workers reading blocks for the
+	 * startup process: replay creates and pads the earlier segments before a
+	 * block beyond them can be read.
+	 */
+	if ((behavior & EXTENSION_FAIL) && !InRecovery &&
+		targetseg > reln->md_num_open_segs[forknum])
+	{
+		v = _mdfd_detached_open(reln, forknum, targetseg, 0);
+		if (v != NULL)
+			return v;
+	}
 
 	/*
 	 * The target segment is not yet open. Iterate over all the segments
@@ -1877,6 +2054,136 @@ _mdfd_getseg(SMgrRelation reln, ForkNumber forknum, BlockNumber blkno,
 }
 
 /*
+ * _mdfd_detached_lookup() -- Find a detached segment, or return NULL.
+ */
+static MdfdVec *
+_mdfd_detached_lookup(SMgrRelation reln, ForkNumber forknum, BlockNumber segno)
+{
+	mdds_hash  *detached = reln->md_detached_segs[forknum];
+	MdDetachedSeg *entry;
+
+	if (detached == NULL)
+		return NULL;
+
+	entry = mdds_lookup(detached, segno);
+	if (entry == NULL)
+		return NULL;
+
+	Assert(segno >= (BlockNumber) reln->md_num_open_segs[forknum]);
+	return &entry->vec;
+}
+
+/*
+ * _mdfd_detached_open() -- Open one segment without opening those before it.
+ *
+ * Returns NULL, without raising an error, if the segment cannot be opened;
+ * the caller then opens the segments in sequence, which reports the problem
+ * with the usual error.
+ */
+static MdfdVec *
+_mdfd_detached_open(SMgrRelation reln, ForkNumber forknum, BlockNumber segno,
+					int oflags)
+{
+	mdds_hash  *detached = reln->md_detached_segs[forknum];
+	MdDetachedSeg *entry;
+	MdPathStr	fullpath;
+	File		fd;
+	bool		found;
+
+	/* the caller has checked that segno is beyond the next one in sequence */
+	Assert(segno > (BlockNumber) reln->md_num_open_segs[forknum]);
+
+	if (detached == NULL)
+	{
+		detached = mdds_create(MdCxt, MD_DETACHED_INITIAL_SIZE, NULL);
+		reln->md_detached_segs[forknum] = detached;
+	}
+
+	fullpath = _mdfd_segpath(reln, forknum, segno);
+	fd = PathNameOpenFile(fullpath.str, _mdfd_open_flags() | oflags);
+	if (fd < 0)
+		return NULL;
+
+	/*
+	 * Inserting may grow the table.  As in _mdfd_openseg(), where
+	 * _fdvec_resize() follows the open, running out of memory then leaves the
+	 * file open.
+	 */
+	entry = mdds_insert(detached, segno, &found);
+	Assert(!found);
+	entry->vec.mdfd_vfd = fd;
+
+	/*
+	 * Segments leave the table in ascending order, or all at once, so the
+	 * highest one stays as long as the table has any members.
+	 */
+	if (detached->members == 1 || segno > reln->md_detached_max[forknum])
+		reln->md_detached_max[forknum] = segno;
+
+	INJECTION_POINT("md-detached-open", NULL);
+
+	return &entry->vec;
+}
+
+/*
+ * _mdfd_detached_extend() -- Find or create a detached segment to extend.
+ *
+ * Returns NULL if the detached segments do not show that all segments before
+ * the target are full, or if the target cannot be opened; the caller then
+ * opens the segments in sequence.
+ */
+static MdfdVec *
+_mdfd_detached_extend(SMgrRelation reln, ForkNumber forknum, BlockNumber segno)
+{
+	MdfdVec    *v;
+
+	/* Replay may find earlier segments missing or short, see mdextend() */
+	if (InRecovery || reln->md_detached_segs[forknum] == NULL)
+		return NULL;
+
+	/* If the target has blocks already, the segments before it are full. */
+	v = _mdfd_detached_lookup(reln, forknum, segno);
+	if (v != NULL && _mdnblocks(reln, forknum, v) > 0)
+		return v;
+
+	/* Otherwise the segment before it must be open, and full. */
+	if (segno == 0)
+		return NULL;
+	v = _mdfd_detached_lookup(reln, forknum, segno - 1);
+	if (v == NULL ||
+		_mdnblocks(reln, forknum, v) != ((BlockNumber) RELSEG_SIZE))
+		return NULL;
+
+	v = _mdfd_detached_lookup(reln, forknum, segno);
+	if (v == NULL)
+		v = _mdfd_detached_open(reln, forknum, segno, O_CREAT);
+	return v;
+}
+
+/*
+ * _mdfd_detached_closeall() -- Close all of a fork's detached segments.
+ *
+ * The hash table itself is kept, so that this does not allocate memory and
+ * may be used in a critical section.
+ */
+static void
+_mdfd_detached_closeall(SMgrRelation reln, ForkNumber forknum)
+{
+	mdds_hash  *detached = reln->md_detached_segs[forknum];
+	mdds_iterator iter;
+	MdDetachedSeg *entry;
+
+	if (detached == NULL || detached->members == 0)
+		return;
+
+	mdds_start_iterate(detached, &iter);
+	while ((entry = mdds_iterate(detached, &iter)) != NULL)
+		FileClose(entry->vec.mdfd_vfd);
+
+	mdds_reset(detached);
+}
+
+/*
  * Get number of blocks present in a single disk file
  */
 static BlockNumber
@@ -1904,6 +2211,7 @@ int
 mdsyncfiletag(const FileTag *ftag, char *path)
 {
 	SMgrRelation reln = smgropen(ftag->rlocator, INVALID_PROC_NUMBER);
+	MdfdVec    *v;
 	File		file;
 	instr_time	io_start;
 	bool		need_to_close;
@@ -1914,6 +2222,13 @@ mdsyncfiletag(const FileTag *ftag, char *path)
 	if (ftag->segno < reln->md_num_open_segs[ftag->forknum])
 	{
 		file = reln->md_seg_fds[ftag->forknum][ftag->segno].mdfd_vfd;
+		strlcpy(path, FilePathName(file), MAXPGPATH);
+		need_to_close = false;
+	}
+	else if ((v = _mdfd_detached_lookup(reln, ftag->forknum,
+										ftag->segno)) != NULL)
+	{
+		file = v->mdfd_vfd;
 		strlcpy(path, FilePathName(file), MAXPGPATH);
 		need_to_close = false;
 	}
