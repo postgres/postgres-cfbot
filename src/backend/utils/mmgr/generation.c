@@ -266,6 +266,12 @@ GenerationContextCreate(MemoryContext parent,
 		   (Size) ((Size) (maxBlockSize - Generation_BLOCKHDRSZ) / Generation_CHUNK_FRACTION))
 		set->allocChunkLimit >>= 1;
 
+	/*
+	 * Ensure allocChunkLimit is MAXALIGNed so GenerationAlloc() can compare
+	 * the unaligned request size against it before calling MAXALIGN().
+	 */
+	set->allocChunkLimit = (uint32) MAXALIGN_DOWN(set->allocChunkLimit);
+
 	/* Finally, do the type-independent part of context creation */
 	MemoryContextCreate((MemoryContext) set,
 						T_GenerationContext,
@@ -533,9 +539,9 @@ GenerationAllocFromNewBlock(MemoryContext context, Size size, int flags,
  *		on allocation failure, or returns NULL when flags contains
  *		MCXT_ALLOC_NO_OOM.
  *
- * No request may exceed:
- *		MAXALIGN_DOWN(SIZE_MAX) - Generation_BLOCKHDRSZ - Generation_CHUNKHDRSZ
- * All callers use a much-lower limit.
+ * mcxt.c does not necessarily check the request size before calling this
+ * function.  Any size above allocChunkLimit, valid or not, must be passed to
+ * GenerationAllocLarge(), which rejects invalid sizes.
  *
  * Note: when using valgrind, it doesn't matter how the returned allocation
  * is marked, as mcxt.c will set it to UNDEFINED.  In some paths we will
@@ -559,6 +565,22 @@ GenerationAlloc(MemoryContext context, Size size, int flags)
 
 	Assert(GenerationIsValid(set));
 
+	/*
+	 * If requested size exceeds maximum for chunks we hand the request off to
+	 * GenerationAllocLarge().  We must check 'size' before calling MAXALIGN()
+	 * so that values near SIZE_MAX cannot wrap around and bypass the size
+	 * check in GenerationAllocLarge().  Since allocChunkLimit is MAXALIGNed,
+	 * checking size >= allocChunkLimit (with sentinel byte) or size >
+	 * allocChunkLimit (without) is equivalent to checking chunk_size >
+	 * allocChunkLimit.
+	 */
+#ifdef MEMORY_CONTEXT_CHECKING
+	if (size >= set->allocChunkLimit)
+#else
+	if (size > set->allocChunkLimit)
+#endif
+		return GenerationAllocLarge(context, size, flags);
+
 #ifdef MEMORY_CONTEXT_CHECKING
 	/* ensure there's always space for the sentinel byte */
 	chunk_size = MAXALIGN(size + 1);
@@ -566,12 +588,7 @@ GenerationAlloc(MemoryContext context, Size size, int flags)
 	chunk_size = MAXALIGN(size);
 #endif
 
-	/*
-	 * If requested size exceeds maximum for chunks we hand the request off to
-	 * GenerationAllocLarge().
-	 */
-	if (chunk_size > set->allocChunkLimit)
-		return GenerationAllocLarge(context, size, flags);
+	Assert(chunk_size <= set->allocChunkLimit);
 
 	required_size = chunk_size + Generation_CHUNKHDRSZ;
 
