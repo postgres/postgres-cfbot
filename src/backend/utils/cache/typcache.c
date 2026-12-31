@@ -71,6 +71,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -954,7 +955,26 @@ load_typcache_tupdesc(TypeCacheEntry *typentry)
 	if (!OidIsValid(typentry->typrelid))	/* should not happen */
 		elog(ERROR, "invalid typrelid for composite type %u",
 			 typentry->type_id);
-	rel = relation_open(typentry->typrelid, AccessShareLock);
+
+	/*
+	 * During logical decoding, open the relation without taking a lock.  The
+	 * catalogs are read through a historic snapshot, which concurrent DDL
+	 * cannot change, and ReorderBufferProcessTXN() opens the decoded
+	 * relations the same way.  Taking AccessShareLock here would wait for any
+	 * transaction holding AccessExclusiveLock on the type's relation,
+	 * including the one being decoded.  If that transaction is itself waiting
+	 * for its changes to be replicated, as with synchronous replication, the
+	 * two wait for each other and the deadlock detector cannot see it.
+	 */
+	if (HistoricSnapshotActive())
+	{
+		rel = RelationIdGetRelation(typentry->typrelid);
+		if (!RelationIsValid(rel))
+			elog(ERROR, "could not open relation with OID %u",
+				 typentry->typrelid);
+	}
+	else
+		rel = relation_open(typentry->typrelid, AccessShareLock);
 	Assert(rel->rd_rel->reltype == typentry->type_id);
 
 	/*
@@ -974,7 +994,10 @@ load_typcache_tupdesc(TypeCacheEntry *typentry)
 	 */
 	typentry->tupDesc_identifier = ++tupledesc_id_counter;
 
-	relation_close(rel, AccessShareLock);
+	if (HistoricSnapshotActive())
+		RelationClose(rel);
+	else
+		relation_close(rel, AccessShareLock);
 }
 
 /*
