@@ -92,7 +92,7 @@ typedef struct FunctionCallInfoBaseData
 	bool		isnull;			/* function must set true if result is NULL */
 	short		nargs;			/* # arguments actually passed */
 #define FIELDNO_FUNCTIONCALLINFODATA_ARGS 6
-	NullableDatum args[FLEXIBLE_ARRAY_MEMBER];
+	pg_attribute_counted_by(nargs) NullableDatum args[FLEXIBLE_ARRAY_MEMBER];
 } FunctionCallInfoBaseData;
 
 /*
@@ -203,10 +203,23 @@ extern void fmgr_symbol(Oid functionId, char **mod, char **fn);
 #define PG_NARGS() (fcinfo->nargs)
 
 /*
+ * Assert that the caller passed argument number n, and return n.
+ *
+ * PG_ARGISNULL() and PG_GETARG_DATUM() use an inline function for this, to
+ * avoid multiple evaluations of n (which could e.g. be i++).
+ */
+static inline int
+assert_argno(FunctionCallInfo fcinfo, int n)
+{
+	Assert(n >= 0 && n < PG_NARGS());
+	return n;
+}
+
+/*
  * If function is not marked "proisstrict" in pg_proc, it must check for
  * null arguments using this macro.  Do not try to GETARG a null argument!
  */
-#define PG_ARGISNULL(n)  (fcinfo->args[n].isnull)
+#define PG_ARGISNULL(n)  (fcinfo->args[assert_argno(fcinfo, n)].isnull)
 
 /*
  * Support for fetching detoasted copies of toastable datatypes (all of
@@ -268,7 +281,7 @@ struct HeapTupleHeaderData;
 
 /* Macros for fetching arguments of standard types */
 
-#define PG_GETARG_DATUM(n)	 (fcinfo->args[n].value)
+#define PG_GETARG_DATUM(n)	 (fcinfo->args[assert_argno(fcinfo, n)].value)
 #define PG_GETARG_INT32(n)	 DatumGetInt32(PG_GETARG_DATUM(n))
 #define PG_GETARG_UINT32(n)  DatumGetUInt32(PG_GETARG_DATUM(n))
 #define PG_GETARG_INT16(n)	 DatumGetInt16(PG_GETARG_DATUM(n))
@@ -366,8 +379,8 @@ extern struct HeapTupleHeaderData *DatumGetHeapTupleHeaderCopy(Datum t);
  */
 #define PG_RETURN_ARG(n) \
 	do { \
-		fcinfo->isnull = fcinfo->args[n].isnull; \
-		return fcinfo->args[n].value; \
+		fcinfo->isnull = PG_ARGISNULL(n); \
+		return PG_GETARG_DATUM(n); \
 	} while (0)
 
 /* Macros for returning results of standard types */
