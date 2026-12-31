@@ -181,6 +181,7 @@ static PartitionBoundInfo build_merged_partition_bounds(char strategy,
 														int default_index);
 static int	get_range_partition(RelOptInfo *rel,
 								PartitionBoundInfo bi,
+								bool skip_dummy,
 								int *lb_pos,
 								PartitionRangeBound *lb,
 								PartitionRangeBound *ub);
@@ -1249,10 +1250,17 @@ merge_list_bounds(FmgrInfo *partsupfunc, Oid *partcollation,
 		{
 			/*
 			 * If the partition on the outer side has been proven empty,
-			 * ignore it and move to the next datum on the outer side.
+			 * ignore it and move to the next datum on the outer side.  We
+			 * can't do that if the outer side has the default partition,
+			 * though: the default partition doesn't accept the list values of
+			 * the empty partition, but ignoring them here would make them
+			 * look like values that could be found in the default partition.
+			 * In that case the empty partition is matched just like any other
+			 * partition.
 			 */
 			outer_index = outer_bi->indexes[outer_pos];
-			if (is_dummy_partition(outer_rel, outer_index))
+			if (!outer_has_default &&
+				is_dummy_partition(outer_rel, outer_index))
 			{
 				outer_pos++;
 				continue;
@@ -1262,10 +1270,12 @@ merge_list_bounds(FmgrInfo *partsupfunc, Oid *partcollation,
 		{
 			/*
 			 * If the partition on the inner side has been proven empty,
-			 * ignore it and move to the next datum on the inner side.
+			 * ignore it and move to the next datum on the inner side, unless
+			 * the inner side has the default partition (see above).
 			 */
 			inner_index = inner_bi->indexes[inner_pos];
-			if (is_dummy_partition(inner_rel, inner_index))
+			if (!inner_has_default &&
+				is_dummy_partition(inner_rel, inner_index))
 			{
 				inner_pos++;
 				continue;
@@ -1548,9 +1558,11 @@ merge_range_bounds(int partnatts, FmgrInfo *partsupfuncs,
 	 * PartitionBoundInfos respectively.
 	 */
 	outer_lb_pos = inner_lb_pos = 0;
-	outer_index = get_range_partition(outer_rel, outer_bi, &outer_lb_pos,
+	outer_index = get_range_partition(outer_rel, outer_bi, !outer_has_default,
+									  &outer_lb_pos,
 									  &outer_lb, &outer_ub);
-	inner_index = get_range_partition(inner_rel, inner_bi, &inner_lb_pos,
+	inner_index = get_range_partition(inner_rel, inner_bi, !inner_has_default,
+									  &inner_lb_pos,
 									  &inner_lb, &inner_ub);
 	while (outer_index >= 0 || inner_index >= 0)
 	{
@@ -1626,9 +1638,11 @@ merge_range_bounds(int partnatts, FmgrInfo *partsupfuncs,
 			save_inner_ub = inner_ub;
 
 			/* Move to the next pair of ranges. */
-			outer_index = get_range_partition(outer_rel, outer_bi, &outer_lb_pos,
+			outer_index = get_range_partition(outer_rel, outer_bi, !outer_has_default,
+											  &outer_lb_pos,
 											  &outer_lb, &outer_ub);
-			inner_index = get_range_partition(inner_rel, inner_bi, &inner_lb_pos,
+			inner_index = get_range_partition(inner_rel, inner_bi, !inner_has_default,
+											  &inner_lb_pos,
 											  &inner_lb, &inner_ub);
 
 			/*
@@ -1690,7 +1704,8 @@ merge_range_bounds(int partnatts, FmgrInfo *partsupfuncs,
 			}
 
 			/* Move to the next range on the outer side. */
-			outer_index = get_range_partition(outer_rel, outer_bi, &outer_lb_pos,
+			outer_index = get_range_partition(outer_rel, outer_bi, !outer_has_default,
+											  &outer_lb_pos,
 											  &outer_lb, &outer_ub);
 		}
 		else
@@ -1727,7 +1742,8 @@ merge_range_bounds(int partnatts, FmgrInfo *partsupfuncs,
 			}
 
 			/* Move to the next range on the inner side. */
-			inner_index = get_range_partition(inner_rel, inner_bi, &inner_lb_pos,
+			inner_index = get_range_partition(inner_rel, inner_bi, !inner_has_default,
+											  &inner_lb_pos,
 											  &inner_lb, &inner_ub);
 		}
 
@@ -1826,7 +1842,13 @@ free_partition_map(PartitionMap *map)
 }
 
 /*
- * is_dummy_partition --- has partition been proven empty?
+ * is_dummy_partition --- has partition been pruned or excluded by constraints?
+ *
+ * Every join order has to match the same partitions, so this must only look at
+ * what is known before we start joining.  It returns false for a partition
+ * proven empty later, such as a child-join whose own child-joins all turned
+ * out to be empty: other join orders might not have that child-join, and so
+ * couldn't know.
  */
 static bool
 is_dummy_partition(RelOptInfo *rel, int part_index)
@@ -1835,9 +1857,9 @@ is_dummy_partition(RelOptInfo *rel, int part_index)
 
 	Assert(part_index >= 0);
 	part_rel = rel->part_rels[part_index];
-	if (part_rel == NULL || IS_DUMMY_REL(part_rel))
+	if (part_rel == NULL)
 		return true;
-	return false;
+	return IS_SIMPLE_REL(part_rel) && !part_rel->consider_partitionwise_join;
 }
 
 /*
@@ -2559,8 +2581,14 @@ build_merged_partition_bounds(char strategy, List *merged_datums,
 
 /*
  * get_range_partition
- *		Get the next non-dummy partition of a range-partitioned relation,
- *		returning the index of that partition
+ *		Get the next partition of a range-partitioned relation, returning the
+ *		index of that partition
+ *
+ * If skip_dummy is true, partitions that have been proven empty are ignored.
+ * The caller must not ask for that if the relation has the default partition:
+ * the default partition doesn't accept the values in the range of an empty
+ * partition, but ignoring the range would make them look like values that
+ * could be found in the default partition.
  *
  * *lb and *ub are set to the lower and upper bounds of that partition
  * respectively, and *lb_pos is advanced to the next lower bound, if any.
@@ -2568,6 +2596,7 @@ build_merged_partition_bounds(char strategy, List *merged_datums,
 static int
 get_range_partition(RelOptInfo *rel,
 					PartitionBoundInfo bi,
+					bool skip_dummy,
 					int *lb_pos,
 					PartitionRangeBound *lb,
 					PartitionRangeBound *ub)
@@ -2581,7 +2610,7 @@ get_range_partition(RelOptInfo *rel,
 		part_index = get_range_partition_internal(bi, lb_pos, lb, ub);
 		if (part_index == -1)
 			return -1;
-	} while (is_dummy_partition(rel, part_index));
+	} while (skip_dummy && is_dummy_partition(rel, part_index));
 
 	return part_index;
 }

@@ -1999,6 +1999,56 @@ GROUP BY t3.y ORDER BY t3.y;
  29 | 2084346 | 35937
 (30 rows)
 
+-- The join of the p3 partitions of t1 and t2 is empty, but is still an input of
+-- the join with t3
+EXPLAIN (COSTS OFF)
+SELECT t1.x, sum(t1.y), count(*)
+  FROM eager_agg_tab_ml t1
+  JOIN eager_agg_tab_ml t2 ON t1.x = t2.x
+  JOIN eager_agg_tab_ml t3 ON t2.x = t3.x
+WHERE t1.x < 25 AND (t2.x < 10 OR t2.x >= 25)
+GROUP BY t1.x ORDER BY t1.x;
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Sort
+   Sort Key: t1.x
+   ->  Finalize HashAggregate
+         Group Key: t1.x
+         ->  Hash Join
+               Hash Cond: (t1.x = t3.x)
+               ->  Hash Join
+                     Hash Cond: (t2.x = t1.x)
+                     ->  Seq Scan on eager_agg_tab_ml_p1 t2
+                           Filter: ((x < 10) OR (x >= 25))
+                     ->  Hash
+                           ->  Partial HashAggregate
+                                 Group Key: t1.x
+                                 ->  Seq Scan on eager_agg_tab_ml_p1 t1
+                                       Filter: (x < 25)
+               ->  Hash
+                     ->  Seq Scan on eager_agg_tab_ml_p1 t3
+(17 rows)
+
+SELECT t1.x, sum(t1.y), count(*)
+  FROM eager_agg_tab_ml t1
+  JOIN eager_agg_tab_ml t2 ON t1.x = t2.x
+  JOIN eager_agg_tab_ml t3 ON t2.x = t3.x
+WHERE t1.x < 25 AND (t2.x < 10 OR t2.x >= 25)
+GROUP BY t1.x ORDER BY t1.x;
+ x |  sum   | count 
+---+--------+-------
+ 0 |      0 | 35937
+ 1 |  39304 | 39304
+ 2 |  78608 | 39304
+ 3 | 117912 | 39304
+ 4 | 157216 | 39304
+ 5 | 196520 | 39304
+ 6 | 235824 | 39304
+ 7 | 275128 | 39304
+ 8 | 314432 | 39304
+ 9 | 353736 | 39304
+(10 rows)
+
 -- try that with GEQO too
 SET geqo = on;
 SET geqo_threshold = 2;

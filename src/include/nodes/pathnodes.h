@@ -949,6 +949,7 @@ typedef struct PartitionSchemeData *PartitionScheme;
  *		nparts - Number of partitions
  *		boundinfo - Partition bounds
  *		partbounds_merged - true if partition bounds are merged ones
+ *		partbounds_lossy - true if they're too wide for nullable_partexprs
  *		partition_qual - Partition constraint if not the root
  *		part_rels - RelOptInfos for each partition
  *		all_partrels - Relids set of all partition relids
@@ -1191,6 +1192,12 @@ typedef struct RelOptInfo
 	struct PartitionBoundInfoData *boundinfo pg_node_attr(read_write_ignore);
 	/* True if partition bounds were created by partition_bounds_merge() */
 	bool		partbounds_merged;
+
+	/*
+	 * True if partition bounds include values that a nullable partition key
+	 * can't have, because only the non-nullable side has them
+	 */
+	bool		partbounds_lossy;
 	/* Partition constraint, if not the root */
 	List	   *partition_qual;
 

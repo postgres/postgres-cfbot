@@ -5128,15 +5128,12 @@ generate_partitionwise_join_paths(PlannerInfo *root, RelOptInfo *rel)
 		/* Else, identify the cheapest path for it. */
 		set_cheapest(child_rel);
 
-		/* Dummy children need not be scanned, so ignore those. */
-		if (IS_DUMMY_REL(child_rel))
-			continue;
-
 		/*
 		 * Except for the topmost scan/join rel, consider generating partial
 		 * aggregation paths for the grouped relation on top of the paths of
 		 * this partitioned child-join.  After that, we're done creating paths
-		 * for the grouped relation, so run set_cheapest().
+		 * for the grouped relation, so run set_cheapest().  A dummy child
+		 * needs this too, because other child-joins can have it as an input.
 		 */
 		if (child_rel->grouped_rel != NULL &&
 			!bms_equal(IS_OTHER_REL(rel) ?
@@ -5150,6 +5147,10 @@ generate_partitionwise_join_paths(PlannerInfo *root, RelOptInfo *rel)
 			generate_grouped_paths(root, grouped_rel, child_rel);
 			set_cheapest(grouped_rel);
 		}
+
+		/* Dummy children need not be scanned, so ignore those. */
+		if (IS_DUMMY_REL(child_rel))
+			continue;
 
 #ifdef OPTIMIZER_DEBUG
 		pprint(child_rel);

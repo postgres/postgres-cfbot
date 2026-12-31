@@ -1247,6 +1247,94 @@ DROP TABLE plt1_adv;
 DROP TABLE plt2_adv;
 DROP TABLE plt3_adv;
 
+-- Test that a partition proven empty isn't ignored when matching partitions
+-- if its relation has a default partition, since the default partition
+-- doesn't accept its values
+CREATE TABLE plt1_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt1_adv_p1 PARTITION OF plt1_adv FOR VALUES IN (1);
+CREATE TABLE plt1_adv_p2 PARTITION OF plt1_adv FOR VALUES IN (2);
+CREATE TABLE plt1_adv_def PARTITION OF plt1_adv DEFAULT;
+CREATE TABLE plt2_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt2_adv_p1 PARTITION OF plt2_adv FOR VALUES IN (1);
+CREATE TABLE plt2_adv_p2 PARTITION OF plt2_adv FOR VALUES IN (2);
+
+-- inner join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM plt2_adv t2 JOIN plt1_adv t3 ON t2.a = t3.a WHERE t3.a < 2;
+-- the partitions of the join rel must not depend on the join order
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM plt1_adv t1 JOIN plt2_adv t2 ON t1.a = t2.a WHERE t2.a IN (SELECT a FROM plt1_adv t3 WHERE t3.a < 2);
+
+DROP TABLE plt1_adv;
+DROP TABLE plt2_adv;
+
+-- Same for range partitioning
+CREATE TABLE prt1_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt1_adv_p1 PARTITION OF prt1_adv FOR VALUES FROM (1) TO (2);
+CREATE TABLE prt1_adv_p2 PARTITION OF prt1_adv FOR VALUES FROM (2) TO (3);
+CREATE TABLE prt1_adv_def PARTITION OF prt1_adv DEFAULT;
+CREATE TABLE prt2_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt2_adv_p1 PARTITION OF prt2_adv FOR VALUES FROM (1) TO (2);
+CREATE TABLE prt2_adv_p2 PARTITION OF prt2_adv FOR VALUES FROM (2) TO (3);
+
+-- inner join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM prt2_adv t2 JOIN prt1_adv t3 ON t2.a = t3.a WHERE t3.a < 2;
+-- the partitions of the join rel must not depend on the join order
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM prt1_adv t1 JOIN prt2_adv t2 ON t1.a = t2.a WHERE t2.a IN (SELECT a FROM prt1_adv t3 WHERE t3.a < 2);
+
+DROP TABLE prt1_adv;
+DROP TABLE prt2_adv;
+
+-- Test a range that only partly overlaps a partition proven empty
+CREATE TABLE prt1_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt1_adv_p1 PARTITION OF prt1_adv FOR VALUES FROM (0) TO (5);
+CREATE TABLE prt1_adv_p2 PARTITION OF prt1_adv FOR VALUES FROM (5) TO (6);
+CREATE TABLE prt1_adv_p3 PARTITION OF prt1_adv FOR VALUES FROM (8) TO (9);
+CREATE TABLE prt2_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt2_adv_p1 PARTITION OF prt2_adv FOR VALUES FROM (8) TO (10);
+CREATE TABLE prt3_adv (a int) PARTITION BY RANGE (a);
+CREATE TABLE prt3_adv_p1 PARTITION OF prt3_adv FOR VALUES FROM (1) TO (2);
+CREATE TABLE prt3_adv_p2 PARTITION OF prt3_adv FOR VALUES FROM (2) TO (8);
+CREATE TABLE prt3_adv_p3 PARTITION OF prt3_adv FOR VALUES FROM (8) TO (9);
+CREATE TABLE prt3_adv_def PARTITION OF prt3_adv DEFAULT;
+
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM (SELECT a FROM prt1_adv WHERE a < 1) t1 JOIN (SELECT a FROM prt2_adv WHERE a <> 3) t2 ON t1.a = t2.a JOIN (SELECT a FROM prt3_adv WHERE a < 8) t3 ON t1.a = t3.a WHERE t2.a IN (SELECT a FROM prt3_adv t4 WHERE t4.a IN (5, 8));
+
+DROP TABLE prt1_adv;
+DROP TABLE prt2_adv;
+DROP TABLE prt3_adv;
+
+-- Test that all join orders match the same partitions.  The bounds of the
+-- join of t1 and t2 include the value 2, but t2.a can't have it.
+CREATE TABLE plt1_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt1_adv_p1 PARTITION OF plt1_adv FOR VALUES IN (2, 3);
+CREATE TABLE plt2_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt2_adv_p1 PARTITION OF plt2_adv FOR VALUES IN (1, 3);
+CREATE TABLE plt3_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt3_adv_p1 PARTITION OF plt3_adv FOR VALUES IN (1);
+CREATE TABLE plt3_adv_p2 PARTITION OF plt3_adv FOR VALUES IN (2);
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM plt1_adv t1 LEFT JOIN plt2_adv t2 ON (t1.a = t2.a) LEFT JOIN plt3_adv t3 ON (t2.a = t3.a);
+
+-- Here t1 matches plt3_adv_p2 after joining t2, and plt3_adv_p1 after joining
+-- t4, but only the value 3 is left after joining both
+CREATE TABLE plt4_adv (a int) PARTITION BY LIST (a);
+CREATE TABLE plt4_adv_p1 PARTITION OF plt4_adv FOR VALUES IN (1, 2, 3);
+-- left join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM plt4_adv t1 JOIN plt1_adv t2 ON (t1.a = t2.a) LEFT JOIN plt3_adv t3 ON (t1.a = t3.a) JOIN plt2_adv t4 ON (t1.a = t4.a);
+-- anti join
+EXPLAIN (COSTS OFF)
+SELECT 1 FROM (SELECT t1.a FROM plt4_adv t1 JOIN plt1_adv t2 ON (t1.a = t2.a) WHERE NOT EXISTS (SELECT 1 FROM plt3_adv t3 WHERE t1.a = t3.a)) ss JOIN plt2_adv t4 ON (ss.a = t4.a);
+
+DROP TABLE plt1_adv;
+DROP TABLE plt2_adv;
+DROP TABLE plt3_adv;
+DROP TABLE plt4_adv;
+
 
 -- Tests for multi-level partitioned tables
 CREATE TABLE alpha (a double precision, b int, c text) PARTITION BY RANGE (a);
@@ -1290,6 +1378,17 @@ SELECT t1.*, t2.* FROM alpha t1 INNER JOIN beta t2 ON (t1.a = t2.a AND t1.c = t2
 EXPLAIN (COSTS OFF)
 SELECT t1.*, t2.* FROM alpha t1 INNER JOIN beta t2 ON (t1.a = t2.a AND t1.b = t2.b AND t1.c = t2.c) WHERE ((t1.b >= 100 AND t1.b < 110) OR (t1.b >= 200 AND t1.b < 210)) AND ((t2.b >= 100 AND t2.b < 110) OR (t2.b >= 200 AND t2.b < 210)) AND t1.c IN ('0004', '0009') ORDER BY t1.a, t1.b;
 SELECT t1.*, t2.* FROM alpha t1 INNER JOIN beta t2 ON (t1.a = t2.a AND t1.b = t2.b AND t1.c = t2.c) WHERE ((t1.b >= 100 AND t1.b < 110) OR (t1.b >= 200 AND t1.b < 210)) AND ((t2.b >= 100 AND t2.b < 110) OR (t2.b >= 200 AND t2.b < 210)) AND t1.c IN ('0004', '0009') ORDER BY t1.a, t1.b;
+
+-- Test that an empty child-join doesn't change which partitions are matched.
+-- The join of the alpha_neg partitions of t1 and t2 is only proven empty after
+-- considering their own partitions.
+EXPLAIN (COSTS OFF)
+SELECT t1.a, t1.b FROM alpha t1 JOIN alpha t2 ON (t1.a = t2.a AND t1.b = t2.b) JOIN alpha t3 ON (t1.a = t3.a) JOIN beta t4 ON (t1.a = t4.a) WHERE t1.b < 200 AND t2.b >= 200 AND t1.c = '0004' AND t2.c = '0004' AND t3.c = '0004' AND t4.c = '0004';
+
+-- Here all the partitions of alpha_neg are pruned for t2
+EXPLAIN (COSTS OFF)
+SELECT t1.a, t1.b, t2.b, t3.b FROM alpha t1 LEFT JOIN alpha t2 ON (t1.a = t2.a AND t2.b < 100 AND t2.c = '0004') LEFT JOIN beta t3 ON (t2.a = t3.a AND t3.c = '0004') WHERE t1.b < 110 AND t1.c = '0004' ORDER BY t1.a;
+SELECT t1.a, t1.b, t2.b, t3.b FROM alpha t1 LEFT JOIN alpha t2 ON (t1.a = t2.a AND t2.b < 100 AND t2.c = '0004') LEFT JOIN beta t3 ON (t2.a = t3.a AND t3.c = '0004') WHERE t1.b < 110 AND t1.c = '0004' ORDER BY t1.a;
 
 -- partitionwise join with fractional paths
 CREATE TABLE fract_t (id BIGINT, PRIMARY KEY (id)) PARTITION BY RANGE (id);

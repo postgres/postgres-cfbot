@@ -85,9 +85,6 @@ static void build_joinrel_partition_info(PlannerInfo *root,
 										 RelOptInfo *outer_rel, RelOptInfo *inner_rel,
 										 SpecialJoinInfo *sjinfo,
 										 List *restrictlist);
-static bool have_partkey_equi_join(PlannerInfo *root, RelOptInfo *joinrel,
-								   RelOptInfo *rel1, RelOptInfo *rel2,
-								   JoinType jointype, List *restrictlist);
 static int	match_expr_to_partition_keys(Expr *expr, RelOptInfo *rel,
 										 bool strict_op);
 static void set_joinrel_partition_key_exprs(RelOptInfo *joinrel,
@@ -308,6 +305,7 @@ build_simple_rel(PlannerInfo *root, int relid, RelOptInfo *parent)
 	rel->nparts = -1;
 	rel->boundinfo = NULL;
 	rel->partbounds_merged = false;
+	rel->partbounds_lossy = false;
 	rel->partition_qual = NIL;
 	rel->part_rels = NULL;
 	rel->live_parts = NULL;
@@ -523,6 +521,7 @@ build_grouped_rel(PlannerInfo *root, RelOptInfo *rel)
 	grouped_rel->nparts = -1;
 	grouped_rel->boundinfo = NULL;
 	grouped_rel->partbounds_merged = false;
+	grouped_rel->partbounds_lossy = false;
 	grouped_rel->partition_qual = NIL;
 	grouped_rel->part_rels = NULL;
 	grouped_rel->live_parts = NULL;
@@ -932,6 +931,7 @@ build_join_rel(PlannerInfo *root,
 	joinrel->nparts = -1;
 	joinrel->boundinfo = NULL;
 	joinrel->partbounds_merged = false;
+	joinrel->partbounds_lossy = false;
 	joinrel->partition_qual = NIL;
 	joinrel->part_rels = NULL;
 	joinrel->live_parts = NULL;
@@ -1130,6 +1130,7 @@ build_child_join_rel(PlannerInfo *root, RelOptInfo *outer_rel,
 	joinrel->nparts = -1;
 	joinrel->boundinfo = NULL;
 	joinrel->partbounds_merged = false;
+	joinrel->partbounds_lossy = false;
 	joinrel->partition_qual = NIL;
 	joinrel->part_rels = NULL;
 	joinrel->live_parts = NULL;
@@ -2354,7 +2355,7 @@ build_joinrel_partition_info(PlannerInfo *root,
 		!inner_rel->consider_partitionwise_join ||
 		outer_rel->part_scheme != inner_rel->part_scheme ||
 		!have_partkey_equi_join(root, joinrel, outer_rel, inner_rel,
-								sjinfo->jointype, restrictlist))
+								sjinfo->jointype, restrictlist, false))
 	{
 		Assert(!IS_PARTITIONED_REL(joinrel));
 		return;
@@ -2395,11 +2396,15 @@ build_joinrel_partition_info(PlannerInfo *root,
  * Returns true if there exist equi-join conditions involving pairs
  * of matching partition keys of the relations being joined for all
  * partition keys.
+ *
+ * If 'exact' is true, don't use the nullable partition keys of a relation
+ * whose partition bounds are too wide for them.
  */
-static bool
+bool
 have_partkey_equi_join(PlannerInfo *root, RelOptInfo *joinrel,
 					   RelOptInfo *rel1, RelOptInfo *rel2,
-					   JoinType jointype, List *restrictlist)
+					   JoinType jointype, List *restrictlist,
+					   bool exact)
 {
 	PartitionScheme part_scheme = rel1->part_scheme;
 	bool		pk_known_equal[PARTITION_MAX_KEYS];
@@ -2489,10 +2494,12 @@ have_partkey_equi_join(PlannerInfo *root, RelOptInfo *joinrel,
 		 * Only clauses referencing the partition keys are useful for
 		 * partitionwise join.
 		 */
-		ipk1 = match_expr_to_partition_keys(expr1, rel1, strict_op);
+		ipk1 = match_expr_to_partition_keys(expr1, rel1, strict_op &&
+											!(exact && rel1->partbounds_lossy));
 		if (ipk1 < 0)
 			continue;
-		ipk2 = match_expr_to_partition_keys(expr2, rel2, strict_op);
+		ipk2 = match_expr_to_partition_keys(expr2, rel2, strict_op &&
+											!(exact && rel2->partbounds_lossy));
 		if (ipk2 < 0)
 			continue;
 

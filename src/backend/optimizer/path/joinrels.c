@@ -1699,6 +1699,19 @@ try_partitionwise_join(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 
 	Assert(!(joinrel->partbounds_merged && (joinrel->nparts <= 0)));
 
+	/*
+	 * The first pair of inputs decides which partitions join each other, and
+	 * the other join orders have to agree with that.  If this pair is joined
+	 * on a nullable key that the bounds are too wide for, it might match
+	 * another partition than they would, so don't let it decide.
+	 */
+	if (joinrel->nparts == -1 &&
+		(rel1->partbounds_lossy || rel2->partbounds_lossy) &&
+		!have_partkey_equi_join(root, joinrel, rel1, rel2,
+								parent_sjinfo->jointype, parent_restrictlist,
+								true))
+		return;
+
 	compute_partition_bounds(root, rel1, rel2, joinrel, parent_sjinfo,
 							 &parts1, &parts2);
 
@@ -1739,15 +1752,25 @@ try_partitionwise_join(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 			child_rel2 = rel2->part_rels[cnt_parts];
 		}
 
-		rel1_empty = (child_rel1 == NULL || IS_DUMMY_REL(child_rel1));
-		rel2_empty = (child_rel2 == NULL || IS_DUMMY_REL(child_rel2));
+		/*
+		 * A child that was pruned entirely can't be joined, and neither can a
+		 * leaf relation that was excluded by constraints before we set up its
+		 * tlist expressions and EC members.  Any other child is joined even
+		 * if it's empty, because other join orders might not know that, but
+		 * rely on us building the same child-joins.
+		 */
+		rel1_empty = (child_rel1 == NULL ||
+					  (rel1_is_simple &&
+					   !child_rel1->consider_partitionwise_join));
+		rel2_empty = (child_rel2 == NULL ||
+					  (rel2_is_simple &&
+					   !child_rel2->consider_partitionwise_join));
 
 		/*
 		 * Check for cases where we can prove that this segment of the join
-		 * returns no rows, due to one or both inputs being empty (including
-		 * inputs that have been pruned away entirely).  If so just ignore it.
-		 * These rules are equivalent to populate_joinrel_with_paths's rules
-		 * for dummy input relations.
+		 * returns no rows, due to one or both inputs being empty.  If so just
+		 * ignore it.  These rules are equivalent to
+		 * populate_joinrel_with_paths's rules for dummy input relations.
 		 */
 		switch (parent_sjinfo->jointype)
 		{
@@ -1773,37 +1796,16 @@ try_partitionwise_join(PlannerInfo *root, RelOptInfo *rel1, RelOptInfo *rel2,
 		}
 
 		/*
-		 * If a child has been pruned entirely then we can't generate paths
-		 * for it, so we have to reject partitionwise joining unless we were
-		 * able to eliminate this partition above.
+		 * We can't generate paths for such a child, so we have to reject
+		 * partitionwise joining unless we were able to eliminate this
+		 * partition above.
 		 */
-		if (child_rel1 == NULL || child_rel2 == NULL)
+		if (rel1_empty || rel2_empty)
 		{
 			/*
 			 * Mark the joinrel as unpartitioned so that later functions treat
 			 * it correctly.
 			 */
-			joinrel->nparts = 0;
-			return;
-		}
-
-		/*
-		 * If a leaf relation has consider_partitionwise_join=false, it means
-		 * that it's a dummy relation for which we skipped setting up tlist
-		 * expressions and adding EC members in set_append_rel_size(), so
-		 * again we have to fail here.
-		 */
-		if (rel1_is_simple && !child_rel1->consider_partitionwise_join)
-		{
-			Assert(child_rel1->reloptkind == RELOPT_OTHER_MEMBER_REL);
-			Assert(IS_DUMMY_REL(child_rel1));
-			joinrel->nparts = 0;
-			return;
-		}
-		if (rel2_is_simple && !child_rel2->consider_partitionwise_join)
-		{
-			Assert(child_rel2->reloptkind == RELOPT_OTHER_MEMBER_REL);
-			Assert(IS_DUMMY_REL(child_rel2));
 			joinrel->nparts = 0;
 			return;
 		}
@@ -2031,8 +2033,61 @@ compute_partition_bounds(PlannerInfo *root, RelOptInfo *rel1,
 				joinrel->nparts = 0;
 				return;
 			}
+
+			/*
+			 * If an inner join narrows bounds that were already too wide for
+			 * the nullable side of an input, the partition matched there may
+			 * have nothing in common with the new bounds.  Join orders that
+			 * apply this join first might then match another one, so don't
+			 * let this pair decide.
+			 */
+			if ((parent_sjinfo->jointype == JOIN_INNER ||
+				 parent_sjinfo->jointype == JOIN_SEMI) &&
+				((rel1->partbounds_lossy &&
+				  !partition_bounds_equal(part_scheme->partnatts,
+										  part_scheme->parttyplen,
+										  part_scheme->parttypbyval,
+										  boundinfo, rel1->boundinfo)) ||
+				 (rel2->partbounds_lossy &&
+				  !partition_bounds_equal(part_scheme->partnatts,
+										  part_scheme->parttyplen,
+										  part_scheme->parttypbyval,
+										  boundinfo, rel2->boundinfo))))
+				return;
+
 			nparts = list_length(*parts1);
 			joinrel->partbounds_merged = true;
+
+			/*
+			 * The merged bounds of a left or anti join are those of its outer
+			 * side.  If the bounds of an inner join would be narrower, they
+			 * are too wide for the inner side.  No need to care about a full
+			 * join, because other joins can't be reordered with it.
+			 */
+			if (parent_sjinfo->jointype != JOIN_FULL)
+				joinrel->partbounds_lossy = rel1->partbounds_lossy ||
+					rel2->partbounds_lossy;
+			if ((parent_sjinfo->jointype == JOIN_LEFT ||
+				 parent_sjinfo->jointype == JOIN_ANTI) &&
+				!joinrel->partbounds_lossy)
+			{
+				PartitionBoundInfo inner_bounds;
+				List	   *inner_parts1 = NIL;
+				List	   *inner_parts2 = NIL;
+
+				inner_bounds = partition_bounds_merge(part_scheme->partnatts,
+													  part_scheme->partsupfunc,
+													  part_scheme->partcollation,
+													  rel1, rel2, JOIN_INNER,
+													  &inner_parts1,
+													  &inner_parts2);
+				if (inner_bounds == NULL ||
+					!partition_bounds_equal(part_scheme->partnatts,
+											part_scheme->parttyplen,
+											part_scheme->parttypbyval,
+											boundinfo, inner_bounds))
+					joinrel->partbounds_lossy = true;
+			}
 		}
 
 		Assert(nparts > 0);
