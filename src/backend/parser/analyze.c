@@ -1430,6 +1430,7 @@ transformSelectStmt(ParseState *pstate, SelectStmt *stmt,
 {
 	Query	   *qry = makeNode(Query);
 	Node	   *qual;
+	List	   *grouplist;
 	ListCell   *l;
 
 	qry->commandType = CMD_SELECT;
@@ -1494,14 +1495,27 @@ transformSelectStmt(ParseState *pstate, SelectStmt *stmt,
 										  EXPR_KIND_ORDER_BY,
 										  false /* allow SQL92 rules */ );
 
+	/*
+	 * For GROUP BY ALL, infer the grouping list from the targetlist.  The
+	 * grammar doesn't allow explicit grouping items alongside ALL.
+	 */
+	if (stmt->groupByAll)
+	{
+		Assert(stmt->groupClause == NIL);
+		grouplist = groupByAllTargets(pstate, qry->targetList);
+	}
+	else
+		grouplist = stmt->groupClause;
+
 	qry->groupClause = transformGroupClause(pstate,
-											stmt->groupClause,
+											grouplist,
 											&qry->groupingSets,
 											&qry->targetList,
 											qry->sortClause,
 											EXPR_KIND_GROUP_BY,
 											false /* allow SQL92 rules */ );
 	qry->groupDistinct = stmt->groupDistinct;
+	qry->groupByAll = stmt->groupByAll;
 
 	if (stmt->distinctClause == NIL)
 	{
