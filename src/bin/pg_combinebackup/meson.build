@@ -43,6 +43,7 @@ tests += {
       't/013_summary_order.pl',
       't/014_vm_truncation.pl',
       't/015_summary_timeline_switch.pl',
+      't/016_timeline_segment_boundary.pl',
     ],
   }
 }
