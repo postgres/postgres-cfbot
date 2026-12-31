@@ -108,6 +108,13 @@
  *
  * Unlike the checkpoint fields, requests related fields are protected by
  * CheckpointerCommLock.
+ *
+ * queue_generation is incremented on every change to the request queue other
+ * than adding a sync request. A backend remembers it when it adds a sync
+ * request, and skips adding the same request again while the generation has
+ * not changed. It starts at 1, so that a backend with nothing remembered,
+ * which is zero, never skips. It is incremented with CheckpointerCommLock
+ * held, but backends read it without the lock.
  *----------
  */
 typedef struct
@@ -130,6 +137,16 @@ typedef struct
 
 	ConditionVariable start_cv; /* signaled when ckpt_started advances */
 	ConditionVariable done_cv;	/* signaled when ckpt_done advances */
+
+	pg_atomic_uint64 queue_generation;	/* generation of the request queue */
+
+	/*
+	 * Make sure the above generation is on its own cache line. It is read on
+	 * every relation page write, but changes only when queued requests are
+	 * removed or cancelled, and we don't want the request fields below,
+	 * written whenever a request is queued, to steal that cache line.
+	 */
+	char		pad[PG_CACHE_LINE_SIZE];
 
 	int			num_requests;	/* current # of requests */
 	int			max_requests;	/* allocated array size */
@@ -984,6 +1001,7 @@ CheckpointerShmemInit(void *arg)
 	CheckpointerShmem->head = CheckpointerShmem->tail = 0;
 	ConditionVariableInit(&CheckpointerShmem->start_cv);
 	ConditionVariableInit(&CheckpointerShmem->done_cv);
+	pg_atomic_init_u64(&CheckpointerShmem->queue_generation, 1);
 }
 
 /*
@@ -1241,6 +1259,14 @@ ForwardSyncRequest(const FileTag *ftag, SyncRequestType type)
 	CheckpointerShmem->tail = (CheckpointerShmem->tail + 1) % CheckpointerShmem->max_requests;
 	CheckpointerShmem->num_requests++;
 
+	/*
+	 * A forget or filter request cancels the sync requests already in the
+	 * queue, so increment the generation for every request other than a sync
+	 * request.
+	 */
+	if (type != SYNC_REQUEST)
+		pg_atomic_fetch_add_u64(&CheckpointerShmem->queue_generation, 1);
+
 	/* If queue is more than half full, nudge the checkpointer to empty it */
 	too_full = (CheckpointerShmem->num_requests >=
 				CheckpointerShmem->max_requests / 2);
@@ -1397,6 +1423,9 @@ CompactCheckpointerRequestQueue(void)
 	CheckpointerShmem->tail = write_idx;
 	CheckpointerShmem->num_requests -= num_skipped;
 
+	/* Requests have been removed from the queue, so increment the generation */
+	pg_atomic_fetch_add_u64(&CheckpointerShmem->queue_generation, 1);
+
 	ereport(DEBUG1,
 			(errmsg_internal("compacted fsync request queue from %d entries to %d entries",
 							 num_requests, CheckpointerShmem->num_requests)));
@@ -1464,6 +1493,12 @@ AbsorbSyncRequests(void)
 
 			CheckpointerShmem->num_requests -= n;
 
+			/*
+			 * These requests are out of the queue now. The generation must
+			 * change before they are acted on, so that a write done after a
+			 * file is synced is covered by a new request.
+			 */
+			pg_atomic_fetch_add_u64(&CheckpointerShmem->queue_generation, 1);
 		}
 
 		START_CRIT_SECTION();
@@ -1481,6 +1516,21 @@ AbsorbSyncRequests(void)
 
 	if (requests)
 		pfree(requests);
+}
+
+/*
+ * Return the current generation of the sync request queue.
+ */
+uint64
+GetSyncRequestQueueGeneration(void)
+{
+	/*
+	 * Unlocked read, insert a memory barrier to order it after the write, so
+	 * that the request is not skipped for a write that the checkpointer's
+	 * sync did not cover.
+	 */
+	pg_memory_barrier();
+	return pg_atomic_read_u64(&CheckpointerShmem->queue_generation);
 }
 
 /*

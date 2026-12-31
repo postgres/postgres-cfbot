@@ -238,19 +238,21 @@ check_set_block_offsets(PG_FUNCTION_ARGS)
 	int			num_iter_tids = 0;
 	int			num_lookup_tids = 0;
 	BlockNumber prevblkno = 0;
+	TidStoreLookupCache cache = {0};
 
 	check_tidstore_available();
 
 	/* lookup each member in the verification array */
 	for (int i = 0; i < items.num_tids; i++)
-		if (!TidStoreIsMember(tidstore, &items.insert_tids[i]))
+		if (!TidStoreIsMember(tidstore, &items.insert_tids[i], NULL))
 			elog(ERROR, "missing TID with block %u, offset %u",
 				 ItemPointerGetBlockNumber(&items.insert_tids[i]),
 				 ItemPointerGetOffsetNumber(&items.insert_tids[i]));
 
 	/*
 	 * Lookup all possible TIDs for each distinct block in the verification
-	 * array and save successful lookups in the lookup array.
+	 * array and save successful lookups in the lookup array. The store is not
+	 * modified here, so the lookups use a cache.
 	 */
 
 	for (int i = 0; i < items.num_tids; i++)
@@ -267,7 +269,7 @@ check_set_block_offsets(PG_FUNCTION_ARGS)
 			ItemPointerSet(&tid, blkno, offset);
 
 			TidStoreLockShare(tidstore);
-			if (TidStoreIsMember(tidstore, &tid))
+			if (TidStoreIsMember(tidstore, &tid, &cache))
 				ItemPointerSet(&items.lookup_tids[num_lookup_tids++], blkno, offset);
 			TidStoreUnlock(tidstore);
 		}

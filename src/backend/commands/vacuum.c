@@ -119,6 +119,16 @@ pg_atomic_uint32 *VacuumSharedCostBalance = NULL;
 pg_atomic_uint32 *VacuumActiveNWorkers = NULL;
 int			VacuumCostBalanceLocal = 0;
 
+/*
+ * State for vac_tid_reaped(). One per index bulk deletion, where dead_items
+ * is only read.
+ */
+typedef struct VacTidReapedState
+{
+	TidStore   *dead_items;
+	TidStoreLookupCache cache;
+} VacTidReapedState;
+
 /* non-export function prototypes */
 static List *expand_vacuum_rel(VacuumRelation *vrel,
 							   MemoryContext vac_context, int options);
@@ -2773,9 +2783,11 @@ IndexBulkDeleteResult *
 vac_bulkdel_one_index(IndexVacuumInfo *ivinfo, IndexBulkDeleteResult *istat,
 					  TidStore *dead_items, VacDeadItemsInfo *dead_items_info)
 {
+	VacTidReapedState state = {.dead_items = dead_items};
+
 	/* Do bulk deletion */
 	istat = index_bulk_delete(ivinfo, istat, vac_tid_reaped,
-							  dead_items);
+							  &state);
 
 	ereport(ivinfo->message_level,
 			(errmsg("scanned index \"%s\" to remove %" PRId64 " row versions",
@@ -2819,7 +2831,7 @@ vac_cleanup_one_index(IndexVacuumInfo *ivinfo, IndexBulkDeleteResult *istat)
 static bool
 vac_tid_reaped(ItemPointer itemptr, void *state)
 {
-	TidStore   *dead_items = (TidStore *) state;
+	VacTidReapedState *reaped = (VacTidReapedState *) state;
 
-	return TidStoreIsMember(dead_items, itemptr);
+	return TidStoreIsMember(reaped->dead_items, itemptr, &reaped->cache);
 }
