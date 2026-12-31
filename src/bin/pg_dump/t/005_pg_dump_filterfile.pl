@@ -23,6 +23,8 @@ $node->start;
 $node->safe_psql('postgres', 'CREATE FOREIGN DATA WRAPPER dummy;');
 $node->safe_psql('postgres',
 	'CREATE SERVER dummyserver FOREIGN DATA WRAPPER dummy;');
+$node->safe_psql('postgres',
+	'CREATE FOREIGN TABLE dummytable (a int) SERVER dummyserver;');
 
 $node->safe_psql('postgres', "CREATE TABLE table_one(a varchar)");
 $node->safe_psql('postgres', "CREATE TABLE table_two(a varchar)");
@@ -38,6 +40,8 @@ $node->safe_psql(
 t
 t
 \"(a int)");
+$node->safe_psql('postgres', "CREATE TABLE \"a\n\nb\" (id int)");
+$node->safe_psql('postgres', "CREATE TABLE \"a\n\rb\" (id int)");
 
 $node->safe_psql('postgres',
 	"INSERT INTO table_one VALUES('*** TABLE ONE ***')");
@@ -100,6 +104,7 @@ command_ok(
 
 my $dump = slurp_file($plainfile);
 
+like($dump, qr/^CREATE SERVER dummyserver/m, "dump foreign server");
 like($dump, qr/^CREATE TABLE public\.table_one/m, "table one dumped");
 like($dump, qr/^CREATE TABLE public\.table_two/m, "table two dumped");
 like($dump, qr/^CREATE TABLE public\.table_three/m, "table three dumped");
@@ -248,6 +253,43 @@ like(
 	qr/^CREATE TABLE public.\"strange aaa/m,
 	"dump table with new line in name");
 
+# Test a quoted table name containing an empty line.
+for my $eol ("\n", "\r\n")
+{
+	open $inputfile, '>:raw', "$tempdir/inputfile.txt"
+	  or die "unable to open filterfile for writing";
+	print $inputfile "include table \"a${eol}${eol}b\"$eol";
+	close $inputfile;
+
+	command_like(
+		[
+			'pg_dump',
+			'--port' => $port,
+			'--schema-only',
+			'--filter' => "$tempdir/inputfile.txt",
+			'postgres'
+		],
+		qr/^CREATE TABLE public\."a\r?\n\r?\nb"/m,
+		"dump table with an empty line in its name");
+}
+
+# A bare \r at the start of a continuation line is part of the name.
+open $inputfile, '>:raw', "$tempdir/inputfile.txt"
+  or die "unable to open filterfile for writing";
+print $inputfile "include table \"a\n\rb\"\n";
+close $inputfile;
+
+command_like(
+	[
+		'pg_dump',
+		'--port' => $port,
+		'--schema-only',
+		'--filter' => "$tempdir/inputfile.txt",
+		'postgres'
+	],
+	qr/^CREATE TABLE public\."a\r?\n\rb"/m,
+	"dump table with a bare carriage return in its name");
+
 # Test excluding multiline quoted tablename from dump
 open $inputfile, '>', "$tempdir/inputfile.txt"
   or die "unable to open filterfile for writing";
@@ -386,10 +428,10 @@ command_fails_like(
 
 open $inputfile, '>', "$tempdir/inputfile.txt"
   or die "unable to open filterfile for writing";
-print $inputfile, "include foreign_data dummyserver\n";
+print $inputfile "include foreign_data dummyserver\n";
 close $inputfile;
 
-command_ok(
+command_fails_like(
 	[
 		'pg_dump',
 		'--port' => $port,
@@ -397,11 +439,8 @@ command_ok(
 		'--filter' => "$tempdir/inputfile.txt",
 		'postgres'
 	],
-	"dump foreign_data with filter");
-
-$dump = slurp_file($plainfile);
-
-like($dump, qr/^CREATE SERVER dummyserver/m, "dump foreign server");
+	qr/foreign-data wrapper "dummy" has no handler\r?\npg_dump: detail: Query was: .*dummytable/,
+	"include foreign_data tries to dump data from the dummy foreign table");
 
 open $inputfile, '>', "$tempdir/inputfile.txt"
   or die "unable to open filterfile for writing";
@@ -478,6 +517,26 @@ command_fails_like(
 	],
 	qr/missing object name/,
 	"invalid syntax: missing object identifier pattern");
+
+# End the file with a backslash inside a quoted name, without a newline.
+# The comment leaves a closing quote just past the second line's NUL
+# terminator in the reused line buffer.
+open $inputfile, '>', "$tempdir/inputfile.txt"
+  or die "unable to open filterfile for writing";
+print $inputfile "#xxxxxxxxxxxxxxxxxxxxxxxxx\"\n";
+print $inputfile "include table \"table_one\\";
+close $inputfile;
+
+command_fails_like(
+	[
+		'pg_dump',
+		'--port' => $port,
+		'--file' => $plainfile,
+		'--filter' => "$tempdir/inputfile.txt",
+		'postgres'
+	],
+	qr/on line 2: unexpected end of file/,
+	"invalid syntax: trailing backslash in quoted table name");
 
 # Test adding extra content after the object identifier pattern
 open $inputfile, '>', "$tempdir/inputfile.txt"
@@ -752,7 +811,7 @@ $dump = slurp_file($plainfile);
 like($dump, qr/^CREATE FUNCTION public\.foo1/m, "wanted function restored");
 unlike(
 	$dump,
-	qr/^CREATE TABLE public\.foo2/m,
+	qr/^CREATE FUNCTION public\.foo2/m,
 	"unwanted function is not restored");
 
 # this should be white space tolerant (against the -P argument)
@@ -800,7 +859,7 @@ command_ok(
 $dump = slurp_file($plainfile);
 
 like($dump, qr/^CREATE INDEX t1_idx1/m, "wanted index restored");
-unlike($dump, qr/^CREATE INDEX t2_idx2/m, "unwanted index are not restored");
+unlike($dump, qr/^CREATE INDEX t1_idx2/m, "unwanted index is not restored");
 like($dump, qr/^CREATE TRIGGER trg1/m, "wanted trigger restored");
 unlike($dump, qr/^CREATE TRIGGER trg2/m, "unwanted trigger is not restored");
 
@@ -827,7 +886,7 @@ like(
 	$dump,
 	qr/^CREATE SEQUENCE s1\.s1/m,
 	"wanted sequence from schema restored");
-unlike($dump, qr/^CREATE TABLE s2\t2/m, "unwanted table is not restored");
+unlike($dump, qr/^CREATE TABLE s2\.t2/m, "unwanted table is not restored");
 
 open $inputfile, '>', "$tempdir/inputfile.txt"
   or die "unable to open filterfile for writing";

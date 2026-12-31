@@ -224,10 +224,11 @@ read_quoted_string(FilterStateData *fstate,
 	while (1)
 	{
 		/*
-		 * We can ignore \r or \n chars because the string is read by
-		 * pg_get_line_buf, so these chars should be just trailing chars.
+		 * We can ignore \n or \r\n chars because the string is read by
+		 * pg_get_line_buf, so these chars should be just trailing chars. But
+		 * we should preserve bare \r chars.
 		 */
-		if (*str == '\r' || *str == '\n')
+		if (*str == '\n' || (*str == '\r' && str[1] == '\n'))
 		{
 			str++;
 			continue;
@@ -252,6 +253,7 @@ read_quoted_string(FilterStateData *fstate,
 
 			appendPQExpBufferChar(pattern, '\n');
 			fstate->lineno++;
+			continue;
 		}
 
 		if (*str == '"')
@@ -275,7 +277,8 @@ read_quoted_string(FilterStateData *fstate,
 			else if (*str == '\\')
 				appendPQExpBufferChar(pattern, '\\');
 
-			str++;
+			if (*str != '\0')
+				str++;
 		}
 		else
 			appendPQExpBufferChar(pattern, *str++);
