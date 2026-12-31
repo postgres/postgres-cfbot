@@ -498,9 +498,28 @@ static MemoryContext LogicalStreamingContext = NULL;
 
 WalReceiverConn *LogRepWorkerWalRcvConn = NULL;
 
+/*
+ * Validity state of the cached subscription information.
+ *
+ * SUBSCRIPTION_STATE_NEEDS_REBUILD indicates that the cached subscription
+ * information is not valid and needs to be loaded or rebuilt.
+ *
+ * SUBSCRIPTION_STATE_REBUILD_STARTED indicates that the cached subscription
+ * information is being loaded or rebuilt.
+ *
+ * SUBSCRIPTION_STATE_VALID indicates that the cached subscription information
+ * is up-to-date and valid.
+ */
+typedef enum
+{
+	SUBSCRIPTION_STATE_NEEDS_REBUILD,
+	SUBSCRIPTION_STATE_REBUILD_STARTED,
+	SUBSCRIPTION_STATE_VALID,
+}			SubscriptionCacheState;
+
 Subscription *MySubscription = NULL;
 char	   *MySubscriptionConninfo = NULL;
-static bool MySubscriptionValid = false;
+static SubscriptionCacheState MySubscriptionState = SUBSCRIPTION_STATE_NEEDS_REBUILD;
 
 static List *on_commit_wakeup_workers_subids = NIL;
 
@@ -5160,7 +5179,7 @@ maybe_reread_subscription(void)
 	bool		started_tx = false;
 
 	/* When cache state is valid there is nothing to do here. */
-	if (MySubscriptionValid)
+	if (MySubscriptionState == SUBSCRIPTION_STATE_VALID)
 		return;
 
 	/* This function might be called inside or outside of transaction. */
@@ -5169,6 +5188,8 @@ maybe_reread_subscription(void)
 		StartTransactionCommand();
 		started_tx = true;
 	}
+
+	MySubscriptionState = SUBSCRIPTION_STATE_REBUILD_STARTED;
 
 	newsub = GetSubscription(MyLogicalRepWorker->subid, true);
 
@@ -5294,7 +5315,13 @@ maybe_reread_subscription(void)
 	if (started_tx)
 		CommitTransactionCommand();
 
-	MySubscriptionValid = true;
+	/*
+	 * If the subscription cache was invalidated while we were rebuilding it,
+	 * leave it marked as needing a rebuild so that it will be reloaded on the
+	 * next check. Otherwise, mark it as valid.
+	 */
+	if (MySubscriptionState == SUBSCRIPTION_STATE_REBUILD_STARTED)
+		MySubscriptionState = SUBSCRIPTION_STATE_VALID;
 }
 
 /*
@@ -5338,7 +5365,7 @@ set_wal_receiver_timeout(void)
 static void
 subscription_change_cb(Datum arg, SysCacheIdentifier cacheid, uint32 hashvalue)
 {
-	MySubscriptionValid = false;
+	MySubscriptionState = SUBSCRIPTION_STATE_NEEDS_REBUILD;
 }
 
 /*
@@ -5959,6 +5986,39 @@ InitializeLogRepWorker(void)
 	LockSharedObject(SubscriptionRelationId, MyLogicalRepWorker->subid, 0,
 					 AccessShareLock);
 
+	/*
+	 * Keep us informed about subscription or role changes. Note that the
+	 * role's superuser privilege can be revoked.
+	 *
+	 * Register these callbacks before reading the subscription so that
+	 * concurrent invalidations during initialization are not missed.
+	 */
+	CacheRegisterSyscacheCallback(SUBSCRIPTIONOID,
+								  subscription_change_cb,
+								  (Datum) 0);
+	/* Changes to foreign servers may affect subscriptions using SERVER. */
+	CacheRegisterSyscacheCallback(FOREIGNSERVEROID,
+								  subscription_change_cb,
+								  (Datum) 0);
+	/* Changes to user mappings may affect subscriptions using SERVER. */
+	CacheRegisterSyscacheCallback(USERMAPPINGOID,
+								  subscription_change_cb,
+								  (Datum) 0);
+
+	/*
+	 * Changes to FDW connection_function may affect subscriptions using
+	 * SERVER.
+	 */
+	CacheRegisterSyscacheCallback(FOREIGNDATAWRAPPEROID,
+								  subscription_change_cb,
+								  (Datum) 0);
+
+	CacheRegisterSyscacheCallback(AUTHOID,
+								  subscription_change_cb,
+								  (Datum) 0);
+
+	MySubscriptionState = SUBSCRIPTION_STATE_REBUILD_STARTED;
+
 	MySubscription = GetSubscription(MyLogicalRepWorker->subid, true);
 
 	if (MySubscription)
@@ -6015,8 +6075,6 @@ InitializeLogRepWorker(void)
 		MemoryContextStrdup(ApplyContext,
 							SubscriptionConninfo(MySubscription));
 
-	MySubscriptionValid = true;
-
 	/*
 	 * Restart the worker if retain_dead_tuples was enabled during startup.
 	 *
@@ -6050,32 +6108,11 @@ InitializeLogRepWorker(void)
 	set_wal_receiver_timeout();
 
 	/*
-	 * Keep us informed about subscription or role changes. Note that the
-	 * role's superuser privilege can be revoked.
+	 * Mark the cache valid if no invalidation occurred during startup. See
+	 * maybe_reread_subscription().
 	 */
-	CacheRegisterSyscacheCallback(SUBSCRIPTIONOID,
-								  subscription_change_cb,
-								  (Datum) 0);
-	/* Changes to foreign servers may affect subscriptions using SERVER. */
-	CacheRegisterSyscacheCallback(FOREIGNSERVEROID,
-								  subscription_change_cb,
-								  (Datum) 0);
-	/* Changes to user mappings may affect subscriptions using SERVER. */
-	CacheRegisterSyscacheCallback(USERMAPPINGOID,
-								  subscription_change_cb,
-								  (Datum) 0);
-
-	/*
-	 * Changes to FDW connection_function may affect subscriptions using
-	 * SERVER.
-	 */
-	CacheRegisterSyscacheCallback(FOREIGNDATAWRAPPEROID,
-								  subscription_change_cb,
-								  (Datum) 0);
-
-	CacheRegisterSyscacheCallback(AUTHOID,
-								  subscription_change_cb,
-								  (Datum) 0);
+	if (MySubscriptionState == SUBSCRIPTION_STATE_REBUILD_STARTED)
+		MySubscriptionState = SUBSCRIPTION_STATE_VALID;
 
 	if (am_tablesync_worker())
 		ereport(LOG,
