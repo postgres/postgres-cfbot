@@ -795,6 +795,10 @@ set_rel_consider_parallel(PlannerInfo *root, RelOptInfo *rel,
 			/* Shouldn't happen; we're only considering baserels here. */
 			Assert(false);
 			return;
+		case RTE_SETOP:
+			/* Shouldn't happen; prepunion.c plans these rels by itself. */
+			Assert(false);
+			return;
 	}
 
 	/*

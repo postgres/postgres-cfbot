@@ -422,6 +422,9 @@ markTargetListOrigin(ParseState *pstate, TargetEntry *tle,
 		case RTE_GROUP:
 			/* We couldn't get here: the RTE_GROUP RTE has not been added */
 			break;
+		case RTE_SETOP:
+			/* Set operation output columns have no single origin */
+			break;
 	}
 }
 
@@ -1619,6 +1622,7 @@ expandRecordVariable(ParseState *pstate, Var *var, int levelsup)
 						pstate = pstate->parentParseState;
 					mypstate.parentParseState = pstate;
 					mypstate.p_rtable = rte->subquery->rtable;
+					mypstate.p_setops = rte->subquery->setOperations;
 					/* don't bother filling the rest of the fake pstate */
 
 					return expandRecordVariable(&mypstate, (Var *) expr, 0);
@@ -1678,6 +1682,7 @@ expandRecordVariable(ParseState *pstate, Var *var, int levelsup)
 						pstate = pstate->parentParseState;
 					mypstate.parentParseState = pstate;
 					mypstate.p_rtable = ((Query *) cte->ctequery)->rtable;
+					mypstate.p_setops = ((Query *) cte->ctequery)->setOperations;
 					/* don't bother filling the rest of the fake pstate */
 
 					return expandRecordVariable(&mypstate, (Var *) expr, 0);
@@ -1690,6 +1695,32 @@ expandRecordVariable(ParseState *pstate, Var *var, int levelsup)
 			/*
 			 * We couldn't get here: the RTE_GROUP RTE has not been added.
 			 */
+			break;
+		case RTE_SETOP:
+			{
+				/*
+				 * Set operation output: a RECORD column has the fields of the
+				 * matching output column of the set operation's leftmost leaf
+				 * query, so inspect that one instead.
+				 */
+				ParseState *qpstate = pstate;
+				Index		leafrti;
+
+				/* this loop must work, since GetRTEByRangeTablePosn did */
+				for (int level = 0; level < netlevelsup; level++)
+					qpstate = qpstate->parentParseState;
+				leafrti = get_setop_leftmost_leaf(qpstate->p_setops,
+												  var->varno);
+				if (leafrti != 0)
+				{
+					Var		   *leafvar = copyObject(var);
+
+					leafvar->varno = leafrti;
+					leafvar->varnosyn = leafrti;
+					return expandRecordVariable(pstate, leafvar, levelsup);
+				}
+				/* else fall through and fail (most likely) at the bottom */
+			}
 			break;
 	}
 
