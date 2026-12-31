@@ -1611,3 +1611,69 @@ select * from (select a, b from phv_boolpart) t
   group by grouping sets (a, b);
 
 drop table phv_boolpart;
+
+--
+-- Check that parallel workers reuse the leader's initial pruning results
+-- rather than re-evaluating initial pruning expressions themselves.
+--
+set parallel_setup_cost = 0;
+set parallel_tuple_cost = 0;
+set max_parallel_workers_per_gather = 2;
+set enable_material = off;
+set enable_hashjoin = off;
+set enable_mergejoin = off;
+
+create temp table pp_par_temp (v int);
+insert into pp_par_temp values (1);
+
+create function pp_restricted_one() returns int
+  language sql stable parallel restricted
+  as $$ select v from pp_par_temp limit 1 $$;
+
+create table pp_par (a int, b int) partition by list (a);
+create table pp_par_1 partition of pp_par for values in (1);
+create table pp_par_2 partition of pp_par for values in (2);
+insert into pp_par values (1, 10), (2, 20);
+
+create table pp_par_inner (b int) with (parallel_workers = 2);
+insert into pp_par_inner
+  select case when i = 1 then 10 else 20 end from generate_series(1, 20) i;
+
+analyze pp_par, pp_par_inner;
+
+-- Parallel-restricted initial pruning expression in an Append above Gather
+select explain_parallel_append(
+  'select p.a, p.b from pp_par p join pp_par_inner i on p.b = i.b where p.a = pp_restricted_one()');
+select p.a, p.b from pp_par p join pp_par_inner i on p.b = i.b
+  where p.a = pp_restricted_one();
+
+-- All partitions pruned (NULL Bitmapset in es_part_prune_results)
+select distinct i.b, p.a from pp_par_inner i
+  left join pp_par p on p.b = i.b and p.a = pp_restricted_one() + 10
+  order by i.b;
+
+-- Nested query inside a parallel worker still performs its own initial pruning
+-- even when the outer query passed precomputed pruning results to the worker.
+create function pp_worker_prune(int) returns int
+  language sql stable parallel safe
+  as $$ select sum(b)::int from pp_par where a = $1 $$;
+
+set parallel_leader_participation = off;
+select distinct p.a, i.s
+  from pp_par p
+  join (select b, pp_worker_prune(b / 10) as s from pp_par_inner offset 0) i
+    on p.b <= i.b
+  where p.a = pp_restricted_one()
+  order by i.s;
+reset parallel_leader_participation;
+
+drop function pp_worker_prune(int);
+drop function pp_restricted_one();
+drop table pp_par, pp_par_inner, pp_par_temp;
+
+reset enable_mergejoin;
+reset enable_hashjoin;
+reset enable_material;
+reset parallel_setup_cost;
+reset parallel_tuple_cost;
+reset max_parallel_workers_per_gather;

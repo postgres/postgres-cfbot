@@ -878,8 +878,21 @@ InitPlan(QueryDesc *queryDesc, int eflags)
 	 * executed, are saved in es_part_prune_results.  These results correspond
 	 * to each PartitionPruneInfo entry, and the es_part_prune_results list is
 	 * parallel to es_part_prune_infos.
+	 *
+	 * Parallel workers reuse the leader's initial pruning results passed via
+	 * queryDesc rather than re-running initial pruning, as initial pruning
+	 * expressions may be parallel-restricted or evaluate differently in the
+	 * worker.
 	 */
-	ExecDoInitialPruning(estate);
+	if (queryDesc->part_prune_results != NIL)
+	{
+		Assert(list_length(queryDesc->part_prune_results) ==
+			   list_length(estate->es_part_prune_infos));
+		estate->es_part_prune_results = queryDesc->part_prune_results;
+		ExecCreatePartitionPruneStates(estate);
+	}
+	else
+		ExecDoInitialPruning(estate);
 
 	/*
 	 * Next, build the ExecRowMark array from the PlanRowMark(s), if any.

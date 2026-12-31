@@ -1,0 +1,51 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_lock s2_select_partial s1_grant_commit
+step s1_lock: 
+	BEGIN;
+	LOCK TABLE ppp_blocker IN ACCESS EXCLUSIVE MODE;
+
+step s2_select_partial: 
+	SELECT DISTINCT p.v
+	FROM ppp_outer o
+	CROSS JOIN ppp_pt_partial p
+	WHERE ppp_lock_rel(o.rel_oid)
+	  AND p.a >= CASE WHEN pg_has_role(current_user, 'regress_ppp_role', 'MEMBER')
+					  THEN 1 ELSE 2 END
+	ORDER BY p.v;
+ <waiting ...>
+step s1_grant_commit: 
+	GRANT regress_ppp_role TO regress_ppp_user;
+	COMMIT;
+
+step s2_select_partial: <... completed>
+ v
+--
+20
+(1 row)
+
+
+starting permutation: s1_lock s2_select_nonpartial s1_grant_commit
+step s1_lock: 
+	BEGIN;
+	LOCK TABLE ppp_blocker IN ACCESS EXCLUSIVE MODE;
+
+step s2_select_nonpartial: 
+	SELECT DISTINCT p.v
+	FROM ppp_outer o
+	CROSS JOIN ppp_pt_nonpartial p
+	WHERE ppp_lock_rel(o.rel_oid)
+	  AND p.a >= CASE WHEN pg_has_role(current_user, 'regress_ppp_role', 'MEMBER')
+					  THEN 1 ELSE 2 END
+	ORDER BY p.v;
+ <waiting ...>
+step s1_grant_commit: 
+	GRANT regress_ppp_role TO regress_ppp_user;
+	COMMIT;
+
+step s2_select_nonpartial: <... completed>
+ v
+--
+20
+(1 row)
+
