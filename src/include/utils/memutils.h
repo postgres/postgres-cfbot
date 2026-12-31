@@ -319,4 +319,9 @@ pg_memory_is_all_zeros(const void *ptr, size_t len)
 	return true;
 }
 
+extern void ProcessGetMemoryContextInterrupt(void);
+extern void HandleGetMemoryContextInterrupt(void);
+extern void MemoryContextStatsCounter(MemoryContext context, MemoryContextCounters *totals,
+									  int *num_contexts);
+extern void AtProcExit_memstats_cleanup(int code, Datum arg);
 #endif							/* MEMUTILS_H */

@@ -192,6 +192,13 @@ ProcessStartupProcInterrupts(void)
 	/* Perform logging of memory contexts of this process */
 	if (LogMemoryContextPending)
 		ProcessLogMemoryContextInterrupt();
+
+	/*
+	 * Requests from pg_get_process_memory_contexts() are deliberately not
+	 * processed here, and that function doesn't send them to the startup
+	 * process.  The startup process has no error recovery, so any error while
+	 * publishing would become FATAL and shut down the server.
+	 */
 }
 
 
