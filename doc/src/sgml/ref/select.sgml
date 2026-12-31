@@ -373,8 +373,9 @@ TABLE [ ONLY ] <replaceable class="parameter">table_name</replaceable> [ * ]
     is being used as an optimization fence to prevent the planner from
     choosing a bad plan.
     <productname>PostgreSQL</productname> versions before v12 never did
-    such folding, so queries written for older versions might rely on
-    <literal>WITH</literal> to act as an optimization fence.
+    such folding (and before v20 never merged a sub-<command>SELECT</command>
+    with <literal>WITH</literal>), so queries written for older versions
+    might rely on <literal>WITH</literal> to act as an optimization fence.
    </para>
 
    <para>

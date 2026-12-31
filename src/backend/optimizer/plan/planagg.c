@@ -104,8 +104,7 @@ preprocess_minmax_aggregates(PlannerInfo *root)
 
 	/*
 	 * Reject if query contains any CTEs; there's no way to build an indexscan
-	 * on one so we couldn't succeed here.  (If the CTEs are unreferenced,
-	 * that's not true, but it doesn't seem worth expending cycles to check.)
+	 * on one so we couldn't succeed here.
 	 */
 	if (parse->cteList)
 		return;

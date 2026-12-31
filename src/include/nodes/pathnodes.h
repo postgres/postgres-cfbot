@@ -420,10 +420,7 @@ struct PlannerInfo
 	/* init SubPlans for query */
 	List	   *init_plans;
 
-	/*
-	 * per-CTE-item list of subplan IDs (or -1 if no subplan was made for that
-	 * CTE)
-	 */
+	/* per-CTE-item list of subplan IDs */
 	List	   *cte_plan_ids;
 
 	/* List of Lists of Params for MULTIEXPR subquery outputs */
