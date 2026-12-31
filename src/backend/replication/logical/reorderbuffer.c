@@ -3051,7 +3051,8 @@ ReorderBufferFinishPrepared(ReorderBuffer *rb, TransactionId xid,
 	 * earlier. We don't need to decode the xact for aborts if it is not done
 	 * already.
 	 */
-	if ((txn->final_lsn < two_phase_at) && is_commit)
+	if ((txn->final_lsn < two_phase_at) && is_commit &&
+		!rbtxn_sent_prepare(txn))
 	{
 		/*
 		 * txn must have been marked as a prepared transaction and skipped but
