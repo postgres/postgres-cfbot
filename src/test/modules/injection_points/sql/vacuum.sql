@@ -52,4 +52,20 @@ SELECT injection_points_detach('vacuum-index-cleanup-enabled');
 SELECT injection_points_detach('vacuum-truncate-auto');
 SELECT injection_points_detach('vacuum-truncate-disabled');
 SELECT injection_points_detach('vacuum-truncate-enabled');
+
+-- Check error context of leader in parallel VACUUM.
+CREATE TABLE vac_tab_parallel(i int) WITH (autovacuum_enabled=false);
+CREATE INDEX vac_tab_parallel_idx1 ON vac_tab_parallel(i);
+CREATE INDEX vac_tab_parallel_idx2 ON vac_tab_parallel(i);
+-- Leave dead rows for VACUUM to delete index pages.
+BEGIN;
+INSERT INTO vac_tab_parallel SELECT generate_series(1, 10000);
+ROLLBACK;
+SET min_parallel_index_scan_size = 0;
+SET max_parallel_workers = 0;
+SELECT injection_points_attach('nbtree-leave-page-half-dead', 'error');
+VACUUM vac_tab_parallel;
+SELECT injection_points_detach('nbtree-leave-page-half-dead');
+DROP TABLE vac_tab_parallel;
+
 DROP EXTENSION injection_points;
