@@ -18,6 +18,7 @@
 #include "access/htup.h"
 #include "fmgr.h"
 #include "nodes/pathnodes.h"
+#include "utils/lsyscache.h"
 
 
 /*
@@ -177,7 +178,8 @@ extern double get_variable_numdistinct(VariableStatData *vardata,
 extern double mcv_selectivity(VariableStatData *vardata,
 							  FmgrInfo *opproc, Oid collation,
 							  Datum constval, bool varonleft,
-							  double *sumcommonp);
+							  double *sumcommonp, Oid oproid,
+							  int reqkind);
 extern double histogram_selectivity(VariableStatData *vardata,
 									FmgrInfo *opproc, Oid collation,
 									Datum constval, bool varonleft,

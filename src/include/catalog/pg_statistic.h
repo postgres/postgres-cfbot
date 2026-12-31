@@ -92,18 +92,21 @@ CATALOG(pg_statistic,2619,StatisticRelationId)
 	int16		stakind3;
 	int16		stakind4;
 	int16		stakind5;
+	int16		stakind6;
 
 	Oid			staop1 BKI_LOOKUP_OPT(pg_operator);
 	Oid			staop2 BKI_LOOKUP_OPT(pg_operator);
 	Oid			staop3 BKI_LOOKUP_OPT(pg_operator);
 	Oid			staop4 BKI_LOOKUP_OPT(pg_operator);
 	Oid			staop5 BKI_LOOKUP_OPT(pg_operator);
+	Oid			staop6 BKI_LOOKUP_OPT(pg_operator);
 
 	Oid			stacoll1 BKI_LOOKUP_OPT(pg_collation);
 	Oid			stacoll2 BKI_LOOKUP_OPT(pg_collation);
 	Oid			stacoll3 BKI_LOOKUP_OPT(pg_collation);
 	Oid			stacoll4 BKI_LOOKUP_OPT(pg_collation);
 	Oid			stacoll5 BKI_LOOKUP_OPT(pg_collation);
+	Oid			stacoll6 BKI_LOOKUP_OPT(pg_collation);
 
 #ifdef CATALOG_VARLEN			/* variable-length fields start here */
 	float4		stanumbers1[];
@@ -111,6 +114,7 @@ CATALOG(pg_statistic,2619,StatisticRelationId)
 	float4		stanumbers3[];
 	float4		stanumbers4[];
 	float4		stanumbers5[];
+	float4		stanumbers6[];
 
 	/*
 	 * Values in these arrays are values of the column's data type, or of some
@@ -123,12 +127,13 @@ CATALOG(pg_statistic,2619,StatisticRelationId)
 	anyarray	stavalues3;
 	anyarray	stavalues4;
 	anyarray	stavalues5;
+	anyarray	stavalues6;
 #endif
 } FormData_pg_statistic;
 
 END_CATALOG_STRUCT
 
-#define STATISTIC_NUM_SLOTS  5
+#define STATISTIC_NUM_SLOTS  6
 
 
 /* ----------------
@@ -290,6 +295,17 @@ DECLARE_FOREIGN_KEY((starelid, staattnum), pg_attribute, (attrelid, attnum));
  * bounds.  Only non-NULL, non-empty ranges are included.
  */
 #define STATISTIC_KIND_BOUNDS_HISTOGRAM  7
+
+/*
+ * In a "value-sorted most common values" slot (STATISTIC_KIND_MCV_VALUE_SORTED),
+ * staop is the "<" operator used to sort the values, from the element type's
+ * default B-tree operator class.  stacoll, stavalues and stanumbers have the
+ * same meaning as STATISTIC_KIND_MCV, but the value-frequency pairs are in
+ * increasing value order.  A matching STATISTIC_KIND_MCV slot must also exist,
+ * with the same pairs and collation, and the corresponding equality operator.
+ * The same rules for K, duplicate occurrence requirement and unique columns apply.
+ */
+#define STATISTIC_KIND_MCV_VALUE_SORTED 8
 
 #endif							/* EXPOSE_TO_CLIENT_CODE */
 

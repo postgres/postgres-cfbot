@@ -149,7 +149,9 @@ extern bool import_attribute_statistics(Relation rel,
 										const NullableDatum *elem_count_histogram,
 										const NullableDatum *range_length_histogram,
 										const NullableDatum *range_empty_frac,
-										const NullableDatum *range_bounds_histogram);
+										const NullableDatum *range_bounds_histogram,
+										const NullableDatum *most_common_vals_value_sorted,
+										const NullableDatum *most_common_freqs_value_sorted);
 extern bool delete_attribute_statistics(Relation rel,
 										AttrNumber attnum, bool inherited);
 

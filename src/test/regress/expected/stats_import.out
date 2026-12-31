@@ -22,20 +22,20 @@ SELECT COUNT(*) FROM pg_attribute
     attnum > 0;
  count 
 -------
-    31
+    36
 (1 row)
 
 -- Create a view that is used purely for the type based on pg_statistic.
 CREATE VIEW stats_import.pg_statistic_flat_t AS
   SELECT
       a.attname, s.stainherit, s.stanullfrac, s.stawidth, s.stadistinct,
-      s.stakind1, s.stakind2, s.stakind3, s.stakind4, s.stakind5,
-      s.staop1, s.staop2, s.staop3, s.staop4, s.staop5,
-      s.stacoll1, s.stacoll2, s.stacoll3, s.stacoll4, s.stacoll5,
-      s.stanumbers1, s.stanumbers2, s.stanumbers3, s.stanumbers4, s.stanumbers5,
+      s.stakind1, s.stakind2, s.stakind3, s.stakind4, s.stakind5, s.stakind6,
+      s.staop1, s.staop2, s.staop3, s.staop4, s.staop5, s.staop6,
+      s.stacoll1, s.stacoll2, s.stacoll3, s.stacoll4, s.stacoll5, s.stacoll6,
+      s.stanumbers1, s.stanumbers2, s.stanumbers3, s.stanumbers4, s.stanumbers5, s.stanumbers6,
       s.stavalues1::text AS sv1, s.stavalues2::text AS sv2,
       s.stavalues3::text AS sv3, s.stavalues4::text AS sv4,
-      s.stavalues5::text AS sv5
+      s.stavalues5::text AS sv5, s.stavalues6::text AS sv6
   FROM pg_statistic s
   JOIN pg_attribute a ON a.attrelid = s.starelid AND a.attnum = s.staattnum
   WHERE FALSE;
@@ -45,12 +45,12 @@ CREATE FUNCTION stats_import.pg_statistic_flat(p_relname text)
 RETURNS SETOF stats_import.pg_statistic_flat_t
 BEGIN ATOMIC
   SELECT a.attname, s.stainherit, s.stanullfrac, s.stawidth,
-      s.stadistinct, s.stakind1, s.stakind2, s.stakind3, s.stakind4, s.stakind5,
-      s.staop1, s.staop2, s.staop3, s.staop4, s.staop5, s.stacoll1, s.stacoll2,
-      s.stacoll3, s.stacoll4, s.stacoll5, s.stanumbers1, s.stanumbers2,
-      s.stanumbers3, s.stanumbers4, s.stanumbers5, s.stavalues1::text,
+      s.stadistinct, s.stakind1, s.stakind2, s.stakind3, s.stakind4, s.stakind5, s.stakind6,
+      s.staop1, s.staop2, s.staop3, s.staop4, s.staop5, s.staop6, s.stacoll1, s.stacoll2,
+      s.stacoll3, s.stacoll4, s.stacoll5, s.stacoll6, s.stanumbers1, s.stanumbers2,
+      s.stanumbers3, s.stanumbers4, s.stanumbers5, s.stanumbers6, s.stavalues1::text,
       s.stavalues2::text, s.stavalues3::text,
-      s.stavalues4::text, s.stavalues5::text
+      s.stavalues4::text, s.stavalues5::text, s.stavalues6::text
   FROM pg_statistic s
   JOIN pg_attribute a ON a.attrelid = s.starelid AND a.attnum = s.staattnum
   JOIN pg_class c ON c.oid = a.attrelid
@@ -119,7 +119,7 @@ SELECT COUNT(*) FROM pg_attribute
     attnum > 0;
  count 
 -------
-    22
+    24
 (1 row)
 
 -- Create a view that is used purely for the type based on pg_stats_ext_exprs.
@@ -1790,7 +1790,9 @@ CROSS JOIN LATERAL
         'elem_count_histogram', s.elem_count_histogram,
         'range_bounds_histogram', s.range_bounds_histogram::text,
         'range_empty_frac', s.range_empty_frac,
-        'range_length_histogram', s.range_length_histogram::text) AS r
+        'range_length_histogram', s.range_length_histogram::text,
+        'most_common_vals_value_sorted', s.most_common_vals_value_sorted::text,
+        'most_common_freqs_value_sorted', s.most_common_freqs_value_sorted) AS r
 WHERE s.schemaname = 'stats_import'
 AND s.tablename IN ('test', 'is_odd')
 ORDER BY s.tablename, s.attname, s.inherited;
@@ -4079,7 +4081,9 @@ CROSS JOIN LATERAL (
             'elem_count_histogram', ee.elem_count_histogram::text,
             'range_length_histogram', ee.range_length_histogram::text,
             'range_empty_frac', ee.range_empty_frac::text,
-            'range_bounds_histogram', ee.range_bounds_histogram::text)))
+            'range_bounds_histogram', ee.range_bounds_histogram::text,
+            'most_common_vals_value_sorted', ee.most_common_vals_value_sorted::text,
+            'most_common_freqs_value_sorted', ee.most_common_freqs_value_sorted::text)))
     FROM pg_stats_ext_exprs AS ee
     WHERE ee.statistics_schemaname = e.statistics_schemaname AND
       ee.statistics_name = e.statistics_name AND
@@ -4132,7 +4136,9 @@ CROSS JOIN LATERAL (
             'elem_count_histogram', ee.elem_count_histogram::text,
             'range_length_histogram', ee.range_length_histogram::text,
             'range_empty_frac', ee.range_empty_frac::text,
-            'range_bounds_histogram', ee.range_bounds_histogram::text)))
+            'range_bounds_histogram', ee.range_bounds_histogram::text,
+            'most_common_vals_value_sorted', ee.most_common_vals_value_sorted::text,
+            'most_common_freqs_value_sorted', ee.most_common_freqs_value_sorted::text)))
     FROM pg_stats_ext_exprs AS ee
     WHERE ee.statistics_schemaname = e.statistics_schemaname AND
       ee.statistics_name = e.statistics_name AND

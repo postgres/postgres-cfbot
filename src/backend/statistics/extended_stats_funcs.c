@@ -99,6 +99,8 @@ enum extended_stats_exprs_element
 	RANGE_LENGTH_HISTOGRAM_ELEM,
 	RANGE_EMPTY_FRAC_ELEM,
 	RANGE_BOUNDS_HISTOGRAM_ELEM,
+	MOST_COMMON_VALS_VALUE_SORTED_ELEM,
+	MOST_COMMON_FREQS_VALUE_SORTED_ELEM,
 	NUM_ATTRIBUTE_STATS_ELEMS
 };
 
@@ -119,7 +121,9 @@ static const char *extexprargname[NUM_ATTRIBUTE_STATS_ELEMS] =
 	"elem_count_histogram",
 	"range_length_histogram",
 	"range_empty_frac",
-	"range_bounds_histogram"
+	"range_bounds_histogram",
+	"most_common_vals_value_sorted",
+	"most_common_freqs_value_sorted"
 };
 
 static bool extended_statistics_update(FunctionCallInfo fcinfo);
@@ -140,6 +144,15 @@ typedef struct
 	bool		expressions;
 } StakindFlags;
 
+/* Identity and diagnostic names of the object being imported. */
+typedef struct ExtendedStatsImportTarget
+{
+	Oid			stxoid;
+	const char *nspname;
+	const char *stxname;
+} ExtendedStatsImportTarget;
+
+static void check_extended_statistics_import_target(const ExtendedStatsImportTarget *target);
 static void expand_stxkind(HeapTuple tup, StakindFlags *enabled);
 static void upsert_pg_statistic_ext_data(const Datum *values,
 										 const bool *nulls,
@@ -147,7 +160,8 @@ static void upsert_pg_statistic_ext_data(const Datum *values,
 
 static bool check_mcvlist_array(const ArrayType *arr, int argindex,
 								int required_ndims, int mcv_length);
-static Datum import_expressions(Relation pgsd, int numexprs,
+static Datum import_expressions(Relation pgsd, const ExtendedStatsImportTarget *target,
+								int numexprs,
 								Oid *atttypids, int32 *atttypmods,
 								Oid *atttypcolls, Jsonb *exprs_jsonb,
 								bool *exprs_is_perfect);
@@ -164,13 +178,26 @@ static bool jbv_to_infunc_datum(JsonbValue *jval, PGFunction func,
 								Datum *datum);
 static bool key_in_expr_argnames(JsonbValue *key);
 static bool check_all_expr_argnames_valid(JsonbContainer *cont, AttrNumber exprnum);
-static Datum array_in_safe(FmgrInfo *array_in, const char *s, Oid typid,
+static Datum array_in_safe(FmgrInfo *array_in, const ExtendedStatsImportTarget *target,
+						   const char *s, Oid typid,
 						   int32 typmod, AttrNumber exprnum,
 						   const char *element_name, bool allow_empty, bool *ok);
-static Datum import_pg_statistic(Relation pgsd, JsonbContainer *cont,
+static Datum import_pg_statistic(Relation pgsd, const ExtendedStatsImportTarget *target,
+								 JsonbContainer *cont,
 								 AttrNumber exprnum, FmgrInfo *array_in_fn,
 								 Oid typid, int32 typmod, Oid typcoll,
 								 bool *pg_statistic_ok);
+
+/* Check after user-defined code and before using cached expression types. */
+static void
+check_extended_statistics_import_target(const ExtendedStatsImportTarget *target)
+{
+	if (!SearchSysCacheExists1(STATEXTOID, ObjectIdGetDatum(target->stxoid)))
+		ereport(ERROR,
+				errcode(ERRCODE_UNDEFINED_OBJECT),
+				errmsg("could not restore extended statistics object \"%s.%s\": it was dropped during the import",
+					   target->nspname, target->stxname));
+}
 
 /*
  * Fetch a pg_statistic_ext row by name and namespace OID.
@@ -323,6 +350,7 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	Relation	pg_stext = NULL;
 	Relation	targetrel = NULL;
 	HeapTuple	tup = NULL;
+	ExtendedStatsImportTarget target;
 
 	StakindFlags enabled = {false, false, false, false};
 	StakindFlags has = {false, false, false, false};
@@ -432,6 +460,9 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	}
 
 	stxform = (Form_pg_statistic_ext) GETSTRUCT(tup);
+	target.stxoid = stxform->oid;
+	target.nspname = nspname;
+	target.stxname = stxname;
 
 	/*
 	 * The relation tracked by the stats object has to match with the relation
@@ -731,6 +762,7 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 		Relation	pgsd;
 		bool		ok = false;
 
+		check_extended_statistics_import_target(&target);
 		pgsd = table_open(StatisticRelationId, RowExclusiveLock);
 
 		/*
@@ -741,7 +773,7 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 		 * start point after the last regular attribute.  There are numexprs
 		 * elements remaining.
 		 */
-		datum = import_expressions(pgsd, numexprs,
+		datum = import_expressions(pgsd, &target, numexprs,
 								   &atttypids[numattnums],
 								   &atttypmods[numattnums],
 								   &atttypcolls[numattnums],
@@ -767,11 +799,7 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	 * prevent.  The object must not go away in the middle of restoring its
 	 * statistics, so error out, which also rolls back the drop.
 	 */
-	if (!SearchSysCacheExists1(STATEXTOID, ObjectIdGetDatum(stxform->oid)))
-		ereport(ERROR,
-				errcode(ERRCODE_UNDEFINED_OBJECT),
-				errmsg("could not restore extended statistics object \"%s.%s\": it was dropped during the import",
-					   nspname, stxname));
+	check_extended_statistics_import_target(&target);
 
 	upsert_pg_statistic_ext_data(values, nulls, replaces);
 
@@ -1065,12 +1093,14 @@ jbv_to_infunc_datum(JsonbValue *jval, PGFunction func, AttrNumber exprnum,
  * This is an adaptation of statatt_build_stavalues().
  */
 static Datum
-array_in_safe(FmgrInfo *array_in, const char *s, Oid typid, int32 typmod,
+array_in_safe(FmgrInfo *array_in, const ExtendedStatsImportTarget *target,
+			  const char *s, Oid typid, int32 typmod,
 			  AttrNumber exprnum, const char *element_name, bool allow_empty,
 			  bool *ok)
 {
 	Datum		result;
 	int			ndim;
+	bool		converted;
 
 	ErrorSaveContext escontext = {
 		.type = T_ErrorSaveContext,
@@ -1085,8 +1115,11 @@ array_in_safe(FmgrInfo *array_in, const char *s, Oid typid, int32 typmod,
 	 * Overwriting the existing hint (if any) is not ideal, and an error
 	 * context would only work for level >= ERROR.
 	 */
-	if (!InputFunctionCallSafe(array_in, s, typid, typmod,
-							   (Node *) &escontext, &result))
+	converted = InputFunctionCallSafe(array_in, s, typid, typmod,
+									  (Node *) &escontext, &result);
+	/* A domain check can drop the object and its expression's type. */
+	check_extended_statistics_import_target(target);
+	if (!converted)
 	{
 		StringInfoData hint_str;
 
@@ -1142,7 +1175,8 @@ array_in_safe(FmgrInfo *array_in, const char *s, Oid typid, int32 typmod,
  * the full pg_statistic tuple has been built and validated.
  */
 static Datum
-import_pg_statistic(Relation pgsd, JsonbContainer *cont,
+import_pg_statistic(Relation pgsd, const ExtendedStatsImportTarget *target,
+					JsonbContainer *cont,
 					AttrNumber exprnum, FmgrInfo *array_in_fn,
 					Oid typid, int32 typmod, Oid typcoll,
 					bool *pg_statistic_ok)
@@ -1158,6 +1192,7 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 	Oid			elemeqopr = InvalidOid;
 	Oid			rtypid = InvalidOid;
 	bool		found[NUM_ATTRIBUTE_STATS_ELEMS] = {0};
+	bool		mcv_valid;
 	JsonbValue	val[NUM_ATTRIBUTE_STATS_ELEMS] = {0};
 
 	/* Assume the worst by default. */
@@ -1208,10 +1243,11 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 		goto pg_statistic_error;
 
 	/*
-	 * There are three arg pairs, MCV+MCF, MCEV+MCEF, and RLH+REF.  Both
-	 * values must either be found or not be found.  Any disagreement is a
-	 * warning.  Once we have ruled out disagreeing pairs, we can use either
-	 * found flag as a proxy for the other.
+	 * For each pair (MCV, value-sorted MCV, MCELEM, or range length histogram
+	 * and empty fraction), both arguments must either be found or not be
+	 * found.  Any disagreement is a warning.  Once we have ruled out
+	 * disagreeing pairs, we can use either found flag as a proxy for the
+	 * other.
 	 */
 	if (found[MOST_COMMON_VALS_ELEM] != found[MOST_COMMON_FREQS_ELEM])
 	{
@@ -1222,6 +1258,17 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 				errhint("\"%s\" and \"%s\" must be both either strings or nulls.",
 						extexprargname[MOST_COMMON_VALS_ELEM],
 						extexprargname[MOST_COMMON_FREQS_ELEM]));
+		goto pg_statistic_error;
+	}
+	if (found[MOST_COMMON_VALS_VALUE_SORTED_ELEM] != found[MOST_COMMON_FREQS_VALUE_SORTED_ELEM])
+	{
+		ereport(WARNING,
+				errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				errmsg("could not parse \"%s\": invalid element in expression %d",
+					   argname, exprnum),
+				errhint("\"%s\" and \"%s\" must be both either strings or nulls.",
+						extexprargname[MOST_COMMON_VALS_VALUE_SORTED_ELEM],
+						extexprargname[MOST_COMMON_FREQS_VALUE_SORTED_ELEM]));
 		goto pg_statistic_error;
 	}
 	if (found[MOST_COMMON_ELEMS_ELEM] != found[MOST_COMMON_ELEM_FREQS_ELEM])
@@ -1364,14 +1411,14 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 		char	   *s;
 
 		s = jbv_string_get_cstr(&val[MOST_COMMON_VALS_ELEM]);
-		stavalues = array_in_safe(array_in_fn, s, typid, typmod, exprnum,
+		stavalues = array_in_safe(array_in_fn, target, s, typid, typmod, exprnum,
 								  extexprargname[MOST_COMMON_VALS_ELEM],
 								  false, &val_ok);
 
 		pfree(s);
 
 		s = jbv_string_get_cstr(&val[MOST_COMMON_FREQS_ELEM]);
-		stanumbers = array_in_safe(array_in_fn, s, FLOAT4OID, -1, exprnum,
+		stanumbers = array_in_safe(array_in_fn, target, s, FLOAT4OID, -1, exprnum,
 								   extexprargname[MOST_COMMON_FREQS_ELEM],
 								   false, &num_ok);
 		pfree(s);
@@ -1403,6 +1450,54 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 			goto pg_statistic_error;
 	}
 
+	if (found[MOST_COMMON_VALS_VALUE_SORTED_ELEM])
+	{
+		Datum		stavalues;
+		Datum		stanumbers;
+		bool		val_ok = false;
+		bool		num_ok = false;
+		char	   *s;
+
+		s = jbv_string_get_cstr(&val[MOST_COMMON_VALS_VALUE_SORTED_ELEM]);
+		stavalues = array_in_safe(array_in_fn, target, s, typid, typmod, exprnum,
+								  extexprargname[MOST_COMMON_VALS_VALUE_SORTED_ELEM],
+								  false, &val_ok);
+
+		pfree(s);
+
+		s = jbv_string_get_cstr(&val[MOST_COMMON_FREQS_VALUE_SORTED_ELEM]);
+		stanumbers = array_in_safe(array_in_fn, target, s, FLOAT4OID, -1, exprnum,
+								   extexprargname[MOST_COMMON_FREQS_VALUE_SORTED_ELEM],
+								   false, &num_ok);
+		pfree(s);
+
+		/* Only set the slot if both datums have been built */
+		if (val_ok && num_ok)
+		{
+			ArrayType  *vals_arr = DatumGetArrayTypeP(stavalues);
+			ArrayType  *nums_arr = DatumGetArrayTypeP(stanumbers);
+			int			nvals = ARR_DIMS(vals_arr)[0];
+			int			nnums = ARR_DIMS(nums_arr)[0];
+
+			if (nvals != nnums)
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("could not parse \"%s\": incorrect number of elements (same as \"%s\" required)",
+								"most_common_vals_value_sorted",
+								"most_common_freqs_value_sorted")));
+				goto pg_statistic_error;
+			}
+
+			statatt_set_slot(values, nulls, replaces,
+							 STATISTIC_KIND_MCV_VALUE_SORTED,
+							 basetypcache->lt_opr, typcoll,
+							 stanumbers, false, stavalues, false);
+		}
+		else
+			goto pg_statistic_error;
+	}
+
 	/* STATISTIC_KIND_HISTOGRAM */
 	if (found[HISTOGRAM_BOUNDS_ELEM])
 	{
@@ -1410,7 +1505,7 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 		bool		val_ok = false;
 		char	   *s = jbv_string_get_cstr(&val[HISTOGRAM_BOUNDS_ELEM]);
 
-		stavalues = array_in_safe(array_in_fn, s, typid, typmod, exprnum,
+		stavalues = array_in_safe(array_in_fn, target, s, typid, typmod, exprnum,
 								  extexprargname[HISTOGRAM_BOUNDS_ELEM],
 								  false, &val_ok);
 		pfree(s);
@@ -1454,14 +1549,14 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 		char	   *s;
 
 		s = jbv_string_get_cstr(&val[MOST_COMMON_ELEMS_ELEM]);
-		stavalues = array_in_safe(array_in_fn, s, elemtypid, typmod, exprnum,
+		stavalues = array_in_safe(array_in_fn, target, s, elemtypid, typmod, exprnum,
 								  extexprargname[MOST_COMMON_ELEMS_ELEM],
 								  true, &val_ok);
 		pfree(s);
 
 
 		s = jbv_string_get_cstr(&val[MOST_COMMON_ELEM_FREQS_ELEM]);
-		stanumbers = array_in_safe(array_in_fn, s, FLOAT4OID, -1, exprnum,
+		stanumbers = array_in_safe(array_in_fn, target, s, FLOAT4OID, -1, exprnum,
 								   extexprargname[MOST_COMMON_ELEM_FREQS_ELEM],
 								   false, &num_ok);
 		pfree(s);
@@ -1484,7 +1579,7 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 		char	   *s;
 
 		s = jbv_string_get_cstr(&val[ELEM_COUNT_HISTOGRAM_ELEM]);
-		stanumbers = array_in_safe(array_in_fn, s, FLOAT4OID, -1, exprnum,
+		stanumbers = array_in_safe(array_in_fn, target, s, FLOAT4OID, -1, exprnum,
 								   extexprargname[ELEM_COUNT_HISTOGRAM_ELEM],
 								   false, &num_ok);
 		pfree(s);
@@ -1513,7 +1608,7 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 
 		s = jbv_string_get_cstr(&val[RANGE_BOUNDS_HISTOGRAM_ELEM]);
 
-		stavalues = array_in_safe(array_in_fn, s, rtypid, typmod, exprnum,
+		stavalues = array_in_safe(array_in_fn, target, s, rtypid, typmod, exprnum,
 								  extexprargname[RANGE_BOUNDS_HISTOGRAM_ELEM],
 								  false, &val_ok);
 
@@ -1546,7 +1641,7 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 			goto pg_statistic_error;
 
 		s = jbv_string_get_cstr(&val[RANGE_LENGTH_HISTOGRAM_ELEM]);
-		stavalues = array_in_safe(array_in_fn, s, FLOAT8OID, -1, exprnum,
+		stavalues = array_in_safe(array_in_fn, target, s, FLOAT8OID, -1, exprnum,
 								  extexprargname[RANGE_LENGTH_HISTOGRAM_ELEM],
 								  true, &val_ok);
 
@@ -1558,6 +1653,13 @@ import_pg_statistic(Relation pgsd, JsonbContainer *cont,
 		else
 			goto pg_statistic_error;
 	}
+
+	/* Share the attribute import checks, including cross-kind consistency. */
+	mcv_valid = statatt_check_mcv(values, nulls, found[MOST_COMMON_VALS_VALUE_SORTED_ELEM]);
+	/* Ordering support functions can also drop the statistics object. */
+	check_extended_statistics_import_target(target);
+	if (!mcv_valid)
+		goto pg_statistic_error;
 
 	pgstup = heap_form_tuple(RelationGetDescr(pgsd), values, nulls);
 	pgstdat = heap_copy_tuple_as_datum(pgstup, RelationGetDescr(pgsd));
@@ -1585,7 +1687,8 @@ pg_statistic_error:
  * This datum is needed to fill out a complete pg_statistic_ext_data tuple.
  */
 static Datum
-import_expressions(Relation pgsd, int numexprs,
+import_expressions(Relation pgsd, const ExtendedStatsImportTarget *target,
+				   int numexprs,
 				   Oid *atttypids, int32 *atttypmods,
 				   Oid *atttypcolls, Jsonb *exprs_jsonb,
 				   bool *exprs_is_perfect)
@@ -1653,7 +1756,7 @@ import_expressions(Relation pgsd, int numexprs,
 					bool		sta_ok = false;
 
 					/* a real stats object */
-					pgstdat = import_pg_statistic(pgsd, elem->val.binary.data,
+					pgstdat = import_pg_statistic(pgsd, target, elem->val.binary.data,
 												  exprattnum, &array_in_fn,
 												  atttypids[i], atttypmods[i],
 												  atttypcolls[i], &sta_ok);
