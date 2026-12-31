@@ -119,7 +119,13 @@ struct collate_methods
  */
 struct ctype_methods
 {
-	/* required */
+	/*
+	 * Required case mapping methods.  strlower and strupper return the
+	 * required result length, excluding NUL.  They write at most destsize
+	 * bytes and NUL-terminate only when the required length is less than
+	 * destsize.  If the required length exceeds destsize, the contents of
+	 * dest must not be used.
+	 */
 	size_t		(*strlower) (char *dest, size_t destsize,
 							 const char *src, size_t srclen,
 							 pg_locale_t locale);
@@ -198,6 +204,12 @@ extern pg_locale_t pg_newlocale_from_collation(Oid collid);
 
 extern char *get_collation_actual_version(char collprovider, const char *collcollate);
 
+/*
+ * pg_strlower() and pg_strupper() return the required result length,
+ * excluding NUL.  They write at most dstsize bytes and NUL-terminate the
+ * result only when the required length is less than dstsize.  If the required
+ * length exceeds dstsize, the contents of dst must not be used.
+ */
 extern size_t pg_strlower(char *dst, size_t dstsize,
 						  const char *src, size_t srclen,
 						  pg_locale_t locale);

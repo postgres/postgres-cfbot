@@ -505,13 +505,13 @@ static size_t
 strlower_libc_sb(char *dest, size_t destsize, const char *src, size_t srclen,
 				 pg_locale_t locale)
 {
-	if (srclen + 1 <= destsize)
+	if (srclen <= destsize)
 	{
 		locale_t	loc = locale->lt;
-		char	   *p;
+		size_t		i;
 
-		memcpy(dest, src, srclen);
-		dest[srclen] = '\0';
+		if (srclen > 0)
+			memcpy(dest, src, srclen);
 
 		/*
 		 * Note: we assume that tolower_l() will not be so broken as to need
@@ -520,18 +520,21 @@ strlower_libc_sb(char *dest, size_t destsize, const char *src, size_t srclen,
 		 * treatment of I/i, but in non-default collations you get exactly
 		 * what the collation says.
 		 */
-		for (p = dest; *p; p++)
+		for (i = 0; i < srclen && dest[i]; i++)
 		{
 			if (locale->is_default)
 			{
-				if (*p >= 'A' && *p <= 'Z')
-					*p += 'a' - 'A';
-				else if (IS_HIGHBIT_SET(*p) && isupper_l((unsigned char) *p, loc))
-					*p = tolower_l((unsigned char) *p, loc);
+				if (dest[i] >= 'A' && dest[i] <= 'Z')
+					dest[i] += 'a' - 'A';
+				else if (IS_HIGHBIT_SET(dest[i]) &&
+						 isupper_l((unsigned char) dest[i], loc))
+					dest[i] = tolower_l((unsigned char) dest[i], loc);
 			}
 			else
-				*p = tolower_l((unsigned char) *p, loc);
+				dest[i] = tolower_l((unsigned char) dest[i], loc);
 		}
+		if (srclen < destsize)
+			dest[srclen] = '\0';
 	}
 
 	return srclen;
@@ -570,10 +573,12 @@ strlower_libc_mb(char *dest, size_t destsize, const char *src, size_t srclen,
 
 	result_size = wchar2char(result, workspace, max_size + 1, loc);
 
-	if (destsize >= result_size + 1)
+	if (result_size <= destsize)
 	{
-		memcpy(dest, result, result_size);
-		dest[result_size] = '\0';
+		if (result_size > 0)
+			memcpy(dest, result, result_size);
+		if (result_size < destsize)
+			dest[result_size] = '\0';
 	}
 
 	pfree(workspace);
@@ -691,13 +696,13 @@ static size_t
 strupper_libc_sb(char *dest, size_t destsize, const char *src, size_t srclen,
 				 pg_locale_t locale)
 {
-	if (srclen + 1 <= destsize)
+	if (srclen <= destsize)
 	{
 		locale_t	loc = locale->lt;
-		char	   *p;
+		size_t		i;
 
-		memcpy(dest, src, srclen);
-		dest[srclen] = '\0';
+		if (srclen > 0)
+			memcpy(dest, src, srclen);
 
 		/*
 		 * Note: we assume that toupper_l() will not be so broken as to need
@@ -706,18 +711,21 @@ strupper_libc_sb(char *dest, size_t destsize, const char *src, size_t srclen,
 		 * treatment of I/i, but in non-default collations you get exactly
 		 * what the collation says.
 		 */
-		for (p = dest; *p; p++)
+		for (i = 0; i < srclen && dest[i]; i++)
 		{
 			if (locale->is_default)
 			{
-				if (*p >= 'a' && *p <= 'z')
-					*p -= 'a' - 'A';
-				else if (IS_HIGHBIT_SET(*p) && islower_l((unsigned char) *p, loc))
-					*p = toupper_l((unsigned char) *p, loc);
+				if (dest[i] >= 'a' && dest[i] <= 'z')
+					dest[i] -= 'a' - 'A';
+				else if (IS_HIGHBIT_SET(dest[i]) &&
+						 islower_l((unsigned char) dest[i], loc))
+					dest[i] = toupper_l((unsigned char) dest[i], loc);
 			}
 			else
-				*p = toupper_l((unsigned char) *p, loc);
+				dest[i] = toupper_l((unsigned char) dest[i], loc);
 		}
+		if (srclen < destsize)
+			dest[srclen] = '\0';
 	}
 
 	return srclen;
@@ -756,10 +764,12 @@ strupper_libc_mb(char *dest, size_t destsize, const char *src, size_t srclen,
 
 	result_size = wchar2char(result, workspace, max_size + 1, loc);
 
-	if (destsize >= result_size + 1)
+	if (result_size <= destsize)
 	{
-		memcpy(dest, result, result_size);
-		dest[result_size] = '\0';
+		if (result_size > 0)
+			memcpy(dest, result, result_size);
+		if (result_size < destsize)
+			dest[result_size] = '\0';
 	}
 
 	pfree(workspace);

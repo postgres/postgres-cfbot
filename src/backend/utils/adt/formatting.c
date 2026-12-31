@@ -1614,6 +1614,44 @@ str_numth(StringInfo dest, int start, enum TH_Case type)
  *			upper/lower/initcap functions
  *****************************************************************************/
 
+/* Check the common case conversion preconditions and return the locale. */
+static inline pg_locale_t
+case_conversion_locale(Oid collid, const char *funcname)
+{
+	if (!OidIsValid(collid))
+	{
+		/*
+		 * This typically means that the parser could not resolve a conflict
+		 * of implicit collations, so report it that way.
+		 */
+		ereport(ERROR,
+				(errcode(ERRCODE_INDETERMINATE_COLLATION),
+				 errmsg("could not determine which collation to use for %s function",
+						funcname),
+				 errhint("Use the COLLATE clause to set the collation explicitly.")));
+	}
+
+	return pg_newlocale_from_collation(collid);
+}
+
+size_t
+str_tolower_buf(char *dst, size_t dstsize, const char *src, size_t srclen,
+				Oid collid)
+{
+	Assert(src != NULL);
+	return pg_strlower(dst, dstsize, src, srclen,
+					   case_conversion_locale(collid, "lower()"));
+}
+
+size_t
+str_toupper_buf(char *dst, size_t dstsize, const char *src, size_t srclen,
+				Oid collid)
+{
+	Assert(src != NULL);
+	return pg_strupper(dst, dstsize, src, srclen,
+					   case_conversion_locale(collid, "upper()"));
+}
+
 /*
  * collation-aware, wide-character-aware lower function
  *
@@ -1629,20 +1667,7 @@ str_tolower(const char *buff, size_t nbytes, Oid collid)
 	if (!buff)
 		return NULL;
 
-	if (!OidIsValid(collid))
-	{
-		/*
-		 * This typically means that the parser could not resolve a conflict
-		 * of implicit collations, so report it that way.
-		 */
-		ereport(ERROR,
-				(errcode(ERRCODE_INDETERMINATE_COLLATION),
-				 errmsg("could not determine which collation to use for %s function",
-						"lower()"),
-				 errhint("Use the COLLATE clause to set the collation explicitly.")));
-	}
-
-	mylocale = pg_newlocale_from_collation(collid);
+	mylocale = case_conversion_locale(collid, "lower()");
 
 	/* C/POSIX collations use this path regardless of database encoding */
 	if (mylocale->ctype_is_c)
@@ -1693,20 +1718,7 @@ str_toupper(const char *buff, size_t nbytes, Oid collid)
 	if (!buff)
 		return NULL;
 
-	if (!OidIsValid(collid))
-	{
-		/*
-		 * This typically means that the parser could not resolve a conflict
-		 * of implicit collations, so report it that way.
-		 */
-		ereport(ERROR,
-				(errcode(ERRCODE_INDETERMINATE_COLLATION),
-				 errmsg("could not determine which collation to use for %s function",
-						"upper()"),
-				 errhint("Use the COLLATE clause to set the collation explicitly.")));
-	}
-
-	mylocale = pg_newlocale_from_collation(collid);
+	mylocale = case_conversion_locale(collid, "upper()");
 
 	/* C/POSIX collations use this path regardless of database encoding */
 	if (mylocale->ctype_is_c)
