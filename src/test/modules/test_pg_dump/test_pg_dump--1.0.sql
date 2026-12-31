@@ -20,6 +20,18 @@ CREATE TABLE regress_table_dumpable (
 SELECT pg_catalog.pg_extension_config_dump('regress_table_dumpable', '');
 GRANT SELECT ON regress_table_dumpable TO public;
 
+-- Configuration tables linked by a foreign key: the referencing table's
+-- data must be restored after the referenced table's data.
+CREATE TABLE regress_fk_parent_dumpable (
+	id int PRIMARY KEY
+);
+CREATE TABLE regress_fk_child_dumpable (
+	id int PRIMARY KEY,
+	parent_id int NOT NULL REFERENCES regress_fk_parent_dumpable (id)
+);
+SELECT pg_catalog.pg_extension_config_dump('regress_fk_parent_dumpable', '');
+SELECT pg_catalog.pg_extension_config_dump('regress_fk_child_dumpable', '');
+
 CREATE SCHEMA regress_pg_dump_schema;
 
 GRANT USAGE ON regress_pg_dump_seq TO regress_dump_test_role;

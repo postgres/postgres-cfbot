@@ -2922,12 +2922,35 @@ dumpTableData(Archive *fout, const TableDataInfo *tdinfo)
 
 	/*
 	 * Note: although the TableDataInfo is a full DumpableObject, we treat its
-	 * dependency on its table as "special" and pass it to ArchiveEntry now.
-	 * See comments for BuildArchiveDependencies.
+	 * dependencies as "special" and pass them to ArchiveEntry now.  See
+	 * comments for BuildArchiveDependencies.
 	 */
 	if (tdinfo->dobj.dump & DUMP_COMPONENT_DATA)
 	{
 		TocEntry   *te;
+		DumpId	   *deps;
+		int			nDeps = 0;
+
+		/*
+		 * The table must be the first dependency, since pg_restore assumes
+		 * that the first dependency of a TABLE DATA item is its table.  After
+		 * it come any other TABLE DATA items that must be loaded before this
+		 * one, which getTableDataFKConstraints() and processExtensionTables()
+		 * set up for foreign keys.  The dependency sort already placed those
+		 * items earlier in the archive, but a parallel restore schedules
+		 * items by their dependencies, not by their position.
+		 */
+		deps = pg_malloc_array(DumpId, tdinfo->dobj.nDeps + 1);
+		deps[nDeps++] = tbinfo->dobj.dumpId;
+		for (int i = 0; i < tdinfo->dobj.nDeps; i++)
+		{
+			DumpableObject *refobj;
+
+			refobj = findObjectByDumpId(tdinfo->dobj.dependencies[i]);
+			if (refobj != NULL && refobj->objType == DO_TABLE_DATA &&
+				(refobj->dump & DUMP_COMPONENT_DATA))
+				deps[nDeps++] = refobj->dumpId;
+		}
 
 		te = ArchiveEntry(fout, tdinfo->dobj.catId, tdinfo->dobj.dumpId,
 						  ARCHIVE_OPTS(.tag = tbinfo->dobj.name,
@@ -2937,10 +2960,11 @@ dumpTableData(Archive *fout, const TableDataInfo *tdinfo)
 									   .section = SECTION_DATA,
 									   .createStmt = tdDefn,
 									   .copyStmt = copyStmt,
-									   .deps = &(tbinfo->dobj.dumpId),
-									   .nDeps = 1,
+									   .deps = deps,
+									   .nDeps = nDeps,
 									   .dumpFn = dumpFn,
 									   .dumpArg = tdinfo));
+		pg_free(deps);
 
 		/*
 		 * Set the TocEntry's dataLength in case we are doing a parallel dump
@@ -20669,9 +20693,9 @@ addBoundaryDependencies(DumpableObject **dobjs, int numObjs,
  *
  * Just to make things more complicated, there are also "special" dependencies
  * such as the dependency of a TABLE DATA item on its TABLE, which we must
- * not rearrange because pg_restore knows that TABLE DATA only depends on
- * its table.  In these cases we must leave the dependencies strictly as-is
- * even if they refer to not-to-be-dumped objects.
+ * not rearrange because pg_restore knows that the first dependency of a
+ * TABLE DATA item is its table.  In these cases we must leave the
+ * dependencies strictly as-is even if they refer to not-to-be-dumped objects.
  *
  * To handle this, the convention is that "special" dependencies are created
  * during ArchiveEntry calls, and an archive TOC item that has any such
