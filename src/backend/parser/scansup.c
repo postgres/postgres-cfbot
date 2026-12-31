@@ -104,6 +104,36 @@ truncate_identifier(char *ident, int len, bool warn)
 	}
 }
 
+
+/*
+ * check_identifier_chars() --- reject characters not allowed in identifiers
+ *
+ * This function throws an error if the given string contains a character that
+ * is not allowed in an identifier.
+ *
+ * For now, this only checks for control characters in the ASCII range
+ * (0x01-0x1F and 0x7F), except that tab, newline, and carriage return are
+ * allowed (to support existing practice).
+ *
+ * A zero byte cannot occur in a C string anyway, so it is not checked here
+ * explicitly.
+ */
+void
+check_identifier_chars(const char *ident, size_t len)
+{
+	for (size_t i = 0; i < len; i++)
+	{
+		unsigned char ch = (unsigned char) ident[i];
+
+		if ((ch < 0x20 || ch == 0x7F) && !(ch == '\t' || ch == '\n' || ch == '\r'))
+			ereport(ERROR,
+					errcode(ERRCODE_INVALID_NAME),
+					errmsg("identifier contains a character that is not allowed"),
+					errdetail("Character U+%04X is not allowed in identifiers.", ch));
+	}
+}
+
+
 /*
  * scanner_isspace() --- return true if flex scanner considers char whitespace
  *
