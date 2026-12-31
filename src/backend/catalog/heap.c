@@ -73,6 +73,7 @@
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/pg_lsn.h"
@@ -3916,6 +3917,8 @@ RelationTruncateIndexes(Relation heapRelation)
 		 */
 		RelationTruncate(currentIndex, 0);
 
+		INJECTION_POINT("heap-truncate-after-index-truncate", NULL);
+
 		/* Initialize the index and rebuild */
 		/* Note: we do not need to re-establish pkey setting */
 		index_build(heapRelation, currentIndex, indexInfo, true, false,
@@ -3940,6 +3943,7 @@ heap_truncate(List *relids)
 {
 	List	   *relations = NIL;
 	ListCell   *cell;
+	Relation	pg_class;
 
 	/* Open relations for processing, and grab exclusive access on each */
 	foreach(cell, relids)
@@ -3954,17 +3958,38 @@ heap_truncate(List *relids)
 	/* Don't allow truncate on tables that are referenced by foreign keys */
 	heap_truncate_check_FKs(relations, true);
 
+	/*
+	 * Rebuilding the indexes updates pg_class, in index_update_stats().
+	 * Another session can block that with a lock on pg_class, so take the
+	 * lock here, while the wait can still be interrupted, rather than below
+	 * with interrupts held off.
+	 */
+	pg_class = table_open(RelationRelationId, RowExclusiveLock);
+
 	/* OK to do it */
 	foreach(cell, relations)
 	{
 		Relation	rel = lfirst(cell);
 
-		/* Truncate the relation */
+		/*
+		 * Truncate the relation.  This is not transactional: the files are
+		 * truncated right away, and an abort cannot bring the old contents
+		 * back.  If we were interrupted after the heap was truncated but
+		 * before its indexes were truncated and rebuilt, the indexes would
+		 * be left pointing to blocks that no longer exist, or without a
+		 * metapage, and the relation would be unusable for the rest of the
+		 * session.  So don't let a query cancel or similar interrupt in
+		 * until this relation is done.
+		 */
+		HOLD_INTERRUPTS();
 		heap_truncate_one_rel(rel);
+		RESUME_INTERRUPTS();
 
 		/* Close the relation, but keep exclusive lock on it until commit */
 		table_close(rel, NoLock);
 	}
+
+	table_close(pg_class, RowExclusiveLock);
 }
 
 /*
@@ -3990,6 +4015,8 @@ heap_truncate_one_rel(Relation rel)
 
 	/* Truncate the underlying relation */
 	table_relation_nontransactional_truncate(rel);
+
+	INJECTION_POINT("heap-truncate-after-heap", NULL);
 
 	/* If the relation has indexes, truncate the indexes too */
 	RelationTruncateIndexes(rel);

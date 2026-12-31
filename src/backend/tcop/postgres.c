@@ -40,6 +40,7 @@
 #include "commands/explain_state.h"
 #include "commands/prepare.h"
 #include "commands/repack.h"
+#include "commands/tablecmds.h"
 #include "common/pg_prng.h"
 #include "jit/jit.h"
 #include "libpq/libpq.h"
@@ -2892,6 +2893,14 @@ start_xact_command(void)
 {
 	if (!xact_started)
 	{
+		/*
+		 * If an earlier transaction aborted, ON COMMIT DELETE ROWS tables
+		 * may need to be truncated.  Do that in a transaction of its own,
+		 * before the one for this command.
+		 */
+		if (!IsTransactionOrTransactionBlock())
+			TruncateOnCommitDeleteRowsAfterAbort();
+
 		StartTransactionCommand();
 
 		xact_started = true;

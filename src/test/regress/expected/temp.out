@@ -68,6 +68,72 @@ SELECT * FROM temptest;
 (0 rows)
 
 DROP TABLE temptest;
+-- after an aborted transaction, ON COMMIT DELETE ROWS tables are truncated
+-- before the next command, so their files don't keep growing
+CREATE TEMP TABLE temptest(col int PRIMARY KEY) ON COMMIT DELETE ROWS;
+BEGIN;
+INSERT INTO temptest SELECT generate_series(1, 1000);
+ROLLBACK;
+SELECT pg_relation_size('temptest') AS heap_size;
+ heap_size 
+-----------
+         0
+(1 row)
+
+BEGIN;
+INSERT INTO temptest SELECT generate_series(1, 1000);
+SELECT 1/0;
+ERROR:  division by zero
+ROLLBACK;
+SELECT pg_relation_size('temptest') AS heap_size;
+ heap_size 
+-----------
+         0
+(1 row)
+
+-- an error in a single-statement transaction too
+INSERT INTO temptest SELECT generate_series(1, 1000) UNION ALL SELECT 1;
+ERROR:  duplicate key value violates unique constraint "temptest_pkey"
+DETAIL:  Key (col)=(1) already exists.
+SELECT pg_relation_size('temptest') AS heap_size;
+ heap_size 
+-----------
+         0
+(1 row)
+
+SELECT * FROM temptest;
+ col 
+-----
+(0 rows)
+
+-- ROLLBACK AND CHAIN does not go back to the main loop, but must truncate too
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+INSERT INTO temptest SELECT generate_series(1, 1000);
+ROLLBACK AND CHAIN;
+SELECT pg_relation_size('temptest') AS heap_size;
+ heap_size 
+-----------
+         0
+(1 row)
+
+SHOW transaction_isolation;
+ transaction_isolation 
+-----------------------
+ serializable
+(1 row)
+
+INSERT INTO temptest SELECT generate_series(1, 1000);
+SELECT 1/0;
+ERROR:  division by zero
+ROLLBACK AND CHAIN;
+SELECT pg_relation_size('temptest') AS heap_size;
+ heap_size 
+-----------
+         0
+(1 row)
+
+ROLLBACK;
+DROP TABLE temptest;
 BEGIN;
 CREATE TEMP TABLE temptest(col) ON COMMIT DELETE ROWS AS SELECT 1;
 SELECT * FROM temptest;
