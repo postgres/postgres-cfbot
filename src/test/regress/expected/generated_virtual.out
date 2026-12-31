@@ -1619,6 +1619,110 @@ SELECT * FROM gtest_rule;
 (1 row)
 
 DROP TABLE gtest_rule;
+-- ALTER COLUMN ... SET EXPRESSION on one table of an inheritance hierarchy is
+-- only allowed if no constraint or index has to be rebuilt in the others too
+CREATE TABLE gtest35 (
+  a int,
+  b int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (b < 100),
+  c int GENERATED ALWAYS AS (a * 2) VIRTUAL NOT NULL,
+  d int GENERATED ALWAYS AS (a * 2) VIRTUAL
+) PARTITION BY RANGE (a);
+CREATE TABLE gtest35_1 PARTITION OF gtest35 FOR VALUES FROM (0) TO (10);
+ALTER TABLE gtest35_1 ADD CONSTRAINT gtest35_1_d_check CHECK (d < 100);
+INSERT INTO gtest35 (a) VALUES (1), (2);
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ERROR:  cannot alter generation expression of column "b" of relation "gtest35_1" because inherited objects depend on it
+DETAIL:  constraint gtest35_b_check on table gtest35_1 is inherited from table "gtest35", which is not altered by this command.
+ALTER TABLE gtest35_1 ALTER COLUMN c SET EXPRESSION AS (a * 3);  -- error, inherited NOT NULL
+ERROR:  cannot alter generation expression of column "c" of relation "gtest35_1" because inherited objects depend on it
+DETAIL:  constraint gtest35_c_not_null on table gtest35_1 is inherited from table "gtest35", which is not altered by this command.
+ALTER TABLE gtest35_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, only local objects
+ALTER TABLE ONLY gtest35 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- ok, partitions keep their CHECK
+NOTICE:  merging constraint "gtest35_b_check" with inherited definition
+ALTER TABLE ONLY gtest35 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- error, NOT NULL
+ERROR:  ALTER TABLE / SET EXPRESSION must be applied to child tables too
+DETAIL:  constraint gtest35_c_not_null on table gtest35 depends on column "c" and cannot be rebuilt for the parent table alone.
+HINT:  Do not specify the ONLY keyword.
+ALTER TABLE gtest35
+  ALTER COLUMN b SET EXPRESSION AS (a * 5),
+  ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- ok, recurses
+SELECT * FROM gtest35 ORDER BY a;
+ a | b  | c  | d 
+---+----+----+---
+ 1 |  5 |  5 | 2
+ 2 | 10 | 10 | 4
+(2 rows)
+
+\d gtest35_1
+               Table "generated_virtual_tests.gtest35_1"
+ Column |  Type   | Collation | Nullable |           Default           
+--------+---------+-----------+----------+-----------------------------
+ a      | integer |           |          | 
+ b      | integer |           |          | generated always as (a * 5)
+ c      | integer |           | not null | generated always as (a * 5)
+ d      | integer |           |          | generated always as (a * 3)
+Partition of: gtest35 FOR VALUES FROM (0) TO (10)
+Check constraints:
+    "gtest35_1_d_check" CHECK (d < 100)
+    "gtest35_b_check" CHECK (b < 100)
+
+CREATE TABLE gtest36 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (b < 100), c int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (c < 100) NO INHERIT);
+CREATE TABLE gtest36_1 (d int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (d < 100)) INHERITS (gtest36);
+-- a table with two parents
+CREATE TABLE gtest37 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL, c int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (c < 100) NOT NULL);
+CREATE TABLE gtest36_2 () INHERITS (gtest36, gtest37);
+NOTICE:  merging multiple inherited definitions of column "a"
+NOTICE:  merging multiple inherited definitions of column "b"
+NOTICE:  merging multiple inherited definitions of column "c"
+INSERT INTO gtest36 (a) VALUES (1);
+INSERT INTO gtest36_1 (a) VALUES (2);
+INSERT INTO gtest36_2 (a) VALUES (3);
+ALTER TABLE gtest36_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ERROR:  cannot alter generation expression of column "b" of relation "gtest36_1" because inherited objects depend on it
+DETAIL:  constraint gtest36_b_check on table gtest36_1 is inherited from table "gtest36", which is not altered by this command.
+ALTER TABLE gtest36_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, d is not inherited
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- error, CHECK
+ERROR:  ALTER TABLE / SET EXPRESSION must be applied to child tables too
+DETAIL:  constraint gtest36_b_check on table gtest36 depends on column "b" and cannot be rebuilt for the parent table alone.
+HINT:  Do not specify the ONLY keyword.
+ALTER TABLE ONLY gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- ok, CHECK is not inherited
+ALTER TABLE gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 5);  -- ok, CHECK is inherited from gtest36 only
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, NOT NULL is inherited from gtest37
+ERROR:  cannot alter generation expression of column "c" of relation "gtest36_2" because inherited objects depend on it
+DETAIL:  constraint gtest37_c_not_null on table gtest36_2 is inherited from table "gtest37", which is not altered by this command.
+ALTER TABLE gtest37 ALTER COLUMN c DROP NOT NULL;
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, CHECK is inherited from gtest37
+ERROR:  cannot alter generation expression of column "c" of relation "gtest36_2" because inherited objects depend on it
+DETAIL:  constraint gtest37_c_check on table gtest36_2 is inherited from table "gtest37", which is not altered by this command.
+SELECT tableoid::regclass, a, b, c FROM gtest36 ORDER BY a;
+ tableoid  | a | b  | c  
+-----------+---+----+----
+ gtest36   | 1 |  5 |  4
+ gtest36_1 | 2 | 10 |  8
+ gtest36_2 | 3 | 15 | 12
+(3 rows)
+
+SELECT conrelid::regclass, conname, conislocal, coninhcount FROM pg_constraint
+  WHERE conrelid IN ('gtest36'::regclass, 'gtest36_1'::regclass, 'gtest36_2'::regclass) ORDER BY 1, 2;
+ conrelid  |      conname      | conislocal | coninhcount 
+-----------+-------------------+------------+-------------
+ gtest36   | gtest36_b_check   | t          |           0
+ gtest36   | gtest36_c_check   | t          |           0
+ gtest36_1 | gtest36_1_d_check | t          |           0
+ gtest36_1 | gtest36_b_check   | f          |           1
+ gtest36_2 | gtest36_b_check   | f          |           1
+ gtest36_2 | gtest37_c_check   | f          |           1
+(6 rows)
+
+DROP TABLE gtest36_1, gtest36_2;
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 6);  -- ok, no child tables left
+SELECT * FROM gtest36;
+ a | b | c 
+---+---+---
+ 1 | 6 | 4
+(1 row)
+
+DROP TABLE gtest35, gtest36, gtest37;
 -- sanity check of system catalog
 SELECT attrelid, attname, attgenerated FROM pg_attribute WHERE attgenerated NOT IN ('', 's', 'v');
  attrelid | attname | attgenerated 

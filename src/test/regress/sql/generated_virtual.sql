@@ -880,6 +880,52 @@ UPDATE gtest_rule SET a = 100;
 SELECT * FROM gtest_rule;
 DROP TABLE gtest_rule;
 
+-- ALTER COLUMN ... SET EXPRESSION on one table of an inheritance hierarchy is
+-- only allowed if no constraint or index has to be rebuilt in the others too
+CREATE TABLE gtest35 (
+  a int,
+  b int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (b < 100),
+  c int GENERATED ALWAYS AS (a * 2) VIRTUAL NOT NULL,
+  d int GENERATED ALWAYS AS (a * 2) VIRTUAL
+) PARTITION BY RANGE (a);
+CREATE TABLE gtest35_1 PARTITION OF gtest35 FOR VALUES FROM (0) TO (10);
+ALTER TABLE gtest35_1 ADD CONSTRAINT gtest35_1_d_check CHECK (d < 100);
+INSERT INTO gtest35 (a) VALUES (1), (2);
+ALTER TABLE gtest35_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ALTER TABLE gtest35_1 ALTER COLUMN c SET EXPRESSION AS (a * 3);  -- error, inherited NOT NULL
+ALTER TABLE gtest35_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, only local objects
+ALTER TABLE ONLY gtest35 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- ok, partitions keep their CHECK
+ALTER TABLE ONLY gtest35 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- error, NOT NULL
+ALTER TABLE gtest35
+  ALTER COLUMN b SET EXPRESSION AS (a * 5),
+  ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- ok, recurses
+SELECT * FROM gtest35 ORDER BY a;
+\d gtest35_1
+CREATE TABLE gtest36 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (b < 100), c int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (c < 100) NO INHERIT);
+CREATE TABLE gtest36_1 (d int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (d < 100)) INHERITS (gtest36);
+-- a table with two parents
+CREATE TABLE gtest37 (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL, c int GENERATED ALWAYS AS (a * 2) VIRTUAL CHECK (c < 100) NOT NULL);
+CREATE TABLE gtest36_2 () INHERITS (gtest36, gtest37);
+INSERT INTO gtest36 (a) VALUES (1);
+INSERT INTO gtest36_1 (a) VALUES (2);
+INSERT INTO gtest36_2 (a) VALUES (3);
+ALTER TABLE gtest36_1 ALTER COLUMN b SET EXPRESSION AS (a * 3);  -- error, inherited CHECK
+ALTER TABLE gtest36_1 ALTER COLUMN d SET EXPRESSION AS (a * 3);  -- ok, d is not inherited
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 4);  -- error, CHECK
+ALTER TABLE ONLY gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 4);  -- ok, CHECK is not inherited
+ALTER TABLE gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 5);  -- ok, CHECK is inherited from gtest36 only
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, NOT NULL is inherited from gtest37
+ALTER TABLE gtest37 ALTER COLUMN c DROP NOT NULL;
+ALTER TABLE gtest36 ALTER COLUMN c SET EXPRESSION AS (a * 5);  -- error, CHECK is inherited from gtest37
+SELECT tableoid::regclass, a, b, c FROM gtest36 ORDER BY a;
+SELECT conrelid::regclass, conname, conislocal, coninhcount FROM pg_constraint
+  WHERE conrelid IN ('gtest36'::regclass, 'gtest36_1'::regclass, 'gtest36_2'::regclass) ORDER BY 1, 2;
+DROP TABLE gtest36_1, gtest36_2;
+ALTER TABLE ONLY gtest36 ALTER COLUMN b SET EXPRESSION AS (a * 6);  -- ok, no child tables left
+SELECT * FROM gtest36;
+DROP TABLE gtest35, gtest36, gtest37;
+
+
 -- sanity check of system catalog
 SELECT attrelid, attname, attgenerated FROM pg_attribute WHERE attgenerated NOT IN ('', 's', 'v');
 

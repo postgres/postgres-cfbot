@@ -306,6 +306,20 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
      </para>
 
      <para>
+      Constraints and indexes that use the column are rebuilt.
+      If one of them is inherited from a parent table, or is an index attached
+      to an index of a parent table, the command must be run on the parent
+      table instead.  Likewise, <literal>ONLY</literal> cannot be used on a
+      table with child tables if rebuilding an index, a <literal>CHECK</literal>
+      constraint, or a <literal>NOT NULL</literal> constraint of the table would
+      affect them.  Foreign keys of a partitioned table are dropped and
+      recreated in its partitions too, even with <literal>ONLY</literal>.
+      If a partition with an attached index or an inherited foreign key that
+      would have to be rebuilt is pending detach, complete that first; see
+      <link linkend="sql-altertable-detach-partition"><literal>DETACH PARTITION ... FINALIZE</literal></link>.
+     </para>
+
+     <para>
       When this form is used on a stored generated column, its statistics
       are removed, so running
       <link linkend="sql-analyze"><command>ANALYZE</command></link>
