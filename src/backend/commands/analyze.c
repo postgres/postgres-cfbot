@@ -2683,6 +2683,7 @@ compute_scalar_stats(VacAttrStatsP stats,
 					dups_cnt;
 		int			slot_idx = 0;
 		CompareScalarsContext cxt;
+		bool		sort_mcv = false;
 
 		/* Sort the collected values */
 		cxt.ssup = &ssup;
@@ -2885,6 +2886,7 @@ compute_scalar_stats(VacAttrStatsP stats,
 			Datum	   *mcv_values;
 			float4	   *mcv_freqs;
 
+			/* Generate STATISTIC_KIND_MCV first. */
 			/* Must copy the target values into anl_context */
 			old_context = MemoryContextSwitchTo(stats->anl_context);
 			mcv_values = palloc_array(Datum, num_mcv);
@@ -2900,6 +2902,42 @@ compute_scalar_stats(VacAttrStatsP stats,
 
 			stats->stakind[slot_idx] = STATISTIC_KIND_MCV;
 			stats->staop[slot_idx] = mystats->eqopr;
+			stats->stacoll[slot_idx] = stats->attrcollid;
+			stats->stanumbers[slot_idx] = mcv_freqs;
+			stats->numnumbers[slot_idx] = num_mcv;
+			stats->stavalues[slot_idx] = mcv_values;
+			stats->numvalues[slot_idx] = num_mcv;
+
+			/*
+			 * Accept the defaults for stats->statypid and others. They have
+			 * been set before we were called (see vacuum.h)
+			 */
+			slot_idx++;
+
+			/*
+			 * Sort the final MCV members by position in the sorted sample.
+			 * This preserves kind 1's choice among frequency ties and
+			 * supplies value order for both kind 8 and the histogram below.
+			 */
+			sort_mcv = true;
+			qsort_interruptible(track, num_mcv, sizeof(ScalarMCVItem),
+								compare_mcvs, NULL);
+
+			/* Generate STATISTIC_KIND_MCV_VALUE_SORTED second. */
+			old_context = MemoryContextSwitchTo(stats->anl_context);
+			mcv_values = palloc_array(Datum, num_mcv);
+			mcv_freqs = palloc_array(float4, num_mcv);
+			for (i = 0; i < num_mcv; i++)
+			{
+				mcv_values[i] = datumCopy(values[track[i].first].value,
+										  stats->attrtype->typbyval,
+										  stats->attrtype->typlen);
+				mcv_freqs[i] = (double) track[i].count / (double) samplerows;
+			}
+			MemoryContextSwitchTo(old_context);
+
+			stats->stakind[slot_idx] = STATISTIC_KIND_MCV_VALUE_SORTED;
+			stats->staop[slot_idx] = mystats->ltopr;
 			stats->stacoll[slot_idx] = stats->attrcollid;
 			stats->stanumbers[slot_idx] = mcv_freqs;
 			stats->numnumbers[slot_idx] = num_mcv;
@@ -2931,9 +2969,12 @@ compute_scalar_stats(VacAttrStatsP stats,
 						delta,
 						deltafrac;
 
-			/* Sort the MCV items into position order to speed next loop */
-			qsort_interruptible(track, num_mcv, sizeof(ScalarMCVItem),
-								compare_mcvs, NULL);
+			if (!sort_mcv)
+			{
+				/* Sort the MCV items into position order to speed next loop */
+				qsort_interruptible(track, num_mcv, sizeof(ScalarMCVItem),
+									compare_mcvs, NULL);
+			}
 
 			/*
 			 * Collapse out the MCV items from the values[] array.
@@ -3093,6 +3134,7 @@ compute_scalar_stats(VacAttrStatsP stats,
 	}
 
 	/* We don't need to bother cleaning up any of our temporary palloc's */
+
 }
 
 /*

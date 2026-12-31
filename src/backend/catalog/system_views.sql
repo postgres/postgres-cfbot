@@ -204,6 +204,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 1 THEN stavalues3
             WHEN stakind4 = 1 THEN stavalues4
             WHEN stakind5 = 1 THEN stavalues5
+            WHEN stakind6 = 1 THEN stavalues6
         END AS most_common_vals,
         CASE
             WHEN stakind1 = 1 THEN stanumbers1
@@ -211,6 +212,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 1 THEN stanumbers3
             WHEN stakind4 = 1 THEN stanumbers4
             WHEN stakind5 = 1 THEN stanumbers5
+            WHEN stakind6 = 1 THEN stanumbers6
         END AS most_common_freqs,
         CASE
             WHEN stakind1 = 2 THEN stavalues1
@@ -218,6 +220,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 2 THEN stavalues3
             WHEN stakind4 = 2 THEN stavalues4
             WHEN stakind5 = 2 THEN stavalues5
+            WHEN stakind6 = 2 THEN stavalues6
         END AS histogram_bounds,
         CASE
             WHEN stakind1 = 3 THEN stanumbers1[1]
@@ -225,6 +228,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 3 THEN stanumbers3[1]
             WHEN stakind4 = 3 THEN stanumbers4[1]
             WHEN stakind5 = 3 THEN stanumbers5[1]
+            WHEN stakind6 = 3 THEN stanumbers6[1]
         END AS correlation,
         CASE
             WHEN stakind1 = 4 THEN stavalues1
@@ -232,6 +236,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 4 THEN stavalues3
             WHEN stakind4 = 4 THEN stavalues4
             WHEN stakind5 = 4 THEN stavalues5
+            WHEN stakind6 = 4 THEN stavalues6
         END AS most_common_elems,
         CASE
             WHEN stakind1 = 4 THEN stanumbers1
@@ -239,6 +244,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 4 THEN stanumbers3
             WHEN stakind4 = 4 THEN stanumbers4
             WHEN stakind5 = 4 THEN stanumbers5
+            WHEN stakind6 = 4 THEN stanumbers6
         END AS most_common_elem_freqs,
         CASE
             WHEN stakind1 = 5 THEN stanumbers1
@@ -246,6 +252,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 5 THEN stanumbers3
             WHEN stakind4 = 5 THEN stanumbers4
             WHEN stakind5 = 5 THEN stanumbers5
+            WHEN stakind6 = 5 THEN stanumbers6
         END AS elem_count_histogram,
         CASE
             WHEN stakind1 = 6 THEN stavalues1
@@ -253,6 +260,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 6 THEN stavalues3
             WHEN stakind4 = 6 THEN stavalues4
             WHEN stakind5 = 6 THEN stavalues5
+            WHEN stakind6 = 6 THEN stavalues6
         END AS range_length_histogram,
         CASE
             WHEN stakind1 = 6 THEN stanumbers1[1]
@@ -260,6 +268,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 6 THEN stanumbers3[1]
             WHEN stakind4 = 6 THEN stanumbers4[1]
             WHEN stakind5 = 6 THEN stanumbers5[1]
+            WHEN stakind6 = 6 THEN stanumbers6[1]
         END AS range_empty_frac,
         CASE
             WHEN stakind1 = 7 THEN stavalues1
@@ -267,7 +276,24 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind3 = 7 THEN stavalues3
             WHEN stakind4 = 7 THEN stavalues4
             WHEN stakind5 = 7 THEN stavalues5
-            END AS range_bounds_histogram
+            WHEN stakind6 = 7 THEN stavalues6
+        END AS range_bounds_histogram,
+        CASE
+            WHEN stakind1 = 8 THEN stavalues1
+            WHEN stakind2 = 8 THEN stavalues2
+            WHEN stakind3 = 8 THEN stavalues3
+            WHEN stakind4 = 8 THEN stavalues4
+            WHEN stakind5 = 8 THEN stavalues5
+            WHEN stakind6 = 8 THEN stavalues6
+        END AS most_common_vals_value_sorted,
+        CASE
+            WHEN stakind1 = 8 THEN stanumbers1
+            WHEN stakind2 = 8 THEN stanumbers2
+            WHEN stakind3 = 8 THEN stanumbers3
+            WHEN stakind4 = 8 THEN stanumbers4
+            WHEN stakind5 = 8 THEN stanumbers5
+            WHEN stakind6 = 8 THEN stanumbers6
+        END AS most_common_freqs_value_sorted
     FROM pg_statistic s JOIN pg_class c ON (c.oid = s.starelid)
          JOIN pg_attribute a ON (c.oid = attrelid AND attnum = s.staattnum)
          LEFT JOIN pg_namespace n ON (n.oid = c.relnamespace)
@@ -332,6 +358,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 1 THEN (stat.a).stavalues3
                WHEN (stat.a).stakind4 = 1 THEN (stat.a).stavalues4
                WHEN (stat.a).stakind5 = 1 THEN (stat.a).stavalues5
+               WHEN (stat.a).stakind6 = 1 THEN (stat.a).stavalues6
            END) AS most_common_vals,
            (CASE
                WHEN (stat.a).stakind1 = 1 THEN (stat.a).stanumbers1
@@ -339,6 +366,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 1 THEN (stat.a).stanumbers3
                WHEN (stat.a).stakind4 = 1 THEN (stat.a).stanumbers4
                WHEN (stat.a).stakind5 = 1 THEN (stat.a).stanumbers5
+               WHEN (stat.a).stakind6 = 1 THEN (stat.a).stanumbers6
            END) AS most_common_freqs,
            (CASE
                WHEN (stat.a).stakind1 = 2 THEN (stat.a).stavalues1
@@ -346,6 +374,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 2 THEN (stat.a).stavalues3
                WHEN (stat.a).stakind4 = 2 THEN (stat.a).stavalues4
                WHEN (stat.a).stakind5 = 2 THEN (stat.a).stavalues5
+               WHEN (stat.a).stakind6 = 2 THEN (stat.a).stavalues6
            END) AS histogram_bounds,
            (CASE
                WHEN (stat.a).stakind1 = 3 THEN (stat.a).stanumbers1[1]
@@ -353,6 +382,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 3 THEN (stat.a).stanumbers3[1]
                WHEN (stat.a).stakind4 = 3 THEN (stat.a).stanumbers4[1]
                WHEN (stat.a).stakind5 = 3 THEN (stat.a).stanumbers5[1]
+               WHEN (stat.a).stakind6 = 3 THEN (stat.a).stanumbers6[1]
            END) correlation,
            (CASE
                WHEN (stat.a).stakind1 = 4 THEN (stat.a).stavalues1
@@ -360,6 +390,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 4 THEN (stat.a).stavalues3
                WHEN (stat.a).stakind4 = 4 THEN (stat.a).stavalues4
                WHEN (stat.a).stakind5 = 4 THEN (stat.a).stavalues5
+               WHEN (stat.a).stakind6 = 4 THEN (stat.a).stavalues6
            END) AS most_common_elems,
            (CASE
                WHEN (stat.a).stakind1 = 4 THEN (stat.a).stanumbers1
@@ -367,6 +398,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 4 THEN (stat.a).stanumbers3
                WHEN (stat.a).stakind4 = 4 THEN (stat.a).stanumbers4
                WHEN (stat.a).stakind5 = 4 THEN (stat.a).stanumbers5
+               WHEN (stat.a).stakind6 = 4 THEN (stat.a).stanumbers6
            END) AS most_common_elem_freqs,
            (CASE
                WHEN (stat.a).stakind1 = 5 THEN (stat.a).stanumbers1
@@ -374,6 +406,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 5 THEN (stat.a).stanumbers3
                WHEN (stat.a).stakind4 = 5 THEN (stat.a).stanumbers4
                WHEN (stat.a).stakind5 = 5 THEN (stat.a).stanumbers5
+               WHEN (stat.a).stakind6 = 5 THEN (stat.a).stanumbers6
            END) AS elem_count_histogram,
            (CASE
                WHEN (stat.a).stakind1 = 6 THEN (stat.a).stavalues1
@@ -381,6 +414,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 6 THEN (stat.a).stavalues3
                WHEN (stat.a).stakind4 = 6 THEN (stat.a).stavalues4
                WHEN (stat.a).stakind5 = 6 THEN (stat.a).stavalues5
+               WHEN (stat.a).stakind6 = 6 THEN (stat.a).stavalues6
            END) AS range_length_histogram,
            (CASE
                WHEN (stat.a).stakind1 = 6 THEN (stat.a).stanumbers1[1]
@@ -388,6 +422,7 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 6 THEN (stat.a).stanumbers3[1]
                WHEN (stat.a).stakind4 = 6 THEN (stat.a).stanumbers4[1]
                WHEN (stat.a).stakind5 = 6 THEN (stat.a).stanumbers5[1]
+               WHEN (stat.a).stakind6 = 6 THEN (stat.a).stanumbers6[1]
            END) AS range_empty_frac,
            (CASE
                WHEN (stat.a).stakind1 = 7 THEN (stat.a).stavalues1
@@ -395,7 +430,24 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind3 = 7 THEN (stat.a).stavalues3
                WHEN (stat.a).stakind4 = 7 THEN (stat.a).stavalues4
                WHEN (stat.a).stakind5 = 7 THEN (stat.a).stavalues5
-               END) AS range_bounds_histogram
+               WHEN (stat.a).stakind6 = 7 THEN (stat.a).stavalues6
+           END) AS range_bounds_histogram,
+           (CASE
+               WHEN (stat.a).stakind1 = 8 THEN (stat.a).stavalues1
+               WHEN (stat.a).stakind2 = 8 THEN (stat.a).stavalues2
+               WHEN (stat.a).stakind3 = 8 THEN (stat.a).stavalues3
+               WHEN (stat.a).stakind4 = 8 THEN (stat.a).stavalues4
+               WHEN (stat.a).stakind5 = 8 THEN (stat.a).stavalues5
+               WHEN (stat.a).stakind6 = 8 THEN (stat.a).stavalues6
+           END) AS most_common_vals_value_sorted,
+           (CASE
+               WHEN (stat.a).stakind1 = 8 THEN (stat.a).stanumbers1
+               WHEN (stat.a).stakind2 = 8 THEN (stat.a).stanumbers2
+               WHEN (stat.a).stakind3 = 8 THEN (stat.a).stanumbers3
+               WHEN (stat.a).stakind4 = 8 THEN (stat.a).stanumbers4
+               WHEN (stat.a).stakind5 = 8 THEN (stat.a).stanumbers5
+               WHEN (stat.a).stakind6 = 8 THEN (stat.a).stanumbers6
+           END) AS most_common_freqs_value_sorted
     FROM pg_statistic_ext s JOIN pg_class c ON (c.oid = s.stxrelid)
          LEFT JOIN pg_statistic_ext_data sd ON (s.oid = sd.stxoid)
          LEFT JOIN pg_namespace cn ON (cn.oid = c.relnamespace)

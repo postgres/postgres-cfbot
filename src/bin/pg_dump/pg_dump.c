@@ -11205,6 +11205,8 @@ dumpRelationStats_dumper(Archive *fout, const void *userArg, const TocEntry *te)
 	int			i_range_length_histogram;
 	int			i_range_empty_frac;
 	int			i_range_bounds_histogram;
+	int			i_most_common_vals_value_sorted;
+	int			i_most_common_freqs_value_sorted;
 	static TocEntry *expected_te;
 
 	/*
@@ -11252,6 +11254,17 @@ dumpRelationStats_dumper(Archive *fout, const void *userArg, const TocEntry *te)
 								 "NULL AS range_length_histogram,"
 								 "NULL AS range_empty_frac,"
 								 "NULL AS range_bounds_histogram ");
+
+		if (fout->remoteVersion >= 200000)
+			appendPQExpBufferStr(query,
+								 ","
+								 "s.most_common_vals_value_sorted,"
+								 "s.most_common_freqs_value_sorted ");
+		else
+			appendPQExpBufferStr(query,
+								 ","
+								 "NULL AS most_common_vals_value_sorted,"
+								 "NULL AS most_common_freqs_value_sorted ");
 
 		/*
 		 * The results must be in the order of the relations supplied in the
@@ -11342,6 +11355,8 @@ dumpRelationStats_dumper(Archive *fout, const void *userArg, const TocEntry *te)
 	i_range_length_histogram = PQfnumber(res, "range_length_histogram");
 	i_range_empty_frac = PQfnumber(res, "range_empty_frac");
 	i_range_bounds_histogram = PQfnumber(res, "range_bounds_histogram");
+	i_most_common_vals_value_sorted = PQfnumber(res, "most_common_vals_value_sorted");
+	i_most_common_freqs_value_sorted = PQfnumber(res, "most_common_freqs_value_sorted");
 
 	/* restore attribute stats */
 	for (; rownum < PQntuples(res); rownum++)
@@ -11439,6 +11454,16 @@ dumpRelationStats_dumper(Archive *fout, const void *userArg, const TocEntry *te)
 				appendNamedArgument(out, fout, "range_bounds_histogram", "text",
 									PQgetvalue(res, rownum, i_range_bounds_histogram));
 		}
+		if (fout->remoteVersion >= 200000)
+		{
+			if (!PQgetisnull(res, rownum, i_most_common_vals_value_sorted))
+				appendNamedArgument(out, fout, "most_common_vals_value_sorted", "text",
+									PQgetvalue(res, rownum, i_most_common_vals_value_sorted));
+			if (!PQgetisnull(res, rownum, i_most_common_freqs_value_sorted))
+				appendNamedArgument(out, fout, "most_common_freqs_value_sorted", "real[]",
+									PQgetvalue(res, rownum, i_most_common_freqs_value_sorted));
+		}
+
 		appendPQExpBufferStr(out, "\n);\n");
 	}
 
@@ -18797,6 +18822,12 @@ dumpStatisticsExtStats(Archive *fout, const StatsExtInfo *statsextinfo)
 									 "       'range_length_histogram', ee.range_length_histogram::text, "
 									 "       'range_empty_frac', ee.range_empty_frac::text, "
 									 "       'range_bounds_histogram', ee.range_bounds_histogram::text");
+			/* Value sorted MCV have been added to pg_stats_ext_exprs in v20. */
+			if (fout->remoteVersion >= 200000)
+				appendPQExpBufferStr(pq,
+									 ", "
+									 "       'most_common_vals_value_sorted', ee.most_common_vals_value_sorted::text, "
+									 "       'most_common_freqs_value_sorted', ee.most_common_freqs_value_sorted::text");
 
 			appendPQExpBufferStr(pq,
 								 "    )) AS j(obj)"

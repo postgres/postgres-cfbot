@@ -100,8 +100,10 @@
 #include "access/brin.h"
 #include "access/brin_page.h"
 #include "access/gin.h"
+#include "access/nbtree.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_statistic.h"
@@ -117,6 +119,7 @@
 #include "optimizer/paths.h"
 #include "optimizer/plancat.h"
 #include "parser/parse_clause.h"
+#include "parser/parse_oper.h"
 #include "parser/parse_relation.h"
 #include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
@@ -126,6 +129,7 @@
 #include "utils/builtins.h"
 #include "utils/date.h"
 #include "utils/datum.h"
+#include "utils/float.h"
 #include "utils/fmgroids.h"
 #include "utils/index_selfuncs.h"
 #include "utils/lsyscache.h"
@@ -135,6 +139,7 @@
 #include "utils/selfuncs.h"
 #include "utils/snapmgr.h"
 #include "utils/spccache.h"
+#include "utils/sortsupport.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
@@ -153,6 +158,28 @@
 #else
 #define EQJOINSEL_MCV_HASH_THRESHOLD 20
 #endif
+
+/*
+ * Status codes for IN_MCV_RANGE:
+ * 0 - Must compare against every MCV entry.
+ * 1 - Within MCV range; still need to check existence
+ *     via binary search or other means.
+ * 2 - Outside MCV range; no per-MCV comparison required.
+ */
+#define IN_MCV_RANGE_UNKNOWN	0
+#define IN_MCV_RANGE_YES		1
+#define IN_MCV_RANGE_NO			2
+
+/* Threshold: Value sorted MCV entries worthy of special comparison (e.g. binary search) */
+#define MCV_VALUE_SROTED_SPECIAL_COMPARE_THRESHOLD	10
+
+/*
+ * When using "<" in ApplySortComparator(valueA, x, valueB, y, z),
+ * indicates valueA's relative position compared with valueB.
+ */
+#define ON_LEFT(i)  ((i) < 0)
+#define ON_EQUAL(i) ((i) == 0)
+#define ON_RIGHT(i) ((i) > 0)
 
 /* Entries in the simplehash hash table used by eqjoinsel_find_matches */
 typedef struct MCVHashEntry
@@ -177,11 +204,45 @@ typedef struct MCVHashContext
 /* forward reference */
 typedef struct MCVHashTable_hash MCVHashTable_hash;
 
+/*
+ * Ordering support reused by eqsel/neqsel calls through the same FmgrInfo.
+ * Keep the SortSupportData itself outside the resettable comparison context:
+ * support functions may retain its address in their private state.
+ */
+typedef struct VarEqConstSortSupportCache
+{
+	MemoryContext context;
+	Oid			eqop;
+	Oid			sortop;
+	Oid			valuetype;
+	Oid			collation;
+	Oid			cmpfunc;
+	bool		use_native;
+	bool		initialized;
+	SortSupportData ssup;
+} VarEqConstSortSupportCache;
+
 /* Hooks for plugins to get control when we ask for stats */
 get_relation_stats_hook_type get_relation_stats_hook = NULL;
 get_index_stats_hook_type get_index_stats_hook = NULL;
 
 static double eqsel_internal(PG_FUNCTION_ARGS, bool negate);
+static double var_eq_const_internal(VariableStatData *vardata,
+									Oid oproid, Oid collation,
+									Datum constval, bool constisnull,
+									bool varonleft, bool negate,
+									FmgrInfo *estimator_flinfo);
+static SortSupport var_eq_const_sort_support(VariableStatData *vardata, Oid eqop,
+											 const AttStatsSlot *sslot,
+												 FmgrInfo *estimator_flinfo,
+												 VarEqConstSortSupportCache *localcache);
+static Oid	get_mcv_opfamily(Oid sortop);
+static bool eqjoinsel_prepare_mcv(VariableStatData *vardata1,
+								 VariableStatData *vardata2,
+								 Oid eqoproid, Oid collation,
+								 AttStatsSlot *sslot1, AttStatsSlot *sslot2,
+								 int statskind1, int statskind2,
+								 SortSupport ssup);
 static double eqjoinsel_inner(FmgrInfo *eqproc, Oid collation,
 							  Oid hashLeft, Oid hashRight,
 							  VariableStatData *vardata1, VariableStatData *vardata2,
@@ -191,7 +252,8 @@ static double eqjoinsel_inner(FmgrInfo *eqproc, Oid collation,
 							  Form_pg_statistic stats1, Form_pg_statistic stats2,
 							  bool have_mcvs1, bool have_mcvs2,
 							  bool *hasmatch1, bool *hasmatch2,
-							  int *p_nmatches);
+							  int *p_nmatches,
+							  SortSupport mcvssup, int statskind1, int statskind2);
 static double eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
 							 Oid hashLeft, Oid hashRight,
 							 bool op_is_reversed,
@@ -203,14 +265,19 @@ static double eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
 							 bool have_mcvs1, bool have_mcvs2,
 							 bool *hasmatch1, bool *hasmatch2,
 							 int *p_nmatches,
-							 RelOptInfo *inner_rel);
+							 RelOptInfo *inner_rel,
+							 SortSupport mcvssup, int statskind1, int statskind2);
+static int mcv_frequency_cmp(const void *a, const void *b, void *arg);
+static void mcv_top_values(const AttStatsSlot *sslot, int nvalues,
+						   AttStatsSlot *top);
 static void eqjoinsel_find_matches(FmgrInfo *eqproc, Oid collation,
 								   Oid hashLeft, Oid hashRight,
 								   bool op_is_reversed,
 								   AttStatsSlot *sslot1, AttStatsSlot *sslot2,
 								   int nvalues1, int nvalues2,
 								   bool *hasmatch1, bool *hasmatch2,
-								   int *p_nmatches, double *p_matchprodfreq);
+								   int *p_nmatches, double *p_matchprodfreq,
+								   SortSupport mcvssup, int statskind1, int statskind2);
 static uint32 hash_mcv(MCVHashTable_hash *tab, Datum key);
 static bool mcvs_equal(MCVHashTable_hash *tab, Datum key0, Datum key1);
 static bool estimate_multivariate_ndistinct(PlannerInfo *root,
@@ -255,7 +322,8 @@ static bool get_variable_range(PlannerInfo *root, VariableStatData *vardata,
 static void get_stats_slot_range(AttStatsSlot *sslot,
 								 Oid opfuncoid, FmgrInfo *opproc,
 								 Oid collation, int16 typLen, bool typByVal,
-								 Datum *min, Datum *max, bool *p_have_data);
+								 Datum *min, Datum *max, bool *p_have_data,
+								 int statskind, Oid sortop);
 static bool get_actual_variable_range(PlannerInfo *root,
 									  VariableStatData *vardata,
 									  Oid sortop, Oid collation,
@@ -346,10 +414,10 @@ eqsel_internal(PG_FUNCTION_ARGS, bool negate)
 	 * in the query.)
 	 */
 	if (IsA(other, Const))
-		selec = var_eq_const(&vardata, operator, collation,
-							 ((Const *) other)->constvalue,
-							 ((Const *) other)->constisnull,
-							 varonleft, negate);
+		selec = var_eq_const_internal(&vardata, operator, collation,
+									  ((Const *) other)->constvalue,
+									  ((Const *) other)->constisnull,
+									  varonleft, negate, fcinfo->flinfo);
 	else
 		selec = var_eq_non_const(&vardata, operator, collation, other,
 								 varonleft, negate);
@@ -357,6 +425,107 @@ eqsel_internal(PG_FUNCTION_ARGS, bool negate)
 	ReleaseVariableStats(vardata);
 
 	return selec;
+}
+
+/* Identify the B-tree family of an explicitly recorded MCV ordering. */
+static Oid
+get_mcv_opfamily(Oid sortop)
+{
+	Oid			opfamily;
+	Oid			opcintype;
+	CompareType cmptype;
+
+	if (get_ordering_op_properties(sortop, &opfamily, &opcintype, &cmptype) &&
+		cmptype == COMPARE_LT && get_opfamily_method(opfamily) == BTREE_AM_OID)
+		return opfamily;
+	return InvalidOid;
+}
+
+/*
+ * Get ordering support for an MCV lookup, checking access on every call even
+ * when the cached comparator can be reused.  Restricted callers must use the
+ * checked comparison function, never native SortSupport from an earlier call.
+ * The caller has already checked the equality operator and MCV semantics.
+ *
+ * Without an estimator FmgrInfo, use the caller's zeroed local cache.  Its
+ * comparison context must be deleted after the lookup.  No statistics values
+ * or other per-call data are retained in either kind of cache.
+ */
+static SortSupport
+var_eq_const_sort_support(VariableStatData *vardata, Oid eqop,
+						  const AttStatsSlot *sslot, FmgrInfo *estimator_flinfo,
+						  VarEqConstSortSupportCache *localcache)
+{
+	VarEqConstSortSupportCache *cache;
+	Oid			cmpfunc = InvalidOid;
+	bool		use_native = vardata->acl_ok;
+	MemoryContext parentcontext;
+	MemoryContext oldcontext;
+
+	if (!use_native)
+	{
+		TypeCacheEntry *typentry;
+
+		typentry = lookup_type_cache(sslot->valuetype, TYPECACHE_CMP_PROC);
+		cmpfunc = typentry->cmp_proc;
+		if (!OidIsValid(cmpfunc) ||
+			!statistic_proc_security_check(vardata, cmpfunc))
+			return NULL;
+	}
+
+	if (estimator_flinfo != NULL)
+	{
+		parentcontext = estimator_flinfo->fn_mcxt;
+		if (estimator_flinfo->fn_extra == NULL)
+			estimator_flinfo->fn_extra =
+				MemoryContextAllocZero(parentcontext,
+									   sizeof(VarEqConstSortSupportCache));
+		cache = (VarEqConstSortSupportCache *) estimator_flinfo->fn_extra;
+	}
+	else
+	{
+		parentcontext = CurrentMemoryContext;
+		cache = localcache;
+	}
+
+	if (cache->initialized &&
+		cache->eqop == eqop && cache->sortop == sslot->staop &&
+		cache->valuetype == sslot->valuetype &&
+		cache->collation == sslot->stacoll &&
+		cache->use_native == use_native && cache->cmpfunc == cmpfunc)
+		return &cache->ssup;
+
+	/* Discard all private allocations when the comparator's key changes. */
+	cache->initialized = false;
+	if (cache->context == NULL)
+		cache->context = AllocSetContextCreate(parentcontext,
+											   "var_eq_const comparison",
+											   ALLOCSET_SMALL_SIZES);
+	else
+		MemoryContextReset(cache->context);
+
+	memset(&cache->ssup, 0, sizeof(cache->ssup));
+	cache->ssup.ssup_cxt = cache->context;
+	cache->ssup.ssup_collation = sslot->stacoll;
+	cache->ssup.ssup_nulls_first = false;
+	cache->ssup.abbreviate = false;
+
+	oldcontext = MemoryContextSwitchTo(cache->context);
+	if (use_native)
+		PrepareSortSupportFromOrderingOp(sslot->staop, &cache->ssup);
+	else
+		PrepareSortSupportComparisonShim(cmpfunc, &cache->ssup);
+	MemoryContextSwitchTo(oldcontext);
+
+	cache->eqop = eqop;
+	cache->sortop = sslot->staop;
+	cache->valuetype = sslot->valuetype;
+	cache->collation = sslot->stacoll;
+	cache->cmpfunc = cmpfunc;
+	cache->use_native = use_native;
+	cache->initialized = true;
+
+	return &cache->ssup;
 }
 
 /*
@@ -368,6 +537,16 @@ double
 var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 			 Datum constval, bool constisnull,
 			 bool varonleft, bool negate)
+{
+	return var_eq_const_internal(vardata, oproid, collation,
+								 constval, constisnull, varonleft, negate, NULL);
+}
+
+/* Common implementation, with optional per-estimator ordering support. */
+static double
+var_eq_const_internal(VariableStatData *vardata, Oid oproid, Oid collation,
+					  Datum constval, bool constisnull,
+					  bool varonleft, bool negate, FmgrInfo *estimator_flinfo)
 {
 	double		selec;
 	double		nullfrac = 0.0;
@@ -411,6 +590,31 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 		AttStatsSlot sslot;
 		bool		match = false;
 		int			i;
+		double		sumcommon = 0.0;
+		double		min_frequency = 1.1;
+		int			statskind;
+
+		/*
+		 * Start with kind 1.  It preserves frequency order for the fallback
+		 * predicate scan.  If its collation and equality operator match the
+		 * query, probe for the paired kind 8 metadata; flags=0 avoids loading
+		 * either array until the representation has been selected.
+		 */
+		statskind = get_attstatsslot_mcv(&sslot, vardata->statsTuple,
+										 STATISTIC_KIND_MCV, InvalidOid, 0);
+		if (statskind)
+		{
+			if (OidIsValid(oproid) && collation == sslot.stacoll &&
+				oproid == sslot.staop &&
+				get_attstatsslot_mcv(&sslot, vardata->statsTuple,
+									 STATISTIC_KIND_MCV_VALUE_SORTED, InvalidOid,
+									 0))
+				statskind = STATISTIC_KIND_MCV_VALUE_SORTED;
+
+			get_attstatsslot_mcv(&sslot, vardata->statsTuple,
+								 statskind, InvalidOid,
+								 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+		}
 
 		/*
 		 * Is the constant "=" to any of the column's most common values?
@@ -419,45 +623,242 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 		 * don't like this, maybe you shouldn't be using eqsel for your
 		 * operator...)
 		 */
-		if (get_attstatsslot(&sslot, vardata->statsTuple,
-							 STATISTIC_KIND_MCV, InvalidOid,
-							 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+		if (statskind)
 		{
-			LOCAL_FCINFO(fcinfo, 2);
-			FmgrInfo	eqproc;
+			bool		scan_entire_mcv = false;
+			int			in_mcv_range = IN_MCV_RANGE_UNKNOWN;
 
-			fmgr_info(opfuncoid, &eqproc);
+			selec = 0.0;
+
+			if (sslot.stacoll != collation && OidIsValid(collation))
+			{
+				/*
+				 * Scanning the entire MCV array is needed when the collation
+				 * used for the comparison is nondeterministic and differs
+				 * from the statistics collation. In this case, the comparison
+				 * may match multiple MCV values, so we must continue scanning
+				 * after finding a match and sum their frequencies.  Ordered
+				 * lookup requires equal collations, so cannot apply here.
+				 */
+				pg_locale_t mylocale = pg_newlocale_from_collation(collation);
+
+				scan_entire_mcv = !mylocale->deterministic;
+			}
 
 			/*
-			 * Save a few cycles by setting up the fcinfo struct just once.
-			 * Using FunctionCallInvoke directly also avoids failure if the
-			 * eqproc returns NULL, though really equality functions should
-			 * never do that.
+			 * Try ordered lookup for every nonempty kind 8 list, including small
+			 * lists, to avoid reloading kind 1 solely because of the list length.
+			 * The actual B-tree comparison function must be safe for this
+			 * statistics access; its implementation can differ from that of the
+			 * type's ordering operator.
 			 */
-			InitFunctionCallInfoData(*fcinfo, &eqproc, 2, collation,
-									 NULL, NULL);
-			fcinfo->args[0].isnull = false;
-			fcinfo->args[1].isnull = false;
-			/* be careful to apply operator right way 'round */
-			if (varonleft)
-				fcinfo->args[1].value = constval;
-			else
-				fcinfo->args[0].value = constval;
-
-			for (i = 0; i < sslot.nvalues; i++)
+			if (statskind == STATISTIC_KIND_MCV_VALUE_SORTED && sslot.nvalues > 0)
 			{
-				Datum		fresult;
+				VarEqConstSortSupportCache localcache = {0};
+				SortSupport ssup;
 
-				if (varonleft)
-					fcinfo->args[0].value = sslot.values[i];
-				else
-					fcinfo->args[1].value = sslot.values[i];
-				fcinfo->isnull = false;
-				fresult = FunctionCallInvoke(fcinfo);
-				if (!fcinfo->isnull && DatumGetBool(fresult))
+				ssup = var_eq_const_sort_support(vardata, oproid, &sslot,
+												 estimator_flinfo, &localcache);
+
+				if (ssup != NULL)
 				{
-					match = true;
-					break;
+					int			compare;
+
+					/*
+					 * The checks above establish the same equality and
+					 * ordering as the MCV list, so at most one MCV can match.
+					 * Use the sorted values to reduce the number of
+					 * comparisons:
+					 *
+					 * - If the constant is equal to the first or last MCV
+					 * value, the lookup can be completed immediately.
+					 *
+					 * - If the constant falls within the MCV range, use
+					 * binary search to find a matching value, reducing the
+					 * number of comparisons from O(N) to O(log N).
+					 *
+					 * - If the constant is outside the endpoints, or binary
+					 * search finds no match, set in_mcv_range to NO.  This
+					 * skips further predicate calls, but still requires all
+					 * frequencies for the non-MCV estimate.  UNKNOWN instead
+					 * means ordered lookup was not usable and a predicate
+					 * scan is still needed.
+					 */
+					/* First compare against values[0] */
+					compare = ApplySortComparator(constval, false,
+												  sslot.values[0], false, ssup);
+					if (ON_EQUAL(compare))
+					{
+						/*
+						 * Constant is "=" to this common value.  We know
+						 * selectivity exactly (or as exactly as ANALYZE could
+						 * calculate it, anyway).
+						 */
+						match = true;
+						selec = sslot.numbers[0];
+					}
+					else if (ON_LEFT(compare) || sslot.nvalues == 1)
+					{
+						in_mcv_range = IN_MCV_RANGE_NO;
+					}
+					else
+					{
+						/* Next compare against values[sslot.nvalues - 1] */
+						compare = ApplySortComparator(constval, false,
+													  sslot.values[sslot.nvalues - 1], false, ssup);
+						if (ON_EQUAL(compare))
+						{
+							/*
+							 * Constant is "=" to this common value.  We know
+							 * selectivity exactly (or as exactly as ANALYZE
+							 * could calculate it, anyway).
+							 */
+							match = true;
+							selec = sslot.numbers[sslot.nvalues - 1];
+						}
+						else if (ON_RIGHT(compare))
+							in_mcv_range = IN_MCV_RANGE_NO;
+						else if (ON_LEFT(compare))
+						{
+							int			tmp_l_bound;
+							int			tmp_r_bound;
+
+							/*
+							 * Search the inclusive candidate interval. Both
+							 * endpoints have already been ruled out.
+							 */
+							tmp_l_bound = 1;
+							tmp_r_bound = sslot.nvalues - 2;
+
+							while (tmp_l_bound <= tmp_r_bound)
+							{
+								int			mid = (tmp_l_bound + tmp_r_bound) / 2;
+
+								compare = ApplySortComparator(constval, false,
+															  sslot.values[mid], false, ssup);
+								if (ON_EQUAL(compare))
+								{
+									/*
+									 * Constant is "=" to this common value.
+									 * We know selectivity exactly (or as
+									 * exactly as ANALYZE could calculate it,
+									 * anyway).
+									 */
+									match = true;
+									selec = sslot.numbers[mid];
+
+									break;
+								}
+								else if (ON_RIGHT(compare))
+									tmp_l_bound = mid + 1;
+								else if (ON_LEFT(compare))
+									tmp_r_bound = mid - 1;
+							}
+
+							if (!match)
+								in_mcv_range = IN_MCV_RANGE_NO;
+						}
+					}
+				}
+
+				if (localcache.context != NULL)
+					MemoryContextDelete(localcache.context);
+			}
+
+			if (!match)
+			{
+				LOCAL_FCINFO(fcinfo, 2);
+				FmgrInfo	eqproc;
+				int			arg_var;	/* Index of the Var in fcinfo->args[] */
+
+				if (in_mcv_range == IN_MCV_RANGE_UNKNOWN || scan_entire_mcv)
+				{
+					/*
+					 * A value-ordered list cannot be used for the ordinary
+					 * first-match scan.  Reload kind 1 only when the list is
+					 * nonempty and predicate comparisons are needed; an ordered
+					 * lookup that already ruled out a match needs only the
+					 * frequencies.  An empty list needs neither reload nor
+					 * predicate calls.
+					 */
+					if (statskind == STATISTIC_KIND_MCV_VALUE_SORTED &&
+						sslot.nvalues > 0)
+					{
+						free_attstatsslot(&sslot);
+						statskind = get_attstatsslot_mcv(&sslot,
+														 vardata->statsTuple,
+														 STATISTIC_KIND_MCV,
+														 InvalidOid,
+														 ATTSTATSSLOT_VALUES |
+														 ATTSTATSSLOT_NUMBERS);
+					}
+
+					fmgr_info(opfuncoid, &eqproc);
+
+					/*
+					 * Save a few cycles by setting up the fcinfo struct just
+					 * once. Using FunctionCallInvoke directly also avoids
+					 * failure if the eqproc returns NULL, though really
+					 * equality functions should never do that.
+					 */
+					InitFunctionCallInfoData(*fcinfo, &eqproc, 2, collation,
+											 NULL, NULL);
+					fcinfo->args[0].isnull = false;
+					fcinfo->args[1].isnull = false;
+					/* be careful to apply operator right way 'round */
+					if (varonleft)
+					{
+						fcinfo->args[1].value = constval;
+						arg_var = 0;
+					}
+					else
+					{
+						fcinfo->args[0].value = constval;
+						arg_var = 1;
+					}
+				}
+
+				/*
+				 * Compare the constant expression with the MCVs.
+				 *
+				 * An ordinary scan uses kind 1 and stops at the first match,
+				 * preserving the largest matching frequency even when several
+				 * values match.  scan_entire_mcv instead sums them all.
+				 *
+				 * If there is no match, all frequencies are needed for the
+				 * non-MCV estimate.  Kind 8 has no frequency ordering: compute
+				 * the minimum rather than assuming the last entry is least.
+				 */
+				for (i = 0; i < sslot.nvalues; i++)
+				{
+					if (in_mcv_range == IN_MCV_RANGE_UNKNOWN || scan_entire_mcv)
+					{
+						Datum		fresult;
+
+						fcinfo->args[arg_var].value = sslot.values[i];
+						fcinfo->isnull = false;
+						fresult = FunctionCallInvoke(fcinfo);
+						if (!fcinfo->isnull && DatumGetBool(fresult))
+						{
+							/*
+							 * Only the full-scan case continues after a match;
+							 * an ordinary scan takes this frequency.
+							 */
+							match = true;
+							if (scan_entire_mcv)
+								selec += sslot.numbers[i];
+							else
+							{
+								selec = sslot.numbers[i];
+								break;
+							}
+						}
+					}
+
+					sumcommon += sslot.numbers[i];
+					if (statskind == STATISTIC_KIND_MCV_VALUE_SORTED &&
+						min_frequency > sslot.numbers[i])
+						min_frequency = sslot.numbers[i];
 				}
 			}
 		}
@@ -467,26 +868,15 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 			i = 0;				/* keep compiler quiet */
 		}
 
-		if (match)
+		if (!match)
 		{
 			/*
-			 * Constant is "=" to this common value.  We know selectivity
-			 * exactly (or as exactly as ANALYZE could calculate it, anyway).
+			 * No usable MCV list or no match: estimate from the remaining
+			 * non-NULL probability mass.  A failed slot read leaves zero
+			 * MCV count and mass, so this also handles the no-MCV case.
 			 */
-			selec = sslot.numbers[i];
-		}
-		else
-		{
-			/*
-			 * Comparison is against a constant that is neither NULL nor any
-			 * of the common values.  Its selectivity cannot be more than
-			 * this:
-			 */
-			double		sumcommon = 0.0;
 			double		otherdistinct;
 
-			for (i = 0; i < sslot.nnumbers; i++)
-				sumcommon += sslot.numbers[i];
 			selec = 1.0 - sumcommon - nullfrac;
 			CLAMP_PROBABILITY(selec);
 
@@ -504,10 +894,15 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 			 * Another cross-check: selectivity shouldn't be estimated as more
 			 * than the least common "most common value".
 			 */
-			if (sslot.nnumbers > 0 && selec > sslot.numbers[sslot.nnumbers - 1])
-				selec = sslot.numbers[sslot.nnumbers - 1];
-		}
+			if (sslot.nnumbers > 0)
+			{
+				if (statskind == STATISTIC_KIND_MCV)
+					min_frequency = sslot.numbers[sslot.nnumbers - 1];
+				if (selec > min_frequency)
+					selec = min_frequency;
+			}
 
+		}
 		free_attstatsslot(&sslot);
 	}
 	else
@@ -526,6 +921,8 @@ var_eq_const(VariableStatData *vardata, Oid oproid, Oid collation,
 
 	/* result should be in range, but make sure... */
 	CLAMP_PROBABILITY(selec);
+
+
 
 	return selec;
 }
@@ -753,7 +1150,7 @@ scalarineqsel(PlannerInfo *root, Oid operator, bool isgt, bool iseq,
 	 * by MCV entries.
 	 */
 	mcv_selec = mcv_selectivity(vardata, &opproc, collation, constval, true,
-								&sumcommon);
+								&sumcommon, operator, InvalidOid);
 
 	/*
 	 * If there is a histogram, determine which bin the constant falls in, and
@@ -805,59 +1202,502 @@ scalarineqsel(PlannerInfo *root, Oid operator, bool isgt, bool iseq,
 double
 mcv_selectivity(VariableStatData *vardata, FmgrInfo *opproc, Oid collation,
 				Datum constval, bool varonleft,
-				double *sumcommonp)
+				double *sumcommonp, Oid oproid,
+				int reqkind)
 {
 	double		mcv_selec,
 				sumcommon;
 	AttStatsSlot sslot;
 	int			i;
+	int			statskind;
+
 
 	mcv_selec = 0.0;
 	sumcommon = 0.0;
 
+	/*
+	 * Honor an explicit reqkind; otherwise prefer kind 8 and fall back to
+	 * kind 1.  The two representations contain the same value-frequency pairs.
+	 * A predicate scan below can use either ordering, since it must accumulate
+	 * every matching frequency rather than stop at the first match.  Thus an
+	 * unusable ordering does not require reloading kind 1 here.
+	 */
 	if (HeapTupleIsValid(vardata->statsTuple) &&
 		statistic_proc_security_check(vardata, opproc->fn_oid) &&
-		get_attstatsslot(&sslot, vardata->statsTuple,
-						 STATISTIC_KIND_MCV, InvalidOid,
-						 ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+		(statskind = get_attstatsslot_mcv(&sslot, vardata->statsTuple,
+										  reqkind, InvalidOid,
+										  ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS)))
 	{
 		LOCAL_FCINFO(fcinfo, 2);
+		Datum		fresult;
+		int			in_mcv_range = IN_MCV_RANGE_UNKNOWN;
+		/* Inclusive matching interval, valid only for IN_MCV_RANGE_YES. */
+		int			lBound = -1;	/* -1 means unknown */
+		int			rBound = -1;	/* -1 means unknown */
+		int			arg_var = varonleft ? 0 : 1;	/* Index of the Var in fcinfo->args[] */
 
 		/*
-		 * We invoke the opproc "by hand" so that we won't fail on NULL
-		 * results.  Such cases won't arise for normal comparison functions,
-		 * but generic_restriction_selectivity could perhaps be used with
-		 * operators that can return NULL.  A small side benefit is to not
-		 * need to re-initialize the fcinfo struct from scratch each time.
+		 * Try ordered lookup only with matching collations and enough sorted
+		 * MCVs.  Also verify types, ordering, and comparison semantics below.
+		 * On failure, leave in_mcv_range UNKNOWN and evaluate the original
+		 * predicate for every MCV.  Callers with no operator OID, such as a
+		 * direct function predicate, also use that scan.
 		 */
-		InitFunctionCallInfoData(*fcinfo, opproc, 2, collation,
-								 NULL, NULL);
-		fcinfo->args[0].isnull = false;
-		fcinfo->args[1].isnull = false;
-		/* be careful to apply operator right way 'round */
-		if (varonleft)
-			fcinfo->args[1].value = constval;
-		else
-			fcinfo->args[0].value = constval;
+		if (sslot.stacoll == collation &&
+			statskind == STATISTIC_KIND_MCV_VALUE_SORTED &&
+			sslot.nvalues > MCV_VALUE_SROTED_SPECIAL_COMPARE_THRESHOLD &&
+			OidIsValid(oproid))
+		{
+			Oid			opfamily;
+			SortSupportData ssup = {0};
+			Oid			lefttype;
+			Oid			righttype;
 
+			op_input_types(oproid, &lefttype, &righttype);
+
+			/*
+			 * Use the B-tree family of the ordering recorded in kind 8.
+			 * Require both declared input types to match the actual MCV type.
+			 * Cross-type comparisons can match more than one distinct MCV or
+			 * fail to preserve a monotonic ordering, so a qualifying prefix or
+			 * suffix is not guaranteed.  Leave those, polymorphic inputs, and
+			 * aliases with different declared types to the predicate scan.
+			 */
+			if (lefttype == sslot.valuetype &&
+				righttype == sslot.valuetype &&
+				OidIsValid(opfamily = get_mcv_opfamily(sslot.staop)))
+			{
+				bool		comparator_ok = false;
+				int			strategy;
+				int			compare;
+
+				/*
+				 * Require an inequality in this particular family.  The strategy
+				 * lookup also establishes membership; pg_amop copies the
+				 * operator's declared input types, already checked above.  The
+				 * B-tree strategy identifies the comparison semantics.
+				 */
+				strategy = get_op_opfamily_strategy(oproid, opfamily);
+				if (strategy == BTLessStrategyNumber ||
+					strategy == BTLessEqualStrategyNumber ||
+					strategy == BTGreaterStrategyNumber ||
+					strategy == BTGreaterEqualStrategyNumber)
+				{
+					ssup.ssup_cxt = CurrentMemoryContext;
+					ssup.ssup_collation = sslot.stacoll;
+					ssup.ssup_nulls_first = false;
+					ssup.abbreviate = false;
+
+					/*
+					 * With unrestricted access native SortSupport is allowed.
+					 * Otherwise check and call the actual BTORDER_PROC function
+					 * through a shim, separately from the original predicate.
+					 * Always compare CONST first and an MCV second, regardless
+					 * of the predicate's argument order.
+					 */
+					if (vardata->acl_ok)
+					{
+						PrepareSortSupportFromOrderingOp(sslot.staop,
+														 &ssup);
+						comparator_ok = true;
+					}
+					else
+					{
+						Oid			cmpfunc;
+
+						cmpfunc = get_opfamily_proc(opfamily,
+													sslot.valuetype, sslot.valuetype,
+													BTORDER_PROC);
+						if (OidIsValid(cmpfunc) &&
+							statistic_proc_security_check(vardata, cmpfunc))
+						{
+							PrepareSortSupportComparisonShim(cmpfunc, &ssup);
+							comparator_ok = true;
+						}
+					}
+				}
+
+				if (comparator_ok)
+				{
+					/* Express the predicate with the variable on the left. */
+					if (!varonleft)
+						strategy = BTCommuteStrategyNumber(strategy);
+
+					/*
+					 * Under the recorded ordering and matching collation, MCVs are
+					 * distinct and ordered.  Thus < and <= select a prefix;
+					 * > and >= select a suffix.  At most one entry compares
+					 * equal to CONST; include it only for <= or >=.
+					 */
+					if (strategy == BTLessStrategyNumber ||
+						strategy == BTLessEqualStrategyNumber)
+					{
+						/* Find the prefix for VAR < CONST or VAR <= CONST. */
+
+						/* Compare with the minimum MCV: values[0]. */
+						compare = ApplySortComparator(constval, false,
+													  sslot.values[0], false, &ssup);
+						if (ON_LEFT(compare))
+						{
+							/*
+							 * CONST < Min MCV: all MCV entries > CONST, no
+							 * MCV entries satisfy the predicate.
+							 */
+							in_mcv_range = IN_MCV_RANGE_NO;
+						}
+						else if (ON_EQUAL(compare))
+						{
+							/* CONST == Min MCV */
+							if (strategy == BTLessStrategyNumber)
+							{
+								/*
+								 * When strategy is "<": all MCV entries >=
+								 * CONST, so no MCV entries satisfy the
+								 * predicate.
+								 */
+								in_mcv_range = IN_MCV_RANGE_NO;
+							}
+							else if (strategy == BTLessEqualStrategyNumber)
+							{
+								/*
+								 * When strategy is "<=", only the minimum MCV
+								 * satisfies the predicate.
+								 */
+								in_mcv_range = IN_MCV_RANGE_YES;
+								lBound = 0;
+								rBound = lBound;
+							}
+						}
+						else if (ON_RIGHT(compare))
+						{
+							/*
+							 * Min MCV < CONST. Left boundary determined, now
+							 * find right boundary.
+							 */
+							in_mcv_range = IN_MCV_RANGE_YES;
+							lBound = 0;
+
+							/* Compare with the maximum MCV. */
+							compare = ApplySortComparator(constval, false,
+														  sslot.values[sslot.nvalues - 1], false, &ssup);
+							if (ON_RIGHT(compare))
+							{
+								/*
+								 * Max MCV < CONST: all MCV entries "<"/"<="
+								 * CONST, all MCV entries satisfy the
+								 * predicate.
+								 */
+								rBound = sslot.nvalues - 1;
+							}
+							else if (ON_EQUAL(compare))
+							{
+								/* Max MCV == CONST */
+								if (strategy == BTLessStrategyNumber)
+								{
+									/*
+									 * When strategy is "<":
+									 * values[sslot.nvalues - 2] is the
+									 * rightmost entry satisfying the
+									 * predicate.
+									 */
+									rBound = sslot.nvalues - 2;
+								}
+								else if (strategy == BTLessEqualStrategyNumber)
+								{
+									/*
+									 * When strategy is "<=": all MCV entries
+									 * "<=" CONST, all MCV entries satisfy the
+									 * predicate.
+									 */
+									rBound = sslot.nvalues - 1;
+								}
+							}
+							else if (ON_LEFT(compare))
+							{
+								/*
+								 * Min MCV < CONST < Max MCV: use binary search
+								 * to find the last qualifying entry.
+								 */
+								int			tmp_l_bound;
+								int			tmp_r_bound;
+
+								/*
+								 * The minimum MCV qualifies.  Keep its index
+								 * as the best known right boundary while
+								 * searching for a later qualifying entry.
+								 */
+								rBound = lBound;
+
+								/*
+								 * Search the remaining candidate interval,
+								 * inclusive, excluding the known endpoints.
+								 */
+								tmp_l_bound = lBound + 1;
+								tmp_r_bound = sslot.nvalues - 2;
+
+								while (tmp_l_bound <= tmp_r_bound)
+								{
+									int			mid = (tmp_l_bound + tmp_r_bound) / 2;
+
+									compare = ApplySortComparator(constval, false,
+																  sslot.values[mid], false, &ssup);
+									if (ON_RIGHT(compare))
+									{
+										/*
+										 * values[mid] < CONST: continue
+										 * rightward search.
+										 */
+										rBound = mid;
+										tmp_l_bound = mid + 1;
+
+									}
+									else if (ON_EQUAL(compare))
+									{
+										/* values[mid] == CONST */
+										if (strategy == BTLessStrategyNumber)
+										{
+											/*
+											 * For "<", the preceding entry
+											 * is the last match.
+											 */
+											rBound = mid - 1;
+										}
+										else if (strategy == BTLessEqualStrategyNumber)
+										{
+											/*
+											 * For "<=", this entry is the
+											 * last match.
+											 */
+											rBound = mid;
+										}
+
+										break;	/* stop search */
+									}
+									else if (ON_LEFT(compare))
+									{
+										/* continue leftward search */
+										tmp_r_bound = mid - 1;
+									}
+								}
+							}
+						}
+					}
+					else if (strategy == BTGreaterStrategyNumber ||
+							 strategy == BTGreaterEqualStrategyNumber)
+					{
+						/* Find the suffix for VAR > CONST or VAR >= CONST. */
+
+						/*
+						 * Start by comparing with the maximum MCV:
+						 * values[sslot.nvalues - 1]
+						 */
+
+						compare = ApplySortComparator(constval, false,
+													  sslot.values[sslot.nvalues - 1], false, &ssup);
+						if (ON_RIGHT(compare))
+						{
+							/*
+							 * CONST > Max MCV: all MCV entries < CONST, no
+							 * MCV entries satisfy the predicate.
+							 */
+							in_mcv_range = IN_MCV_RANGE_NO;
+						}
+						else if (ON_EQUAL(compare))
+						{
+							/* CONST == Max MCV */
+							if (strategy == BTGreaterStrategyNumber)
+							{
+								/*
+								 * When strategy is ">": all MCV entries <=
+								 * CONST, no MCV entries satisfy the
+								 * predicate.
+								 */
+								in_mcv_range = IN_MCV_RANGE_NO;
+							}
+							else if (strategy == BTGreaterEqualStrategyNumber)
+							{
+								/*
+								 * When strategy is ">=": only the maximum MCV
+								 * satisfies the predicate.
+								 */
+								in_mcv_range = IN_MCV_RANGE_YES;
+								rBound = sslot.nvalues - 1;
+								lBound = rBound;
+							}
+						}
+						else if (ON_LEFT(compare))
+						{
+							/*
+							 * CONST < Max MCV. Right boundary determined, now
+							 * find left boundary.
+							 */
+							in_mcv_range = IN_MCV_RANGE_YES;
+							rBound = sslot.nvalues - 1;
+
+							/* Compare with the minimum MCV. */
+							compare = ApplySortComparator(constval, false,
+														  sslot.values[0], false, &ssup);
+							if (ON_LEFT(compare))
+							{
+								/*
+								 * CONST < Min MCV: all MCV entries ">"/">="
+								 * CONST, all MCV entries satisfy the
+								 * predicate.
+								 */
+								lBound = 0;
+							}
+							else if (ON_EQUAL(compare))
+							{
+								/* CONST == Min MCV */
+								if (strategy == BTGreaterStrategyNumber)
+								{
+									/*
+									 * When strategy is ">": values[1] is the
+									 * leftmost entry satisfying the
+									 * predicate.
+									 */
+									lBound = 1;
+								}
+								else if (strategy == BTGreaterEqualStrategyNumber)
+								{
+									/*
+									 * When strategy is ">=": all MCV entries
+									 * ">=" CONST, all MCV entries satisfy the
+									 * predicate.
+									 */
+									lBound = 0;
+								}
+							}
+							else if (ON_RIGHT(compare))
+							{
+								/*
+								 * Min MCV < CONST < Max MCV: use binary search
+								 * to find the first qualifying entry.
+								 */
+								int			tmp_l_bound;
+								int			tmp_r_bound;
+
+								/*
+								 * The maximum MCV qualifies.  Keep its index
+								 * as the best known left boundary while
+								 * searching for an earlier qualifying entry.
+								 */
+								lBound = rBound;
+
+								/*
+								 * Search the remaining candidate interval,
+								 * inclusive, excluding the known endpoints.
+								 */
+								tmp_l_bound = 1;
+								tmp_r_bound = rBound - 1;
+
+								while (tmp_l_bound <= tmp_r_bound)
+								{
+									int			mid = (tmp_l_bound + tmp_r_bound) / 2;
+
+									compare = ApplySortComparator(constval, false,
+																  sslot.values[mid], false, &ssup);
+
+									if (ON_LEFT(compare))
+									{
+										/*
+										 * CONST < values[mid]: continue
+										 * leftward search.
+										 */
+										lBound = mid;
+										tmp_r_bound = mid - 1;
+									}
+									else if (ON_EQUAL(compare))
+									{
+										/* values[mid] == CONST */
+										if (strategy == BTGreaterStrategyNumber)
+										{
+											/*
+											 * For ">", the following entry
+											 * is the first match.
+											 */
+											lBound = mid + 1;
+										}
+										else if (strategy == BTGreaterEqualStrategyNumber)
+										{
+											/*
+											 * For ">=", this entry is the
+											 * first match.
+											 */
+											lBound = mid;
+										}
+
+										break;	/* stop search */
+									}
+									else if (ON_RIGHT(compare))
+									{
+										/* continue rightward search */
+										tmp_l_bound = mid + 1;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if (in_mcv_range == IN_MCV_RANGE_UNKNOWN)
+		{
+			/*
+			 * Only prepare the original predicate when ordered lookup could
+			 * not determine the matching interval.  Invoke it "by hand" so
+			 * that predicates returning NULL do not cause a failure, and
+			 * initialize fcinfo just once for the whole scan.
+			 */
+			InitFunctionCallInfoData(*fcinfo, opproc, 2, collation,
+									 NULL, NULL);
+			fcinfo->args[0].isnull = false;
+			fcinfo->args[1].isnull = false;
+			/* be careful to apply operator right way 'round */
+			fcinfo->args[1 - arg_var].value = constval;
+		}
+
+		/*
+		 * Always sum the whole MCV mass for sumcommonp, even if the matching
+		 * interval is empty or already known.  Ordered lookup reduces value
+		 * comparisons, but this frequency accumulation remains O(N).
+		 */
 		for (i = 0; i < sslot.nvalues; i++)
 		{
-			Datum		fresult;
+			sumcommon += sslot.numbers[i];
 
-			if (varonleft)
-				fcinfo->args[0].value = sslot.values[i];
-			else
-				fcinfo->args[1].value = sslot.values[i];
+			/*
+			 * NO: no MCV satisfies the predicate.
+			 * YES: precisely the closed index interval [lBound, rBound]
+			 * satisfies it, so add those frequencies without predicate calls.
+			 * UNKNOWN: test every value with the original predicate, in its
+			 * original argument order, and sum all TRUE results.
+			 */
+
+			if (in_mcv_range == IN_MCV_RANGE_NO)
+				continue;
+
+			if (in_mcv_range == IN_MCV_RANGE_YES)
+			{
+				if (lBound <= i && i <= rBound)
+					mcv_selec += sslot.numbers[i];
+
+				continue;
+			}
+
+			fcinfo->args[arg_var].value = sslot.values[i];
 			fcinfo->isnull = false;
 			fresult = FunctionCallInvoke(fcinfo);
 			if (!fcinfo->isnull && DatumGetBool(fresult))
 				mcv_selec += sslot.numbers[i];
-			sumcommon += sslot.numbers[i];
 		}
+
 		free_attstatsslot(&sslot);
 	}
 
 	*sumcommonp = sumcommon;
+
 	return mcv_selec;
 }
 
@@ -1030,7 +1870,7 @@ generic_restriction_selectivity(PlannerInfo *root, Oid oproid, Oid collation,
 		 */
 		mcvsel = mcv_selectivity(&vardata, &opproc, collation,
 								 constval, varonleft,
-								 &mcvsum);
+								 &mcvsum, oproid, InvalidOid);
 
 		/*
 		 * If the histogram is large enough, see what fraction of it matches
@@ -1916,6 +2756,7 @@ scalararraysel(PlannerInfo *root,
 	TypeCacheEntry *typentry;
 	RegProcedure oprsel;
 	FmgrInfo	oprselproc;
+	MemoryContext oprselcxt;
 	Selectivity s1;
 	Selectivity s1disjoint;
 
@@ -1976,7 +2817,16 @@ scalararraysel(PlannerInfo *root,
 		oprsel = get_oprrest(operator);
 	if (!oprsel)
 		return (Selectivity) 0.5;
-	fmgr_info(oprsel, &oprselproc);
+
+	/*
+	 * Reuse the estimator's fn_extra across elements, then release all of its
+	 * private state when this array estimate is complete.  The estimator may
+	 * belong to an extension, so only its owning context is ours to manage.
+	 */
+	oprselcxt = AllocSetContextCreate(CurrentMemoryContext,
+									  "scalararraysel estimator",
+									  ALLOCSET_SMALL_SIZES);
+	fmgr_info_cxt(oprsel, &oprselproc, oprselcxt);
 
 	/*
 	 * In the array-containment check above, we must only believe that an
@@ -2017,7 +2867,10 @@ scalararraysel(PlannerInfo *root,
 		int			i;
 
 		if (arrayisnull)		/* qual can't succeed if null array */
-			return (Selectivity) 0.0;
+		{
+			s1 = 0.0;
+			goto done;
+		}
 		arrayval = DatumGetArrayTypeP(arraydatum);
 
 		/*
@@ -2026,7 +2879,10 @@ scalararraysel(PlannerInfo *root,
 		 * 0.0.
 		 */
 		if (!useOr && array_contains_nulls(arrayval))
-			return (Selectivity) 0.0;
+		{
+			s1 = 0.0;
+			goto done;
+		}
 
 		get_typlenbyvalalign(ARR_ELEMTYPE(arrayval),
 							 &elmlen, &elmbyval, &elmalign);
@@ -2131,7 +2987,10 @@ scalararraysel(PlannerInfo *root,
 			 * return 0.0.
 			 */
 			if (!useOr && IsA(elem, Const) && ((Const *) elem)->constisnull)
-				return (Selectivity) 0.0;
+			{
+				s1 = 0.0;
+				goto done;
+			}
 
 			/*
 			 * Theoretically, if elem isn't of nominal_element_type we should
@@ -2221,6 +3080,9 @@ scalararraysel(PlannerInfo *root,
 				s1 = s1 * s2;
 		}
 	}
+
+done:
+	MemoryContextDelete(oprselcxt);
 
 	/* result should be in range, but make sure... */
 	CLAMP_PROBABILITY(s1);
@@ -2406,6 +3268,7 @@ eqjoinsel(PG_FUNCTION_ARGS)
 	FmgrInfo	eqproc;
 	Oid			hashLeft = InvalidOid;
 	Oid			hashRight = InvalidOid;
+	bool		hash_checked = false;
 	AttStatsSlot sslot1;
 	AttStatsSlot sslot2;
 	Form_pg_statistic stats1 = NULL;
@@ -2418,6 +3281,11 @@ eqjoinsel(PG_FUNCTION_ARGS)
 	bool		get_mcv_stats;
 	bool		join_is_reversed;
 	RelOptInfo *inner_rel;
+	int			statskind1 = InvalidOid;
+	int			statskind2 = InvalidOid;
+	SortSupportData ssup = {0};
+	SortSupport mcvssup = NULL;
+
 
 	get_join_variables(root, args, sjinfo,
 					   &vardata1, &vardata2, &join_is_reversed);
@@ -2436,50 +3304,156 @@ eqjoinsel(PG_FUNCTION_ARGS)
 	 */
 	get_mcv_stats = (HeapTupleIsValid(vardata1.statsTuple) &&
 					 HeapTupleIsValid(vardata2.statsTuple) &&
-					 get_attstatsslot(&sslot1, vardata1.statsTuple,
-									  STATISTIC_KIND_MCV, InvalidOid,
-									  0) &&
-					 get_attstatsslot(&sslot2, vardata2.statsTuple,
-									  STATISTIC_KIND_MCV, InvalidOid,
-									  0));
+					 (statskind1 = get_attstatsslot_mcv(&sslot1, vardata1.statsTuple,
+														InvalidOid, InvalidOid, 0)) &&
+					 (statskind2 = get_attstatsslot_mcv(&sslot2, vardata2.statsTuple,
+														InvalidOid, InvalidOid, 0)));
+
+	/* Check both inputs before loading either MCV array. */
+	if (get_mcv_stats)
+		get_mcv_stats = statistic_proc_security_check(&vardata1, opfuncoid) &&
+			statistic_proc_security_check(&vardata2, opfuncoid);
+
+	/*
+	 * Metadata alone can rule out ordered matching.  Choose kind 1 now to
+	 * avoid loading kind 8 arrays that would immediately be discarded.
+	 * Both representations have the same members and list length.
+	 */
+	if (get_mcv_stats &&
+		(sslot1.stacoll != collation || sslot2.stacoll != collation ||
+		 (statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED &&
+		  statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED &&
+		  sslot1.staop != sslot2.staop)))
+		statskind1 = statskind2 = STATISTIC_KIND_MCV;
+
+	/*
+	 * If ordered MCVs might be used, decide whether to hash before loading
+	 * their values.  The paired representations have the same list length,
+	 * which we can obtain from the much smaller frequency arrays.  Hash
+	 * matching uses kind 1, so avoid copying and deconstructing kind 8 values
+	 * only to discard them below.  If both inputs already use kind 1, leave
+	 * the hash decision until after the normal slot reads.
+	 */
+	if (get_mcv_stats &&
+		(statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED ||
+		 statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED))
+	{
+		AttStatsSlot freqslot1 = {0};
+		AttStatsSlot freqslot2 = {0};
+
+		if (get_attstatsslot_mcv(&freqslot1, vardata1.statsTuple,
+								 statskind1, InvalidOid, ATTSTATSSLOT_NUMBERS) &&
+			get_attstatsslot_mcv(&freqslot2, vardata2.statsTuple,
+								 statskind2, InvalidOid, ATTSTATSSLOT_NUMBERS))
+		{
+			if (freqslot1.nnumbers + freqslot2.nnumbers >= EQJOINSEL_MCV_HASH_THRESHOLD)
+				(void) get_op_hash_functions_ext(operator,
+												 exprType((Node *) linitial(args)),
+												 &hashLeft, &hashRight);
+			hash_checked = true;
+
+			if (OidIsValid(hashLeft) && OidIsValid(hashRight))
+				statskind1 = statskind2 = STATISTIC_KIND_MCV;
+		}
+
+		free_attstatsslot(&freqslot1);
+		free_attstatsslot(&freqslot2);
+	}
 
 	if (HeapTupleIsValid(vardata1.statsTuple))
 	{
 		/* note we allow use of nullfrac regardless of security check */
 		stats1 = (Form_pg_statistic) GETSTRUCT(vardata1.statsTuple);
-		if (get_mcv_stats &&
-			statistic_proc_security_check(&vardata1, opfuncoid))
-			have_mcvs1 = get_attstatsslot(&sslot1, vardata1.statsTuple,
-										  STATISTIC_KIND_MCV, InvalidOid,
-										  ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+		if (get_mcv_stats)
+			have_mcvs1 = (statskind1 = get_attstatsslot_mcv(&sslot1, vardata1.statsTuple,
+															statskind1, InvalidOid,
+															ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS));
 	}
 
 	if (HeapTupleIsValid(vardata2.statsTuple))
 	{
 		/* note we allow use of nullfrac regardless of security check */
 		stats2 = (Form_pg_statistic) GETSTRUCT(vardata2.statsTuple);
-		if (get_mcv_stats &&
-			statistic_proc_security_check(&vardata2, opfuncoid))
-			have_mcvs2 = get_attstatsslot(&sslot2, vardata2.statsTuple,
-										  STATISTIC_KIND_MCV, InvalidOid,
-										  ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+		if (get_mcv_stats)
+			have_mcvs2 = (statskind2 = get_attstatsslot_mcv(&sslot2, vardata2.statsTuple,
+															statskind2, InvalidOid,
+															ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS));
 	}
 
-	/* Prepare info usable by both eqjoinsel_inner and eqjoinsel_semi */
+	/*
+	 * Kind 8 supplements a matching kind 1 list on each input independently;
+	 * either input can also have kind 1 alone or no MCVs.  Choose the matching
+	 * method and final slots before allocating their match arrays.
+	 */
+	if (have_mcvs1 && have_mcvs2)
+	{
+		/*
+		 * If the MCV lists are long enough to justify hashing, try to look up
+		 * hash functions for the join operator, unless already checked above.
+		 * Reuse a failed lookup too, so non-hashable operators aren't checked
+		 * twice.
+		 */
+		if (!hash_checked &&
+			sslot1.nvalues + sslot2.nvalues >= EQJOINSEL_MCV_HASH_THRESHOLD)
+			(void) get_op_hash_functions_ext(operator,
+											 exprType((Node *) linitial(args)),
+											 &hashLeft, &hashRight);
+
+		if (!(OidIsValid(hashLeft) && OidIsValid(hashRight)) &&
+			(statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED ||
+			 statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED) &&
+			sslot1.nvalues > MCV_VALUE_SROTED_SPECIAL_COMPARE_THRESHOLD &&
+			sslot2.nvalues > MCV_VALUE_SROTED_SPECIAL_COMPARE_THRESHOLD &&
+			eqjoinsel_prepare_mcv(&vardata1, &vardata2, operator, collation,
+								  &sslot1, &sslot2, statskind1, statskind2, &ssup))
+			mcvssup = &ssup;
+
+		if (mcvssup == NULL &&
+			(statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED ||
+			 statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED))
+		{
+			/*
+			 * Ordinary matching must use decreasing frequency order.  Even
+			 * a real equality operator can match several MCVs with different
+			 * collations or input types; the first match then depends on the
+			 * array order.  Select kind 1 here, before any match flags exist,
+			 * so their indexes always refer to the slots used by both joins.
+			 * ANALYZE and statistics import retain the matching kind 1 list,
+			 * including its original order among equal-frequency entries.
+			 */
+			if (statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED)
+			{
+				free_attstatsslot(&sslot1);
+				statskind1 = get_attstatsslot_mcv(&sslot1, vardata1.statsTuple,
+													STATISTIC_KIND_MCV, InvalidOid,
+													ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+				have_mcvs1 = (statskind1 != 0);
+			}
+			if (statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED)
+			{
+				free_attstatsslot(&sslot2);
+				statskind2 = get_attstatsslot_mcv(&sslot2, vardata2.statsTuple,
+													STATISTIC_KIND_MCV, InvalidOid,
+													ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS);
+				have_mcvs2 = (statskind2 != 0);
+			}
+
+			/*
+			 * Paired kinds 1 and 8 have the same lengths, and the operator
+			 * and argument types have not changed.  Reuse the hash lookup,
+			 * including failure, with its original argument orientation.
+			 */
+			if (!have_mcvs1 || !have_mcvs2)
+				hashLeft = hashRight = InvalidOid;
+		}
+	}
+
+	/* Prepare info usable by both eqjoinsel_inner and eqjoinsel_semi. */
 	if (have_mcvs1 && have_mcvs2)
 	{
 		fmgr_info(opfuncoid, &eqproc);
 		hasmatch1 = palloc0_array(bool, sslot1.nvalues);
 		hasmatch2 = palloc0_array(bool, sslot2.nvalues);
-
-		/*
-		 * If the MCV lists are long enough to justify hashing, try to look up
-		 * hash functions for the join operator.
-		 */
-		if ((sslot1.nvalues + sslot2.nvalues) >= EQJOINSEL_MCV_HASH_THRESHOLD)
-			(void) get_op_hash_functions_ext(operator,
-											 exprType((Node *) linitial(args)),
-											 &hashLeft, &hashRight);
 	}
 	else
 		memset(&eqproc, 0, sizeof(eqproc)); /* silence uninit-var warnings */
@@ -2494,7 +3468,8 @@ eqjoinsel(PG_FUNCTION_ARGS)
 								  stats1, stats2,
 								  have_mcvs1, have_mcvs2,
 								  hasmatch1, hasmatch2,
-								  &nmatches);
+								  &nmatches,
+								  mcvssup, statskind1, statskind2);
 
 	switch (sjinfo->jointype)
 	{
@@ -2526,7 +3501,8 @@ eqjoinsel(PG_FUNCTION_ARGS)
 									   have_mcvs1, have_mcvs2,
 									   hasmatch1, hasmatch2,
 									   &nmatches,
-									   inner_rel);
+									   inner_rel,
+									   mcvssup, statskind1, statskind2);
 			else
 				selec = eqjoinsel_semi(&eqproc, collation,
 									   hashLeft, hashRight,
@@ -2539,7 +3515,8 @@ eqjoinsel(PG_FUNCTION_ARGS)
 									   have_mcvs2, have_mcvs1,
 									   hasmatch2, hasmatch1,
 									   &nmatches,
-									   inner_rel);
+									   inner_rel,
+									   mcvssup, statskind2, statskind1);
 
 			/*
 			 * We should never estimate the output of a semijoin to be more
@@ -2574,7 +3551,89 @@ eqjoinsel(PG_FUNCTION_ARGS)
 
 	CLAMP_PROBABILITY(selec);
 
+
+
+
 	PG_RETURN_FLOAT8((float8) selec);
+}
+
+/*
+ * Prepare a comparator that can replace the join equality on both MCV lists.
+ * The caller has already checked access for the equality function.  Its
+ * permission does not extend to the new comparator or native SortSupport.
+ */
+static bool
+eqjoinsel_prepare_mcv(VariableStatData *vardata1, VariableStatData *vardata2,
+					  Oid eqoproid, Oid collation,
+					  AttStatsSlot *sslot1, AttStatsSlot *sslot2,
+					  int statskind1, int statskind2,
+					  SortSupport ssup)
+{
+	AttStatsSlot freqslot1;
+	AttStatsSlot freqslot2;
+	Oid			sortop;
+	Oid			opfamily;
+	Oid			cmpfunc;
+
+	if (sslot1->stacoll != collation || sslot2->stacoll != collation ||
+		sslot1->valuetype != sslot2->valuetype || !OidIsValid(eqoproid))
+		return false;
+
+	/* Only an ordered input needs to supply its actual sorting operator. */
+	Assert(statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED ||
+		   statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED);
+	sortop = statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED ?
+		sslot1->staop : sslot2->staop;
+	if (statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED &&
+		statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED &&
+		sslot1->staop != sslot2->staop)
+		return false;
+
+	/*
+	 * Require the equality member for the exact MCV types.  Since pg_amop
+	 * copies the operator's declared input types, this also excludes cross-type
+	 * and polymorphic operators without a separate op_input_types() lookup.
+	 * The comparator must agree with the join equality on these types.
+	 */
+	opfamily = get_mcv_opfamily(sortop);
+	if (!OidIsValid(opfamily) ||
+		get_opfamily_member(opfamily, sslot1->valuetype, sslot2->valuetype,
+							BTEqualStrategyNumber) != eqoproid)
+		return false;
+
+	/* Kind 1 supplies equality even when the loaded list is kind 8. */
+	if (!get_attstatsslot(&freqslot1, vardata1->statsTuple,
+						  STATISTIC_KIND_MCV, eqoproid, 0) ||
+		!get_attstatsslot(&freqslot2, vardata2->statsTuple,
+						  STATISTIC_KIND_MCV, eqoproid, 0) ||
+		freqslot1.stacoll != collation || freqslot2.stacoll != collation)
+		return false;
+
+	cmpfunc = get_opfamily_proc(opfamily, sslot1->valuetype, sslot2->valuetype,
+								BTORDER_PROC);
+	if (!OidIsValid(cmpfunc))
+		return false;
+
+	ssup->ssup_cxt = CurrentMemoryContext;
+	ssup->ssup_collation = collation;
+	ssup->ssup_nulls_first = false;
+	ssup->abbreviate = false;
+
+	/*
+	 * Native SortSupport can choose a different comparator.  Unless both
+	 * statistics are fully accessible, call only the checked BTORDER_PROC.
+	 */
+	if (vardata1->acl_ok && vardata2->acl_ok)
+		PrepareSortSupportFromOrderingOp(sortop, ssup);
+	else
+	{
+		if (!statistic_proc_security_check(vardata1, cmpfunc) ||
+			!statistic_proc_security_check(vardata2, cmpfunc))
+			return false;
+		PrepareSortSupportComparisonShim(cmpfunc, ssup);
+	}
+
+	return true;
 }
 
 /*
@@ -2597,7 +3656,8 @@ eqjoinsel_inner(FmgrInfo *eqproc, Oid collation,
 				Form_pg_statistic stats1, Form_pg_statistic stats2,
 				bool have_mcvs1, bool have_mcvs2,
 				bool *hasmatch1, bool *hasmatch2,
-				int *p_nmatches)
+				int *p_nmatches,
+				SortSupport mcvssup, int statskind1, int statskind2)
 {
 	double		selec;
 
@@ -2636,7 +3696,8 @@ eqjoinsel_inner(FmgrInfo *eqproc, Oid collation,
 							   sslot1, sslot2,
 							   sslot1->nvalues, sslot2->nvalues,
 							   hasmatch1, hasmatch2,
-							   p_nmatches, &matchprodfreq);
+							   p_nmatches, &matchprodfreq,
+							   mcvssup, statskind1, statskind2);
 		nmatches = *p_nmatches;
 		CLAMP_PROBABILITY(matchprodfreq);
 
@@ -2758,7 +3819,8 @@ eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
 			   bool have_mcvs1, bool have_mcvs2,
 			   bool *hasmatch1, bool *hasmatch2,
 			   int *p_nmatches,
-			   RelOptInfo *inner_rel)
+			   RelOptInfo *inner_rel,
+			   SortSupport mcvssup, int statskind1, int statskind2)
 {
 	double		selec;
 
@@ -2818,7 +3880,9 @@ eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
 		 * The clamping above could have resulted in nd2 being less than
 		 * sslot2->nvalues; in which case, we assume that precisely the nd2
 		 * most common values in the relation will appear in the join input,
-		 * and so compare to only the first nd2 members of the MCV list.  Of
+		 * and so compare to only the nd2 most frequent members of the MCV
+		 * list.  These are the first nd2 entries of a frequency-sorted list;
+		 * a value-sorted list needs a separate top-frequency selection.  Of
 		 * course this is frequently wrong, but it's the best bet we can make.
 		 */
 		clamped_nvalues2 = Min(sslot2->nvalues, nd2);
@@ -2835,6 +3899,22 @@ eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
 		 */
 		if (clamped_nvalues2 != sslot2->nvalues)
 		{
+			AttStatsSlot sslot22 = {0};
+			AttStatsSlot *matchslot2 = sslot2;
+
+			if (statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED)
+			{
+				/*
+				 * Select the top-K entries by frequency, but retain their value
+				 * order in sslot22.  This is a value-sorted subset of the most
+				 * frequent entries, not a frequency-sorted MCV list, so it is
+				 * still passed to the matcher as
+				 * STATISTIC_KIND_MCV_VALUE_SORTED.
+				 */
+				mcv_top_values(sslot2, clamped_nvalues2, &sslot22);
+				matchslot2 = &sslot22;
+			}
+
 			/* Must re-zero the arrays */
 			memset(hasmatch1, 0, sslot1->nvalues * sizeof(bool));
 			memset(hasmatch2, 0, clamped_nvalues2 * sizeof(bool));
@@ -2842,10 +3922,18 @@ eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
 			eqjoinsel_find_matches(eqproc, collation,
 								   hashLeft, hashRight,
 								   op_is_reversed,
-								   sslot1, sslot2,
+								   sslot1, matchslot2,
 								   sslot1->nvalues, clamped_nvalues2,
 								   hasmatch1, hasmatch2,
-								   p_nmatches, &matchprodfreq);
+								   p_nmatches, &matchprodfreq,
+								   mcvssup, statskind1, statskind2);
+
+			if (matchslot2 == &sslot22)
+			{
+				/* Datum contents are borrowed from sslot2. */
+				pfree(sslot22.values);
+				pfree(sslot22.numbers);
+			}
 		}
 		nmatches = *p_nmatches;
 
@@ -2910,6 +3998,75 @@ eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
 	return selec;
 }
 
+/* Sort MCV indexes by decreasing frequency, breaking ties by value order. */
+static int
+mcv_frequency_cmp(const void *a, const void *b, void *arg)
+{
+	const float4 *frequencies = arg;
+	int			indexa = *(const int *) a;
+	int			indexb = *(const int *) b;
+	int			cmp;
+
+	cmp = float4_cmp_internal(frequencies[indexb], frequencies[indexa]);
+	if (cmp != 0)
+		return cmp;
+	return indexa - indexb;
+}
+
+/*
+ * Select the most frequent nvalues entries from a value-sorted MCV slot,
+ * preserving their original value order.  Break frequency ties by value order.
+ * If the cutoff splits a tie, this can select different members from a kind 1
+ * prefix imported with a different order among equally frequent values.
+ * Imports do not require the two representations to agree on that order.
+ *
+ * The result owns its values[] and numbers[] arrays, but borrows the Datums
+ * from sslot.  The caller must keep sslot alive and free the two arrays
+ * directly, rather than using free_attstatsslot().
+ */
+static void
+mcv_top_values(const AttStatsSlot *sslot, int nvalues, AttStatsSlot *top)
+{
+	int		   *indexes;
+	bool	   *selected;
+	int			ncopied = 0;
+
+	Assert(nvalues >= 0 && nvalues < sslot->nvalues);
+	Assert(sslot->nvalues == sslot->nnumbers);
+
+	top->staop = sslot->staop;
+	top->stacoll = sslot->stacoll;
+	top->valuetype = sslot->valuetype;
+	top->nvalues = top->nnumbers = nvalues;
+	top->values = palloc_array(Datum, nvalues);
+	top->numbers = palloc_array(float4, nvalues);
+	if (nvalues == 0)
+		return;
+
+	indexes = palloc_array(int, sslot->nvalues);
+	selected = palloc0_array(bool, sslot->nvalues);
+	for (int i = 0; i < sslot->nvalues; i++)
+		indexes[i] = i;
+	qsort_arg(indexes, sslot->nvalues, sizeof(int), mcv_frequency_cmp,
+			  sslot->numbers);
+	for (int i = 0; i < nvalues; i++)
+		selected[indexes[i]] = true;
+
+	for (int i = 0; i < sslot->nvalues; i++)
+	{
+		if (selected[i])
+		{
+			top->values[ncopied] = sslot->values[i];
+			top->numbers[ncopied] = sslot->numbers[i];
+			ncopied++;
+		}
+	}
+	Assert(ncopied == nvalues);
+
+	pfree(indexes);
+	pfree(selected);
+}
+
 /*
  * Identify matching MCVs for eqjoinsel_inner or eqjoinsel_semi.
  *
@@ -2922,6 +4079,12 @@ eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
  *	sslot1, sslot2: MCV values for the lefthand and righthand inputs
  *	nvalues1, nvalues2: number of values to be considered (can be less than
  *		sslotN->nvalues, but not more)
+ *	mcvssup: checked same-type comparator, or NULL to use kind 1
+ *	statskind1, statskind2: statistical "kind" of sslot1 and sslot2
+ *		STATISTIC_KIND_MCV_VALUE_SORTED describes the actual value order.
+ *		For a clamped semi/anti join, sslot2 can be a temporary top-L subset
+ *		selected by frequency and then stored in value order.  Such a subset
+ *		retains this kind; it is not stored in decreasing frequency order.
  * Outputs:
  *	hasmatch1[], hasmatch2[]: pre-zeroed arrays of lengths nvalues1, nvalues2;
  *		entries are set to true if that MCV has a match on the other side
@@ -2935,7 +4098,11 @@ eqjoinsel_semi(FmgrInfo *eqproc, Oid collation,
  * Note we assume that each MCV will match at most one member of the other
  * MCV list.  If the operator isn't really equality, there could be multiple
  * matches --- but we don't look for them, both for speed and because the
- * math wouldn't add up...
+ * math wouldn't add up.  Cross-type equality or a different nondeterministic
+ * collation can also violate this assumption.  Such cases retain kind 1
+ * frequency order and the original first-match approximation.  The caller
+ * selects those slots before allocating the match arrays; this function must
+ * not change representations, since their array indexes can differ.
  */
 static void
 eqjoinsel_find_matches(FmgrInfo *eqproc, Oid collation,
@@ -2944,7 +4111,8 @@ eqjoinsel_find_matches(FmgrInfo *eqproc, Oid collation,
 					   AttStatsSlot *sslot1, AttStatsSlot *sslot2,
 					   int nvalues1, int nvalues2,
 					   bool *hasmatch1, bool *hasmatch2,
-					   int *p_nmatches, double *p_matchprodfreq)
+					   int *p_nmatches, double *p_matchprodfreq,
+					   SortSupport mcvssup, int statskind1, int statskind2)
 {
 	LOCAL_FCINFO(fcinfo, 2);
 	double		matchprodfreq = 0.0;
@@ -3070,13 +4238,121 @@ eqjoinsel_find_matches(FmgrInfo *eqproc, Oid collation,
 
 		MCVHashTable_destroy(hashTable);
 	}
+	else if (mcvssup != NULL)
+	{
+
+		/*
+		 * The prepared comparator proves the same equality on both slots.  Kind 8
+		 * has distinct values in this ordering, even if a semi join swaps the
+		 * inputs or selects a value-ordered top-L subset.
+		 */
+		if (statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED &&
+			statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED)
+		{
+			int			i = 0;
+			int			j = 0;
+
+			/* Discard smaller values permanently: O(nvalues1 + nvalues2). */
+			while (i < nvalues1 && j < nvalues2)
+			{
+				int			compare;
+
+				compare = ApplySortComparator(sslot1->values[i], false,
+											  sslot2->values[j], false, mcvssup);
+				if (ON_EQUAL(compare))
+				{
+					hasmatch1[i] = hasmatch2[j] = true;
+					matchprodfreq += sslot1->numbers[i] * sslot2->numbers[j];
+					nmatches++;
+					i++;
+					j++;
+				}
+				else if (ON_LEFT(compare))
+					i++;
+				else
+					j++;
+			}
+		}
+		else
+		{
+			AttStatsSlot *sortedslot;
+			AttStatsSlot *probeslot;
+			bool	   *sortedmatch;
+			bool	   *probematch;
+			int			nsorted;
+			int			nprobe;
+
+			/* Only one side is ordered; probe it without moving its bounds. */
+			if (statskind2 == STATISTIC_KIND_MCV_VALUE_SORTED)
+			{
+				sortedslot = sslot2;
+				probeslot = sslot1;
+				sortedmatch = hasmatch2;
+				probematch = hasmatch1;
+				nsorted = nvalues2;
+				nprobe = nvalues1;
+			}
+			else
+			{
+				Assert(statskind1 == STATISTIC_KIND_MCV_VALUE_SORTED);
+				sortedslot = sslot1;
+				probeslot = sslot2;
+				sortedmatch = hasmatch1;
+				probematch = hasmatch2;
+				nsorted = nvalues1;
+				nprobe = nvalues2;
+			}
+
+			for (int i = 0; i < nprobe; i++)
+			{
+				int			low = 0;
+				int			high = nsorted - 1;
+
+				while (low <= high)
+				{
+					int			mid = low + (high - low) / 2;
+					int			compare;
+
+					compare = ApplySortComparator(probeslot->values[i], false,
+												  sortedslot->values[mid], false,
+												  mcvssup);
+					if (ON_EQUAL(compare))
+					{
+						/*
+						 * A kind 1 probe list can contain distinct representations
+						 * that compare equal.  Match each sorted entry at most
+						 * once, retaining the original first-match behavior.
+						 */
+						if (!sortedmatch[mid])
+						{
+							probematch[i] = sortedmatch[mid] = true;
+							matchprodfreq += probeslot->numbers[i] * sortedslot->numbers[mid];
+							nmatches++;
+						}
+						break;
+					}
+					else if (ON_LEFT(compare))
+						high = mid - 1;
+					else
+						low = mid + 1;
+				}
+			}
+		}
+	}
 	else
 	{
-		/* We're not to use hashing, so do it the O(N^2) way */
 		int			index1,
 					index2;
 
-		/* Set up to supply the values in the order the operator expects */
+		/*
+		 * eqjoinsel selected kind 1 before allocating these arrays.  Keep
+		 * its first-match behavior even if the query equality is broader
+		 * than the one used to build the statistics.
+		 */
+		Assert(statskind1 == STATISTIC_KIND_MCV);
+		Assert(statskind2 == STATISTIC_KIND_MCV);
+
+		/* Set up to supply the values in the order the operator expects. */
 		if (op_is_reversed)
 		{
 			index1 = 1;
@@ -3348,6 +4624,7 @@ mergejoinscansel(PlannerInfo *root, Node *clause,
 				rightmax;
 	double		selec;
 
+
 	/* Set default results if we can't figure anything out. */
 	/* XXX should default "start" fraction be a bit more than 0? */
 	*leftstart = *rightstart = 0.0;
@@ -3616,6 +4893,7 @@ mergejoinscansel(PlannerInfo *root, Node *clause,
 	}
 
 fail:
+
 	ReleaseVariableStats(leftvar);
 	ReleaseVariableStats(rightvar);
 }
@@ -6854,6 +8132,7 @@ get_variable_range(PlannerInfo *root, VariableStatData *vardata,
 	Oid			opfuncoid;
 	FmgrInfo	opproc;
 	AttStatsSlot sslot;
+	int			statskind;
 
 	/*
 	 * XXX It's very tempting to try to use the actual column min and max, if
@@ -6918,7 +8197,8 @@ get_variable_range(PlannerInfo *root, VariableStatData *vardata,
 	{
 		get_stats_slot_range(&sslot, opfuncoid, &opproc,
 							 collation, typLen, typByVal,
-							 &tmin, &tmax, &have_data);
+							 &tmin, &tmax, &have_data,
+							 STATISTIC_KIND_HISTOGRAM, sortop);
 		free_attstatsslot(&sslot);
 	}
 
@@ -6930,10 +8210,11 @@ get_variable_range(PlannerInfo *root, VariableStatData *vardata,
 	 * data.  Proceed only if the MCVs represent the whole table (to within
 	 * roundoff error).
 	 */
-	if (get_attstatsslot(&sslot, vardata->statsTuple,
-						 STATISTIC_KIND_MCV, InvalidOid,
-						 have_data ? ATTSTATSSLOT_VALUES :
-						 (ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS)))
+	statskind = get_attstatsslot_mcv(&sslot, vardata->statsTuple,
+									 InvalidOid, InvalidOid,
+									 have_data ? ATTSTATSSLOT_VALUES :
+									 (ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS));
+	if (statskind)
 	{
 		bool		use_mcvs = have_data;
 
@@ -6953,7 +8234,9 @@ get_variable_range(PlannerInfo *root, VariableStatData *vardata,
 		if (use_mcvs)
 			get_stats_slot_range(&sslot, opfuncoid, &opproc,
 								 collation, typLen, typByVal,
-								 &tmin, &tmax, &have_data);
+								 &tmin, &tmax, &have_data,
+								 statskind, sortop);
+
 		free_attstatsslot(&sslot);
 	}
 
@@ -6963,7 +8246,7 @@ get_variable_range(PlannerInfo *root, VariableStatData *vardata,
 }
 
 /*
- * get_stats_slot_range: scan sslot for min/max values
+ * get_stats_slot_range: get min/max values from sslot
  *
  * Subroutine for get_variable_range: update min/max/have_data according
  * to what we find in the statistics array.
@@ -6971,7 +8254,8 @@ get_variable_range(PlannerInfo *root, VariableStatData *vardata,
 static void
 get_stats_slot_range(AttStatsSlot *sslot, Oid opfuncoid, FmgrInfo *opproc,
 					 Oid collation, int16 typLen, bool typByVal,
-					 Datum *min, Datum *max, bool *p_have_data)
+					 Datum *min, Datum *max, bool *p_have_data,
+					 int statskind, Oid sortop)
 {
 	Datum		tmin = *min;
 	Datum		tmax = *max;
@@ -6979,33 +8263,71 @@ get_stats_slot_range(AttStatsSlot *sslot, Oid opfuncoid, FmgrInfo *opproc,
 	bool		found_tmin = false;
 	bool		found_tmax = false;
 
-	/* Look up the comparison function, if we didn't already do so */
-	if (opproc->fn_oid != opfuncoid)
-		fmgr_info(opfuncoid, opproc);
-
-	/* Scan all the slot's values */
-	for (int i = 0; i < sslot->nvalues; i++)
+	if (sslot->stacoll == collation &&
+		statskind == STATISTIC_KIND_MCV_VALUE_SORTED &&
+		sslot->nvalues > 0 && sslot->staop == sortop)
 	{
+
+		/* Kind 8 records the actual ordering, just like a histogram. */
 		if (!have_data)
 		{
-			tmin = tmax = sslot->values[i];
+			tmin = sslot->values[0];
+			tmax = sslot->values[sslot->nvalues - 1];
 			found_tmin = found_tmax = true;
 			*p_have_data = have_data = true;
-			continue;
 		}
-		if (DatumGetBool(FunctionCall2Coll(opproc,
-										   collation,
-										   sslot->values[i], tmin)))
+		else
 		{
-			tmin = sslot->values[i];
-			found_tmin = true;
+			/* Look up the comparison function, if we didn't already do so */
+			if (opproc->fn_oid != opfuncoid)
+				fmgr_info(opfuncoid, opproc);
+
+			if (DatumGetBool(FunctionCall2Coll(opproc,
+											   collation,
+											   sslot->values[0], tmin)))
+			{
+				tmin = sslot->values[0];
+				found_tmin = true;
+			}
+			if (DatumGetBool(FunctionCall2Coll(opproc,
+											   collation,
+											   tmax, sslot->values[sslot->nvalues - 1])))
+			{
+				tmax = sslot->values[sslot->nvalues - 1];
+				found_tmax = true;
+			}
 		}
-		if (DatumGetBool(FunctionCall2Coll(opproc,
-										   collation,
-										   tmax, sslot->values[i])))
+	}
+	else
+	{
+		/* Look up the comparison function, if we didn't already do so */
+		if (opproc->fn_oid != opfuncoid)
+			fmgr_info(opfuncoid, opproc);
+
+		/* Scan all the slot's values */
+		for (int i = 0; i < sslot->nvalues; i++)
 		{
-			tmax = sslot->values[i];
-			found_tmax = true;
+			if (!have_data)
+			{
+				tmin = tmax = sslot->values[i];
+				found_tmin = found_tmax = true;
+				*p_have_data = have_data = true;
+				continue;
+			}
+			if (DatumGetBool(FunctionCall2Coll(opproc,
+											   collation,
+											   sslot->values[i], tmin)))
+			{
+				tmin = sslot->values[i];
+				found_tmin = true;
+			}
+			if (DatumGetBool(FunctionCall2Coll(opproc,
+											   collation,
+											   tmax, sslot->values[i])))
+			{
+				tmax = sslot->values[i];
+				found_tmax = true;
+			}
 		}
 	}
 

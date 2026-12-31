@@ -3651,6 +3651,46 @@ get_attstatsslot(AttStatsSlot *sslot, HeapTuple statstuple,
 }
 
 /*
+ * get_attstatsslot_mcv
+ *
+ * If reqkind is valid, retrieve the statistics slot of the specified kind.
+ * Otherwise, try STATISTIC_KIND_MCV_VALUE_SORTED first, falling back to
+ * STATISTIC_KIND_MCV if the former is not available.
+ * reqop matches the slot's actual staop: an ordering operator for kind 8,
+ * an equality operator for kind 1.  Use InvalidOid to allow either kind
+ * without filtering its operator; flags=0 retrieves only slot metadata.
+ *
+ * Return the kind of MCV statistics successfully retrieved, or InvalidOid if
+ * no matching statistics are available.
+ */
+int
+get_attstatsslot_mcv(AttStatsSlot *sslot, HeapTuple statstuple,
+					 int reqkind, Oid reqop, int flags)
+{
+	if (OidIsValid(reqkind))
+	{
+		if (get_attstatsslot(sslot, statstuple,
+							 reqkind, reqop,
+							 flags))
+			return reqkind;
+		else
+			return InvalidOid;
+	}
+
+	if (get_attstatsslot(sslot, statstuple,
+						 STATISTIC_KIND_MCV_VALUE_SORTED, reqop,
+						 flags))
+		return STATISTIC_KIND_MCV_VALUE_SORTED;
+
+	if (get_attstatsslot(sslot, statstuple,
+						 STATISTIC_KIND_MCV, reqop,
+						 flags))
+		return STATISTIC_KIND_MCV;
+
+	return InvalidOid;
+}
+
+/*
  * free_attstatsslot
  *		Free data allocated by get_attstatsslot
  */

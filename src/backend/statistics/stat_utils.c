@@ -16,6 +16,9 @@
 
 #include "postgres.h"
 
+#include <float.h>
+#include <math.h>
+
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "catalog/index.h"
@@ -32,9 +35,12 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/rangetypes.h"
 #include "utils/rel.h"
+#include "utils/sortsupport.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -46,6 +52,31 @@
 															 * unknown */
 
 static Node *statatt_get_index_expr(Relation rel, int attnum);
+
+typedef struct MCVImportItem
+{
+	Datum		value;
+	float4		frequency;
+	uint32		hash;
+} MCVImportItem;
+
+typedef struct MCVImportSlot
+{
+	Oid			typid;
+	Oid			staop;
+	Oid			collation;
+	int16		typlen;
+	bool		typbyval;
+	int			nitems;
+	Datum	   *values;
+	MCVImportItem *items;
+} MCVImportSlot;
+
+static int	mcv_import_hash_cmp(const void *a, const void *b);
+static bool statatt_read_mcv(Datum arrayval, Datum arrayfreq, int kind,
+							 MCVImportSlot *slot);
+static bool statatt_check_mcv_internal(const Datum *values, const bool *nulls,
+									   bool check_value_order);
 
 /*
  * Ensure that a given argument is not null.
@@ -654,6 +685,273 @@ statatt_build_stavalues(const char *staname, FmgrInfo *array_in, Datum d, Oid ty
 
 	*ok = true;
 
+	return result;
+}
+
+/* Compare hashes only; hash collisions are resolved with datum_image_eq(). */
+static int
+mcv_import_hash_cmp(const void *a, const void *b)
+{
+	uint32		ha = ((const MCVImportItem *) a)->hash;
+	uint32		hb = ((const MCVImportItem *) b)->hash;
+
+	return (ha > hb) - (ha < hb);
+}
+
+/* Validate one MCV list before using its lengths or array data. */
+static bool
+statatt_read_mcv(Datum arrayval, Datum arrayfreq, int kind, MCVImportSlot *slot)
+{
+	ArrayType  *vals = DatumGetArrayTypeP(arrayval);
+	ArrayType  *freqs = DatumGetArrayTypeP(arrayfreq);
+	const char *valname = kind == STATISTIC_KIND_MCV ?
+		"most_common_vals" : "most_common_vals_value_sorted";
+	const char *freqname = kind == STATISTIC_KIND_MCV ?
+		"most_common_freqs" : "most_common_freqs_value_sorted";
+	char		typalign;
+	float4	   *numbers;
+	double		sum = 0.0;
+
+	if (ARR_NDIM(vals) != 1 || ARR_NDIM(freqs) != 1 ||
+		array_contains_nulls(vals) || array_contains_nulls(freqs) ||
+		ARR_ELEMTYPE(freqs) != FLOAT4OID)
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("\"%s\" and \"%s\" must be nonempty one-dimensional arrays without null values",
+						valname, freqname)));
+		return false;
+	}
+
+	if (ARR_DIMS(vals)[0] != ARR_DIMS(freqs)[0])
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("could not parse \"%s\": incorrect number of elements (same as \"%s\" required)",
+						valname, freqname)));
+		return false;
+	}
+
+	slot->typid = ARR_ELEMTYPE(vals);
+	get_typlenbyvalalign(slot->typid, &slot->typlen, &slot->typbyval,
+						 &typalign);
+	deconstruct_array(vals, slot->typid, slot->typlen, slot->typbyval,
+					  typalign, &slot->values, NULL, &slot->nitems);
+	numbers = (float4 *) ARR_DATA_PTR(freqs);
+	slot->items = palloc_array(MCVImportItem, slot->nitems);
+
+	for (int i = 0; i < slot->nitems; i++)
+	{
+		float4		frequency = numbers[i];
+
+		if (!isfinite(frequency) || frequency <= 0.0 || frequency > 1.0)
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("\"%s\" must contain finite frequencies greater than zero and not greater than one",
+							freqname)));
+			return false;
+		}
+		if (kind == STATISTIC_KIND_MCV && i > 0 &&
+			numbers[i - 1] < frequency)
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("\"%s\" must be sorted in decreasing frequency order",
+							freqname)));
+			return false;
+		}
+		sum += frequency;
+		slot->items[i].value = slot->values[i];
+		slot->items[i].frequency = frequency;
+		slot->items[i].hash = datum_image_hash(slot->values[i],
+											   slot->typbyval, slot->typlen);
+	}
+
+	/* Frequencies rounded individually to float4 can sum to just over one. */
+	if (sum > 1.0 + FLT_EPSILON)
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("sum of \"%s\" must not exceed one", freqname)));
+		return false;
+	}
+
+	qsort(slot->items, slot->nitems, sizeof(MCVImportItem), mcv_import_hash_cmp);
+	for (int i = 0; i < slot->nitems; i++)
+	{
+		for (int j = i + 1; j < slot->nitems &&
+			 slot->items[j].hash == slot->items[i].hash; j++)
+		{
+			if (datum_image_eq(slot->items[i].value, slot->items[j].value,
+							   slot->typbyval, slot->typlen))
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("\"%s\" must not contain duplicate values", valname)));
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Check the final MCV slots, including a counterpart retained by a partial
+ * update.  Contents must agree, but array positions need not: kind 1 is sorted
+ * by frequency and kind 8 by value.  Compare exact Datum images and float4
+ * frequencies.  Kind 1 records equality and kind 8 the corresponding ordering.
+ * Do not compare just equality under the column's operator or collation.
+ * Equal values can have different representations observable by predicates.
+ * This also avoids passing pre-existing statistics to user-defined functions.
+ *
+ * check_value_order is set only when kind 8 was supplied by this import. Its
+ * ordering check may invoke type-specific code, so it must not inspect values
+ * retained from an old slot that the caller might not have SELECT access to.
+ */
+static bool
+statatt_check_mcv_internal(const Datum *values, const bool *nulls,
+						   bool check_value_order)
+{
+	MCVImportSlot slots[2] = {0};
+	bool		have[2] = {false, false};
+	TypeCacheEntry *typcache;
+
+	for (int i = 0; i < STATISTIC_NUM_SLOTS; i++)
+	{
+		int			kind = DatumGetInt16(values[Anum_pg_statistic_stakind1 - 1 + i]);
+		int			index;
+		MCVImportSlot *slot;
+
+		if (kind != STATISTIC_KIND_MCV && kind != STATISTIC_KIND_MCV_VALUE_SORTED)
+			continue;
+		index = kind == STATISTIC_KIND_MCV ? 0 : 1;
+		slot = &slots[index];
+		if (nulls[Anum_pg_statistic_stavalues1 - 1 + i] ||
+			nulls[Anum_pg_statistic_stanumbers1 - 1 + i])
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("MCV values and frequencies must both be specified")));
+			return false;
+		}
+		if (!statatt_read_mcv(values[Anum_pg_statistic_stavalues1 - 1 + i],
+							  values[Anum_pg_statistic_stanumbers1 - 1 + i],
+							  kind, slot))
+			return false;
+		slot->staop = DatumGetObjectId(values[Anum_pg_statistic_staop1 - 1 + i]);
+		slot->collation = DatumGetObjectId(values[Anum_pg_statistic_stacoll1 - 1 + i]);
+		have[index] = true;
+	}
+
+	/*
+	 * Ordered MCVs are an additional representation, not a replacement for
+	 * kind 1.  Estimators still need frequency order when their comparison
+	 * cannot use the statistics ordering.  Check the final slots so that a
+	 * partial import may add kind 8 to an existing, consistent kind 1.
+	 */
+	if (have[1] && !have[0])
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("value-sorted MCV statistics require frequency-sorted MCV statistics"),
+				 errhint("Supply most_common_vals and most_common_freqs, or clear the existing statistics first.")));
+		return false;
+	}
+
+	/* No MCVs, or kind 1 alone, needs no cross-kind consistency check. */
+	if (!have[1])
+		return true;
+
+	/* Check operator metadata even when kind 8 is retained by this import. */
+	typcache = lookup_type_cache(getBaseType(slots[1].typid),
+								 TYPECACHE_LT_OPR | TYPECACHE_EQ_OPR);
+	if (!OidIsValid(typcache->lt_opr) || !OidIsValid(typcache->eq_opr) ||
+		slots[1].staop != typcache->lt_opr ||
+		slots[0].staop != typcache->eq_opr)
+	{
+		ereport(WARNING,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("value-sorted MCV statistics require the type's default B-tree ordering and equality operators")));
+		return false;
+	}
+
+	if (check_value_order)
+	{
+		MCVImportSlot *slot = &slots[1];
+		SortSupportData ssup = {0};
+
+		ssup.ssup_cxt = CurrentMemoryContext;
+		ssup.ssup_collation = slot->collation;
+		ssup.abbreviate = false;
+		PrepareSortSupportFromOrderingOp(slot->staop, &ssup);
+		for (int i = 1; i < slot->nitems; i++)
+		{
+			if (ApplySortComparator(slot->values[i - 1], false,
+									slot->values[i], false, &ssup) >= 0)
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("\"most_common_vals_value_sorted\" must contain distinct values in increasing order")));
+				return false;
+			}
+		}
+	}
+
+	if (slots[0].nitems != slots[1].nitems ||
+		slots[0].typid != slots[1].typid ||
+		slots[0].collation != slots[1].collation)
+		goto mismatch;
+
+	for (int i = 0, start = 0; i < slots[0].nitems; i++)
+	{
+		MCVImportItem *item = &slots[0].items[i];
+		bool		found = false;
+
+		while (start < slots[1].nitems && slots[1].items[start].hash < item->hash)
+			start++;
+		for (int j = start; j < slots[1].nitems &&
+			 slots[1].items[j].hash == item->hash; j++)
+		{
+			MCVImportItem *other = &slots[1].items[j];
+
+			if (item->frequency == other->frequency &&
+				datum_image_eq(item->value, other->value,
+							   slots[0].typbyval, slots[0].typlen))
+			{
+				found = true;
+				break;
+			}
+		}
+		if (!found)
+			goto mismatch;
+	}
+	return true;
+
+mismatch:
+	ereport(WARNING,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("frequency-sorted and value-sorted MCV statistics do not match"),
+			 errdetail("Both lists must contain the same number of values and the same value-frequency pairs, regardless of array order."),
+			 errhint("When changing MCV statistics, supply consistent values and frequencies for both lists, or clear the existing statistics first.")));
+	return false;
+}
+
+/* Keep temporary deconstructed arrays and comparison state out of the caller. */
+bool
+statatt_check_mcv(const Datum *values, const bool *nulls, bool check_value_order)
+{
+	MemoryContext oldcxt;
+	MemoryContext checkcxt;
+	bool		result;
+
+	checkcxt = AllocSetContextCreate(CurrentMemoryContext,
+									 "MCV import validation", ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(checkcxt);
+	result = statatt_check_mcv_internal(values, nulls, check_value_order);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(checkcxt);
 	return result;
 }
 
