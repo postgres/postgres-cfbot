@@ -4186,6 +4186,85 @@ run_target('cpluspluscheck',
 
 
 ###############################################################
+# clang-tidy
+###############################################################
+
+# Meson generates its own clang-tidy target when .clang-tidy exists, but it
+# doesn't build generated files first, and older meson versions check every
+# file known to git.  A target with the same name replaces meson's.
+clang_tidy = find_program('clang-tidy', required: false, native: true)
+run_clang_tidy = find_program('run-clang-tidy', 'run-clang-tidy.py',
+  required: false, native: true)
+clang_apply = find_program('clang-apply-replacements', required: false, native: true)
+
+if clang_tidy.found() and run_clang_tidy.found()
+  clang_tidy_cmd = [run_clang_tidy,
+    '-clang-tidy-binary', clang_tidy,
+    '-config-file', meson.project_source_root() / '.clang-tidy',
+    '-p', meson.project_build_root(),
+    '-quiet',
+    '-use-color', get_option('b_colorout') == 'never' ? '0' : '1',
+  ]
+
+  # -hide-progress is new in LLVM 22.  Older versions always print the
+  # command line for each file.
+  if run_command(run_clang_tidy, '--help', check: false).stdout().contains('-hide-progress')
+    clang_tidy_cmd += '-hide-progress'
+  endif
+
+  # Source files to skip, as regular expressions relative to the source
+  # directory.  norm_test.c includes norm_test_table.h, which is built from
+  # Unicode data files that only update-unicode downloads.
+  clang_tidy_exclude = [
+    'src/common/unicode/norm_test[.]c',
+  ]
+
+  # Check the files from compile_commands.json that are in the source
+  # directory, except the ones above.  This skips generated files.
+  clang_tidy_files = '^(?!@0@/)@1@/(?!(@2@)$)'.format(
+    meson.project_build_root(), meson.project_source_root(),
+    '|'.join(clang_tidy_exclude))
+
+  # The compile commands may come from another compiler, so they can have
+  # warning options clang doesn't know, and lack the suppressions added
+  # above for clang.
+  if cc.get_id() != 'clang'
+    clang_tidy_cmd += '-extra-arg=-Wno-unknown-warning-option'
+    foreach w : negative_warning_flags
+      clang_tidy_cmd += '-extra-arg=-Wno-' + w
+    endforeach
+  endif
+
+  generated_sources_stamp = custom_target('generated-sources-stamp',
+    output: 'generated-sources-stamp',
+    input: generated_sources,
+    command: stamp_cmd,
+  )
+
+  clang_tidy_depends = [
+    generated_headers_stamp,
+    generated_backend_headers_stamp,
+    generated_sources_stamp,
+  ]
+
+  run_target('clang-tidy',
+    command: clang_tidy_cmd + ['-warnings-as-errors', '*', clang_tidy_files],
+    depends: clang_tidy_depends,
+  )
+
+  if clang_apply.found()
+    run_target('clang-tidy-fix',
+      command: clang_tidy_cmd + ['-fix',
+        '-clang-apply-replacements-binary', clang_apply,
+        clang_tidy_files],
+      depends: clang_tidy_depends,
+    )
+  endif
+endif
+
+
+
+###############################################################
 # Pseudo targets
 ###############################################################
 
