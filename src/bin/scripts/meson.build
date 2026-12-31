@@ -1,5 +1,7 @@
 # Copyright (c) 2022-2026, PostgreSQL Global Development Group
 
+bin_scripts_targets = []
+
 scripts_common = static_library('libscripts_common',
   files('common.c'),
   dependencies: [frontend_code, libpq],
@@ -32,6 +34,7 @@ foreach binary : binaries
     kwargs: default_bin_args,
   )
   bin_targets += binary
+  bin_scripts_targets += binary
 endforeach
 
 vacuuming_common = static_library('libvacuuming_common',
@@ -59,6 +62,7 @@ foreach binary : binaries
     kwargs: default_bin_args,
   )
   bin_targets += binary
+  bin_scripts_targets += binary
 endforeach
 
 tests += {

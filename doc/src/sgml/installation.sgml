@@ -2923,6 +2923,14 @@ ninja install
         dynamic linker to search the library directory; see
         <xref linkend="install-post-shlibs"/> for more detail.
        </para>
+       <para>
+        On <productname>macOS</productname>, the marking uses a path
+        relative to each executable, so the installation can be relocated
+        as a whole, and running the tests before installing also works
+        with System Integrity Protection enabled.  If this option is set
+        to false, the executables refer to the shared libraries by their
+        absolute paths in the library directory instead.
+       </para>
       </listitem>
      </varlistentry>
 
@@ -3705,7 +3713,8 @@ xcrun --show-sdk-path
     of <literal>DYLD_LIBRARY_PATH</literal> down to the executables being
     tested.  You can work around that by doing <literal>make
     install</literal> before <literal>make check</literal>.
-    Most PostgreSQL developers just turn off SIP, though.
+    This issue does not apply when using the meson build system, unless
+    the option <option>-Drpath=false</option> is used.
    </para>
   </sect2>
 

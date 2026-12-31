@@ -65,7 +65,9 @@ oauth_hook_client = executable('oauth_hook_client',
     'install': false,
   },
 )
-testprep_targets += oauth_hook_client
+# Install into the temporary installation, so that the program uses the
+# libpq from there, which can then find libpq-oauth next to it.
+test_install_bins += oauth_hook_client
 
 tests += {
   'name': 'oauth_validator',

@@ -16,6 +16,8 @@ parser.add_argument('--schedule', help='schedule tests', nargs='*')
 parser.add_argument('--tests', help='tests', nargs='*')
 parser.add_argument('--skip', help='skip test (with reason)', type=str)
 parser.add_argument('--pg-test-extra', help='extra tests', type=str)
+parser.add_argument('--unset-env', help='environment variable to remove',
+                    action='append', default=[])
 parser.add_argument('test_command', nargs='*')
 
 args = parser.parse_args()
@@ -44,6 +46,8 @@ env_dict = {**os.environ,
             'TESTDATADIR': os.path.join(testdir, 'data'),
             'TESTLOGDIR': os.path.join(testdir, 'log')}
 
+for name in args.unset_env:
+    env_dict.pop(name, None)
 
 # The configuration time value of PG_TEST_EXTRA is supplied via argument
 # --pg-test-extra. But it can be overridden by environment variable
