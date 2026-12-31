@@ -26,19 +26,17 @@
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
 #include "utils/rangetypes.h"
+#include "utils/rangetypes_selfuncs.h"
 #include "utils/selfuncs.h"
 #include "utils/typcache.h"
 
 static double calc_rangesel(TypeCacheEntry *typcache, VariableStatData *vardata,
 							const RangeType *constval, Oid operator);
 static double default_range_selectivity(Oid operator);
+static double default_range_join_selectivity(Oid operator);
 static double calc_hist_selectivity(TypeCacheEntry *typcache,
 									VariableStatData *vardata, const RangeType *constval,
 									Oid operator);
-static double calc_hist_selectivity_scalar(TypeCacheEntry *typcache,
-										   const RangeBound *constbound,
-										   const RangeBound *hist, int hist_nvalues,
-										   bool equal);
 static int	rbound_bsearch(TypeCacheEntry *typcache, const RangeBound *value,
 						   const RangeBound *hist, int hist_length, bool equal);
 static float8 get_position(TypeCacheEntry *typcache, const RangeBound *value,
@@ -50,14 +48,11 @@ static int	length_hist_bsearch(const Datum *length_hist_values,
 								int length_hist_nvalues, double value, bool equal);
 static double calc_length_hist_frac(const Datum *length_hist_values,
 									int length_hist_nvalues, double length1, double length2, bool equal);
-static double calc_hist_selectivity_contained(TypeCacheEntry *typcache,
-											  const RangeBound *lower, RangeBound *upper,
-											  const RangeBound *hist_lower, int hist_nvalues,
-											  const Datum *length_hist_values, int length_hist_nvalues);
-static double calc_hist_selectivity_contains(TypeCacheEntry *typcache,
-											 const RangeBound *lower, const RangeBound *upper,
-											 const RangeBound *hist_lower, int hist_nvalues,
-											 const Datum *length_hist_values, int length_hist_nvalues);
+static void calc_hist_selectivity_scalar_step(TypeCacheEntry *typcache,
+											  const RangeBound *constbound, bool is_entry,
+											  const RangeBound *hist, int hist_nvalues,
+											  int *hist_pos,
+											  double *sel_lt, double *sel_le);
 
 /*
  * Returns a default selectivity estimate for given operator, when we don't
@@ -98,6 +93,34 @@ default_range_selectivity(Oid operator)
 		default:
 			/* all range operators should be handled above, but just in case */
 			return 0.01;
+	}
+}
+
+/*
+ * Returns a default join selectivity estimate for given operator, when we
+ * don't have statistics or cannot use them for some reason.
+ *
+ * These match the estimates of the generic join selectivity functions,
+ * areajoinsel() for && and scalarltjoinsel()/scalargtjoinsel() for << and >>.
+ *
+ * This also verifies that the operator is one of those supported by
+ * rangejoinsel(), which proves that the input datatypes are what we expect.
+ */
+static double
+default_range_join_selectivity(Oid operator)
+{
+	switch (operator)
+	{
+		case OID_RANGE_OVERLAP_OP:
+			return 0.005;
+
+		case OID_RANGE_LEFT_OP:
+		case OID_RANGE_RIGHT_OP:
+			return DEFAULT_INEQ_SEL;
+
+		default:
+			elog(ERROR, "unknown range operator %u", operator);
+			return 0.0;			/* keep compiler quiet */
 	}
 }
 
@@ -592,7 +615,7 @@ calc_hist_selectivity(TypeCacheEntry *typcache, VariableStatData *vardata,
  * Look up the fraction of values less than (or equal, if 'equal' argument
  * is true) a given const in a histogram of range bounds.
  */
-static double
+double
 calc_hist_selectivity_scalar(TypeCacheEntry *typcache, const RangeBound *constbound,
 							 const RangeBound *hist, int hist_nvalues, bool equal)
 {
@@ -1014,7 +1037,7 @@ calc_length_hist_frac(const Datum *length_hist_values, int length_hist_nvalues,
  * The caller has already checked that constant lower and upper bounds are
  * finite.
  */
-static double
+double
 calc_hist_selectivity_contained(TypeCacheEntry *typcache,
 								const RangeBound *lower, RangeBound *upper,
 								const RangeBound *hist_lower, int hist_nvalues,
@@ -1135,7 +1158,7 @@ calc_hist_selectivity_contained(TypeCacheEntry *typcache,
  * the histograms of range lower bounds and range lengths, on the assumption
  * that the range lengths are independent of the lower bounds.
  */
-static double
+double
 calc_hist_selectivity_contains(TypeCacheEntry *typcache,
 							   const RangeBound *lower, const RangeBound *upper,
 							   const RangeBound *hist_lower, int hist_nvalues,
@@ -1220,4 +1243,378 @@ calc_hist_selectivity_contains(TypeCacheEntry *typcache,
 	}
 
 	return sum_frac;
+}
+
+/*
+ * Incremental variant of calc_hist_selectivity_scalar(), for callers that
+ * visit bounds in increasing order.
+ *
+ * It computes both results of calc_hist_selectivity_scalar() at once: the
+ * fraction of values less than the given bound (equal = false) is returned in
+ * *sel_lt, and the fraction less than or equal to it (equal = true) in
+ * *sel_le.  They differ only if the bound is repeated in the histogram.
+ *
+ * *hist_pos is the number of histogram entries less than the bound.  The
+ * caller already knows it from the previous step, so unlike
+ * calc_hist_selectivity_scalar() we don't need a binary search.  'is_entry'
+ * tells whether the bound is itself equal to hist[*hist_pos]; if so,
+ * *hist_pos is advanced past all entries equal to it.
+ */
+static void
+calc_hist_selectivity_scalar_step(TypeCacheEntry *typcache,
+								  const RangeBound *constbound, bool is_entry,
+								  const RangeBound *hist, int hist_nvalues,
+								  int *hist_pos,
+								  double *sel_lt, double *sel_le)
+{
+	int			num_bins = hist_nvalues - 1;
+
+	if (is_entry)
+	{
+		/* The bound is a bin boundary, so only whole bins precede it */
+		*sel_lt = (double) *hist_pos / num_bins;
+
+		/* Skip equal entries; the bins between them contain only this value */
+		do
+			(*hist_pos)++;
+		while (*hist_pos < hist_nvalues &&
+			   range_cmp_bounds(typcache, &hist[*hist_pos], constbound) == 0);
+
+		*sel_le = (double) (*hist_pos - 1) / num_bins;
+	}
+	else
+	{
+		if (*hist_pos == 0)
+			*sel_lt = 0.0;		/* before the first bin */
+		else if (*hist_pos == hist_nvalues)
+			*sel_lt = 1.0;		/* after the last bin */
+		else
+		{
+			/* Inside a bin, so use linear interpolation */
+			*sel_lt = (*hist_pos - 1 +
+					   get_position(typcache, constbound,
+									&hist[*hist_pos - 1],
+									&hist[*hist_pos])) / num_bins;
+		}
+
+		/* No histogram entry is equal to the bound */
+		*sel_le = *sel_lt;
+	}
+}
+
+/*
+ * Estimate join selectivity P(X < Y) using rangebound histograms.
+ *
+ * Based on: Diogo Repas, Zhicheng Luo, Maxime Schoemans, Mahmoud Sakr, 2022
+ * "Selectivity Estimation of Inequality Joins In Databases"
+ * https://doi.org/10.48550/arXiv.2206.07396
+ *
+ * hist1 and hist2 are the bounds histograms of X and Y.  Each has at least 2
+ * entries (one histogram bin).  The entries carry full bound metadata
+ * (lower/upper flag, inclusive/exclusive), and all comparisons use
+ * range_cmp_bounds() so that bound semantics are preserved.
+ *
+ * We scan both histograms in parallel.  At each distinct bound cur, we count
+ * the Y values between the previous bound and cur, and those equal to cur, and
+ * multiply each group by the fraction of X values below it:
+ *
+ *   P(X < Y) = sum( (P(X <= prev) + P(X < cur)) / 2 * P(prev < Y < cur)
+ *                   + P(X < cur) * P(Y = cur) )
+ *
+ * The first term takes the average over the interval, as values are assumed to
+ * be uniformly distributed within a bin.  The second term is not in the paper,
+ * which assumes continuous distributions, but bounds are often repeated.
+ */
+double
+calc_hist_join_selectivity(TypeCacheEntry *typcache,
+						   const RangeBound *hist1, int nhist1,
+						   const RangeBound *hist2, int nhist2)
+{
+	int			i = 0,			/* next entry of hist1 */
+				j = 0;			/* next entry of hist2 */
+	double		selectivity = 0.0;
+	double		prev_sel1_le = 0.0; /* P(X <= prev) */
+	double		prev_sel2_le = 0.0; /* P(Y <= prev) */
+
+	Assert(nhist1 > 1);
+	Assert(nhist2 > 1);
+
+	/* Once all of Y has been passed, there is nothing more to add */
+	while (j < nhist2)
+	{
+		/*
+		 * Selectivities at the current bound: cur_sel1_lt is P(X < cur),
+		 * cur_sel1_le is P(X <= cur), and likewise for Y with cur_sel2.
+		 */
+		double		cur_sel1_lt,
+					cur_sel1_le,
+					cur_sel2_lt,
+					cur_sel2_le;
+		const RangeBound *cur;	/* current bound, from hist1 or hist2 */
+		int			cmp;
+
+		/* The next bound is the smaller of the next entries of each side */
+		if (i < nhist1)
+			cmp = range_cmp_bounds(typcache, &hist1[i], &hist2[j]);
+		else
+			cmp = 1;
+		cur = (cmp <= 0) ? &hist1[i] : &hist2[j];
+
+		/* This also advances i and j past the bound */
+		calc_hist_selectivity_scalar_step(typcache, cur, cmp <= 0,
+										  hist1, nhist1, &i,
+										  &cur_sel1_lt, &cur_sel1_le);
+		calc_hist_selectivity_scalar_step(typcache, cur, cmp >= 0,
+										  hist2, nhist2, &j,
+										  &cur_sel2_lt, &cur_sel2_le);
+
+		/* Add Y values between the previous bound and this one */
+		selectivity += (prev_sel1_le + cur_sel1_lt) / 2 *
+			(cur_sel2_lt - prev_sel2_le);
+
+		/* Add Y values equal to this bound */
+		selectivity += cur_sel1_lt * (cur_sel2_le - cur_sel2_lt);
+
+		prev_sel1_le = cur_sel1_le;
+		prev_sel2_le = cur_sel2_le;
+	}
+
+	return selectivity;
+}
+
+/*
+ * rangejoinsel -- join selectivity for range-vs-range operators
+ *
+ * Supports: <<, >>, &&
+ * These operators map directly to strict bound comparisons P(X < Y),
+ * which calc_hist_join_selectivity() estimates from bound histograms.
+ * Other range operators are left to their existing generic estimators.
+ */
+Datum
+rangejoinsel(PG_FUNCTION_ARGS)
+{
+	PlannerInfo *root = (PlannerInfo *) PG_GETARG_POINTER(0);
+	Oid			operator = PG_GETARG_OID(1);
+	List	   *args = (List *) PG_GETARG_POINTER(2);
+	SpecialJoinInfo *sjinfo = (SpecialJoinInfo *) PG_GETARG_POINTER(4);
+	VariableStatData vardata1;
+	VariableStatData vardata2;
+	Selectivity selec;
+	AttStatsSlot hist1;
+	AttStatsSlot hist2;
+	AttStatsSlot sslot;
+	bool		have_hist1 = false;
+	bool		have_hist2 = false;
+	TypeCacheEntry *typcache;
+	Form_pg_statistic stats1;
+	Form_pg_statistic stats2;
+	double		empty_frac1;
+	double		empty_frac2;
+	double		null_frac1;
+	double		null_frac2;
+	int			nhist1;
+	int			nhist2;
+	RangeBound *hist1_lower;
+	RangeBound *hist1_upper;
+	RangeBound *hist2_lower;
+	RangeBound *hist2_upper;
+	bool		join_is_reversed;
+	bool		empty;
+	int			i;
+
+	get_join_variables(root, args, sjinfo, &vardata1, &vardata2,
+					   &join_is_reversed);
+
+	selec = default_range_join_selectivity(operator);
+
+	/*
+	 * The histogram-based estimate is the fraction of matching row pairs,
+	 * which is what inner joins need.  Selectivity for left/full joins is not
+	 * exactly the same, but we neglect the difference, as eqjoinsel does.
+	 * Semi and anti joins instead need the fraction of outer rows that have
+	 * at least one match, which this estimator does not compute, so keep the
+	 * default selectivity for them.
+	 */
+	switch (sjinfo->jointype)
+	{
+		case JOIN_INNER:
+		case JOIN_LEFT:
+		case JOIN_FULL:
+			break;
+		default:
+			goto cleanup;
+	}
+
+	/*
+	 * Acquire histogram stats for both sides.  Each slot is tracked
+	 * independently so we can release exactly what was acquired on any
+	 * failure path.
+	 */
+	if (!HeapTupleIsValid(vardata1.statsTuple) ||
+		!HeapTupleIsValid(vardata2.statsTuple))
+		goto cleanup;
+
+	if (vardata1.vartype != vardata2.vartype)
+		goto cleanup;
+
+	memset(&hist1, 0, sizeof(hist1));
+	memset(&hist2, 0, sizeof(hist2));
+
+	if (!get_attstatsslot(&hist1, vardata1.statsTuple,
+						  STATISTIC_KIND_BOUNDS_HISTOGRAM, InvalidOid,
+						  ATTSTATSSLOT_VALUES))
+		goto cleanup;
+	have_hist1 = true;
+
+	if (!get_attstatsslot(&hist2, vardata2.statsTuple,
+						  STATISTIC_KIND_BOUNDS_HISTOGRAM, InvalidOid,
+						  ATTSTATSSLOT_VALUES))
+		goto cleanup;
+	have_hist2 = true;
+
+	/* check that these are histograms, not just dummy entries */
+	if (hist1.nvalues < 2 || hist2.nvalues < 2)
+		goto cleanup;
+
+	/* Initialize type cache */
+	typcache = range_get_typcache(fcinfo, vardata1.vartype);
+
+	/*
+	 * Can't use the histograms with insecure range support functions.  The
+	 * estimator compares bounds taken from both sides' histograms with the
+	 * range comparison function, and interpolation may additionally invoke
+	 * the subtype difference function, so neither function may see the
+	 * statistics unless that is safe for both relations.
+	 */
+	if (!statistic_proc_security_check(&vardata1,
+									   typcache->rng_cmp_proc_finfo.fn_oid) ||
+		!statistic_proc_security_check(&vardata2,
+									   typcache->rng_cmp_proc_finfo.fn_oid))
+		goto cleanup;
+	if (OidIsValid(typcache->rng_subdiff_finfo.fn_oid) &&
+		(!statistic_proc_security_check(&vardata1,
+										typcache->rng_subdiff_finfo.fn_oid) ||
+		 !statistic_proc_security_check(&vardata2,
+										typcache->rng_subdiff_finfo.fn_oid)))
+		goto cleanup;
+
+	/* Look up NULL and empty-range fractions */
+	stats1 = (Form_pg_statistic) GETSTRUCT(vardata1.statsTuple);
+	stats2 = (Form_pg_statistic) GETSTRUCT(vardata2.statsTuple);
+
+	null_frac1 = stats1->stanullfrac;
+	null_frac2 = stats2->stanullfrac;
+
+	/* Try to get fraction of empty ranges for the first variable */
+	if (get_attstatsslot(&sslot, vardata1.statsTuple,
+						 STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM,
+						 InvalidOid, ATTSTATSSLOT_NUMBERS))
+	{
+		if (sslot.nnumbers != 1)
+			elog(ERROR, "invalid empty fraction statistic");
+		empty_frac1 = sslot.numbers[0];
+		free_attstatsslot(&sslot);
+	}
+	else
+	{
+		empty_frac1 = 0.0;
+	}
+
+	/* Try to get fraction of empty ranges for the second variable */
+	if (get_attstatsslot(&sslot, vardata2.statsTuple,
+						 STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM,
+						 InvalidOid, ATTSTATSSLOT_NUMBERS))
+	{
+		if (sslot.nnumbers != 1)
+			elog(ERROR, "invalid empty fraction statistic");
+		empty_frac2 = sslot.numbers[0];
+		free_attstatsslot(&sslot);
+	}
+	else
+	{
+		empty_frac2 = 0.0;
+	}
+
+	/* Convert range histograms to separate lower/upper bound arrays */
+	nhist1 = hist1.nvalues;
+	hist1_lower = (RangeBound *) palloc(sizeof(RangeBound) * nhist1);
+	hist1_upper = (RangeBound *) palloc(sizeof(RangeBound) * nhist1);
+	for (i = 0; i < nhist1; i++)
+	{
+		range_deserialize(typcache, DatumGetRangeTypeP(hist1.values[i]),
+						  &hist1_lower[i], &hist1_upper[i], &empty);
+		if (empty)
+			elog(ERROR, "bounds histogram contains an empty range");
+	}
+
+	nhist2 = hist2.nvalues;
+	hist2_lower = (RangeBound *) palloc(sizeof(RangeBound) * nhist2);
+	hist2_upper = (RangeBound *) palloc(sizeof(RangeBound) * nhist2);
+	for (i = 0; i < nhist2; i++)
+	{
+		range_deserialize(typcache, DatumGetRangeTypeP(hist2.values[i]),
+						  &hist2_lower[i], &hist2_upper[i], &empty);
+		if (empty)
+			elog(ERROR, "bounds histogram contains an empty range");
+	}
+
+	/* Estimate selectivity based on the operator */
+	switch (operator)
+	{
+		case OID_RANGE_OVERLAP_OP:
+
+			/*
+			 * A && B iff NOT(A << B) AND NOT(A >> B) = 1 - P(A.upper <
+			 * B.lower) - P(B.upper < A.lower)
+			 */
+			selec = 1;
+			selec -= calc_hist_join_selectivity(typcache,
+												hist1_upper, nhist1,
+												hist2_lower, nhist2);
+			selec -= calc_hist_join_selectivity(typcache,
+												hist2_upper, nhist2,
+												hist1_lower, nhist1);
+			break;
+
+		case OID_RANGE_LEFT_OP:
+			/* A << B iff upper(A) < lower(B) */
+			selec = calc_hist_join_selectivity(typcache,
+											   hist1_upper, nhist1,
+											   hist2_lower, nhist2);
+			break;
+
+		case OID_RANGE_RIGHT_OP:
+			/* A >> B iff upper(B) < lower(A) */
+			selec = calc_hist_join_selectivity(typcache,
+											   hist2_upper, nhist2,
+											   hist1_lower, nhist1);
+			break;
+
+		default:
+			elog(ERROR, "unknown range operator %u", operator);
+			break;
+	}
+
+	/*
+	 * The histograms only cover non-empty ranges.  Empty ranges never satisfy
+	 * any of the supported operators, so just scale by the non-empty
+	 * fractions.
+	 */
+	selec *= (1 - empty_frac1) * (1 - empty_frac2);
+
+	/* All range operators are strict */
+	selec *= (1 - null_frac1) * (1 - null_frac2);
+
+cleanup:
+	if (have_hist2)
+		free_attstatsslot(&hist2);
+	if (have_hist1)
+		free_attstatsslot(&hist1);
+
+	ReleaseVariableStats(vardata1);
+	ReleaseVariableStats(vardata2);
+
+	CLAMP_PROBABILITY(selec);
+
+	PG_RETURN_FLOAT8((float8) selec);
 }

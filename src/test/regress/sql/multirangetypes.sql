@@ -934,3 +934,43 @@ create table multirange_analyze_test (r nummultirange);
 insert into multirange_analyze_test values ('{[1e1000, 2e1000], [-9e131071, 9e131071]}'::nummultirange);
 analyze multirange_analyze_test;
 drop table multirange_analyze_test;
+
+-- Restore GUCs changed by earlier index tests
+RESET enable_seqscan;
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+
+--
+-- test selectivity of multirange join operators
+--
+create temp table test_mr_join_1 (mr1 int4multirange);
+create temp table test_mr_join_2 (mr2 int4multirange);
+create temp table test_mr_join_3 (ir3 int4range);
+
+insert into test_mr_join_1 select int4multirange(int4range(g, g+10)) from generate_series(1, 1000) g;
+insert into test_mr_join_1 select int4multirange(int4range(g, g+100)) from generate_series(1, 1000, 10) g;
+insert into test_mr_join_2 select int4multirange(int4range(g, g+10)) from generate_series(1, 500) g;
+insert into test_mr_join_2 select int4multirange(int4range(g, g+100)) from generate_series(1, 500, 10) g;
+insert into test_mr_join_3 select int4range(g, g+10) from generate_series(501, 1000) g;
+insert into test_mr_join_3 select int4range(g, g+100) from generate_series(501, 1000, 10) g;
+
+analyze test_mr_join_1;
+analyze test_mr_join_2;
+analyze test_mr_join_3;
+
+-- reorder joins based on computed selectivity, for all combinations of
+-- multiranges and ranges
+
+-- few values of 2 and 3 overlap, so we should join those first
+explain (costs off) select count(*) from test_mr_join_1, test_mr_join_2, test_mr_join_3 where mr1 && mr2 and mr2 && ir3;
+-- few values of 1 are left of those of 2, so we should join those first
+explain (costs off) select count(*) from test_mr_join_1, test_mr_join_2, test_mr_join_3 where mr1 << mr2 and mr2 << ir3;
+-- few values of 2 are right of those of 3, so we should join those first
+explain (costs off) select count(*) from test_mr_join_1, test_mr_join_2, test_mr_join_3 where mr1 >> mr2 and ir3 << mr2;
+
+-- semi joins should use the default selectivity
+-- (this makes the semi join smaller than the second table, so we should
+-- materialize it)
+explain (costs off) select count(*) from test_mr_join_1, test_mr_join_2 where mr1 && mr2 and exists (select 1 from test_mr_join_3 where mr1 << ir3);
+
+drop table test_mr_join_1, test_mr_join_2, test_mr_join_3;
