@@ -134,8 +134,10 @@ static bool is_strict_saop(ScalarArrayOpExpr *expr, bool falseOK);
 static bool convert_saop_to_hashed_saop_walker(Node *node, void *context);
 static bool grouping_conflict_walker(Node *node, grouping_walker_ctx *ctx);
 static bool grouping_check_operands(Oid opno, Oid inputcollid,
-									List *args, grouping_walker_ctx *ctx);
+									List *args, bool returns_arg,
+									grouping_walker_ctx *ctx);
 static bool grouping_check_operand(Node *arg, Oid opno, Oid inputcollid,
+								   bool returns_arg,
 								   grouping_walker_ctx *ctx);
 static Node *eval_const_expressions_mutator(Node *node,
 											eval_const_expressions_context *context);
@@ -6787,8 +6789,11 @@ expression_has_grouping_conflict(Node *expr,
  * bare boolean column), or used as an operand of an operator that is not a
  * btree/hash member and so is not treated as a comparison here.
  *
- * Comparison nodes are OpExpr/ScalarArrayOpExpr whose operator is a btree/hash
- * member, and RowCompareExpr (one operator and collation per column).  A
+ * Comparison nodes are OpExpr/DistinctExpr/NullIfExpr/ScalarArrayOpExpr whose
+ * operator is a btree/hash member, RowCompareExpr (one operator and collation
+ * per column), and MinMaxExpr (the type's default btree comparison).
+ * NullIfExpr and MinMaxExpr also return one of their arguments, so a grouping
+ * column there is a non-operand reference as well as a direct operand.  A
  * simple CASE (CaseExpr with a non-NULL arg) is a comparison in disguise:
  * parse analysis builds each WHEN as "OpExpr(CaseTestExpr op val)", with the
  * CaseTestExpr standing in for the arg.  If the arg is a Var (after looking
@@ -6823,14 +6828,31 @@ grouping_conflict_walker(Node *node, grouping_walker_ctx *ctx)
 			return true;
 		return false;
 	}
-	else if (IsA(node, OpExpr))
+	else if (IsA(node, OpExpr) ||
+			 IsA(node, DistinctExpr) || /* struct-equivalent to OpExpr */
+			 IsA(node, NullIfExpr)) /* struct-equivalent to OpExpr */
 	{
 		OpExpr	   *opexpr = (OpExpr *) node;
 
 		if (op_is_safe_index_member(opexpr->opno))
 			return grouping_check_operands(opexpr->opno, opexpr->inputcollid,
-										   opexpr->args, ctx);
+										   opexpr->args,
+										   IsA(node, NullIfExpr), ctx);
 		/* fall through */
+	}
+	else if (IsA(node, MinMaxExpr))
+	{
+		MinMaxExpr *mmexpr = (MinMaxExpr *) node;
+		TypeCacheEntry *typentry;
+
+		/*
+		 * The comparison uses the type's default btree opclass, so check
+		 * against that opclass's "<" operator.  Don't use the type cache's
+		 * eq_opr, which can come from a hash opclass instead.
+		 */
+		typentry = lookup_type_cache(mmexpr->minmaxtype, TYPECACHE_LT_OPR);
+		return grouping_check_operands(typentry->lt_opr, mmexpr->inputcollid,
+									   mmexpr->args, true, ctx);
 	}
 	else if (IsA(node, ScalarArrayOpExpr))
 	{
@@ -6838,7 +6860,7 @@ grouping_conflict_walker(Node *node, grouping_walker_ctx *ctx)
 
 		if (op_is_safe_index_member(saop->opno))
 			return grouping_check_operands(saop->opno, saop->inputcollid,
-										   saop->args, ctx);
+										   saop->args, false, ctx);
 		/* fall through */
 	}
 	else if (IsA(node, RowCompareExpr))
@@ -6858,8 +6880,10 @@ grouping_conflict_walker(Node *node, grouping_walker_ctx *ctx)
 			Oid			opno = lfirst_oid(lc_o);
 			Oid			collid = lfirst_oid(lc_c);
 
-			if (grouping_check_operand((Node *) lfirst(lc_l), opno, collid, ctx) ||
-				grouping_check_operand((Node *) lfirst(lc_r), opno, collid, ctx))
+			if (grouping_check_operand((Node *) lfirst(lc_l), opno, collid,
+									   false, ctx) ||
+				grouping_check_operand((Node *) lfirst(lc_r), opno, collid,
+									   false, ctx))
 				return true;
 		}
 		return false;
@@ -6958,16 +6982,19 @@ grouping_conflict_walker(Node *node, grouping_walker_ctx *ctx)
  * grouping_check_operands
  *		Check every argument of a comparison node as a direct operand of the
  *		comparison's operator 'opno' and collation 'inputcollid'.
+ *
+ * 'returns_arg' is true if the node can return an argument as its result.
  */
 static bool
 grouping_check_operands(Oid opno, Oid inputcollid, List *args,
-						grouping_walker_ctx *ctx)
+						bool returns_arg, grouping_walker_ctx *ctx)
 {
 	ListCell   *lc;
 
 	foreach(lc, args)
 	{
-		if (grouping_check_operand((Node *) lfirst(lc), opno, inputcollid, ctx))
+		if (grouping_check_operand((Node *) lfirst(lc), opno, inputcollid,
+								   returns_arg, ctx))
 			return true;
 	}
 	return false;
@@ -6982,13 +7009,14 @@ grouping_check_operands(Oid opno, Oid inputcollid, List *args,
  * a CaseTestExpr to the Var it stands for), verify that comparison's operator
  * has equality semantics compatible with the grouping eqop and, for a
  * nondeterministic collation, that it uses the same collation; such a direct
- * operand is then fully handled and is not recursed into.  Any other operand
- * is walked normally, so a grouping column buried inside it is seen as a
- * non-operand reference.
+ * operand is then fully handled and is not recursed into, unless 'returns_arg'
+ * says that the node can return it, in which case it is also checked as a
+ * non-operand reference.  Any other operand is walked normally, so a grouping
+ * column buried inside it is seen as a non-operand reference.
  */
 static bool
 grouping_check_operand(Node *arg, Oid opno, Oid inputcollid,
-					   grouping_walker_ctx *ctx)
+					   bool returns_arg, grouping_walker_ctx *ctx)
 {
 	Node	   *node = arg;
 
@@ -7014,6 +7042,11 @@ grouping_check_operand(Node *arg, Oid opno, Oid inputcollid,
 				inputcollid != var->varcollid)
 				return true;
 		}
+
+		/* the returned value may be used by something stricter above */
+		if (returns_arg)
+			return grouping_conflict_walker(node, ctx);
+
 		return false;			/* direct operand handled; do not recurse */
 	}
 

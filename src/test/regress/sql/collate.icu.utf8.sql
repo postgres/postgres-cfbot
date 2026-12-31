@@ -954,6 +954,20 @@ EXPLAIN (COSTS OFF)
 SELECT x, count(*) FROM test3ci GROUP BY x HAVING (CASE x WHEN ('{abc}'::text[]::nonempty_text[])[1] THEN true ELSE false END);
 SELECT x, count(*) FROM test3ci GROUP BY x HAVING (CASE x WHEN ('{abc}'::text[]::nonempty_text[])[1] THEN true ELSE false END);
 
+-- Positive: IS NOT DISTINCT FROM with matching collation
+EXPLAIN (COSTS OFF)
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING x IS NOT DISTINCT FROM 'abc';
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING x IS NOT DISTINCT FROM 'abc';
+
+-- Negative: NULLIF and GREATEST compare with matching collation, but return
+-- the grouping column, which is then compared under a different one
+EXPLAIN (COSTS OFF)
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING NULLIF(x, 'def') = 'abc' COLLATE case_sensitive;
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING NULLIF(x, 'def') = 'abc' COLLATE case_sensitive;
+EXPLAIN (COSTS OFF)
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING GREATEST(x, 'aaa') = 'abc' COLLATE case_sensitive;
+SELECT x, count(*) FROM test3ci GROUP BY x HAVING GREATEST(x, 'aaa') = 'abc' COLLATE case_sensitive;
+
 -- Negative: nested CASE with collation conflict
 EXPLAIN (COSTS OFF)
 SELECT x, count(*) FROM test3ci GROUP BY x HAVING (CASE WHEN (CASE x WHEN 'abc' COLLATE case_sensitive THEN 1 ELSE 0 END) = 1 THEN true ELSE false END);

@@ -2240,6 +2240,54 @@ WHERE (CASE id WHEN 1 THEN 1 ELSE 0 END) = 1;
                Filter: (CASE id WHEN 1 THEN 1 ELSE 0 END = 1)
 (5 rows)
 
+-- IS DISTINCT FROM, NULLIF and GREATEST/LEAST are comparisons too: conflict,
+-- qual stays in outer query
+EXPLAIN (COSTS OFF)
+SELECT * FROM (SELECT DISTINCT id FROM pdt) s WHERE id::oid IS DISTINCT FROM 1;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Subquery Scan on s
+   Filter: ((s.id)::oid IS DISTINCT FROM '1'::oid)
+   ->  HashAggregate
+         Group Key: pdt.id
+         ->  Seq Scan on pdt
+(5 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM (SELECT DISTINCT id FROM pdt) s WHERE NULLIF(id::oid, 1) IS NULL;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Subquery Scan on s
+   Filter: (NULLIF((s.id)::oid, '1'::oid) IS NULL)
+   ->  HashAggregate
+         Group Key: pdt.id
+         ->  Seq Scan on pdt
+(5 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM (SELECT DISTINCT id FROM pdt) s WHERE GREATEST(id::oid, 1) = 1;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Subquery Scan on s
+   Filter: (GREATEST((s.id)::oid, '1'::oid) = '1'::oid)
+   ->  HashAggregate
+         Group Key: pdt.id
+         ->  Seq Scan on pdt
+(5 rows)
+
+-- Positive: compatible opfamily, safe to push past the grouping
+EXPLAIN (COSTS OFF)
+SELECT * FROM (SELECT DISTINCT id FROM pdt) s
+WHERE id IS DISTINCT FROM 1 AND NULLIF(id, 2) IS NULL AND GREATEST(id, 3) = 3;
+                                              QUERY PLAN                                               
+-------------------------------------------------------------------------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: pdt.id
+         ->  Seq Scan on pdt
+               Filter: ((id IS DISTINCT FROM 1) AND (NULLIF(id, 2) IS NULL) AND (GREATEST(id, 3) = 3))
+(5 rows)
+
 -- Set operations: any operation other than UNION ALL groups rows by equality,
 -- so the same opfamily-mismatch rules apply.
 CREATE TEMP TABLE u1 (a t_rec);
