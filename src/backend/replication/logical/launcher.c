@@ -102,6 +102,18 @@ static dshash_table *last_start_times = NULL;
 
 static bool on_commit_launcher_wakeup = false;
 
+/*
+ * Parallel apply worker currently being launched by this leader apply worker,
+ * if any. Tracked so logicalrep_worker_detach() can stop it if the leader
+ * exits while waiting in WaitForReplicationWorkerAttach().
+ */
+static struct
+{
+	BackgroundWorkerHandle *handle;
+	LogicalRepWorker *worker;
+	uint16		generation;
+}			launching_pa = {0};
+
 
 static void logicalrep_launcher_onexit(int code, Datum arg);
 static void logicalrep_worker_onexit(int code, Datum arg);
@@ -350,6 +362,7 @@ logicalrep_worker_launch(LogicalRepWorkerType wtype,
 	bool		is_tablesync_worker = (wtype == WORKERTYPE_TABLESYNC);
 	bool		is_sequencesync_worker = (wtype == WORKERTYPE_SEQUENCESYNC);
 	bool		is_parallel_apply_worker = (wtype == WORKERTYPE_PARALLEL_APPLY);
+	bool		attached;
 
 	/*----------
 	 * Sanity checks:
@@ -569,8 +582,19 @@ retry:
 		return false;
 	}
 
+	if (is_parallel_apply_worker)
+	{
+		launching_pa.handle = bgw_handle;
+		launching_pa.worker = worker;
+		launching_pa.generation = generation;
+	}
+
 	/* Now wait until it attaches. */
-	return WaitForReplicationWorkerAttach(worker, generation, bgw_handle);
+	attached = WaitForReplicationWorkerAttach(worker, generation, bgw_handle);
+
+	launching_pa.handle = NULL;
+
+	return attached;
 }
 
 /*
@@ -835,6 +859,22 @@ logicalrep_worker_detach(void)
 		 * when the same is already done by the parallel worker.
 		 */
 		pa_detach_all_error_mq();
+
+		/*
+		 * If we are exiting while waiting for a parallel apply worker to
+		 * attach, terminate it through the postmaster and finish waiting so
+		 * that either its slot is cleaned up on startup failure or the worker
+		 * is stopped with the attached workers below. Our DSM segment is
+		 * still mapped here, so a starting worker can attach to it before
+		 * exiting.
+		 */
+		if (launching_pa.handle != NULL)
+		{
+			TerminateBackgroundWorker(launching_pa.handle);
+			(void) WaitForReplicationWorkerAttach(launching_pa.worker,
+												  launching_pa.generation,
+												  launching_pa.handle);
+		}
 
 		LWLockAcquire(LogicalRepWorkerLock, LW_SHARED);
 

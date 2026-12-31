@@ -1308,4 +1308,86 @@ $node_publisher->safe_psql(
 	DROP TABLE tab_2pc;
 ]);
 
+###############################################################################
+# Verify that ALTER SUBSCRIPTION ... SET (conflict_log_destination = 'log')
+# does not hang when an in-flight parallel apply worker holds a lock on the
+# conflict log table and a second streamed transaction spawns another parallel
+# apply worker.
+###############################################################################
+$node_publisher->append_conf('postgresql.conf',
+	"logical_decoding_work_mem = '64kB'");
+$node_publisher->reload;
+
+# Clear the earlier conflict on sub_tab and restart its apply worker.
+$node_subscriber->safe_psql(
+	'postgres', qq[
+	ALTER SUBSCRIPTION sub_tab DISABLE;
+	TRUNCATE conf_tab, conf_tab_2;
+	ALTER SUBSCRIPTION sub_tab ENABLE;
+]);
+$node_publisher->safe_psql(
+	'postgres', qq[
+	TRUNCATE conf_tab, conf_tab_2;
+	INSERT INTO conf_tab VALUES (0, 0, 0);
+]);
+$node_publisher->wait_for_catchup($appname);
+$node_subscriber->safe_psql('postgres', "DELETE FROM conf_tab WHERE a = 0");
+
+my $pub_tx1 = $node_publisher->background_psql('postgres');
+$pub_tx1->query_safe(
+	qq[
+	BEGIN;
+	UPDATE conf_tab SET b = -1 WHERE a = 0;
+	INSERT INTO conf_tab SELECT g, g, g FROM generate_series(1, 3000) g;
+]);
+
+my $clt_locked = qq[
+	SELECT count(*) = 1
+	FROM pg_locks l
+	JOIN pg_stat_activity a ON a.pid = l.pid
+	WHERE l.relation = '$clt'::regclass
+	  AND l.mode = 'RowExclusiveLock'
+	  AND l.granted
+	  AND a.backend_type = 'logical replication parallel worker'
+	  AND a.wait_event = 'applytransaction'];
+$node_subscriber->poll_query_until('postgres', $clt_locked)
+  or die "timed out waiting for parallel worker to lock conflict log table";
+
+my $alter_session = $node_subscriber->background_psql('postgres');
+$alter_session->query_until(
+	qr/starting_alter/, q[
+	\echo starting_alter
+	ALTER SUBSCRIPTION sub_tab SET (conflict_log_destination = 'log');
+]);
+
+my $alter_waiting = qq[
+	SELECT count(*) = 1 FROM pg_locks
+	WHERE relation = '$clt'::regclass
+	  AND mode = 'AccessExclusiveLock' AND NOT granted];
+$node_subscriber->poll_query_until('postgres', $alter_waiting)
+  or die
+  "timed out waiting for ALTER SUBSCRIPTION to wait on conflict log table";
+
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO conf_tab SELECT g, g, g FROM generate_series(3001, 6000) g"
+);
+$pub_tx1->query_safe("COMMIT");
+ok($pub_tx1->quit, 'close publisher session for streamed conflict');
+ok($alter_session->quit,
+	'ALTER SUBSCRIPTION dropping conflict log table completed without hanging'
+);
+
+$node_publisher->wait_for_catchup($appname);
+
+is( $node_subscriber->safe_psql(
+		'postgres',
+		"SELECT subconflictlogrelid FROM pg_subscription WHERE subname = 'sub_tab'"
+	),
+	'0',
+	'conflict log table is dropped with concurrent parallel apply workers');
+is( $node_subscriber->safe_psql('postgres',
+		"SELECT count(*) FROM conf_tab"),
+	'6000',
+	'both streamed transactions applied while dropping conflict log table');
+
 done_testing();
