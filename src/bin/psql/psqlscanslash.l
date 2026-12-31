@@ -824,8 +824,6 @@ evaluate_backtick(PsqlScanState state)
 	FILE	   *fd;
 	bool		error = false;
 	int			exit_code = 0;
-	char		buf[512];
-	size_t		result;
 
 	/*
 	 * The option buffer is already broken; avoid touching the static
@@ -846,24 +844,10 @@ evaluate_backtick(PsqlScanState state)
 		error = true;
 		exit_code = -1;
 	}
-
-	if (!error)
+	else
 	{
-		do
-		{
-			result = fread(buf, 1, sizeof(buf), fd);
-			if (ferror(fd))
-			{
-				pg_log_error("%s: %m", cmd);
-				error = true;
-				break;
-			}
-			appendBinaryPQExpBuffer(&cmd_output, buf, result);
-		} while (!feof(fd));
-	}
+		error = !ReadCommandOutput(fd, cmd, &cmd_output);
 
-	if (fd)
-	{
 		/*
 		 * Although pclose's result always sets the shell result variables, we
 		 * historically have abandoned the backtick substitution only if it
@@ -877,25 +861,13 @@ evaluate_backtick(PsqlScanState state)
 		}
 	}
 
-	if (PQExpBufferDataBroken(cmd_output))
-	{
-		pg_log_error("%s: out of memory", cmd);
-		error = true;
-	}
-
 	/* Now done with cmd, delete it from output_buf */
 	output_buf->len = backtick_start_offset;
 	output_buf->data[output_buf->len] = '\0';
 
 	/* If no error, transfer result to output_buf */
 	if (!error)
-	{
-		/* strip any trailing newline (but only one) */
-		if (cmd_output.len > 0 &&
-			cmd_output.data[cmd_output.len - 1] == '\n')
-			cmd_output.len--;
 		appendBinaryPQExpBuffer(output_buf, cmd_output.data, cmd_output.len);
-	}
 
 	/* And finally, set the shell result variables */
 	SetShellResultVariables(exit_code);

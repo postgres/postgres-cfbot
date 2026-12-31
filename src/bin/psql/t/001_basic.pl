@@ -486,6 +486,179 @@ psql_like($node, "copy (values ('foo'),('bar')) to stdout \\g | $pipe_cmd",
 my $c4 = slurp_file($g_file);
 like($c4, qr/foo.*bar/s);
 
+# Test \g (capture=...) using the same Perl that runs this test.
+my $cat = qq{"$perlbin" -pe "1"};
+my $fail = qq{"$perlbin" -ne "print; END { exit 7 }"};
+
+# Backquotes retain output on a nonzero exit status.
+psql_like(
+	$node,
+	qq{\\set r `"$perlbin" -e "print 42, chr 10; exit 7"`
+\\echo [:r] :SHELL_ERROR :SHELL_EXIT_CODE},
+	qr/^\[42\] true 7$/, 'backquotes retain output on nonzero exit');
+
+# As with plain \g, a nonzero exit status only sets the shell variables.
+psql_like(
+	$node,
+	qq{\\set ON_ERROR_STOP on
+SELECT 42 \\g | $fail
+\\echo :ERROR :SQLSTATE :ROW_COUNT :SHELL_ERROR :SHELL_EXIT_CODE
+SELECT 42 \\g (capture=r) | $fail
+\\echo :r :ERROR :SQLSTATE :ROW_COUNT :SHELL_ERROR :SHELL_EXIT_CODE
+SELECT 1 WHERE false \\g (capture=r) | $fail
+\\echo [:r] :ERROR :SHELL_ERROR :SHELL_EXIT_CODE},
+	qr/^42\nfalse 00000 1 true 7\n42 false 00000 1 true 7\n\[\] false true 7$/,
+	'capture retains output on nonzero exit with ON_ERROR_STOP');
+
+psql_like(
+	$node,
+	qq{SELECT 'hello world'
+\\g (format=unaligned tuples_only=on capture=result) | "$perlbin" -ne "print uc"
+\\echo :result :SHELL_ERROR :SHELL_EXIT_CODE
+SELECT 1, 2, 3 \\g (capture=result format=csv) | $cat
+\\echo :result
+SELECT generate_series(1, 3) \\g (capture=result) | $cat
+\\echo [:result]
+SELECT 4, 5;},
+	qr/^HELLO WORLD false 0\n1,2,3\n\[1\n2\n3\]\n4\|5$/,
+	'capture command output and restore formatting');
+
+# A zero-row result runs the command, whereas a command with no result
+# set does not.  An empty string is different from an unset variable.
+psql_like(
+	$node,
+	qq{SELECT 1 WHERE false \\g (capture=r) | "$perlbin" -e "print eof(STDIN) ? 0 : 1"
+SET work_mem = '1MB' \\g (capture=r) | $fail
+\\echo :r :SHELL_EXIT_CODE
+SELECT 1 \\g (capture=r) | "$perlbin" -ne "1"
+\\echo :{?r} [:r]
+SELECT 2 \\g (capture=r) | "$perlbin" -ne "print; END { print chr 10 }"
+\\echo [:r]},
+	qr/^0 0\nTRUE \[\]\n\[2\n\]$/,
+	'zero rows, no result set, empty output and trailing newlines');
+
+# Compare the actual bytes reaching the command, including the final
+# record separator, before psql strips a newline from the captured text.
+my $hex =
+  qq{"$perlbin" -0777 -e "binmode STDIN; print unpack q(H*), scalar <STDIN>"};
+for my $options (
+	"format=csv tuples_only=off csv_fieldsep=';'",
+	"format=unaligned tuples_only=off fieldsep=: recordsep=/ null=NULL",
+	"format=aligned tuples_only=off footer=on",
+	"format=unaligned fieldsep_zero recordsep_zero")
+{
+	my $query = q{VALUES (1, 'a,b'), (2, NULL), (3, 'c')};
+	my $plain = $node->safe_psql('postgres', "$query \\g ($options) | $hex");
+	is( $node->safe_psql(
+			'postgres',
+			"$query \\g ($options capture=r) | $hex\n\\echo :r"),
+		$plain, "capture preserves pipe input with $options");
+}
+
+# By default, \g sends all result sets to the same pipe.  With
+# SHOW_ALL_RESULTS off, it sends only the last one.  Also check that
+# capture preserves COPY TO STDOUT data and the expanded output of \gx.
+psql_like(
+	$node,
+	qq{SELECT 1 \\; SELECT 2 \\g (capture=r) | $cat
+\\echo [:r]
+\\set SHOW_ALL_RESULTS off
+SELECT 3 \\; SELECT 4 \\g (capture=r) | $cat
+\\echo [:r]
+COPY (VALUES (5), (6)) TO STDOUT \\g (capture=r format=csv) | $cat
+\\echo [:r]
+SELECT 7 AS a, 8 AS b \\gx (capture=r) | $cat
+\\echo [:r]},
+	qr/^\[1\n2\]\n\[4\]\n\[5\n6\]\n\[a\|7\nb\|8\]$/,
+	'capture multiple results, COPY TO STDOUT and expanded output');
+
+# Make both input and output much larger than a pipe buffer.  The filter
+# writes as it reads, so waiting until all input is sent to drain a second
+# pipe would deadlock.  Also exercise multiple batches with FETCH_COUNT.
+is( $node->safe_psql(
+		'postgres',
+		qq{\\set FETCH_COUNT 17
+SELECT repeat('x', 1023) FROM generate_series(1, 1024) \\g (capture=r) | $cat
+SELECT :'r' = string_agg(repeat('x', 1023), chr(10))
+FROM generate_series(1, 1024);},
+		timeout => $PostgreSQL::Test::Utils::timeout_default),
+	't', 'capture large input and output with FETCH_COUNT');
+
+for my $test (
+	[ '(capture=r)', qr/capture requires a pipe command/ ],
+	[ "(capture=r) $g_file", qr/capture requires a pipe command/ ],
+	[ '(capture=)', qr/capture requires a variable name/ ],
+	[ '(capture)', qr/capture requires a variable name/ ],
+	[ "(capture=a capture=b) | $cat", qr/capture specified more than once/ ],
+	[ "(capture=bad-name) | $cat", qr/invalid variable name/ ],
+	[ "(capture=ON_ERROR_STOP) | $cat", qr/specially treated variable/ ])
+{
+	psql_fails_like($node, "SELECT 1 \\g $test->[0]",
+		$test->[1], "reject invalid \\g $test->[0]");
+}
+psql_fails_like($node, '\pset capture r',
+	qr/unknown option/, 'capture is not a pset option');
+psql_fails_like($node, "\\restrict key\nSELECT 1 \\g (capture=r) | $cat",
+	qr/backslash commands are restricted/, 'capture in restricted mode');
+psql_fails_like($node, "\\startpipeline\nSELECT 1 \\g (capture=r) | $cat",
+	qr/not allowed in pipeline mode/, 'capture in pipeline mode');
+psql_fails_like(
+	$node,
+	qq{SELECT 1 \\g (capture=r) | "$perlbin" -ne "print chr 0; END { exit 7 }"},
+	qr/zero byte/, 'reject a zero byte even on nonzero exit');
+
+# On Windows, translate CRLF even across a read boundary, but don't
+# stop at Ctrl+Z.  A text-mode read would miss a subsequent zero byte.
+{
+	my $bytes = $windows_os ? '0a411a42' : '0d0a411a420d';
+	my ($rc, $stdout, $stderr) = $node->psql(
+		'postgres',
+		qq{SELECT 1 \\g (capture=r) | "$perlbin" -ne "binmode STDOUT; print q(x) x 8191, pack q(H*), q(0d0a411a420d0a)"
+SELECT encode(convert_to(substr(:'r', 8192), 'UTF8'), 'hex');
+\\set r old
+\\set FETCH_COUNT 1
+SELECT 2 \\g (capture=r) | "$perlbin" -ne "binmode STDOUT; print pack q(H*), q(411a4200)"
+\\echo :r :ERROR :SHELL_ERROR :SHELL_EXIT_CODE [:SQLSTATE] :ROW_COUNT
+SELECT 3 \\g (capture=r) | $cat
+\\echo :r :ERROR :SHELL_ERROR :SHELL_EXIT_CODE :SQLSTATE :ROW_COUNT},
+		on_error_stop => 0);
+	like($stderr, qr/zero byte/, 'reject a zero byte after Ctrl+Z');
+	is($stdout, "$bytes\nold true false 0 [] 0\n3 false false 0 00000 1",
+		'capture preserves Ctrl+Z and reports storage failures');
+}
+
+{
+	# Discard partial output on SQL failure and restore the original
+	# formatting after both SQL and \g option errors.
+	my ($rc, $stdout, $stderr) = $node->psql(
+		'postgres',
+		qq{\\set r old
+SELECT 1 \\; SELECT 1 / 0 \\g (format=csv capture=r) | $cat
+\\echo :r :ERROR :SQLSTATE :SHELL_EXIT_CODE
+SELECT 2, 3;
+\\g (format=csv capture=r) filename
+SELECT 4, 5;
+SELECT 6 \\g (capture=r) | "$perlbin" -ne "print; print STDERR q(diagnostic)"
+\\echo :r},
+		on_error_stop => 0);
+	is($rc, 0, 'continue after capture errors');
+	is($stdout, "old true 22012 0\n2|3\n4|5\n6",
+		'discard partial output and clear one-shot options after errors');
+	like($stderr, qr/division by zero/, 'SQL failure reported');
+	like($stderr, qr/diagnostic/, 'stderr is not captured');
+
+	# A separate -c has no query buffer.  Don't attach its capture
+	# request to the next -c.
+	($rc, $stdout, $stderr) = $node->psql(
+		'postgres', '',
+		on_error_stop => 0,
+		extra_params => [
+			'-c', "\\g (format=csv capture=r) | $cat",
+			'-c', 'SELECT 1, 2' ]);
+	like($stderr, qr/no query buffer/, 'reject standalone capture');
+	is($stdout, '1|2', 'no pending capture in next -c');
+}
+
 # Test COPY within pipelines.  These abort the connection from
 # the frontend so they cannot be tested via SQL.
 $node->safe_psql('postgres', 'CREATE TABLE psql_pipeline()');

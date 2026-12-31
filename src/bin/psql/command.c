@@ -97,7 +97,7 @@ static backslashResult exec_command_f(PsqlScanState scan_state, bool active_bran
 static backslashResult exec_command_flush(PsqlScanState scan_state, bool active_branch);
 static backslashResult exec_command_flushrequest(PsqlScanState scan_state, bool active_branch);
 static backslashResult exec_command_g(PsqlScanState scan_state, bool active_branch,
-									  const char *cmd);
+									  const char *cmd, PQExpBuffer query_buf);
 static backslashResult process_command_g_options(char *first_option,
 												 PsqlScanState scan_state,
 												 bool active_branch,
@@ -390,7 +390,7 @@ exec_command(const char *cmd,
 	else if (strcmp(cmd, "flushrequest") == 0)
 		status = exec_command_flushrequest(scan_state, active_branch);
 	else if (strcmp(cmd, "g") == 0 || strcmp(cmd, "gx") == 0)
-		status = exec_command_g(scan_state, active_branch, cmd);
+		status = exec_command_g(scan_state, active_branch, cmd, query_buf);
 	else if (strcmp(cmd, "gdesc") == 0)
 		status = exec_command_gdesc(scan_state, active_branch);
 	else if (strcmp(cmd, "getenv") == 0)
@@ -1727,8 +1727,8 @@ exec_command_flushrequest(PsqlScanState scan_state, bool active_branch)
 }
 
 /*
- * \g  [(pset-option[=pset-value] ...)] [filename/shell-command]
- * \gx [(pset-option[=pset-value] ...)] [filename/shell-command]
+ * \g  [(option[=value] ...)] [filename/|command]
+ * \gx [(option[=value] ...)] [filename/|command]
  *
  * Send the current query.  If pset options are specified, they are made
  * active just for this query.  If a filename or pipe command is given,
@@ -1736,7 +1736,8 @@ exec_command_flushrequest(PsqlScanState scan_state, bool active_branch)
  * with any other pset options that are specified.
  */
 static backslashResult
-exec_command_g(PsqlScanState scan_state, bool active_branch, const char *cmd)
+exec_command_g(PsqlScanState scan_state, bool active_branch, const char *cmd,
+			   PQExpBuffer query_buf)
 {
 	backslashResult status = PSQL_CMD_SKIP_LINE;
 	char	   *fname;
@@ -1750,23 +1751,40 @@ exec_command_g(PsqlScanState scan_state, bool active_branch, const char *cmd)
 
 	if (fname && fname[0] == '(')
 	{
-		/* Consume pset options through trailing ')' ... */
+		/* Consume options through trailing ')' ... */
 		status = process_command_g_options(fname + 1, scan_state,
 										   active_branch, cmd);
 		free(fname);
+		fname = NULL;
+		if (status == PSQL_CMD_ERROR)
+			goto error;
+
 		/* ... and again attempt to scan the filename. */
 		fname = psql_scan_slash_option(scan_state,
 									   OT_FILEPIPE, NULL, false);
+		if (pset.gcapture)
+		{
+			if (!fname || fname[0] != '|')
+			{
+				pg_log_error("\\%s: capture requires a pipe command", cmd);
+				goto error;
+			}
+			/* A standalone -c command would leave capture pending. */
+			if (!query_buf)
+			{
+				pg_log_error("no query buffer");
+				goto error;
+			}
+		}
 	}
 
-	if (status == PSQL_CMD_SKIP_LINE && active_branch)
+	if (active_branch)
 	{
 		if (PQpipelineStatus(pset.db) != PQ_PIPELINE_OFF)
 		{
 			pg_log_error("\\%s not allowed in pipeline mode", cmd);
 			clean_extended_state();
-			free(fname);
-			return PSQL_CMD_ERROR;
+			goto error;
 		}
 
 		if (!fname)
@@ -1789,10 +1807,40 @@ exec_command_g(PsqlScanState scan_state, bool active_branch, const char *cmd)
 	free(fname);
 
 	return status;
+
+error:
+	/* SendQuery won't be called to undo any option changes. */
+	pg_free(fname);
+	clean_g_state();
+	return PSQL_CMD_ERROR;
 }
 
 /*
- * Process parenthesized pset options for \g
+ * Check the capture option before running either the query or the command.
+ * As for \gset, don't set variables that control psql's behavior.
+ */
+static bool
+set_capture_variable(const char *cmd, const char *name)
+{
+	if (pset.gcapture)
+		pg_log_error("\\%s: capture specified more than once", cmd);
+	else if (!name || !*name)
+		pg_log_error("\\%s: capture requires a variable name", cmd);
+	else if (!valid_variable_name(name))
+		pg_log_error("invalid variable name: \"%s\"", name);
+	else if (VariableHasHook(pset.vars, name))
+		pg_log_error("\\%s: cannot capture into specially treated variable \"%s\"",
+					 cmd, name);
+	else
+	{
+		pset.gcapture = pg_strdup(name);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Process parenthesized options for \g
  *
  * Note: okay to modify first_option, but not to free it; caller does that
  */
@@ -1842,7 +1890,9 @@ process_command_g_options(char *first_option, PsqlScanState scan_state,
 
 			if (valptr)
 				*valptr++ = '\0';
-			if (active_branch)
+			if (active_branch && strcmp(option, "capture") == 0)
+				success &= set_capture_variable(cmd, valptr);
+			else if (active_branch)
 			{
 				/* save settings if not done already, then apply option */
 				if (pset.gsavepopt == NULL)
@@ -1857,13 +1907,6 @@ process_command_g_options(char *first_option, PsqlScanState scan_state,
 		else
 			free(option);
 	} while (!found_r_paren);
-
-	/* If we failed after already changing some options, undo side-effects */
-	if (!success && active_branch && pset.gsavepopt)
-	{
-		restorePsetInfo(&pset.popt, pset.gsavepopt);
-		pset.gsavepopt = NULL;
-	}
 
 	return success ? PSQL_CMD_SKIP_LINE : PSQL_CMD_ERROR;
 }

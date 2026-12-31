@@ -15,7 +15,6 @@
 #include "fe_utils/psqlscan.h"
 #include "libpq-fe.h"
 
-extern bool openQueryOutputFile(const char *fname, FILE **fout, bool *is_pipe);
 extern bool setQFout(const char *fname);
 
 extern char *psql_get_variable(const char *varname, PsqlScanQuoteType quote,
@@ -30,6 +29,7 @@ extern sigjmp_buf sigint_interrupt_jmp;
 extern void psql_setup_cancel_handler(void);
 
 extern void SetShellResultVariables(int wait_result);
+extern bool ReadCommandOutput(FILE *file, const char *cmd, PQExpBuffer output);
 
 extern PGresult *PSQLexec(const char *query);
 extern int	PSQLexecWatch(const char *query, const printQueryOpt *opt, FILE *printQueryFout, int min_rows);
@@ -44,6 +44,7 @@ extern const char *session_username(void);
 extern char *get_conninfo_value(const char *keyword);
 
 extern void expand_tilde(char **filename);
+extern void clean_g_state(void);
 extern void clean_extended_state(void);
 
 extern bool recognized_connection_string(const char *connstr);

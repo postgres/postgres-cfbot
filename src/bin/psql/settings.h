@@ -112,6 +112,8 @@ typedef struct _psqlSettings
 	printQueryOpt popt;			/* The active print format settings */
 
 	char	   *gfname;			/* one-shot file output argument for \g */
+	char	   *gcapture;		/* variable for the output of \g |command */
+	FILE	   *gcapturefile;	/* command's temporary output file, if open */
 	printQueryOpt *gsavepopt;	/* if not null, saved print format settings */
 
 	char	   *gset_prefix;	/* one-shot prefix argument for \gset */

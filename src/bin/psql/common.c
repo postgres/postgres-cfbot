@@ -8,14 +8,17 @@
 #include "postgres_fe.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/stat.h>
 #ifndef WIN32
 #include <unistd.h>				/* for write() */
 #else
 #include <io.h>					/* for _write() */
+#include <share.h>
 #include <win32.h>
 #endif
 
@@ -34,6 +37,8 @@
 #include "settings.h"
 #include "tab-complete.h"
 
+static FILE *openCapturePipe(const char *command, FILE **capture);
+static void SetResultVariables(PGresult *result, bool success);
 static bool DescribeQuery(const char *query, double *elapsed_msec);
 static int	ExecQueryAndProcessResults(const char *query,
 									   double *elapsed_msec,
@@ -50,15 +55,17 @@ static bool command_no_begin(const char *query);
  * openQueryOutputFile --- attempt to open a query output file
  *
  * fname == NULL selects stdout, else an initial '|' selects a pipe,
- * else plain file.
+ * else plain file.  For a pipe, a non-NULL capture requests that the
+ * command's stdout be saved in a temporary file returned in *capture.
  *
  * Returns output file pointer into *fout, and is-a-pipe flag into *is_pipe.
  * Caller is responsible for adjusting SIGPIPE state if it's a pipe.
  *
  * On error, reports suitable error message and returns false.
  */
-bool
-openQueryOutputFile(const char *fname, FILE **fout, bool *is_pipe)
+static bool
+openQueryOutputFile(const char *fname, FILE **fout, bool *is_pipe,
+					FILE **capture)
 {
 	if (!fname || fname[0] == '\0')
 	{
@@ -68,7 +75,10 @@ openQueryOutputFile(const char *fname, FILE **fout, bool *is_pipe)
 	else if (*fname == '|')
 	{
 		fflush(NULL);
-		*fout = popen(fname + 1, "w");
+		if (capture)
+			*fout = openCapturePipe(fname + 1, capture);
+		else
+			*fout = popen(fname + 1, "w");
 		*is_pipe = true;
 	}
 	else
@@ -80,10 +90,118 @@ openQueryOutputFile(const char *fname, FILE **fout, bool *is_pipe)
 	if (*fout == NULL)
 	{
 		pg_log_error("%s: %m", fname);
+		if (capture)
+			SetShellResultVariables(-1);
 		return false;
 	}
 
 	return true;
+}
+
+/*
+ * Make a private, automatically deleted file for a command's stdout.
+ */
+static FILE *
+openCaptureFile(void)
+{
+	FILE	   *file;
+
+#ifndef WIN32
+	mode_t		old_umask = umask(S_IRWXG | S_IRWXO);
+
+	file = tmpfile();
+	umask(old_umask);
+#else
+
+	/*
+	 * Borrow this code from pg_dump's tarOpen() to avoid tmpfile(), which
+	 * tries to create files in the root directory on Windows.  Use binary
+	 * mode so that a Ctrl+Z in the command output isn't mistaken for EOF.
+	 */
+	for (;;)
+	{
+		char	   *name = _tempnam(NULL, "psql");
+		int			fd;
+
+		if (!name)
+			return NULL;
+		fd = _sopen(name, _O_RDWR | _O_CREAT | _O_EXCL | _O_TEMPORARY |
+					_O_NOINHERIT | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE);
+		free(name);
+		if (fd >= 0)
+		{
+			file = fdopen(fd, "w+b");
+			if (!file)
+				close(fd);
+			break;
+		}
+		if (errno != EEXIST)
+			return NULL;
+	}
+#endif
+	return file;
+}
+
+/*
+ * Keep sending query output through the usual pipe, but collect the
+ * command's stdout in a temporary file.  A second pipe could fill up and
+ * block the command while we're still writing its input.  Redirect stdout
+ * just for the popen() call so the shell inherits the file without our
+ * having to rewrite the command or expose a file name to the shell.
+ */
+static FILE *
+openCapturePipe(const char *command, FILE **capture)
+{
+	FILE	   *pipe = NULL;
+	FILE	   *file;
+	int			out = fileno(stdout);
+	int			saveout;
+	int			save_errno;
+
+	saveout = dup(out);
+	if (saveout < 0)
+		return NULL;
+
+	file = openCaptureFile();
+	if (!file)
+		goto done;
+
+	/* Don't let the command inherit the saved stdout or an extra file. */
+#ifndef WIN32
+	if (fcntl(saveout, F_SETFD, FD_CLOEXEC) < 0 ||
+		fcntl(fileno(file), F_SETFD, FD_CLOEXEC) < 0)
+		goto done;
+#else
+	if (!SetHandleInformation((HANDLE) _get_osfhandle(saveout),
+							  HANDLE_FLAG_INHERIT, 0))
+	{
+		_dosmaperr(GetLastError());
+		goto done;
+	}
+#endif
+
+	if (dup2(fileno(file), out) < 0)
+		goto done;
+	pipe = popen(command, "w");
+	save_errno = errno;
+
+	/* Retry on EINTR when restoring stdout. */
+	while (dup2(saveout, out) < 0)
+	{
+		if (errno != EINTR)
+			pg_fatal("could not restore standard output: %m");
+	}
+	errno = save_errno;
+
+done:
+	save_errno = errno;
+	close(saveout);
+	if (pipe)
+		*capture = file;
+	else if (file)
+		fclose(file);
+	errno = save_errno;
+	return pipe;
 }
 
 /*
@@ -97,7 +215,9 @@ SetupGOutput(FILE **gfile_fout, bool *is_pipe)
 	/* If there is a \g file or program, and it's not already open, open it */
 	if (pset.gfname != NULL && *gfile_fout == NULL)
 	{
-		if (openQueryOutputFile(pset.gfname, gfile_fout, is_pipe))
+		Assert(!pset.gcapture || pset.gfname[0] == '|');
+		if (openQueryOutputFile(pset.gfname, gfile_fout, is_pipe,
+								pset.gcapture ? &pset.gcapturefile : NULL))
 		{
 			if (*is_pipe)
 				disable_sigpipe_trap();
@@ -111,18 +231,151 @@ SetupGOutput(FILE **gfile_fout, bool *is_pipe)
 /*
  * Close the output stream for \g, if we opened it.
  */
-static void
-CloseGOutput(FILE *gfile_fout, bool is_pipe)
+static bool
+CloseGOutput(FILE *gfile_fout, bool is_pipe, bool success)
 {
+	bool		capture_failed = false;
+
 	if (gfile_fout)
 	{
 		if (is_pipe)
 		{
-			SetShellResultVariables(pclose(gfile_fout));
+			int			rc;
+
+			/* Chunked output can stop on a write error without reporting it. */
+			if (pset.gcapture && success && ferror(gfile_fout))
+			{
+				pg_log_error("could not write to pipe for command \"%s\"",
+							 pset.gfname + 1);
+				capture_failed = true;
+			}
+
+			/* As for backquotes, a nonzero exit status allows capture. */
+			rc = pclose(gfile_fout);
+			if (pset.gcapture && rc == -1)
+			{
+				pg_log_error("%s: %m", pset.gfname);
+				capture_failed = true;
+			}
+			SetShellResultVariables(rc);
 			restore_sigpipe_trap();
 		}
 		else
 			fclose(gfile_fout);
+	}
+	/* Report a late failure without overwriting a server error. */
+	if (success && capture_failed)
+		SetResultVariables(NULL, false);
+	return success && !capture_failed;
+}
+
+/*
+ * Collect the output of a backquoted command or \g (capture=...).
+ * The caller supplies an empty buffer and is responsible for closing file.
+ */
+bool
+ReadCommandOutput(FILE *file, const char *cmd, PQExpBuffer output)
+{
+	char		buf[8192];
+	size_t		nread;
+
+	while ((nread = fread(buf, 1, sizeof(buf), file)) > 0)
+		appendBinaryPQExpBuffer(output, buf, nread);
+	if (ferror(file))
+	{
+		pg_log_error("%s: %m", cmd);
+		return false;
+	}
+	if (PQExpBufferBroken(output))
+	{
+		pg_log_error("%s: out of memory", cmd);
+		return false;
+	}
+
+#ifdef WIN32
+
+	/*
+	 * The backquote pipe already translates CRLF to LF in text mode. Do the
+	 * same for the binary capture file, including pairs split across reads.
+	 * Preserve any embedded zeros for FinishCapture.
+	 */
+	if (file == pset.gcapturefile)
+	{
+		size_t		len = 0;
+
+		for (size_t i = 0; i < output->len; i++)
+		{
+			if (output->data[i] == '\r' && output->data[i + 1] == '\n')
+				i++;
+			output->data[len++] = output->data[i];
+		}
+		output->data[len] = '\0';
+		output->len = len;
+	}
+#endif
+
+	/* Strip any trailing newline (but only one). */
+	if (output->len > 0 && output->data[output->len - 1] == '\n')
+		output->data[--output->len] = '\0';
+	return true;
+}
+
+/*
+ * Store the command's output if the query succeeded.
+ * A command without a result set never opened the pipe.
+ */
+static bool
+FinishCapture(bool success)
+{
+	PQExpBufferData output;
+
+	initPQExpBuffer(&output);
+	if (success && !CancelRequested)
+	{
+		if (fseek(pset.gcapturefile, 0, SEEK_SET) != 0)
+		{
+			pg_log_error("could not seek in temporary file: %m");
+			success = false;
+		}
+		else
+			success = ReadCommandOutput(pset.gcapturefile, pset.gfname, &output);
+	}
+	if (fclose(pset.gcapturefile) != 0)
+	{
+		pg_log_error("could not close temporary file: %m");
+		success = false;
+	}
+	pset.gcapturefile = NULL;
+
+	if (success && !CancelRequested)
+	{
+		if (memchr(output.data, '\0', output.len))
+		{
+			pg_log_error("cannot store command output containing a zero byte in a variable");
+			success = false;
+		}
+		else
+			success = SetVariable(pset.vars, pset.gcapture, output.data);
+	}
+	termPQExpBuffer(&output);
+	return success && !CancelRequested;
+}
+
+/*
+ * Undo one-shot \g and \gx options, including after a parsing error.
+ */
+void
+clean_g_state(void)
+{
+	Assert(pset.gcapturefile == NULL);
+	pg_free(pset.gcapture);
+	pset.gcapture = NULL;
+	pg_free(pset.gfname);
+	pset.gfname = NULL;
+	if (pset.gsavepopt)
+	{
+		restorePsetInfo(&pset.popt, pset.gsavepopt);
+		pset.gsavepopt = NULL;
 	}
 }
 
@@ -152,7 +405,7 @@ setQFout(const char *fname)
 	bool		is_pipe;
 
 	/* First make sure we can open the new output file/pipe */
-	if (!openQueryOutputFile(fname, &fout, &is_pipe))
+	if (!openQueryOutputFile(fname, &fout, &is_pipe, NULL))
 		return false;
 
 	/* Close old file/pipe */
@@ -472,6 +725,9 @@ AcceptResult(const PGresult *result, bool show_error)
  * - ROW_COUNT: how many rows were returned or affected, or "0"
  * - LAST_ERROR_SQLSTATE: same for last error
  * - LAST_ERROR_MESSAGE: message of last error
+ *
+ * For a client-side failure after clearing the PGresult, pass NULL and
+ * false.  PQresultErrorField then returns NULL for both fields.
  *
  * Note: current policy is to apply this only to the results of queries
  * entered by the user, not queries generated by slash commands.
@@ -1241,6 +1497,33 @@ SendQuery(const char *query, int num_copy_from_stdin)
 	bool		on_error_rollback_savepoint = false;
 	bool		svpt_gone = false;
 
+	/*
+	 * A preceding -c can leave another command pending that would divert the
+	 * query result or even assign the capture variable itself.  Reject the
+	 * combination here so that we clear all one-shot state and the main loop
+	 * doesn't try to send the buffered query again at EOF.
+	 */
+	if (pset.gcapture)
+	{
+		const char *conflict = NULL;
+
+		if (pset.gset_prefix)
+			conflict = "gset";
+		else if (pset.gexec_flag)
+			conflict = "gexec";
+		else if (pset.gdesc_flag)
+			conflict = "gdesc";
+		else if (pset.crosstab_flag)
+			conflict = "crosstabview";
+
+		if (conflict)
+		{
+			pg_log_error("capture cannot be used with \\%s", conflict);
+			SetResultVariables(NULL, false);
+			goto sendquery_cleanup;
+		}
+	}
+
 	if (!pset.db)
 	{
 		pg_log_error("You are currently not connected to a database.");
@@ -1405,19 +1688,16 @@ sendquery_cleanup:
 	/* global cancellation reset */
 	ResetCancelConn();
 
-	/* reset \g's output-to-filename trigger */
-	if (pset.gfname)
+	/* Collect the output of \g |command, if requested. */
+	if (pset.gcapturefile)
 	{
-		free(pset.gfname);
-		pset.gfname = NULL;
-	}
+		bool		success = FinishCapture(OK);
 
-	/* restore print settings if \g changed them */
-	if (pset.gsavepopt)
-	{
-		restorePsetInfo(&pset.popt, pset.gsavepopt);
-		pset.gsavepopt = NULL;
+		if (OK && !success)
+			SetResultVariables(NULL, false);
+		OK = success;
 	}
+	clean_g_state();
 
 	/* clean up after extended protocol queries */
 	clean_extended_state();
@@ -2212,10 +2492,15 @@ ExecQueryAndProcessResults(const char *query,
 				 * We must do a fake SetResultVariables(), since we don't have
 				 * a PGresult corresponding to the whole query.
 				 */
-				SetVariable(pset.vars, "ERROR", "false");
-				SetVariable(pset.vars, "SQLSTATE", "00000");
-				snprintf(buf, sizeof(buf), INT64_FORMAT, total_tuples);
-				SetVariable(pset.vars, "ROW_COUNT", buf);
+				if (!success && pset.gcapture)
+					SetResultVariables(result, false);
+				else
+				{
+					SetVariable(pset.vars, "ERROR", "false");
+					SetVariable(pset.vars, "SQLSTATE", "00000");
+					snprintf(buf, sizeof(buf), INT64_FORMAT, total_tuples);
+					SetVariable(pset.vars, "ROW_COUNT", buf);
+				}
 				/* Prevent SetResultVariables call below */
 				is_chunked_result = true;
 
@@ -2367,7 +2652,7 @@ ExecQueryAndProcessResults(const char *query,
 	}
 
 	/* close \g file if we opened it */
-	CloseGOutput(gfile_fout, gfile_is_pipe);
+	success = CloseGOutput(gfile_fout, gfile_is_pipe, success);
 
 	if (end_pipeline)
 	{
