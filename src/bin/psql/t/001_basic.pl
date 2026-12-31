@@ -577,4 +577,21 @@ psql_fails_like(
 	qr/wrong key/,
 	'\unrestrict does not do backquote expansion');
 
+# Only interactive sessions report failures of backquoted commands.
+SKIP:
+{
+	skip 'IO::Pty is needed to run this test', 1
+	  unless eval { require IO::Pty; 1 };
+
+	my $session = $node->interactive_psql('postgres');
+	$session->query(
+		'\set result `exit 127`
+\set result `exit 0`
+\set QUIET on
+\set result `exit 1`');
+	is($session->{stderr}, 'shell command returned status 127',
+		'report the exit status only on failure with QUIET off');
+	$session->quit;
+}
+
 done_testing();

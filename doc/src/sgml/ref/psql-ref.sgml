@@ -816,7 +816,12 @@ testdb=&gt;
     Within an argument, text that is enclosed in backquotes
     (<literal>`</literal>) is taken as a command line that is passed to the
     shell.  The output of the command (with any trailing newline removed)
-    replaces the backquoted text.  Within the text enclosed in backquotes,
+    replaces the backquoted text.
+    If the shell command returns a nonzero exit status,
+    <application>psql</application> prints an informational message
+    in interactive mode unless <varname>QUIET</varname> is set to
+    <literal>on</literal>.
+    Within the text enclosed in backquotes,
     no special quoting or other processing occurs, except that appearances
     of <literal>:<replaceable>variable_name</replaceable></literal> where
     <replaceable>variable_name</replaceable> is a <application>psql</application> variable name

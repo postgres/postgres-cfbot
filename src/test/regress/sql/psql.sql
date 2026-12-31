@@ -1272,6 +1272,12 @@ reset debug_parallel_query;
 
 \unset FETCH_COUNT
 
+-- Non-interactive sessions should not report nonzero exit statuses
+\set QUIET off
+\set result `exit 127`
+\echo :SHELL_ERROR :SHELL_EXIT_CODE
+\set QUIET on
+
 create schema testpart;
 create role regress_partitioning_role;
 
