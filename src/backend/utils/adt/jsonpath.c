@@ -1636,3 +1636,92 @@ jspIsMutableWalker(JsonPathItem *jpi, struct JsonPathMutableContext *cxt)
 
 	return status;
 }
+
+/*
+ * Convert a JSON_TRANSFORM jsonpath into an array of JsonTransformStep.
+ *
+ * Per standard, the path must begin with the context variable '$' and
+ * may only contain member accessors (.key, jpiKey) and wildcard member
+ * accessors (.*, jpiAnyKey).  Array subscripts, filters, methods, recursive
+ * descent, and named variables are all rejected.  Additionally, for INSERT
+ * and RENAME the *last* accessor must be a named member, not a wildcard.
+ *
+ * Parse analysis calls this on a constant target path, so that an invalid
+ * path is rejected when the statement (or a view, index, or generated
+ * column) is defined, not when a row is first processed.  The executor
+ * calls it again on every evaluation, since a target path may also be a
+ * non-constant expression.
+ *
+ * The returned key pointers point into the (detoasted) jsonpath value, which
+ * outlives this evaluation, so we don't copy the strings.
+ */
+JsonTransformStep *
+JsonPathToTransformSteps(JsonPath *jp, JsonTransformOp op, int *nsteps)
+{
+	JsonPathItem v;
+	JsonTransformStep *steps;
+	int			nalloc = 8;
+	int			n = 0;
+
+	steps = palloc(nalloc * sizeof(JsonTransformStep));
+
+	jspInit(&v, jp);
+
+	/* Per standard, the path must begin with '$'. */
+	if (v.type != jpiRoot)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("JSON_TRANSFORM target path must start with the context variable $"));
+
+	while (jspHasNext(&v))
+	{
+		JsonPathItem next;
+
+		jspGetNext(&v, &next);
+		v = next;
+
+		if (n >= nalloc)
+		{
+			nalloc *= 2;
+			steps = repalloc(steps, nalloc * sizeof(JsonTransformStep));
+		}
+
+		if (v.type == jpiKey)
+		{
+			int32		len;
+
+			steps[n].wildcard = false;
+			steps[n].key = jspGetString(&v, &len);
+			steps[n].keylen = len;
+		}
+		else if (v.type == jpiAnyKey)
+		{
+			steps[n].wildcard = true;
+			steps[n].key = NULL;
+			steps[n].keylen = 0;
+		}
+		else
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("JSON_TRANSFORM target path may only contain member accessors (.key) and wildcard member accessors (.*)"),
+					errdetail("Array subscripts, filters, methods, and recursive descent are not allowed."));
+
+		n++;
+	}
+
+	if (n == 0)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("JSON_TRANSFORM target path must name at least one member"));
+
+	/* INSERT/RENAME: the last accessor must name a member, not a wildcard. */
+	if ((op == TRANSFORM_INSERT || op == TRANSFORM_RENAME) &&
+		steps[n - 1].wildcard)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("the last accessor of a JSON_TRANSFORM %s target path may not be a wildcard",
+					   op == TRANSFORM_INSERT ? "INSERT" : "RENAME"));
+
+	*nsteps = n;
+	return steps;
+}

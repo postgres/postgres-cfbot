@@ -214,6 +214,25 @@ extern bool jspGetArraySubscript(JsonPathItem *v, JsonPathItem *from,
 								 JsonPathItem *to, int i);
 extern bool jspIsMutable(JsonPath *path, List *varnames, List *varexprs);
 
+/*
+ * One step of a JSON_TRANSFORM target path.
+ *
+ * The standard restricts the path to a chain of member accessors (.key)
+ * and wildcard member accessors (.*).  We model each accessor as one of
+ * these structs.  JsonPathToTransformSteps() builds the array, which the
+ * executor's JSON_TRANSFORM walker (execExprInterp.c) consumes.
+ */
+typedef struct JsonTransformStep
+{
+	bool		wildcard;		/* true for '.*' (matches every member) */
+	char	   *key;			/* member name (valid only if !wildcard) */
+	int			keylen;			/* length of key (not NUL-terminated) */
+} JsonTransformStep;
+
+extern JsonTransformStep *JsonPathToTransformSteps(JsonPath *jp,
+												   JsonTransformOp op,
+												   int *nsteps);
+
 extern const char *jspOperationName(JsonPathItemType type);
 
 /*

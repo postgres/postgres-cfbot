@@ -1074,6 +1074,22 @@ typedef struct DomainConstraintState
 	ExprState  *check_exprstate;	/* check_expr's eval state, or NULL */
 } DomainConstraintState;
 
+typedef struct JsonTransformExprState
+{
+	JsonExpr   *jsexpr;			/* back-pointer to analyzed node */
+
+	/* Runtime slots: filled by prior steps */
+	NullableDatum formatted_expr;	/* input jsonb document */
+	NullableDatum pathspec;		/* compiled target jsonpath Datum */
+	NullableDatum action_value; /* value for the transform op (NULL for
+								 * REMOVE, or when the source is a PATH) */
+	NullableDatum source_pathspec;	/* compiled source jsonpath Datum, for the
+									 * INSERT/REPLACE "= PATH <jsonpath>" form */
+
+	/* PASSING args, used only by a PATH source */
+	List	   *args;			/* List of JsonPathVariable */
+} JsonTransformExprState;
+
 /*
  * State for JsonExpr evaluation, too big to inline.
  *

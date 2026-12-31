@@ -177,6 +177,40 @@ static Datum ExecJustHashOuterVarVirt(ExprState *state, ExprContext *econtext, b
 static Datum ExecJustHashInnerVarVirt(ExprState *state, ExprContext *econtext, bool *isnull);
 static Datum ExecJustHashOuterVarStrict(ExprState *state, ExprContext *econtext, bool *isnull);
 
+/*
+ * State shared by the JSON_TRANSFORM document walker (jtSetPath() and
+ * jtSetPathObject()).
+ */
+typedef struct JsonTransformWalk
+{
+	JsonTransformStep *steps;	/* the target path, as accessor steps */
+	int			nsteps;
+	JsonTransformOp op;			/* operation to apply at each target */
+	bool		strict;			/* is the target path in strict mode? */
+	JsonbValue *newval;			/* value to store, or RENAME's new key name;
+								 * for INSERT, NULL until first needed */
+	JsonTransformExprState *jtstate;	/* for computing INSERT's value */
+	JsonbValue	valbuf;			/* storage for a computed value */
+	bool		ignore;			/* INSERT's value evaluation said IGNORE */
+} JsonTransformWalk;
+
+/* What jtComputeValue() decided the action should do */
+typedef enum JsonTransformValueResult
+{
+	JT_VALUE_STORE,				/* store the computed value */
+	JT_VALUE_IGNORE,			/* leave the document unchanged */
+	JT_VALUE_REMOVE,			/* remove the target (REMOVE ON NULL) */
+} JsonTransformValueResult;
+
+static JsonTransformValueResult jtComputeValue(JsonTransformExprState *jtstate,
+											   JsonbValue *buf,
+											   JsonbValue **val);
+static void jtSetPath(JsonbIterator **it, JsonbInState *st,
+					  JsonTransformWalk *w, int level, bool unwrap);
+static void jtSetPathObject(JsonbIterator **it, JsonbInState *st,
+							JsonTransformWalk *w, int level, uint32 npairs);
+static void jtCopyValue(JsonbIterator **it, JsonbInState *st);
+
 /* execution helper functions */
 static pg_always_inline void ExecEvalArrayCompareInternal(FunctionCallInfo fcinfo,
 														  ArrayType *arr,
@@ -579,6 +613,7 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		&&CASE_EEOP_JSON_CONSTRUCTOR,
 		&&CASE_EEOP_IS_JSON,
 		&&CASE_EEOP_JSONEXPR_PATH,
+		&&CASE_EEOP_JSON_TRANSFORM,
 		&&CASE_EEOP_JSONEXPR_COERCION,
 		&&CASE_EEOP_JSONEXPR_COERCION_FINISH,
 		&&CASE_EEOP_AGGREF,
@@ -1940,6 +1975,13 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		{
 			/* too complex for an inline implementation */
 			EEO_JUMP(ExecEvalJsonExprPath(state, op, econtext));
+		}
+
+		EEO_CASE(EEOP_JSON_TRANSFORM)
+		{
+			/* too complex for an inline implementation */
+			ExecEvalJsonTransform(state, op, econtext);
+			EEO_NEXT();
 		}
 
 		EEO_CASE(EEOP_JSONEXPR_COERCION)
@@ -5126,6 +5168,545 @@ ExecEvalJsonExprPath(ExprState *state, ExprEvalStep *op,
 	}
 
 	return jump_eval_coercion >= 0 ? jump_eval_coercion : jsestate->jump_end;
+}
+
+/*
+ * Copy the next value from *it into *st verbatim (scalar or whole container).
+ * Precondition: the value's token has NOT yet been read from *it.
+ *
+ * This is the standard "stream through unchanged" idiom used by setPath():
+ * descend with skipNested=false and re-emit every token until the container
+ * we opened is balanced again.
+ */
+static void
+jtCopyValue(JsonbIterator **it, JsonbInState *st)
+{
+	JsonbValue	v;
+	JsonbIteratorToken r = JsonbIteratorNext(it, &v, false);
+
+	pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL);
+
+	if (r == WJB_BEGIN_ARRAY || r == WJB_BEGIN_OBJECT)
+	{
+		int			walking_level = 1;
+
+		while (walking_level != 0)
+		{
+			r = JsonbIteratorNext(it, &v, false);
+			if (r == WJB_BEGIN_ARRAY || r == WJB_BEGIN_OBJECT)
+				walking_level++;
+			else if (r == WJB_END_ARRAY || r == WJB_END_OBJECT)
+				walking_level--;
+			pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL);
+		}
+	}
+}
+
+/*
+ * Compute the value that an INSERT or REPLACE stores, applying ON NULL to
+ * an input expression, or ON EMPTY and ON ERROR to a PATH source.
+ *
+ * The caller must already have applied the rules about whether the target
+ * exists: the standard evaluates the value only once it knows that the
+ * action is going to modify the document, so for example ERROR ON NULL does
+ * not fire for a REPLACE whose target is missing.
+ *
+ * On JT_VALUE_STORE, *val is set to point to the value, stored in *buf.
+ */
+static JsonTransformValueResult
+jtComputeValue(JsonTransformExprState *jtstate, JsonbValue *buf,
+			   JsonbValue **val)
+{
+	JsonTransformAction *action = jtstate->jsexpr->action;
+
+	if (action->value_is_path)
+	{
+		/*
+		 * "= PATH <jsonpath>" source: derive the value by running the source
+		 * jsonpath against the input document with the PASSING variables.
+		 * Exactly one item is required: zero items trigger ON EMPTY, while
+		 * more than one item, like an evaluation error, triggers ON ERROR.
+		 * (ON NULL does not apply to a PATH source; a JSON null item is a
+		 * value like any other.)
+		 *
+		 * We ask JsonPathQuery() to wrap the items in an array and count them
+		 * ourselves, rather than letting it reject a multi-item result, so
+		 * that the error names JSON_TRANSFORM instead of JSON_QUERY.
+		 */
+		JsonPath   *jp_src = DatumGetJsonPathP(jtstate->source_pathspec.value);
+		bool		throw_error = (action->on_error == JSON_TRANSFORM_BEHAVIOR_ERROR);
+		bool		src_empty = false;
+		bool		src_error = false;
+		Datum		srcval;
+
+		srcval = JsonPathQuery(jtstate->formatted_expr.value, jp_src,
+							   JSW_UNCONDITIONAL, &src_empty,
+							   throw_error ? NULL : &src_error,
+							   jtstate->args, NULL);
+
+		if (!src_error && !src_empty)
+		{
+			Jsonb	   *items = DatumGetJsonbP(srcval);
+
+			if (JsonContainerSize(&items->root) > 1)
+			{
+				if (throw_error)
+					ereport(ERROR,
+							errcode(ERRCODE_MORE_THAN_ONE_SQL_JSON_ITEM),
+							errmsg("JSON_TRANSFORM source path must return a single SQL/JSON item"));
+				src_error = true;
+			}
+			else
+			{
+				*val = getIthJsonbValueFromContainer(&items->root, 0);
+				return JT_VALUE_STORE;
+			}
+		}
+
+		if (src_error)
+		{
+			/* soft error (incl. >1 item); on_error is IGNORE or NULL */
+			if (action->on_error == JSON_TRANSFORM_BEHAVIOR_IGNORE)
+				return JT_VALUE_IGNORE;
+		}
+		else
+		{
+			Assert(src_empty);
+			switch (action->on_empty)
+			{
+				case JSON_TRANSFORM_BEHAVIOR_ERROR:
+					ereport(ERROR,
+							errcode(ERRCODE_NO_SQL_JSON_ITEM),
+							errmsg("no SQL/JSON item found for the JSON_TRANSFORM source path"));
+					break;
+				case JSON_TRANSFORM_BEHAVIOR_IGNORE:
+					return JT_VALUE_IGNORE;
+				default:
+					break;
+			}
+		}
+
+		/* NULL ON ERROR or NULL ON EMPTY: store a JSON null */
+		buf->type = jbvNull;
+	}
+	else if (jtstate->action_value.isnull)
+	{
+		switch (action->on_null)
+		{
+			case JSON_TRANSFORM_BEHAVIOR_ERROR:
+				ereport(ERROR,
+						errcode(ERRCODE_NULL_IN_REPLACEMENT_VALUE_OF_JSON_TRANSFORM_NOT_ALLOWED),
+						errmsg("null in replacement value of JSON_TRANSFORM not allowed"));
+				break;
+			case JSON_TRANSFORM_BEHAVIOR_IGNORE:
+				return JT_VALUE_IGNORE;
+			case JSON_TRANSFORM_BEHAVIOR_REMOVE:
+				/* only REPLACE allows REMOVE ON NULL */
+				Assert(action->op == TRANSFORM_REPLACE);
+				return JT_VALUE_REMOVE;
+			default:
+				/* NULL ON NULL: store a JSON null */
+				buf->type = jbvNull;
+				break;
+		}
+	}
+	else
+		JsonbToJsonbValue(DatumGetJsonbP(jtstate->action_value.value), buf);
+
+	*val = buf;
+	return JT_VALUE_STORE;
+}
+
+/*
+ * Walk one object's members, rebuilding it into *st and applying the action
+ * to members matched by w->steps[level].
+ *
+ * A named-key step matches at most one member; a wildcard step matches every
+ * member (and so must not "stop" after the first match).
+ */
+static void
+jtSetPathObject(JsonbIterator **it, JsonbInState *st,
+				JsonTransformWalk *w, int level, uint32 npairs)
+{
+	JsonTransformStep *step = &w->steps[level];
+	bool		is_last = (level == w->nsteps - 1);
+	bool		found = false;
+	uint32		i;
+
+	for (i = 0; i < npairs; i++)
+	{
+		JsonbValue	k,
+					v;
+		JsonbIteratorToken r PG_USED_FOR_ASSERTS_ONLY;
+		bool		is_match;
+
+		r = JsonbIteratorNext(it, &k, true);
+		Assert(r == WJB_KEY);
+
+		is_match = step->wildcard ||
+			(k.val.string.len == step->keylen &&
+			 memcmp(k.val.string.val, step->key, step->keylen) == 0);
+
+		if (is_match && !step->wildcard)
+			found = true;
+
+		if (is_match && is_last)
+		{
+			switch (w->op)
+			{
+				case TRANSFORM_REMOVE:
+					/* swallow the value; push nothing -> member removed */
+					(void) JsonbIteratorNext(it, &v, true);
+					break;
+
+				case TRANSFORM_REPLACE:
+					/* drop old value, push key + replacement */
+					(void) JsonbIteratorNext(it, &v, true);
+					pushJsonbValue(st, WJB_KEY, &k);
+					pushJsonbValue(st, WJB_VALUE, w->newval);
+					break;
+
+				case TRANSFORM_RENAME:
+
+					/*
+					 * Rename the key: read the existing value and re-emit it
+					 * under the new name carried in newval (a jbvString).
+					 *
+					 * Renaming onto a name that another member of this object
+					 * already has would produce duplicate keys, which the
+					 * standard says is an error.  *it is this object's own
+					 * iterator here, so look the new name up in its container
+					 * before emitting anything.  Renaming a key to itself is
+					 * a harmless no-op.
+					 */
+					if ((w->newval->val.string.len != k.val.string.len ||
+						 memcmp(w->newval->val.string.val, k.val.string.val,
+								k.val.string.len) != 0) &&
+						findJsonbValueFromContainer((*it)->container,
+													JB_FOBJECT, w->newval) != NULL)
+						ereport(ERROR,
+								errcode(ERRCODE_NON_UNIQUE_KEYS_IN_A_JSON_OBJECT),
+								errmsg("cannot rename JSON_TRANSFORM target to \"%s\": key already exists",
+									   pnstrdup(w->newval->val.string.val,
+												w->newval->val.string.len)));
+					(void) JsonbIteratorNext(it, &v, true);
+					pushJsonbValue(st, WJB_KEY, w->newval);
+					pushJsonbValue(st, WJB_VALUE, &v);
+					break;
+
+				default:
+
+					/*
+					 * INSERT never gets here: ExecEvalJsonTransform() deals
+					 * with an existing target before starting the walk.
+					 */
+					elog(ERROR, "unexpected JsonTransformOp %d", (int) w->op);
+			}
+		}
+		else if (is_match && !is_last)
+		{
+			/* descend into this member's value to continue matching */
+			pushJsonbValue(st, WJB_KEY, &k);
+			jtSetPath(it, st, w, level + 1, !w->strict);
+		}
+		else
+		{
+			/* not a target: copy the member through unchanged */
+			pushJsonbValue(st, WJB_KEY, &k);
+			jtCopyValue(it, st);
+		}
+	}
+
+	/*
+	 * INSERT of a new key: this object is one of the parents the new member
+	 * goes into, so append it now.  (A wildcard as the last INSERT accessor
+	 * is rejected at path-validation time, so we never reach here with
+	 * step->wildcard.)
+	 *
+	 * Only now do we know that the action is going to modify the document, so
+	 * this is where the value is computed, the first time it is needed.  Per
+	 * SQL spec, it is not evaluated at all when there is nothing to insert
+	 * into, so its ON clauses cannot raise an error in that case.  If the
+	 * value says IGNORE, the caller discards what we build.
+	 */
+	if (w->op == TRANSFORM_INSERT && is_last && !step->wildcard && !found)
+	{
+		JsonbValue	newkey;
+
+		if (w->newval == NULL && !w->ignore &&
+			jtComputeValue(w->jtstate, &w->valbuf, &w->newval) == JT_VALUE_IGNORE)
+			w->ignore = true;
+
+		if (!w->ignore)
+		{
+			newkey.type = jbvString;
+			newkey.val.string.val = step->key;
+			newkey.val.string.len = step->keylen;
+			pushJsonbValue(st, WJB_KEY, &newkey);
+			pushJsonbValue(st, WJB_VALUE, w->newval);
+		}
+	}
+}
+
+/*
+ * Dispatcher: read the container/value currently at the front of *it and
+ * rebuild it into *st, recursing through objects along the path.
+ *
+ * 'unwrap' says whether an array at this position should be lax-unwrapped:
+ * true at a primary position in lax mode, false when recursing into an
+ * already-unwrapped array (keeping unwrapping one level deep).  A
+ * '.key'/'.*' accessor needs an object: applied to an array we unwrap it
+ * (lax) or raise a structural error (strict); applied to a scalar we skip it
+ * (lax) or raise a structural error (strict).  This matches the SQL/JSON path
+ * engine used by jsonb_path_query().
+ */
+static void
+jtSetPath(JsonbIterator **it, JsonbInState *st,
+		  JsonTransformWalk *w, int level, bool unwrap)
+{
+	JsonbValue	v;
+	JsonbIteratorToken r;
+
+	check_stack_depth();
+
+	r = JsonbIteratorNext(it, &v, false);
+
+	if (r == WJB_BEGIN_OBJECT)
+	{
+		pushJsonbValue(st, WJB_BEGIN_OBJECT, NULL);
+		jtSetPathObject(it, st, w, level, v.val.object.nPairs);
+		r = JsonbIteratorNext(it, &v, true);
+		Assert(r == WJB_END_OBJECT);
+		pushJsonbValue(st, WJB_END_OBJECT, NULL);
+	}
+	else if (r == WJB_BEGIN_ARRAY && unwrap &&
+			 !(w->op == TRANSFORM_INSERT && level == w->nsteps - 1))
+	{
+		/*
+		 * Lax mode: a '.key'/'.*' accessor applied to an array auto-unwraps
+		 * it. Rebuild the array, re-applying the *current* step to each
+		 * element. Per the path language this unwrapping is one level deep,
+		 * so we recurse with unwrap=false: a nested array element is then
+		 * handled as a plain value (copied through), not unwrapped again.
+		 * This mirrors jsonb_path_query()'s lax behavior.
+		 *
+		 * INSERT's last accessor is the exception.  It names the member to
+		 * add, and per SQL spec it is added to the items that the parent path
+		 * returns.  Evaluating that path does not unwrap an array it ends at,
+		 * and items that are not objects are skipped, so an array here
+		 * receives nothing: it is copied through below.
+		 */
+		uint32		nelems = v.val.array.nElems;
+		uint32		i;
+
+		pushJsonbValue(st, WJB_BEGIN_ARRAY, NULL);
+		for (i = 0; i < nelems; i++)
+			jtSetPath(it, st, w, level, false);
+		r = JsonbIteratorNext(it, &v, true);
+		Assert(r == WJB_END_ARRAY);
+		pushJsonbValue(st, WJB_END_ARRAY, NULL);
+	}
+	else if (w->strict)
+	{
+		/*
+		 * A '.key'/'.*' accessor requires an object, but here the value is an
+		 * array we are not unwrapping, or a scalar.  In strict mode this is a
+		 * structural error, matching the SQL/JSON path engine.  (The check
+		 * that ExecEvalJsonTransform() makes before the walk normally raises
+		 * this error first.)
+		 */
+		if (w->steps[level].wildcard)
+			ereport(ERROR,
+					errcode(ERRCODE_SQL_JSON_OBJECT_NOT_FOUND),
+					errmsg("jsonpath wildcard member accessor can only be applied to an object"));
+		else
+			ereport(ERROR,
+					errcode(ERRCODE_SQL_JSON_MEMBER_NOT_FOUND),
+					errmsg("jsonpath member accessor can only be applied to an object"));
+	}
+	else if (r == WJB_BEGIN_ARRAY)
+	{
+		/* lax, but not unwrapping (nested array): nothing matches, copy it */
+		int			walking_level = 1;
+
+		pushJsonbValue(st, WJB_BEGIN_ARRAY, NULL);
+		while (walking_level != 0)
+		{
+			r = JsonbIteratorNext(it, &v, false);
+			if (r == WJB_BEGIN_ARRAY || r == WJB_BEGIN_OBJECT)
+				walking_level++;
+			else if (r == WJB_END_ARRAY || r == WJB_END_OBJECT)
+				walking_level--;
+			pushJsonbValue(st, r, r < WJB_BEGIN_ARRAY ? &v : NULL);
+		}
+	}
+	else
+	{
+		/* lax scalar: nothing matches, leave as-is */
+		pushJsonbValue(st, r, &v);
+	}
+}
+
+/*
+ * Runtime handler for EEOP_JSON_TRANSFORM.
+ *
+ * By the time we get here, prior steps have populated:
+ *   jtstate->formatted_expr : the input jsonb (non-null; the
+ *                             EEOP_JUMP_IF_NULL before us handles null)
+ *   jtstate->pathspec       : the compiled target jsonpath Datum (non-null)
+ *   jtstate->action_value   : the INSERT/REPLACE value or RENAME's new key
+ *                             name (isnull=true for REMOVE, or if the user
+ *                             passed NULL; unused for a PATH source)
+ *   jtstate->source_pathspec: the compiled source jsonpath Datum, for the
+ *                             "= PATH <jsonpath>" form (non-null)
+ *   jtstate->args           : the PASSING variables, used only by the PATH
+ *                             source
+ *
+ * We follow the order in which the SQL standard evaluates the action:
+ *
+ * 1. Evaluate the target path, and raise any error it reports;
+ *    in strict mode that includes an accessor that names a missing key or is
+ *    applied to a non-object.  No ON clause suppresses these.
+ * 2. Apply ON EXISTING (INSERT) or ON MISSING (the other operations),
+ *    depending on whether the path found anything.
+ * 3. Only then compute the value, applying ON NULL to an input expression
+ *    or ON EMPTY and ON ERROR to a PATH source.
+ * 4. Rebuild the document with the action applied.
+ *
+ * For step 4 we convert the jsonpath to a list of accessor steps (member
+ * names and '.*' wildcards), then make a single streaming pass over the
+ * document, rebuilding it with the action applied wherever the path matches.
+ * Doing our own pass (rather than delegating to jsonb_set/insert/delete_path
+ * on a text[] path) is what lets us honor '.*', which can match many members
+ * at once; and the path engine cannot do it for us, because it returns
+ * copies of the items it finds, not their positions in the document.
+ *
+ * The per-action behaviors (action->on_existing / on_missing / on_null) are
+ * resolved during parse analysis from the user's clauses plus the standard's
+ * implicit defaults; here we just honor them.
+ */
+void
+ExecEvalJsonTransform(ExprState *state, ExprEvalStep *op,
+					  ExprContext *econtext)
+{
+	JsonTransformExprState *jtstate = op->d.json_transform.jtstate;
+	JsonExpr   *jsexpr = jtstate->jsexpr;
+	JsonTransformAction *action = jsexpr->action;
+	Jsonb	   *in;
+	JsonPath   *jp;
+	JsonTransformWalk w = {0};
+	JsonbIterator *it;
+	JsonbInState st = {0};
+	bool		exists;
+
+	/*
+	 * The JUMP_IF_NULL guards in the step array already skip us if
+	 * formatted_expr or pathspec is NULL.
+	 */
+	Assert(!jtstate->formatted_expr.isnull);
+	Assert(!jtstate->pathspec.isnull);
+
+	in = DatumGetJsonbP(jtstate->formatted_expr.value);
+	jp = DatumGetJsonPathP(jtstate->pathspec.value);
+
+	/* Validate path and break it into accessor steps. */
+	w.steps = JsonPathToTransformSteps(jp, action->op, &w.nsteps);
+	w.op = action->op;
+	w.strict = (jp->header & JSONPATH_LAX) == 0;
+	w.jtstate = jtstate;
+
+	/*
+	 * Steps 1 and 2.  The target path cannot reference variables (it may only
+	 * contain member and wildcard accessors), so no PASSING arguments are
+	 * needed.
+	 */
+	exists = JsonPathExists(jtstate->formatted_expr.value, jp, NULL, NIL);
+
+	if (action->op == TRANSFORM_INSERT)
+	{
+		if (exists)
+		{
+			if (action->on_existing == JSON_TRANSFORM_BEHAVIOR_ERROR)
+				ereport(ERROR,
+						errcode(ERRCODE_TARGET_IN_JSON_TRANSFORM_ALREADY_EXISTS),
+						errmsg("target in JSON_TRANSFORM already exists"));
+			goto unchanged;
+		}
+	}
+	else if (!exists)
+	{
+		if (action->on_missing == JSON_TRANSFORM_BEHAVIOR_ERROR)
+			ereport(ERROR,
+					errcode(ERRCODE_TARGET_IN_JSON_TRANSFORM_DOES_NOT_EXIST),
+					errmsg("target in JSON_TRANSFORM does not exist"));
+		goto unchanged;
+	}
+
+	/* Step 3 */
+	switch (action->op)
+	{
+		case TRANSFORM_INSERT:
+
+			/*
+			 * INSERT needs an object to add the new member to.  We do not
+			 * compute the value here; the walk does that when it reaches such
+			 * an object, so if there is none, the value is never evaluated
+			 * and its ON clauses cannot raise an error.  A top-level scalar
+			 * contains no object, so the document is returned unchanged.
+			 */
+			if (JB_ROOT_IS_SCALAR(in))
+				goto unchanged;
+			break;
+
+		case TRANSFORM_REPLACE:
+			switch (jtComputeValue(jtstate, &w.valbuf, &w.newval))
+			{
+				case JT_VALUE_STORE:
+					break;
+				case JT_VALUE_IGNORE:
+					goto unchanged;
+				case JT_VALUE_REMOVE:
+					w.op = TRANSFORM_REMOVE;
+					break;
+			}
+			break;
+
+		case TRANSFORM_RENAME:
+			{
+				/* new key name: a text value, carried as a jbvString */
+				text	   *newname = DatumGetTextPP(jtstate->action_value.value);
+
+				w.valbuf.type = jbvString;
+				w.valbuf.val.string.val = VARDATA_ANY(newname);
+				w.valbuf.val.string.len = VARSIZE_ANY_EXHDR(newname);
+				w.newval = &w.valbuf;
+			}
+			break;
+
+		case TRANSFORM_REMOVE:
+			break;
+	}
+
+	/*
+	 * A target the path found is a member of an object, so the document
+	 * cannot be a top-level scalar here.
+	 */
+	Assert(!JB_ROOT_IS_SCALAR(in));
+
+	/* Step 4 */
+	it = JsonbIteratorInit(&in->root);
+	jtSetPath(&it, &st, &w, 0, !w.strict);
+
+	if (w.ignore)
+		goto unchanged;
+
+	*op->resvalue = JsonbPGetDatum(JsonbValueToJsonb(st.result));
+	*op->resnull = false;
+	return;
+
+unchanged:
+	*op->resvalue = JsonbPGetDatum(in);
+	*op->resnull = false;
 }
 
 /*
