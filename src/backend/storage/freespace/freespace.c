@@ -747,8 +747,8 @@ fsm_search(Relation rel, uint8 min_cat)
 			else
 			{
 				ReleaseBuffer(buf);
+				addr = fsm_get_child(addr, slot);
 			}
-			addr = fsm_get_child(addr, slot);
 		}
 		else if (addr.level == FSM_ROOT_LEVEL)
 		{
