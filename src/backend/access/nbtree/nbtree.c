@@ -822,6 +822,7 @@ _bt_parallel_restore_arrays(Relation rel, BTParallelScanDesc btscan,
 	{
 		BTArrayKeyInfo *array = &so->arrayKeys[i];
 		ScanKey		skey = &so->keyData[array->scan_key];
+		MemoryContext oldContext;
 		bool		isnull;
 
 		if (array->num_elems != -1)
@@ -861,7 +862,10 @@ _bt_parallel_restore_arrays(Relation rel, BTParallelScanDesc btscan,
 			continue;
 		}
 
+		/* The element must be allocated in arrayContext, as usual */
+		oldContext = MemoryContextSwitchTo(so->arrayContext);
 		skey->sk_argument = datumRestore(&datumshared, &isnull);
+		MemoryContextSwitchTo(oldContext);
 		if (isnull)
 		{
 			Assert(skey->sk_argument == 0);
