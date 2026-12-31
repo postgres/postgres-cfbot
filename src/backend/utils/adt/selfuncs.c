@@ -7760,6 +7760,7 @@ btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	GenericCosts costs = {0};
 	VariableStatData vardata = {0};
 	double		numIndexTuples;
+	BlockNumber numNonLeafPages = 1;
 	Cost		descentCost;
 	List	   *indexBoundQuals;
 	List	   *indexSkipQuals;
@@ -8085,7 +8086,27 @@ btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		eqQualHere &&
 		!found_array &&
 		!found_is_null_op)
+	{
 		numIndexTuples = 1.0;
+
+		/*
+		 * Normally we count only the metapage as non-leaf, assuming btree
+		 * fanout is high enough that upper pages don't matter.  When fanout
+		 * is very low (e.g. wide keys of a couple of kilobytes) or the index
+		 * has many free or deleted pages, index->pages can exceed
+		 * index->tuples, causing genericcostestimate()'s pro-rating to charge
+		 * more than one leaf page for a single tuple.  Because we know this
+		 * is an equality lookup on all columns of a unique index, at most one
+		 * live tuple can match, so cap the leaf-page count to index->tuples
+		 * (yielding numIndexPages = 1) by reporting the excess pages as
+		 * non-leaf.  We intentionally limit this to full unique-key equality
+		 * probes: for prefix or non-unique scans, an estimated numIndexTuples
+		 * of 1 (from underestimated n_distinct or unvacuumed dead tuples) can
+		 * still visit many leaf pages.
+		 */
+		if (index->tuples >= 1 && (double) index->pages > index->tuples + 1)
+			numNonLeafPages = index->pages - (BlockNumber) index->tuples;
+	}
 	else
 	{
 		List	   *selectivityQuals;
@@ -8161,11 +8182,11 @@ btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	 * few relative to leaf pages, so accounting for them would move the
 	 * estimates at most a percent or two.  Given the uncertainty in just how
 	 * many upper pages exist in a particular index, we'll skip trying to
-	 * handle that.
+	 * handle that (except for full unique-key equality lookups above).
 	 */
 	costs.numIndexTuples = numIndexTuples;
 	costs.num_sa_scans = num_sa_scans;
-	costs.numNonLeafPages = 1;
+	costs.numNonLeafPages = numNonLeafPages;
 
 	genericcostestimate(root, path, loop_count, &costs);
 
