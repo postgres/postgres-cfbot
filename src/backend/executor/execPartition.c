@@ -34,6 +34,7 @@
 #include "utils/partcache.h"
 #include "utils/rls.h"
 #include "utils/ruleutils.h"
+#include "utils/snapmgr.h"
 
 
 /*-----------------------
@@ -319,9 +320,19 @@ ExecFindPartition(ModifyTableState *mtstate,
 		/*
 		 * If this partitioned table has no partitions or no partition for
 		 * these values, error out.
+		 *
+		 * The shared descriptor includes partitions being detached.  In
+		 * READ COMMITTED, treat a partition whose detach is visible to our
+		 * snapshot as missing.  Transactions using a transaction snapshot
+		 * can still route to it.  Use the xmin saved with the descriptor
+		 * so we need not scan pg_inherits again.
 		 */
 		if (partdesc->nparts == 0 ||
-			(partidx = get_partition_for_tuple(dispatch, values, isnull)) < 0)
+			(partidx = get_partition_for_tuple(dispatch, values, isnull)) < 0 ||
+			(OidIsValid(partdesc->detached_oid) &&
+			 partdesc->oids[partidx] == partdesc->detached_oid &&
+			 !IsolationUsesXactSnapshot() && ActiveSnapshotSet() &&
+			 !XidInMVCCSnapshot(partdesc->detached_xmin, GetActiveSnapshot())))
 		{
 			char	   *val_desc;
 
@@ -1218,18 +1229,10 @@ ExecInitPartitionDispatchInfo(EState *estate,
 	int			dispatchidx;
 	MemoryContext oldcxt;
 
-	/*
-	 * For data modification, it is better that executor does not include
-	 * partitions being detached, except when running in snapshot-isolation
-	 * mode.  This means that a read-committed transaction immediately gets a
-	 * "no partition for tuple" error when a tuple is inserted into a
-	 * partition that's being detached concurrently, but a transaction in
-	 * repeatable-read mode can still use such a partition.
-	 */
+	/* Share the complete partition descriptor with run-time pruning. */
 	if (estate->es_partition_directory == NULL)
 		estate->es_partition_directory =
-			CreatePartitionDirectory(estate->es_query_cxt,
-									 !IsolationUsesXactSnapshot());
+			CreatePartitionDirectory(estate->es_query_cxt, false);
 
 	oldcxt = MemoryContextSwitchTo(proute->memcxt);
 

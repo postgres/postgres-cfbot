@@ -69,19 +69,16 @@ find_inheritance_children(Oid parentrelId, LOCKMODE lockmode)
  * partitions.
  *
  * If a partition's pg_inherits row is marked "detach pending",
- * *detached_exist (if not null) is set true.
+ * report its OID and the xmin of its pg_inherits row in detached_oid
+ * and detached_xmin, if requested, even if the partition is included
+ * in the result.  Return invalid values if no such partition exists.
  *
- * If omit_detached is true and there is an active snapshot (not the same as
- * the catalog snapshot used to scan pg_inherits!) and a pg_inherits tuple
- * marked "detach pending" is visible to that snapshot, then that partition is
- * omitted from the output list.  This makes partitions invisible depending on
- * whether the transaction that marked those partitions as detached appears
- * committed to the active snapshot.  In addition, *detached_xmin (if not null)
- * is set to the xmin of the row of the detached partition.
+ * Omit the partition only if requested and the detach is visible to
+ * the active snapshot, which can differ from the catalog snapshot.
  */
 List *
 find_inheritance_children_extended(Oid parentrelId, bool omit_detached,
-								   LOCKMODE lockmode, bool *detached_exist,
+								   LOCKMODE lockmode, Oid *detached_oid,
 								   TransactionId *detached_xmin)
 {
 	List	   *list = NIL;
@@ -91,9 +88,15 @@ find_inheritance_children_extended(Oid parentrelId, bool omit_detached,
 	HeapTuple	inheritsTuple;
 	Oid			inhrelid;
 	Oid		   *oidarr;
+	TransactionId latest_xmin = InvalidTransactionId;
 	int			maxoids,
 				numoids,
 				i;
+
+	if (detached_oid)
+		*detached_oid = InvalidOid;
+	if (detached_xmin)
+		*detached_xmin = InvalidTransactionId;
 
 	/*
 	 * Can skip the scan if pg_class shows the relation has never had a
@@ -121,6 +124,8 @@ find_inheritance_children_extended(Oid parentrelId, bool omit_detached,
 
 	while ((inheritsTuple = systable_getnext(scan)) != NULL)
 	{
+		inhrelid = ((Form_pg_inherits) GETSTRUCT(inheritsTuple))->inhrelid;
+
 		/*
 		 * Cope with partitions concurrently being detached.  When we see a
 		 * partition marked "detach pending", we omit it from the returned set
@@ -138,48 +143,32 @@ find_inheritance_children_extended(Oid parentrelId, bool omit_detached,
 		 */
 		if (((Form_pg_inherits) GETSTRUCT(inheritsTuple))->inhdetachpending)
 		{
-			if (detached_exist)
-				*detached_exist = true;
+			TransactionId xmin = HeapTupleHeaderGetXmin(inheritsTuple->t_data);
 
-			if (omit_detached && ActiveSnapshotSet())
+			/*
+			 * MarkInheritDetached allows only one pending detach.  Warn
+			 * about inconsistent catalogs and keep the OID and xmin of
+			 * the same (newest) row.
+			 */
+			if (TransactionIdIsValid(latest_xmin))
+				elog(WARNING, "more than one partition pending detach found for table with OID %u",
+					 parentrelId);
+
+			if (!TransactionIdIsValid(latest_xmin) ||
+				TransactionIdFollows(xmin, latest_xmin))
 			{
-				TransactionId xmin;
-				Snapshot	snap;
-
-				xmin = HeapTupleHeaderGetXmin(inheritsTuple->t_data);
-				snap = GetActiveSnapshot();
-
-				if (!XidInMVCCSnapshot(xmin, snap))
-				{
-					if (detached_xmin)
-					{
-						/*
-						 * Two detached partitions should not occur (see
-						 * checks in MarkInheritDetached), but if they do,
-						 * track the newer of the two.  Make sure to warn the
-						 * user, so that they can clean up.  Since this is
-						 * just a cross-check against potentially corrupt
-						 * catalogs, we don't make it a full-fledged error
-						 * message.
-						 */
-						if (*detached_xmin != InvalidTransactionId)
-						{
-							elog(WARNING, "more than one partition pending detach found for table with OID %u",
-								 parentrelId);
-							if (TransactionIdFollows(xmin, *detached_xmin))
-								*detached_xmin = xmin;
-						}
-						else
-							*detached_xmin = xmin;
-					}
-
-					/* Don't add the partition to the output list */
-					continue;
-				}
+				latest_xmin = xmin;
+				if (detached_oid)
+					*detached_oid = inhrelid;
+				if (detached_xmin)
+					*detached_xmin = xmin;
 			}
+
+			if (omit_detached && ActiveSnapshotSet() &&
+				!XidInMVCCSnapshot(xmin, GetActiveSnapshot()))
+				continue;
 		}
 
-		inhrelid = ((Form_pg_inherits) GETSTRUCT(inheritsTuple))->inhrelid;
 		if (numoids >= maxoids)
 		{
 			maxoids *= 2;
