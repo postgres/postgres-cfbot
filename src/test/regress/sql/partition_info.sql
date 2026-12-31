@@ -135,3 +135,65 @@ CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (1) to (2) PARTITION BY RANGE (a
 CREATE TABLE p1_1 PARTITION OF p1 FOR VALUES FROM (1) TO (2);
 CREATE UNIQUE INDEX ON ONLY p1 (a);
 INSERT INTO p1 VALUES (1) ON CONFLICT (a) DO NOTHING;
+
+--
+-- A partition re-attached with another bound in the same session must be
+-- routed by its new bound (partition bounds are kept from one build of the
+-- partition descriptor to the next)
+--
+create table ptif_rebound (a int) partition by range (a);
+create table ptif_rebound1 partition of ptif_rebound for values from (0) to (10);
+create table ptif_rebound2 partition of ptif_rebound for values from (10) to (20);
+insert into ptif_rebound values (5), (15);
+alter table ptif_rebound detach partition ptif_rebound2;
+delete from ptif_rebound2;
+alter table ptif_rebound attach partition ptif_rebound2 for values from (100) to (200);
+insert into ptif_rebound values (150);
+insert into ptif_rebound values (15);  -- error
+-- the same, rolled back
+begin;
+alter table ptif_rebound detach partition ptif_rebound2;
+delete from ptif_rebound2;
+alter table ptif_rebound attach partition ptif_rebound2 for values from (10) to (20);
+insert into ptif_rebound values (15);
+rollback;
+insert into ptif_rebound values (160);
+insert into ptif_rebound values (15);  -- error
+select tableoid::regclass, a from ptif_rebound order by a;
+drop table ptif_rebound;
+
+-- A list partition can have values that are distinct but compare equal
+create table ptif_equal (a numeric) partition by list (a);
+create table ptif_equal1 partition of ptif_equal for values in (1.0, 1.00);
+create table ptif_equal2 partition of ptif_equal for values in (0.5, 2.0);
+insert into ptif_equal values (0.50), (1), (2);
+select tableoid::regclass, a from ptif_equal order by a;
+drop table ptif_equal;
+
+-- The memory for the bounds kept by a session is limited, and a table
+-- without partitions takes none
+\c -
+create table ptif_mem (a int) partition by list (a);
+insert into ptif_mem values (1);  -- error
+select count(*) from pg_backend_memory_contexts
+  where name like 'partition descriptor record%';
+drop table ptif_mem;
+do $$
+begin
+  for i in 1..60 loop
+    execute format('create table ptif_mem%s (a text) partition by list (a)', i);
+    execute format('create table ptif_mem%s_1 partition of ptif_mem%s for values in (%L)',
+                   i, i, repeat('x', 100000));
+    execute format('insert into ptif_mem%s values (repeat(%L, 100000))', i, 'x');
+    commit;
+  end loop;
+end $$;
+select count(*) > 1 as kept, sum(total_bytes) <= 4 * 1024 * 1024 as within_limit
+  from pg_backend_memory_contexts
+  where name = 'partition descriptor record';
+do $$
+begin
+  for i in 1..60 loop
+    execute format('drop table ptif_mem%s', i);
+  end loop;
+end $$;
