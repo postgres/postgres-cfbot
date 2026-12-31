@@ -1,9 +1,9 @@
 --
 -- A composite datum that is incompatible with the current definition of its
--- type can be stored in a table (nothing deforms it on the way in).  Logical
--- decoding of the transaction that stored it then fails, as the output plugin
--- deforms the row with the current descriptor, and the slot cannot advance
--- past that transaction.  This shows that behaviour.
+-- type is refused when it is stored.  If it were stored, logical decoding of
+-- the transaction that stored it would fail, as the output plugin deforms the
+-- row with the current descriptor, and the slot could not advance past that
+-- transaction.
 --
 
 -- predictability
@@ -16,7 +16,7 @@ CREATE TYPE ld_type AS (a bytea, i int);
 SELECT 'init' FROM pg_create_logical_replication_slot('regression_slot', 'test_decoding');
 
 -- Form a datum, alter the type underneath it in a later transaction, then
--- store the stale datum.
+-- try to store the stale datum.
 CREATE PROCEDURE ld_store() LANGUAGE plpgsql AS $$
 DECLARE v ld_type;
 BEGIN
@@ -29,19 +29,12 @@ BEGIN
 END $$;
 CALL ld_store();
 
--- Reading the stored datum fails ...
-SELECT (c).a FROM ld_tbl;
+-- Nothing was stored ...
+SELECT count(*) FROM ld_tbl;
 
--- ... and so does decoding the transaction that stored it.
-SELECT count(*) FROM pg_logical_slot_peek_changes('regression_slot', NULL, NULL, 'skip-empty-xacts', '1');
-
--- Fixing the row does not help: The change record is already in the WAL.
-UPDATE ld_tbl SET c = ROW('fixed', 2)::ld_type;
-SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'skip-empty-xacts', '1');
-
--- Advancing the slot past the transaction is the way out.
-SELECT pg_replication_slot_advance('regression_slot', pg_current_wal_lsn()) IS NOT NULL;
-SELECT count(*) FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'skip-empty-xacts', '1');
+-- ... and the slot keeps decoding, including rows stored afterwards.
+INSERT INTO ld_tbl VALUES (2, ROW('current', 2)::ld_type);
+SELECT data FROM pg_logical_slot_get_changes('regression_slot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');
 
 SELECT pg_drop_replication_slot('regression_slot');
 DROP TABLE ld_tbl;
