@@ -1410,6 +1410,40 @@ set_grouped_rel_pathlist(PlannerInfo *root, RelOptInfo *rel)
 
 
 /*
+ * is_or_expansion_append_rel
+ *		Identify whether add_paths_to_append_rel() is building OR-expansion
+ *		Append paths on a join relation rather than partitionwise-join paths.
+ *
+ * Normal appendrel callers (inheritance/partitioned base rels, partitionwise
+ * joins, partitionwise grouping) pass child rels with IS_OTHER_REL() true.
+ * OR-clause expansion passes synthetic RTE_SUBQUERY baserels on a join rel.
+ */
+static bool
+is_or_expansion_append_rel(RelOptInfo *rel, List *live_childrels)
+{
+	bool		is_or_expansion;
+
+	if (!IS_JOIN_REL(rel) || live_childrels == NIL)
+		return false;
+
+	is_or_expansion = !IS_OTHER_REL(linitial_node(RelOptInfo, live_childrels));
+
+#ifdef USE_ASSERT_CHECKING
+	foreach_node(RelOptInfo, childrel, live_childrels)
+	{
+		if (is_or_expansion)
+			Assert(childrel->reloptkind == RELOPT_BASEREL &&
+				   childrel->rtekind == RTE_SUBQUERY &&
+				   childrel->subroot != NULL);
+		else
+			Assert(IS_OTHER_REL(childrel));
+	}
+#endif
+
+	return is_or_expansion;
+}
+
+/*
  * add_paths_to_append_rel
  *		Generate paths for the given append relation given the set of non-dummy
  *		child rels.
@@ -1428,6 +1462,7 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 	AppendPathInput startup = {0};
 	AppendPathInput partial_only = {0};
 	AppendPathInput parallel_append = {0};
+	bool		is_or_expansion;
 	bool		unparameterized_valid = true;
 	bool		startup_valid = true;
 	bool		partial_only_valid = true;
@@ -1436,6 +1471,12 @@ add_paths_to_append_rel(PlannerInfo *root, RelOptInfo *rel,
 	List	   *all_child_outers = NIL;
 	ListCell   *l;
 	double		partial_rows = -1;
+
+	is_or_expansion = is_or_expansion_append_rel(rel, live_childrels);
+	unparameterized.is_or_expansion = is_or_expansion;
+	startup.is_or_expansion = is_or_expansion;
+	partial_only.is_or_expansion = is_or_expansion;
+	parallel_append.is_or_expansion = is_or_expansion;
 
 	/* If appropriate, consider parallel append */
 	parallel_append_valid = enable_parallel_append && rel->consider_parallel;

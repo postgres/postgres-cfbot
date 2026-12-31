@@ -41,6 +41,21 @@ typedef struct pgpa_planner_info
 	int			rid_array_size;
 
 	/*
+	 * Query pointer of the corresponding PlannerInfo (used for pointer
+	 * identity during planning to recognize synthetic RTE_SUBQUERY wrappers
+	 * for alternative subplans, such as OR-expansion arms).
+	 */
+	Query	   *parse;
+
+	/*
+	 * RTIs in this query level whose RTE_SUBQUERY entries wrap an alternative
+	 * PlannerInfo sharing our alternative_plan_name.  These wrappers are not
+	 * genuine scans of this proot and are ignored when classifying whether
+	 * this proot was chosen or emitting DO_NOT_SCAN advice for it.
+	 */
+	Bitmapset  *alternative_subquery_rtis;
+
+	/*
 	 * If has_rtoffset is true, then rtoffset is the offset required to align
 	 * RTIs for this query level with RTIs from the final, flattened
 	 * rangetable. If has_rtoffset is false, then this subquery's range table

@@ -221,6 +221,8 @@ pgpa_plan_walker(pgpa_plan_walker_context *walker, PlannedStmt *pstmt,
 			{
 				pgpa_identifier *rid = &discarded_proot->rid_array[rti - 1];
 
+				if (bms_is_member(rti, discarded_proot->alternative_subquery_rtis))
+					continue;
 				if (rid->alias_name != NULL)
 					walker->do_not_scan_identifiers =
 						lappend(walker->do_not_scan_identifiers, rid);
@@ -1369,6 +1371,8 @@ pgpa_classify_alternative_subplans(pgpa_plan_walker_context *walker,
 		{
 			for (int rti = 1; rti <= proot->rid_array_size; rti++)
 			{
+				if (bms_is_member(rti, proot->alternative_subquery_rtis))
+					continue;
 				if (proot->rid_array[rti - 1].alias_name != NULL &&
 					bms_is_member(proot->rtoffset + rti, all_scan_rtis))
 				{
