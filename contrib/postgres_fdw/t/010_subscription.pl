@@ -113,6 +113,106 @@ $result =
 is($result, qq(1073),
 	'check subscription after ALTER SUBSCRIPTION ... SERVER');
 
+# Verify that maybe_reread_subscription() does not lose a concurrent
+# subscription invalidation processed inside SubscriptionConninfo().
+#
+# First, block the apply worker on tab_ins while applying an INSERT so it
+# cannot call maybe_reread_subscription() yet.
+my $hold_tab = $node_subscriber->background_psql('postgres');
+$hold_tab->query_safe(
+	'BEGIN; LOCK TABLE tab_ins IN SHARE ROW EXCLUSIVE MODE;');
+$node_publisher->safe_psql('postgres',
+	'INSERT INTO tab_ins VALUES (1074, 1075)');
+$node_subscriber->poll_query_until(
+	'postgres', q{
+	SELECT EXISTS (
+		SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.relation = 'tab_ins'::regclass AND NOT l.granted
+		  AND a.backend_type = 'logical replication apply worker')
+}) or die 'timed out waiting for apply worker to wait on tab_ins';
+
+# Queue a FOREIGNSERVEROID invalidation without changing conninfo. This
+# triggers maybe_reread_subscription() on the next loop iteration and forces
+# SubscriptionConninfo() to open pg_foreign_server (syscache miss) without
+# causing a worker restart.
+$node_subscriber->safe_psql(
+	'postgres', q{
+	ALTER SERVER tap_server OPTIONS (ADD connect_timeout '30');
+	ALTER SERVER tap_server OPTIONS (DROP connect_timeout);
+});
+
+# Lock pg_foreign_server and unblock tab_ins so the worker finishes the
+# INSERT, calls maybe_reread_subscription(), reads pg_subscription, and
+# pauses on pg_foreign_server inside SubscriptionConninfo().
+my $hold_cat = $node_subscriber->background_psql('postgres');
+$hold_cat->query_safe(
+	'BEGIN; LOCK TABLE pg_catalog.pg_foreign_server IN ACCESS EXCLUSIVE MODE;'
+);
+$hold_tab->query_safe('ROLLBACK;');
+$hold_tab->quit;
+
+$node_subscriber->poll_query_until(
+	'postgres', q{
+	SELECT EXISTS (
+		SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.relation = 'pg_catalog.pg_foreign_server'::regclass
+		  AND NOT l.granted
+		  AND a.backend_type = 'logical replication apply worker')
+}) or die 'timed out waiting for apply worker in SubscriptionConninfo()';
+
+# Disable the subscription while the worker is between GetSubscription() and
+# the pg_foreign_server lookup, then release the catalog lock so opening
+# pg_foreign_server processes that invalidation.
+$node_subscriber->safe_psql('postgres', 'ALTER SUBSCRIPTION tap_sub DISABLE');
+$hold_cat->query_safe('COMMIT;');
+
+$node_subscriber->poll_query_until('postgres',
+	"SELECT count(*) = 0 FROM pg_stat_subscription WHERE subname = 'tap_sub' AND pid IS NOT NULL"
+) or die 'timed out waiting for apply worker to stop';
+$result =
+  $node_subscriber->safe_psql('postgres', 'SELECT MAX(a) FROM tab_ins');
+is($result, qq(1074),
+	'apply worker stopped after concurrent DISABLE during parameter reload');
+
+# Verify that InitializeLogRepWorker() does not miss a concurrent foreign
+# server invalidation during worker startup.
+#
+# Lock pg_user_mapping before re-enabling the subscription so the starting
+# worker reads pg_subscription and pg_foreign_server, then pauses on
+# pg_user_mapping inside SubscriptionConninfo().
+$hold_cat->query_safe(
+	'BEGIN; LOCK TABLE pg_catalog.pg_user_mapping IN ACCESS EXCLUSIVE MODE;');
+$node_subscriber->safe_psql('postgres', 'ALTER SUBSCRIPTION tap_sub ENABLE');
+
+$node_subscriber->poll_query_until(
+	'postgres', q{
+	SELECT EXISTS (
+		SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.relation = 'pg_catalog.pg_user_mapping'::regclass
+		  AND NOT l.granted
+		  AND a.backend_type = 'logical replication apply worker')
+}) or die 'timed out waiting for starting worker on pg_user_mapping';
+
+# Alter the already-read foreign server while the worker is paused, then
+# release pg_user_mapping so the invalidation is processed before startup
+# finishes.
+$node_subscriber->safe_psql('postgres',
+	"ALTER SERVER tap_server OPTIONS (ADD application_name 'tap_sub_updated')"
+);
+$hold_cat->query_safe('COMMIT;');
+$hold_cat->quit;
+
+$node_publisher->poll_query_until('postgres',
+	"SELECT count(*) = 1 FROM pg_stat_replication WHERE application_name = 'tap_sub_updated'"
+) or die 'timed out waiting for starting worker to pick up server change';
+pass('starting apply worker picked up concurrent foreign server change');
+
+$node_subscriber->safe_psql('postgres',
+	'ALTER SERVER tap_server OPTIONS (DROP application_name)');
+$node_publisher->poll_query_until('postgres',
+	"SELECT count(*) = 1 FROM pg_stat_replication WHERE application_name = 'tap_sub'"
+) or die 'timed out waiting for tap_sub to reconnect';
+
 # Check that REASSIGN OWNED processes a subscription only when run in the
 # database to which the subscription belongs.
 $node_subscriber->safe_psql(
