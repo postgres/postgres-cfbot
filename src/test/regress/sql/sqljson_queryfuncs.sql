@@ -625,3 +625,41 @@ SELECT JSON_VALUE(x, '$' RETURNING json) FROM (VALUES ('1'::json), ('null'), ('2
 SELECT JSON_VALUE(x, '$.a' RETURNING jsonb) FROM (VALUES ('{"a": 1}'::jsonb), ('{}'), ('{"a": 2}')) v(x);
 SELECT JSON_VALUE(x, 'strict $.a' RETURNING jsonb) FROM (VALUES ('{"a": 1}'::jsonb), ('[]'), ('{"a": 2}')) v(x);
 SELECT JSON_VALUE(x, '$' RETURNING jsonb) FROM (VALUES ('1'::jsonb), (NULL), ('2')) v(x);
+
+-- Dependencies and USAGE checks on RETURNING types and collations
+CREATE COLLATION queryfuncs_dep_coll FROM "C";
+CREATE DOMAIN queryfuncs_dep_dom AS text COLLATE queryfuncs_dep_coll;
+CREATE TYPE queryfuncs_dep_comp AS (a int, b text);
+CREATE TABLE queryfuncs_dep_tab (
+    js jsonb,
+    CONSTRAINT queryfuncs_dep_chk
+        CHECK (JSON_VALUE(js, '$.s' RETURNING queryfuncs_dep_dom) IS NOT NULL AND
+               JSON_QUERY(js, '$.c' RETURNING queryfuncs_dep_comp) IS NOT NULL)
+);
+CREATE INDEX queryfuncs_dep_idx ON queryfuncs_dep_tab
+    ((JSON_VALUE(js, '$.s' RETURNING queryfuncs_dep_dom) IS NOT NULL));
+CREATE VIEW queryfuncs_dep_view AS
+    SELECT 1 AS ok
+    WHERE JSON_VALUE(jsonb '{"s": "x"}', '$.s' RETURNING queryfuncs_dep_dom) IS NOT NULL
+      AND JSON_QUERY(jsonb '{"a": 1, "b": "x"}', '$' RETURNING queryfuncs_dep_comp) IS NOT NULL;
+
+-- should fail due to dependencies from constraint, index, and view
+DROP DOMAIN queryfuncs_dep_dom;
+DROP COLLATION queryfuncs_dep_coll;
+DROP TYPE queryfuncs_dep_comp;
+
+-- storing a RETURNING type reference requires USAGE privilege on the type
+REVOKE USAGE ON DOMAIN queryfuncs_dep_dom FROM PUBLIC;
+CREATE USER regress_sqljson_dep_user;
+SET SESSION AUTHORIZATION regress_sqljson_dep_user;
+CREATE VIEW queryfuncs_unpriv_view AS
+    SELECT 1 AS ok
+    WHERE JSON_VALUE(jsonb '{"s": "x"}', '$.s' RETURNING queryfuncs_dep_dom) IS NOT NULL;
+RESET SESSION AUTHORIZATION;
+DROP USER regress_sqljson_dep_user;
+
+DROP VIEW queryfuncs_dep_view;
+DROP TABLE queryfuncs_dep_tab;
+DROP DOMAIN queryfuncs_dep_dom;
+DROP COLLATION queryfuncs_dep_coll;
+DROP TYPE queryfuncs_dep_comp;

@@ -2327,6 +2327,24 @@ find_expr_references_walker(Node *node,
 		add_object_address(TypeRelationId, cd->resulttype, 0,
 						   context->addrs);
 	}
+	else if (IsA(node, JsonExpr))
+	{
+		JsonExpr   *jsexpr = (JsonExpr *) node;
+
+		/*
+		 * Since coercion to the RETURNING type is done at runtime without an
+		 * exposed cast expression, record a dependency on the RETURNING type
+		 * and collation directly.
+		 */
+		Assert(jsexpr->returning && OidIsValid(jsexpr->returning->typid));
+		add_object_address(TypeRelationId, jsexpr->returning->typid, 0,
+						   context->addrs);
+		if (OidIsValid(jsexpr->collation) &&
+			jsexpr->collation != DEFAULT_COLLATION_OID)
+			add_object_address(CollationRelationId, jsexpr->collation, 0,
+							   context->addrs);
+		/* fall through to examine arguments */
+	}
 	else if (IsA(node, NextValueExpr))
 	{
 		NextValueExpr *nve = (NextValueExpr *) node;
