@@ -94,6 +94,8 @@ typedef struct GroupByColInfo
 } GroupByColInfo;
 
 
+static List *remove_dependent_grouping_clauses(PlannerInfo *root,
+											   List *clauses);
 static bool is_partial_agg_memory_risky(PlannerInfo *root);
 static void create_agg_clause_infos(PlannerInfo *root);
 static void create_grouping_expr_infos(PlannerInfo *root);
@@ -370,6 +372,35 @@ add_vars_to_targetlist(PlannerInfo *root, List *vars,
 void
 remove_useless_groupby_columns(PlannerInfo *root)
 {
+	root->processed_groupClause =
+		remove_dependent_grouping_clauses(root, root->processed_groupClause);
+}
+
+/*
+ * remove_useless_distinct_columns
+ *		Like remove_useless_groupby_columns, but for a plain DISTINCT clause.
+ */
+void
+remove_useless_distinct_columns(PlannerInfo *root)
+{
+	/*
+	 * DISTINCT ON items are closely entwined with the ORDER BY clause, so
+	 * we'd better not meddle with them.
+	 */
+	if (!root->parse->hasDistinctOn)
+		root->processed_distinctClause =
+			remove_dependent_grouping_clauses(root,
+											  root->processed_distinctClause);
+}
+
+/*
+ * remove_dependent_grouping_clauses
+ *		Return 'clauses', a GROUP BY or DISTINCT list, without the items that
+ *		are functionally dependent on other items.
+ */
+static List *
+remove_dependent_grouping_clauses(PlannerInfo *root, List *clauses)
+{
 	Query	   *parse = root->parse;
 	Bitmapset **groupbyattnos;
 	List	  **groupbycols;
@@ -379,13 +410,16 @@ remove_useless_groupby_columns(PlannerInfo *root)
 	ListCell   *lc;
 	int			relid;
 
-	/* No chance to do anything if there are less than two GROUP BY items */
-	if (list_length(root->processed_groupClause) < 2)
-		return;
+	/* A single item cannot be redundant by functional dependency. */
+	if (list_length(clauses) < 2)
+		return clauses;
 
-	/* Don't fiddle with the GROUP BY clause if the query has grouping sets */
+	/*
+	 * Leave grouping sets alone.  Even for DISTINCT, the nulls introduced by
+	 * grouping sets can invalidate a functional dependency.
+	 */
 	if (parse->groupingSets)
-		return;
+		return clauses;
 
 	/*
 	 * Scan the GROUP BY clause to find GROUP BY items that are simple Vars.
@@ -398,7 +432,7 @@ remove_useless_groupby_columns(PlannerInfo *root)
 	 */
 	groupbyattnos = palloc0_array(Bitmapset *, list_length(parse->rtable) + 1);
 	groupbycols = palloc0_array(List *, list_length(parse->rtable) + 1);
-	foreach(lc, root->processed_groupClause)
+	foreach(lc, clauses)
 	{
 		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
 		TargetEntry *tle = get_sortgroupclause_tle(sgc, parse->targetList);
@@ -446,7 +480,7 @@ remove_useless_groupby_columns(PlannerInfo *root)
 	 * If so, nothing can be removed, so don't waste more effort trying.
 	 */
 	if (!tryremove)
-		return;
+		return clauses;
 
 	/*
 	 * Consider each relation and see if it is possible to remove some of its
@@ -611,7 +645,7 @@ remove_useless_groupby_columns(PlannerInfo *root)
 	{
 		List	   *new_groupby = NIL;
 
-		foreach(lc, root->processed_groupClause)
+		foreach(lc, clauses)
 		{
 			SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
 			TargetEntry *tle = get_sortgroupclause_tle(sgc, parse->targetList);
@@ -628,8 +662,10 @@ remove_useless_groupby_columns(PlannerInfo *root)
 				new_groupby = lappend(new_groupby, sgc);
 		}
 
-		root->processed_groupClause = new_groupby;
+		return new_groupby;
 	}
+
+	return clauses;
 }
 
 /*

@@ -555,7 +555,7 @@ select avg((select avg(a1.col1 order by (select avg(a2.col2) from tenk1 a3))
 from tenk1 a2(col2);
 
 --
--- Test removal of redundant GROUP BY columns
+-- Test removal of redundant GROUP BY and DISTINCT columns
 --
 
 create temp table t1 (a int, b int, c int, d int, primary key (a, b));
@@ -580,6 +580,82 @@ group by t1.a,t1.b,t1.c,t1.d,t2.x,t2.z;
 
 -- Cannot optimize when PK is deferrable
 explain (costs off) select * from t3 group by a,b,c;
+
+-- The join can produce duplicates, but hashing the primary key suffices.
+set enable_groupagg to off;
+explain (costs off) select distinct t1.* from t1 join t2 on t2.x = t1.a;
+
+-- The same (a,b) can have different values of c across grouping sets.
+insert into t1 values (1,2,3,4);
+select distinct a,b,c from t1 group by grouping sets ((a,b,c), (a,b))
+order by a,b,c;
+reset enable_groupagg;
+
+-- Removing xmin makes sort-based DISTINCT possible.
+set enable_hashagg to off;
+explain (costs off) select distinct a,b,xmin from t1;
+
+-- Sort only by the keys needed for DISTINCT and ORDER BY.
+set enable_indexscan to off;
+explain (costs off) select distinct * from t1;
+explain (costs off) select distinct * from t1 order by a,c,b;
+-- The removed column shares an EC with a key sorted the other way
+explain (costs off) select distinct * from t1 where b = c order by d,c desc,a;
+reset enable_indexscan;
+
+-- The primary key order suffices for Unique.  Sort only the distinct rows.
+explain (costs off)
+select distinct t1.* from t1, generate_series(1, 100) order by a,b,c;
+
+create temp table t4 (a int, b int, c int, primary key (b, a));
+insert into t4 values (1,1,5), (1,2,5), (1,3,4), (2,1,4);
+set enable_seqscan to off;
+-- ORDER BY uses c's direction for the shared EC.  Keep a for Unique.
+create index t4_c_a on t4 (c desc, a);
+explain (costs off) select distinct * from t4 where b = c order by c desc;
+drop index t4_c_a;
+
+-- Either direction for c keeps equal (a,b) pairs together.
+create index t4_a_c_b on t4 (a, c desc, b);
+explain (costs off)
+select distinct t4.* from t4, generate_series(1, 2) order by a;
+-- Unique must distinguish rows with the same (a, c) but different b.
+select distinct t4.* from t4, generate_series(1, 2) order by a,c desc,b;
+-- The final ORDER BY still requires ascending c.
+select distinct t4.* from t4, generate_series(1, 2) order by a,c,b;
+-- Preserve c's ordering for the window even without a top-level ORDER BY.
+explain (costs off)
+select a,b,count(*),row_number() over (order by a,c desc,b)
+from t4 group by a,b,c;
+-- Within each group c is constant, but i still needs to be sorted
+explain (costs off)
+select a,b,c,array_agg(i order by c,i desc)
+from t4, generate_series(1, 2) i group by a,b,c order by a,c desc,b;
+select a,b,c,array_agg(i order by c,i desc)
+from t4, generate_series(1, 2) i group by a,b,c order by a,c desc,b;
+-- Even a prefix of dependent columns alone can support incremental sort.
+create index t4_c on t4 (c);
+explain (costs off)
+select a,b,c,count(*) from t4 where c > 0 group by a,b,c order by c limit 1;
+reset enable_seqscan;
+drop table t4;
+
+-- The primary key order suffices for grouping before the final sort.
+explain (costs off)
+select a,b,c,count(*) from t1, generate_series(1, 100)
+group by a,b,c order by a,b,c;
+
+-- Follow ORDER BY through a removed column even with reordering off.
+set enable_indexscan to off;
+set enable_group_by_reordering to off;
+explain (costs off)
+select a,b,c,count(*) from t1 group by a,b,c order by c,a,b;
+reset enable_group_by_reordering;
+-- All remaining grouping keys are constant.
+explain (costs off)
+select a,b,c,count(*) from t1 where a = 1 and b = 2 group by a,b,c order by c;
+reset enable_hashagg;
+reset enable_indexscan;
 
 create temp table t1c () inherits (t1);
 

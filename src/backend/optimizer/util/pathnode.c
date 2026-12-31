@@ -3123,9 +3123,20 @@ create_agg_path(PlannerInfo *root,
 		 * these additional pathkeys off as those columns are unavailable
 		 * above the aggregate node.
 		 */
-		if (list_length(subpath->pathkeys) > root->num_groupby_pathkeys)
+		int			numkeys = root->num_groupby_pathkeys;
+
+		/*
+		 * A removed GROUP BY item is still in the target list and is constant
+		 * within each group.  Keep its pathkey too, e.g., for a window
+		 * function above the Agg.  Eager aggregation uses its own grouping
+		 * keys.
+		 */
+		if (IS_UPPER_REL(rel) && root->group_dependent_ecs != NIL)
+			numkeys = count_leading_group_pathkeys(root, subpath->pathkeys);
+
+		if (list_length(subpath->pathkeys) > numkeys)
 			pathnode->path.pathkeys = list_copy_head(subpath->pathkeys,
-													 root->num_groupby_pathkeys);
+													 numkeys);
 		else
 			pathnode->path.pathkeys = subpath->pathkeys;	/* preserves order */
 	}
