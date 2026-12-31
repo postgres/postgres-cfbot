@@ -4527,6 +4527,7 @@ xl_smgr_create
 xl_smgr_truncate
 xl_standby_lock
 xl_standby_locks
+xl_standby_snapshot_conflict
 xl_tblspc_create_rec
 xl_tblspc_drop_rec
 xl_testcustomrmgrs_message

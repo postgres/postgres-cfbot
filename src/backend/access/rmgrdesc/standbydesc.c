@@ -73,6 +73,16 @@ standby_desc(StringInfo buf, XLogReaderState *record)
 								   xlrec->dbId, xlrec->tsId,
 								   xlrec->relcacheInitFileInval);
 	}
+	else if (info == XLOG_STANDBY_SNAPSHOT_CONFLICT)
+	{
+		xl_standby_snapshot_conflict *xlrec = (xl_standby_snapshot_conflict *) rec;
+
+		appendStringInfo(buf, "rel: %u/%u/%u, snapshotConflictHorizon: %u, isCatalogRel: %c",
+						 xlrec->locator.spcOid, xlrec->locator.dbOid,
+						 xlrec->locator.relNumber,
+						 xlrec->snapshotConflictHorizon,
+						 xlrec->isCatalogRel ? 'T' : 'F');
+	}
 }
 
 const char *
@@ -90,6 +100,9 @@ standby_identify(uint8 info)
 			break;
 		case XLOG_INVALIDATIONS:
 			id = "INVALIDATIONS";
+			break;
+		case XLOG_STANDBY_SNAPSHOT_CONFLICT:
+			id = "SNAPSHOT_CONFLICT";
 			break;
 	}
 

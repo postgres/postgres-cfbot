@@ -7652,11 +7652,14 @@ heap_freeze_prepared_tuples(Buffer buffer, HeapTupleFreeze *tuples, int ntuples)
  *		Freeze tuple in place, without WAL logging.
  *
  * Useful for callers like CLUSTER that perform their own WAL logging.
+ * *snapshotConflictHorizon is advanced to the newest xid that freezing made
+ * visible to all, for the caller's own snapshot conflict.
  */
 bool
 heap_freeze_tuple(HeapTupleHeader tuple,
 				  TransactionId relfrozenxid, TransactionId relminmxid,
-				  TransactionId FreezeLimit, TransactionId MultiXactCutoff)
+				  TransactionId FreezeLimit, TransactionId MultiXactCutoff,
+				  TransactionId *snapshotConflictHorizon)
 {
 	HeapTupleFreeze frz;
 	bool		do_freeze;
@@ -7687,7 +7690,12 @@ heap_freeze_tuple(HeapTupleHeader tuple,
 	 */
 
 	if (do_freeze)
+	{
 		heap_execute_freeze_tuple(tuple, &frz);
+		if (TransactionIdFollows(pagefrz.FreezePageConflictXid,
+								 *snapshotConflictHorizon))
+			*snapshotConflictHorizon = pagefrz.FreezePageConflictXid;
+	}
 	return do_freeze;
 }
 

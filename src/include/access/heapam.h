@@ -420,7 +420,8 @@ extern void heap_freeze_prepared_tuples(Buffer buffer,
 										HeapTupleFreeze *tuples, int ntuples);
 extern bool heap_freeze_tuple(HeapTupleHeader tuple,
 							  TransactionId relfrozenxid, TransactionId relminmxid,
-							  TransactionId FreezeLimit, TransactionId MultiXactCutoff);
+							  TransactionId FreezeLimit, TransactionId MultiXactCutoff,
+							  TransactionId *snapshotConflictHorizon);
 extern bool heap_tuple_should_freeze(HeapTupleHeader tuple,
 									 const VacuumCutoffs *cutoffs,
 									 TransactionId *NoFreezePageRelfrozenXid,

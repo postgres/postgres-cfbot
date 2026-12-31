@@ -120,6 +120,7 @@
 #include "storage/bulk_write.h"
 #include "storage/fd.h"
 #include "storage/procarray.h"
+#include "storage/standby.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/wait_event.h"
@@ -144,6 +145,9 @@ typedef struct RewriteStateData
 									 * for logical rewrites */
 	MultiXactId rs_cutoff_multi;	/* MultiXactId that will be used as cutoff
 									 * point for multixacts */
+	TransactionId rs_conflict_xid;	/* newest xid a standby snapshot must see
+									 * as committed, given the tuples left out
+									 * or frozen so far */
 	MemoryContext rs_cxt;		/* for hash tables and entries and tuples in
 								 * them */
 	XLogRecPtr	rs_begin_lsn;	/* XLogInsertLsn when starting the rewrite */
@@ -260,6 +264,7 @@ begin_heap_rewrite(Relation old_heap, Relation new_heap, TransactionId oldest_xm
 	state->rs_oldest_xmin = oldest_xmin;
 	state->rs_freeze_xid = freeze_xid;
 	state->rs_cutoff_multi = cutoff_multi;
+	state->rs_conflict_xid = InvalidTransactionId;
 	state->rs_cxt = rw_cxt;
 	state->rs_bulkstate = smgr_bulk_start_rel(new_heap, MAIN_FORKNUM);
 
@@ -321,6 +326,18 @@ end_heap_rewrite(RewriteState state)
 
 	smgr_bulk_finish(state->rs_bulkstate);
 
+	/*
+	 * Log the conflict horizon for tuples we left out or froze, so that a
+	 * standby snapshot that still needs a left-out tuple, or does not yet see
+	 * a frozen one, conflicts with the rewrite before the new heap replaces
+	 * the old one.  Name the new relfilenumber, since that is the one the
+	 * table keeps.
+	 */
+	if (RelationNeedsWAL(state->rs_old_rel))
+		LogStandbySnapshotConflict(state->rs_conflict_xid,
+								   RelationIsAccessibleInLogicalDecoding(state->rs_old_rel),
+								   state->rs_new_rel->rd_locator);
+
 	logical_end_heap_rewrite(state);
 
 	/* Deleting the context frees everything */
@@ -373,7 +390,8 @@ rewrite_heap_tuple(RewriteState state,
 					  state->rs_old_rel->rd_rel->relfrozenxid,
 					  state->rs_old_rel->rd_rel->relminmxid,
 					  state->rs_freeze_xid,
-					  state->rs_cutoff_multi);
+					  state->rs_cutoff_multi,
+					  &state->rs_conflict_xid);
 
 	/*
 	 * Invalid ctid means that ctid should point to the tuple itself. We'll
@@ -544,7 +562,8 @@ rewrite_heap_tuple(RewriteState state,
 /*
  * Register a dead tuple with an ongoing rewrite. Dead tuples are not
  * copied to the new table, but we still make note of them so that we
- * can release some resources earlier.
+ * can release some resources earlier, and so that end_heap_rewrite can
+ * log a conflict horizon that covers them.
  *
  * Returns true if a tuple was removed from the unresolved_tups table.
  * This indicates that that tuple, previously thought to be "recently dead",
@@ -572,6 +591,10 @@ rewrite_heap_dead_tuple(RewriteState state, HeapTuple old_tuple)
 	TidHashKey	hashkey;
 	bool		found;
 
+	/* A standby snapshot might still see the tuple we leave out */
+	HeapTupleHeaderAdvanceConflictHorizon(old_tuple->t_data,
+										  &state->rs_conflict_xid);
+
 	memset(&hashkey, 0, sizeof(hashkey));
 	hashkey.xmin = HeapTupleHeaderGetXmin(old_tuple->t_data);
 	hashkey.tid = old_tuple->t_self;
@@ -581,6 +604,9 @@ rewrite_heap_dead_tuple(RewriteState state, HeapTuple old_tuple)
 
 	if (unresolved != NULL)
 	{
+		HeapTupleHeaderAdvanceConflictHorizon(unresolved->tuple->t_data,
+											  &state->rs_conflict_xid);
+
 		/* Need to free the contained tuple as well as the hashtable entry */
 		heap_freetuple(unresolved->tuple);
 		hash_search(state->rs_unresolved_tups, &hashkey,

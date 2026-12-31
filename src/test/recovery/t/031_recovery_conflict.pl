@@ -160,6 +160,82 @@ $psql_standby->reconnect_and_clear();
 check_conflict_stat("snapshot");
 
 
+## No conflict: a hash bucket split keeps index entries marked dead
+$sect = "hash bucket split";
+
+# fillfactor 10 makes the last INSERT below split the bucket
+$node_primary->safe_psql(
+	$test_db,
+	qq[
+	CREATE TABLE test_hash(a int);
+	INSERT INTO test_hash SELECT generate_series(1, 80);
+	ANALYZE test_hash;
+	CREATE INDEX ON test_hash USING hash (a) WITH (fillfactor = 10);
+	]);
+$node_primary->wait_for_replay_catchup($node_standby);
+
+my $hash_query = qq[
+	SET enable_seqscan = off;
+	SET enable_bitmapscan = off;
+	SELECT a FROM test_hash WHERE a = 1;
+	];
+$psql_standby->query_safe(
+	"BEGIN ISOLATION LEVEL REPEATABLE READ; $hash_query");
+$node_primary->safe_psql(
+	$test_db, qq[
+	DELETE FROM test_hash WHERE a = 1;
+	$hash_query
+	INSERT INTO test_hash VALUES (81);
+	]);
+$node_primary->wait_for_replay_catchup($node_standby);
+
+like($psql_standby->query_safe($hash_query),
+	qr/^1$/m, "$sect: row still found through the index");
+$psql_standby->query_safe("COMMIT; RESET ALL;");
+
+
+## RECOVERY CONFLICT 2b: Snapshot conflict in index build and table rewrite
+foreach my $cmd ("CREATE INDEX ON $table1(a)", "VACUUM FULL $table1")
+{
+	$sect = "snapshot conflict ($cmd)";
+	$expected_conflicts++;
+
+	$psql_standby->query_safe(
+		"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;");
+	$node_primary->safe_psql($test_db,
+		"DELETE FROM $table1 WHERE a = (SELECT max(a) FROM $table1);");
+	$node_primary->safe_psql($test_db, $cmd);
+	$node_primary->wait_for_replay_catchup($node_standby);
+
+	check_conflict_log(
+		"User query might have needed to see row versions that must be removed"
+	);
+	$psql_standby->reconnect_and_clear();
+}
+
+# CREATE INDEX CONCURRENTLY needs the conflict even with feedback
+$sect = "snapshot conflict (CREATE INDEX CONCURRENTLY)";
+$expected_conflicts++;
+
+$node_standby->append_conf('postgresql.conf', 'hot_standby_feedback = on');
+$node_standby->reload;
+$psql_standby->query_safe(
+	"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;");
+$node_primary->poll_query_until($test_db,
+	"SELECT backend_xmin IS NOT NULL FROM pg_stat_replication");
+$node_primary->safe_psql($test_db,
+	"DELETE FROM $table1 WHERE a = (SELECT max(a) FROM $table1);");
+$node_primary->safe_psql($test_db,
+	"CREATE INDEX CONCURRENTLY ON $table1(a)");
+$node_primary->wait_for_replay_catchup($node_standby);
+
+check_conflict_log(
+	"User query might have needed to see row versions that must be removed");
+$psql_standby->reconnect_and_clear();
+$node_standby->append_conf('postgresql.conf', 'hot_standby_feedback = off');
+$node_standby->reload;
+
+
 ## RECOVERY CONFLICT 3: Lock conflict
 $sect = "lock conflict";
 $expected_conflicts++;

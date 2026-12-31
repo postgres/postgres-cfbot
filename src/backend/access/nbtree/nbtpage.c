@@ -927,7 +927,6 @@ _bt_allocbuf(Relation rel, Relation heaprel)
 					 * Hot Standby.  See record REDO routine comments.
 					 */
 					xlrec_reuse.locator = rel->rd_locator;
-					xlrec_reuse.block = blkno;
 					xlrec_reuse.snapshotConflictHorizon = BTPageGetDeleteXid(page);
 					xlrec_reuse.isCatalogRel =
 						RelationIsAccessibleInLogicalDecoding(heaprel);
