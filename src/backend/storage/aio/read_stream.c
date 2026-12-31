@@ -193,6 +193,38 @@ block_range_read_stream_cb(ReadStream *stream,
 }
 
 /*
+ * General-use ReadStreamBlockNumberCB for block range scans.  Loops over the
+ * blocks [last_inclusive, current_blocknum].  Never store InvalidBlockNumber
+ * in last_inclusive: that is used as stop condition.
+ */
+BlockNumber
+block_range_read_stream_bw_cb(ReadStream *stream,
+							  void *callback_private_data,
+							  void *per_buffer_data)
+{
+	BlockRangeReadStreamBackwardPrivate *p = callback_private_data;
+
+	Assert(p->current_blocknum != InvalidBlockNumber ||
+		   p->last_inclusive != InvalidBlockNumber);
+
+	/*
+	 * Once we reach the final block, adjust the final position to
+	 * InvalidBlockNumber to break the loop.
+	 */
+	if (p->current_blocknum == p->last_inclusive)
+	{
+		p->last_inclusive = InvalidBlockNumber;
+		return p->current_blocknum;
+	}
+
+	/*  */
+	if (p->current_blocknum > p->last_inclusive)
+		return --p->current_blocknum;
+
+	return InvalidBlockNumber;
+}
+
+/*
  * Update stream stats with current pinned buffer depth.
  *
  * Called once per buffer returned to the consumer in read_stream_next_buffer().
