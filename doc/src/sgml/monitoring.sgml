@@ -564,6 +564,15 @@ postgres   27093  0.0  0.0  30096  2752 ?        Ss   11:34   0:00 postgres: ser
      </row>
 
      <row>
+      <entry><structname>pg_stat_toast_dictionary</structname><indexterm><primary>pg_stat_toast_dictionary</primary></indexterm></entry>
+      <entry>One row only, showing statistics about the use of TOAST
+       compression dictionaries.  See
+       <link linkend="monitoring-pg-stat-toast-dictionary-view">
+       <structname>pg_stat_toast_dictionary</structname></link> for details.
+      </entry>
+     </row>
+
+     <row>
       <entry><structname>pg_stat_wal</structname><indexterm><primary>pg_stat_wal</primary></indexterm></entry>
       <entry>One row only, showing statistics about WAL activity. See
        <link linkend="monitoring-pg-stat-wal-view">
@@ -4012,6 +4021,150 @@ description | Waiting for a newly initialized WAL file to reach durable storage
 
 </sect2>
 
+ <sect2 id="monitoring-pg-stat-toast-dictionary-view">
+  <title><structname>pg_stat_toast_dictionary</structname></title>
+
+  <indexterm>
+   <primary>pg_stat_toast_dictionary</primary>
+  </indexterm>
+
+  <para>
+   The <structname>pg_stat_toast_dictionary</structname> view will always
+   have a single row, containing cluster-wide data about the use of the
+   compression dictionaries of the <literal>zstd_dict</literal> and
+   <literal>lz4_dict</literal> TOAST compression methods (see
+   <link linkend="catalog-pg-toast-dictionary"><structname>pg_toast_dictionary</structname></link>).
+   For the values of a table compressed with each of its dictionaries, see
+   <function>pg_toast_dictionary_usage</function>.
+  </para>
+
+  <table id="pg-stat-toast-dictionary-view" xreflabel="pg_stat_toast_dictionary">
+   <title><structname>pg_stat_toast_dictionary</structname> View</title>
+   <tgroup cols="1">
+    <thead>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       Column Type
+      </para>
+      <para>
+       Description
+      </para></entry>
+     </row>
+    </thead>
+
+    <tbody>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>compressed</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of values compressed with a compression dictionary
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>compress_skipped</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of values of a column using the <literal>zstd_dict</literal>
+       or <literal>lz4_dict</literal> compression method that were
+       compressed without a dictionary, with plain <literal>zstd</literal>
+       or <literal>lz4</literal>, because the column had no dictionary
+       that could be used yet: none was trained, or only one trained by the
+       current transaction, which is used once that transaction has
+       committed
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>decompressed</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of values decompressed with a compression dictionary, whole or
+       in part
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>contained</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of values compressed with a dictionary that were decompressed
+       when stored into a table, because the column they were stored into
+       may not keep them compressed with that dictionary: a column other
+       than the one owning the dictionary, or a dictionary that is not the
+       column's current one when the table is rewritten.  These are also
+       counted in <structfield>decompressed</structfield>
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>cache_hits</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of times a backend found a compression dictionary in its cache
+       of prepared dictionaries
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>cache_misses</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of times a backend did not find a compression dictionary in
+       its cache, and read it from the catalog and prepared it
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>dicts_trained</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of dictionaries installed by
+       <function>pg_train_toast_dictionary</function>
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>dicts_retired</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of dictionaries marked retired by a rewrite or truncation of
+       their table
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>dicts_deleted</structfield> <type>bigint</type>
+      </para>
+      <para>
+       Number of retired dictionaries deleted by a later rewrite or
+       truncation of their table
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>stats_reset</structfield> <type>timestamp with time zone</type>
+      </para>
+      <para>
+       Time at which these statistics were last reset
+      </para></entry>
+     </row>
+    </tbody>
+   </tgroup>
+  </table>
+
+ </sect2>
+
  <sect2 id="monitoring-pg-stat-database-view">
   <title><structname>pg_stat_database</structname></title>
 
@@ -6044,6 +6197,12 @@ description | Waiting for a newly initialized WAL file to reach durable storage
          <para>
           <literal>slru</literal>: Reset all the counters shown in the
           <structname>pg_stat_slru</structname> view.
+         </para>
+        </listitem>
+        <listitem>
+         <para>
+          <literal>toast_dictionary</literal>: Reset all the counters shown
+          in the <structname>pg_stat_toast_dictionary</structname> view.
          </para>
         </listitem>
         <listitem>

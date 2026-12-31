@@ -496,6 +496,13 @@ typedef struct PgStatShared_Wal
 	PgStat_WalStats stats;
 } PgStatShared_Wal;
 
+typedef struct PgStatShared_ToastDict
+{
+	/* lock protects ->stats */
+	LWLock		lock;
+	PgStat_ToastDictStats stats;
+} PgStatShared_ToastDict;
+
 
 
 /* ----------
@@ -598,6 +605,7 @@ typedef struct PgStat_ShmemControl
 	PgStatShared_Lock lock;
 	PgStatShared_SLRU slru;
 	PgStatShared_Wal wal;
+	PgStatShared_ToastDict toast_dict;
 
 	/*
 	 * Custom stats data with fixed-numbered objects, indexed by (PgStat_Kind
@@ -633,6 +641,8 @@ typedef struct PgStat_Snapshot
 	PgStat_SLRUStats slru[SLRU_NUM_ELEMENTS];
 
 	PgStat_WalStats wal;
+
+	PgStat_ToastDictStats toast_dict;
 
 	/*
 	 * Data in snapshot for custom fixed-numbered statistics, indexed by
@@ -869,6 +879,16 @@ extern bool pgstat_slru_flush_cb(bool nowait);
 extern void pgstat_slru_init_shmem_cb(void *stats);
 extern void pgstat_slru_reset_all_cb(TimestampTz ts);
 extern void pgstat_slru_snapshot_cb(void);
+
+
+/*
+ * Functions in pgstat_toast_dict.c
+ */
+
+extern bool pgstat_toast_dict_flush_cb(bool nowait);
+extern void pgstat_toast_dict_init_shmem_cb(void *stats);
+extern void pgstat_toast_dict_reset_all_cb(TimestampTz ts);
+extern void pgstat_toast_dict_snapshot_cb(void);
 
 
 /*
