@@ -1015,8 +1015,19 @@ ReplicationSlotAlter(const char *name, const bool *failover,
 
 	if (two_phase && MyReplicationSlot->data.two_phase != *two_phase)
 	{
+		Assert(!*two_phase ||
+			   XLogRecPtrIsValid(MyReplicationSlot->data.confirmed_flush));
+
+		/*
+		 * Record the LSN from which two-phase decoding is enabled so that
+		 * transactions prepared before this point are decoded and sent at
+		 * COMMIT PREPARED (see ReorderBufferFinishPrepared). Clear it when
+		 * two-phase decoding is disabled.
+		 */
 		SpinLockAcquire(&MyReplicationSlot->mutex);
 		MyReplicationSlot->data.two_phase = *two_phase;
+		MyReplicationSlot->data.two_phase_at = *two_phase ?
+			MyReplicationSlot->data.confirmed_flush : InvalidXLogRecPtr;
 		SpinLockRelease(&MyReplicationSlot->mutex);
 
 		update_slot = true;

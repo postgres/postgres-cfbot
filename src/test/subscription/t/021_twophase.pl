@@ -530,6 +530,72 @@ $result = $node_subscriber->safe_psql('postgres',
 );
 is($result, qq(e), 'two-phase should be enabled');
 
+###############################
+# Verify that enabling two_phase via ALTER_REPLICATION_SLOT updates
+# two_phase_at so transactions prepared beforehand replicate on commit.
+###############################
+
+# Disable two_phase on the subscription and its slot
+$node_subscriber->safe_psql('postgres',
+	"ALTER SUBSCRIPTION tap_sub_copy DISABLE;");
+$node_subscriber->poll_query_until(
+	'postgres', q{
+	SELECT count(*) = 0 FROM pg_stat_activity
+	WHERE backend_type LIKE 'logical replication%worker';
+}) or die "Timed out while waiting for logical replication workers to stop";
+$node_subscriber->safe_psql(
+	'postgres', q{
+	ALTER SUBSCRIPTION tap_sub_copy SET (two_phase = false);
+	ALTER SUBSCRIPTION tap_sub_copy ENABLE;
+});
+
+# Prepare a transaction while two_phase is disabled and wait for catchup
+$node_publisher->safe_psql(
+	'postgres', q{
+	BEGIN;
+	INSERT INTO tab_copy VALUES (101);
+	PREPARE TRANSACTION 'gid_alter_slot';
+});
+$node_publisher->wait_for_catchup($appname_copy);
+
+# Disable the subscription and enable two_phase directly on the slot
+$node_subscriber->safe_psql('postgres',
+	"ALTER SUBSCRIPTION tap_sub_copy DISABLE;");
+$node_subscriber->poll_query_until(
+	'postgres', q{
+	SELECT count(*) = 0 FROM pg_stat_activity
+	WHERE backend_type LIKE 'logical replication%worker';
+}) or die "Timed out while waiting for logical replication workers to stop";
+
+$node_publisher->safe_psql(
+	'postgres',
+	"ALTER_REPLICATION_SLOT tap_sub_copy (TWO_PHASE true);",
+	replication => 'database');
+
+# Confirm that two_phase_at is updated to confirmed_flush_lsn
+$result = $node_publisher->safe_psql(
+	'postgres', q{
+	SELECT two_phase, two_phase_at = confirmed_flush_lsn
+	FROM pg_replication_slots WHERE slot_name = 'tap_sub_copy';
+});
+is($result, qq(t|t),
+	'two_phase_at is updated by ALTER_REPLICATION_SLOT');
+
+# Enable two_phase on the subscription, commit the prepared transaction, and
+# verify that its changes are replicated
+$node_subscriber->safe_psql(
+	'postgres', q{
+	ALTER SUBSCRIPTION tap_sub_copy SET (two_phase = true);
+	ALTER SUBSCRIPTION tap_sub_copy ENABLE;
+});
+$node_publisher->safe_psql('postgres', "COMMIT PREPARED 'gid_alter_slot';");
+$node_publisher->wait_for_catchup($appname_copy);
+
+$result =
+  $node_subscriber->safe_psql('postgres', "SELECT count(*) FROM tab_copy;");
+is($result, qq(4),
+	'prepared transaction replicated after ALTER_REPLICATION_SLOT');
+
 $node_subscriber->safe_psql('postgres', "DROP SUBSCRIPTION tap_sub_copy;");
 $node_publisher->safe_psql('postgres', "DROP PUBLICATION tap_pub_copy;");
 
