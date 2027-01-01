@@ -458,7 +458,8 @@ static Datum populate_record_field(ColumnIOData *col, Oid typid, int32 typmod,
 								   JsValue *jsv, bool *isnull, Node *escontext,
 								   bool omit_scalar_quotes);
 static RecordIOData *allocate_record_info(MemoryContext mcxt, int ncolumns);
-static bool JsObjectGetField(JsObject *obj, char *field, JsValue *jsv);
+static bool JsObjectGetField(JsObject *obj, char *field, JsValue *jsv,
+							 JsonbValue *jbvbuf);
 static void populate_recordset_record(PopulateRecordsetState *state, JsObject *obj);
 static bool populate_array_json(PopulateArrayContext *ctx, const char *json, int len);
 static bool populate_array_dim_jsonb(PopulateArrayContext *ctx, JsonbValue *jbv,
@@ -3123,14 +3124,14 @@ populate_scalar(ScalarIOData *io, Oid typid, int32 typmod, JsValue *jsv,
 				bool *isnull, Node *escontext, bool omit_quotes)
 {
 	Datum		res;
-	char	   *str = NULL;
-	const char *json = NULL;
+	char	   *str = NULL;		/* temporary buffer, if needed */
+	const char *input = NULL;	/* borrowed C string */
 
 	if (jsv->is_json)
 	{
+		const char *json = jsv->val.json.str;
 		int			len = jsv->val.json.len;
 
-		json = jsv->val.json.str;
 		Assert(json);
 
 		/* If converting to json/jsonb, make string into valid JSON literal */
@@ -3156,21 +3157,32 @@ populate_scalar(ScalarIOData *io, Oid typid, int32 typmod, JsValue *jsv,
 		else
 		{
 			/* string is already NUL-terminated */
-			str = unconstify(char *, json);
+			input = json;
 		}
 	}
 	else
 	{
 		JsonbValue *jbv = jsv->val.jsonb;
 
+		/* Unconstrained varchar and bpchar accept the same bytes as text. */
+		if ((jbv->type == jbvString || jbv->type == jbvBool) &&
+			(typid == TEXTOID ||
+			 (typmod == -1 && (typid == VARCHAROID || typid == BPCHAROID))))
+			return PointerGetDatum(JsonbValueAsText(jbv));
+
 		if (jbv->type == jbvString && omit_quotes)
-			str = pnstrdup(jbv->val.string.val, jbv->val.string.len);
+		{
+			/* json_populate_type() got a C string from JsonbUnquote(). */
+			input = jbv->val.string.val;
+		}
 		else if (typid == JSONBOID)
 		{
 			Jsonb	   *jsonb = JsonbValueToJsonb(jbv); /* directly use jsonb */
 
 			return JsonbPGetDatum(jsonb);
 		}
+		else if (jbv->type == jbvBool)
+			input = jbv->val.boolean ? "true" : "false";
 		/* convert jsonb to string for typio call */
 		else if (typid == JSONOID && jbv->type != jbvBinary)
 		{
@@ -3179,32 +3191,37 @@ populate_scalar(ScalarIOData *io, Oid typid, int32 typmod, JsValue *jsv,
 			 * to json string, preserving quotes around top-level strings.
 			 */
 			Jsonb	   *jsonb = JsonbValueToJsonb(jbv);
+			StringInfoData buf;
 
-			str = JsonbToCString(NULL, &jsonb->root, VARSIZE(jsonb));
+			initStringInfo(&buf);
+			str = JsonbToCString(&buf, &jsonb->root, VARSIZE(jsonb));
 		}
 		else if (jbv->type == jbvString)	/* quotes are stripped */
 			str = pnstrdup(jbv->val.string.val, jbv->val.string.len);
-		else if (jbv->type == jbvBool)
-			str = pstrdup(jbv->val.boolean ? "true" : "false");
 		else if (jbv->type == jbvNumeric)
 			str = DatumGetCString(DirectFunctionCall1(numeric_out,
 													  PointerGetDatum(jbv->val.numeric)));
 		else if (jbv->type == jbvBinary)
-			str = JsonbToCString(NULL, jbv->val.binary.data,
+		{
+			StringInfoData buf;
+
+			initStringInfo(&buf);
+			str = JsonbToCString(&buf, jbv->val.binary.data,
 								 jbv->val.binary.len);
+		}
 		else
 			elog(ERROR, "unrecognized jsonb type: %d", (int) jbv->type);
 	}
 
-	if (!InputFunctionCallSafe(&io->typiofunc, str, io->typioparam, typmod,
-							   escontext, &res))
+	if (!InputFunctionCallSafe(&io->typiofunc, str ? str : input,
+							   io->typioparam, typmod, escontext, &res))
 	{
 		res = (Datum) 0;
 		*isnull = true;
 	}
 
 	/* free temporary buffer */
-	if (str != json)
+	if (str)
 		pfree(str);
 
 	return res;
@@ -3496,8 +3513,9 @@ allocate_record_info(MemoryContext mcxt, int ncolumns)
 	return data;
 }
 
+/* For a jsonb hit, jsv->val.jsonb points to the caller's jbvbuf. */
 static bool
-JsObjectGetField(JsObject *obj, char *field, JsValue *jsv)
+JsObjectGetField(JsObject *obj, char *field, JsValue *jsv, JsonbValue *jbvbuf)
 {
 	jsv->is_json = obj->is_json;
 
@@ -3517,7 +3535,7 @@ JsObjectGetField(JsObject *obj, char *field, JsValue *jsv)
 	{
 		jsv->val.jsonb = !obj->val.jsonb_cont ? NULL :
 			getKeyJsonValueFromContainer(obj->val.jsonb_cont, field, strlen(field),
-										 NULL);
+										 jbvbuf);
 
 		return jsv->val.jsonb != NULL;
 	}
@@ -3603,6 +3621,7 @@ populate_record(TupleDesc tupdesc,
 		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
 		char	   *colname = NameStr(att->attname);
 		JsValue		field = {0};
+		JsonbValue	fieldbuf;
 		bool		found;
 
 		/* Ignore dropped columns in datatype */
@@ -3612,7 +3631,7 @@ populate_record(TupleDesc tupdesc,
 			continue;
 		}
 
-		found = JsObjectGetField(obj, colname, &field);
+		found = JsObjectGetField(obj, colname, &field, &fieldbuf);
 
 		/*
 		 * we can't just skip here if the key wasn't found since we might have
