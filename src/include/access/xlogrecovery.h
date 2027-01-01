@@ -61,21 +61,49 @@ typedef enum RecoveryPauseState
 } RecoveryPauseState;
 
 /*
+ * Bits for recovery state flags, used in localRecoveryFlags (startup
+ * process only) and in XLogRecoveryCtlData->sharedRecoveryFlags (shared
+ * memory, protected by info_lck).
+ *
+ * RCV_HOT_STANDBY_ACTIVE and RCV_PROMOTE_IS_TRIGGERED are shared-memory
+ * states.  Each process keeps a local copy of them in localRecoveryFlags;
+ * there, a clear bit means "not known, need to check the shared state",
+ * not "false".
+ *
+ * The remaining bits describe the recovery configuration decided in
+ * InitWalRecovery(), which runs in the startup process only:
+ *
+ * When RCV_ARCHIVE_RECOVERY_REQUESTED is set, archive recovery was
+ * requested, i.e. signal files were present.  When RCV_IN_ARCHIVE_RECOVERY
+ * is set, we are currently recovering using offline XLOG archives.  When
+ * RCV_ARCHIVE_RECOVERY_REQUESTED is set, but RCV_IN_ARCHIVE_RECOVERY is
+ * not, we're currently performing crash recovery using only XLOG files in
+ * pg_wal, but will switch to using offline XLOG archives as soon as we
+ * reach the end of WAL in pg_wal.
+ *
+ * When RCV_STANDBY_MODE_REQUESTED is set, standby mode was requested,
+ * i.e. a standby signal file was present.  When RCV_IN_STANDBY_MODE is
+ * set, we are currently in standby mode.  These two work similarly to
+ * RCV_ARCHIVE_RECOVERY_REQUESTED and RCV_IN_ARCHIVE_RECOVERY.
+ */
+#define RCV_HOT_STANDBY_ACTIVE			0x01
+#define RCV_PROMOTE_IS_TRIGGERED		0x02
+#define RCV_ARCHIVE_RECOVERY_REQUESTED	0x04
+#define RCV_IN_ARCHIVE_RECOVERY			0x08
+#define RCV_STANDBY_MODE_REQUESTED		0x10
+#define RCV_IN_STANDBY_MODE				0x20
+
+/*
  * Shared-memory state for WAL recovery.
  */
 typedef struct XLogRecoveryCtlData
 {
 	/*
-	 * SharedHotStandbyActive indicates if we allow hot standby queries to be
-	 * run.  Protected by info_lck.
+	 * The bit array stores the states RCV_HOT_STANDBY_ACTIVE,
+	 * RCV_PROMOTE_IS_TRIGGERED and RCV_STANDBY_MODE_REQUESTED. Protected by
+	 * info_lck.
 	 */
-	bool		SharedHotStandbyActive;
-
-	/*
-	 * SharedPromoteIsTriggered indicates if a standby promotion has been
-	 * triggered.  Protected by info_lck.
-	 */
-	bool		SharedPromoteIsTriggered;
+	uint32		sharedRecoveryFlags;
 
 	/*
 	 * SharedRecoverySubtransInitialized indicates whether hot standby
@@ -156,9 +184,6 @@ extern PGDLLIMPORT TimeLineID recoveryTargetTLI;
 /* Have we already reached a consistent database state? */
 extern PGDLLIMPORT bool reachedConsistency;
 
-/* Are we currently in standby mode? */
-extern PGDLLIMPORT bool StandbyMode;
-
 extern void InitWalRecovery(ControlFileData *ControlFile,
 							bool *wasShutdown_ptr, bool *haveBackupLabel_ptr,
 							bool *haveTblspcMap_ptr);
@@ -218,6 +243,8 @@ extern void RemovePromoteSignalFiles(void);
 extern bool HotStandbyActive(void);
 extern bool HotStandbyActiveInReplay(void);
 extern XLogRecPtr GetXLogReplayRecPtr(TimeLineID *replayTLI);
+extern bool GetStandbyModeRequested(void);
+extern uint32 GetXLogRecoveryFlags(void);
 extern RecoveryPauseState GetRecoveryPauseState(void);
 extern void SetRecoveryPause(bool recoveryPause);
 extern void GetXLogReceiptTime(TimestampTz *rtime, bool *fromStream);
