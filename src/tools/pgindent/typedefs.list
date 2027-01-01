@@ -2810,6 +2810,7 @@ Selectivity
 SelfJoinCandidate
 SemTPadded
 SemiAntiJoinFactors
+SendCommandResult
 SeqScan
 SeqScanInstrumentation
 SeqScanState
