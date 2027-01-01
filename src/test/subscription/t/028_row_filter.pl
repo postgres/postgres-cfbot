@@ -226,6 +226,10 @@ $node_publisher->safe_psql('postgres',
 	"ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY USING INDEX tab_rowfilter_toast_ri_index"
 );
 $node_publisher->safe_psql('postgres',
+	"CREATE TABLE tab_rowfilter_domain (id int PRIMARY KEY, payload text)");
+$node_publisher->safe_psql('postgres',
+	"ALTER TABLE tab_rowfilter_domain ALTER payload SET STORAGE EXTERNAL");
+$node_publisher->safe_psql('postgres',
 	"CREATE TABLE tab_rowfilter_inherited (a int)");
 $node_publisher->safe_psql('postgres',
 	"CREATE TABLE tab_rowfilter_child (b text) INHERITS (tab_rowfilter_inherited)"
@@ -285,6 +289,11 @@ $node_subscriber->safe_psql('postgres',
 	"ALTER TABLE tab_rowfilter_toast REPLICA IDENTITY USING INDEX tab_rowfilter_toast_ri_index"
 );
 $node_subscriber->safe_psql('postgres',
+	"CREATE DOMAIN payload_domain AS text NOT NULL");
+$node_subscriber->safe_psql('postgres',
+	"CREATE TABLE tab_rowfilter_domain (id int PRIMARY KEY, payload payload_domain)"
+);
+$node_subscriber->safe_psql('postgres',
 	"CREATE TABLE tab_rowfilter_inherited (a int)");
 $node_subscriber->safe_psql('postgres',
 	"CREATE TABLE tab_rowfilter_child (b text) INHERITS (tab_rowfilter_inherited)"
@@ -339,9 +348,12 @@ $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION tap_pub_5b FOR TABLE tab_rowfilter_partition WHERE (a > 10)"
 );
 
-$node_publisher->safe_psql('postgres',
-	"CREATE PUBLICATION tap_pub_toast FOR TABLE tab_rowfilter_toast WHERE (a = repeat('1234567890', 200) AND b < '10')"
-);
+$node_publisher->safe_psql(
+	'postgres', q{
+	CREATE PUBLICATION tap_pub_toast FOR TABLE
+		tab_rowfilter_toast WHERE (a = repeat('1234567890', 200) AND b < '10'),
+		tab_rowfilter_domain WHERE (id > 0)
+});
 
 $node_publisher->safe_psql('postgres',
 	"CREATE PUBLICATION tap_pub_inherits FOR TABLE tab_rowfilter_inherited WHERE (a > 15)"
@@ -795,6 +807,83 @@ $result =
   $node_subscriber->safe_psql('postgres',
 	"SELECT a FROM tab_rowfilter_viaroot_part_1");
 is($result, qq(), 'check replicated rows to tab_rowfilter_viaroot_part_1');
+
+# The row filter turns the UPDATE into an INSERT.  With REPLICA IDENTITY
+# FULL, the publisher can recover the unchanged TOAST value from the old row.
+my $enter_filter = "UPDATE tab_rowfilter_domain SET id = 1 WHERE id = -1";
+$node_publisher->safe_psql('postgres',
+	"ALTER TABLE tab_rowfilter_domain REPLICA IDENTITY FULL");
+$node_publisher->safe_psql('postgres',
+	"INSERT INTO tab_rowfilter_domain VALUES (-1, repeat('x', 10000))");
+$node_publisher->safe_psql('postgres', $enter_filter);
+$node_publisher->wait_for_catchup($appname);
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT id, payload = repeat('x', 10000) FROM tab_rowfilter_domain");
+is($result, '1|t', 'UPDATE turned into INSERT preserves TOAST with FULL');
+
+# Moving the row out of the filter produces a DELETE.  The old key's NULL
+# placeholder for payload must not be checked against the domain.
+$node_publisher->safe_psql('postgres',
+	"ALTER TABLE tab_rowfilter_domain REPLICA IDENTITY DEFAULT");
+$node_publisher->safe_psql('postgres',
+	"UPDATE tab_rowfilter_domain SET id = -1 WHERE id = 1");
+$node_publisher->wait_for_catchup($appname);
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT count(*) FROM tab_rowfilter_domain");
+is($result, '0', 'UPDATE turned into DELETE ignores the NULL placeholder');
+
+# Repeat the first UPDATE with only the key in the old row.  Now the
+# unchanged TOAST value becomes a NULL and must pass the domain checks.
+$node_subscriber->safe_psql('postgres',
+	"ALTER SUBSCRIPTION tap_sub SET (disable_on_error = true)");
+my $offset = -s $node_subscriber->logfile;
+$node_publisher->safe_psql('postgres', $enter_filter);
+
+# Each attempt either disables the subscription or inserts the row.
+my $insert_done = q{
+	SELECT NOT subenabled OR EXISTS (SELECT FROM tab_rowfilter_domain)
+	FROM pg_subscription WHERE subname = 'tap_sub'
+};
+$node_subscriber->poll_query_until('postgres', $insert_done)
+  or die "timed out waiting for the filtered UPDATE";
+ok( $node_subscriber->log_contains(
+		qr/domain public\.payload_domain does not allow null values/, $offset),
+	'domain NOT NULL rejects the missing TOAST value');
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT count(*) FROM tab_rowfilter_domain");
+is($result, '0', 'domain NOT NULL prevented the INSERT');
+
+# Replay the same change in binary mode with a CHECK instead of NOT NULL.
+$node_subscriber->safe_psql(
+	'postgres', q{
+	ALTER DOMAIN payload_domain DROP NOT NULL;
+	ALTER DOMAIN payload_domain ADD CONSTRAINT payload_nonnull
+		CHECK (VALUE IS NOT NULL);
+	ALTER SUBSCRIPTION tap_sub SET (binary = true);
+});
+$offset = -s $node_subscriber->logfile;
+$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION tap_sub ENABLE");
+$node_subscriber->poll_query_until('postgres', $insert_done)
+  or die "timed out waiting for the filtered UPDATE in binary mode";
+ok( $node_subscriber->log_contains(
+		qr/violates check constraint "payload_nonnull"/, $offset),
+	'domain CHECK rejects the missing TOAST value in binary mode');
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT count(*) FROM tab_rowfilter_domain");
+is($result, '0', 'domain CHECK prevented the INSERT');
+
+# A CHECK that permits NULL should allow the same INSERT to succeed.
+$node_subscriber->safe_psql(
+	'postgres', q{
+	ALTER DOMAIN payload_domain DROP CONSTRAINT payload_nonnull;
+	ALTER DOMAIN payload_domain ADD CHECK (VALUE <> '');
+});
+$node_subscriber->safe_psql('postgres', "ALTER SUBSCRIPTION tap_sub ENABLE");
+$node_subscriber->poll_query_until('postgres', $insert_done)
+  or die "timed out waiting for the INSERT into a nullable domain";
+$result = $node_subscriber->safe_psql('postgres',
+	"SELECT id, payload IS NULL FROM tab_rowfilter_domain");
+is($result, '1|t', 'a nullable domain accepts the missing TOAST value');
 
 # Testcase end: FOR TABLE with row filter publications
 # ======================================================

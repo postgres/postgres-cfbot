@@ -189,6 +189,9 @@ typedef struct CopyFromStateData
 #define RAW_BUF_BYTES(cstate) ((cstate)->raw_buf_len - (cstate)->raw_buf_index)
 
 	uint64		bytes_processed;	/* number of bytes processed so far */
+
+	/* Zero-based indexes of columns whose implicit NULL needs one check */
+	Bitmapset  *check_null_once;
 } CopyFromStateData;
 
 extern void ReceiveCopyBegin(CopyFromState cstate);

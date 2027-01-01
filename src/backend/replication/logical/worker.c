@@ -299,6 +299,7 @@
 #include "utils/rls.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 #include "utils/usercontext.h"
 #include "utils/wait_event.h"
 
@@ -1018,7 +1019,8 @@ slot_fill_defaults(LogicalRepRelMapEntry *rel, EState *estate,
 		if (rel->attrmap->attnums[attnum] >= 0)
 			continue;
 
-		defexpr = (Expr *) build_column_default(rel->localrel, attnum + 1);
+		defexpr = (Expr *) build_column_default_or_domain_null(rel->localrel,
+															   attnum + 1, NULL);
 
 		if (defexpr != NULL)
 		{
@@ -1038,20 +1040,42 @@ slot_fill_defaults(LogicalRepRelMapEntry *rel, EState *estate,
 }
 
 /*
+ * ExecConstraints() does not check domain constraints.  Pass a NULL
+ * through the domain's input function just as COPY FROM does.
+ */
+static void
+check_domain_null(Form_pg_attribute att)
+{
+	if (DomainHasConstraints(att->atttypid, NULL))
+	{
+		Oid			typinput;
+		Oid			typioparam;
+
+		getTypeInputInfo(att->atttypid, &typinput, &typioparam);
+		(void) OidInputFunctionCall(typinput, NULL, typioparam, att->atttypmod);
+	}
+}
+
+/*
  * Store tuple data into slot.
  *
  * Incoming data can be either text or binary format.
+ *
+ * Check NULLs only when building an INSERT row.  Search tuples can contain
+ * NULL placeholders outside the replica identity, and conflict tuples are
+ * only used for reporting.  For UPDATE, slot_modify_data() checks the values
+ * being written.
  */
 static void
 slot_store_data(TupleTableSlot *slot, LogicalRepRelMapEntry *rel,
-				LogicalRepTupleData *tupleData)
+				LogicalRepTupleData *tupleData, bool check_nulls)
 {
 	int			natts = slot->tts_tupleDescriptor->natts;
 	int			i;
 
 	ExecClearTuple(slot);
 
-	/* Call the "in" function for each non-dropped, non-null attribute */
+	/* Convert the supplied attributes to local types. */
 	Assert(natts == rel->attrmap->maplen);
 	for (i = 0; i < natts; i++)
 	{
@@ -1113,10 +1137,14 @@ slot_store_data(TupleTableSlot *slot, LogicalRepRelMapEntry *rel,
 			else
 			{
 				/*
-				 * NULL value from remote.  (We don't expect to see
-				 * LOGICALREP_COLUMN_UNCHANGED here, but if we do, treat it as
-				 * NULL.)
+				 * A row filter can turn an UPDATE into an INSERT with an
+				 * unchanged TOAST column.  There is no old value to keep in
+				 * that case, so check it like an explicit NULL.
 				 */
+				Assert(tupleData->colstatus[remoteattnum] == LOGICALREP_COLUMN_NULL ||
+					   tupleData->colstatus[remoteattnum] == LOGICALREP_COLUMN_UNCHANGED);
+				if (check_nulls)
+					check_domain_null(att);
 				slot->tts_values[i] = (Datum) 0;
 				slot->tts_isnull[i] = true;
 			}
@@ -1233,7 +1261,8 @@ slot_modify_data(TupleTableSlot *slot, TupleTableSlot *srcslot,
 			}
 			else
 			{
-				/* must be LOGICALREP_COLUMN_NULL */
+				Assert(tupleData->colstatus[remoteattnum] == LOGICALREP_COLUMN_NULL);
+				check_domain_null(att);
 				slot->tts_values[i] = (Datum) 0;
 				slot->tts_isnull[i] = true;
 			}
@@ -2742,7 +2771,7 @@ apply_handle_insert(StringInfo s)
 
 	/* Process and store remote tuple in the slot */
 	oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
-	slot_store_data(remoteslot, rel, &newtup);
+	slot_store_data(remoteslot, rel, &newtup, true);
 	slot_fill_defaults(rel, estate, remoteslot);
 	MemoryContextSwitchTo(oldctx);
 
@@ -2935,7 +2964,7 @@ apply_handle_update(StringInfo s)
 	/* Build the search tuple. */
 	oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
 	slot_store_data(remoteslot, rel,
-					has_oldtup ? &oldtup : &newtup);
+					has_oldtup ? &oldtup : &newtup, false);
 	MemoryContextSwitchTo(oldctx);
 
 	/* For a partitioned table, apply update to correct partition. */
@@ -3009,7 +3038,7 @@ apply_handle_update_internal(ApplyExecutionData *edata,
 
 			/* Store the new tuple for conflict reporting */
 			newslot = table_slot_create(localrel, &estate->es_tupleTable);
-			slot_store_data(newslot, relmapentry, newtup);
+			slot_store_data(newslot, relmapentry, newtup, false);
 
 			/*
 			 * Convert xmin to a full transaction ID. This is safe because the
@@ -3058,7 +3087,7 @@ apply_handle_update_internal(ApplyExecutionData *edata,
 			type = CT_UPDATE_MISSING;
 
 		/* Store the new tuple for conflict reporting */
-		slot_store_data(newslot, relmapentry, newtup);
+		slot_store_data(newslot, relmapentry, newtup, false);
 
 		/*
 		 * The tuple to be updated could not be found or was deleted.  Do
@@ -3138,7 +3167,7 @@ apply_handle_delete(StringInfo s)
 
 	/* Build the search tuple. */
 	oldctx = MemoryContextSwitchTo(GetPerTupleMemoryContext(estate));
-	slot_store_data(remoteslot, rel, &oldtup);
+	slot_store_data(remoteslot, rel, &oldtup, false);
 	MemoryContextSwitchTo(oldctx);
 
 	/* For a partitioned table, apply delete to correct partition. */
@@ -3590,7 +3619,7 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 						type = CT_UPDATE_MISSING;
 
 					/* Store the new tuple for conflict reporting */
-					slot_store_data(newslot, part_entry, newtup);
+					slot_store_data(newslot, part_entry, newtup, false);
 
 					/*
 					 * The tuple to be updated could not be found or was
@@ -3617,7 +3646,7 @@ apply_handle_tuple_routing(ApplyExecutionData *edata,
 
 					/* Store the new tuple for conflict reporting */
 					newslot = table_slot_create(partrel, &estate->es_tupleTable);
-					slot_store_data(newslot, part_entry, newtup);
+					slot_store_data(newslot, part_entry, newtup, false);
 
 					/*
 					 * Convert xmin to a full transaction ID. This is safe
