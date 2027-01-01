@@ -8,6 +8,7 @@ OBJS = \
 	$(WIN32RES) \
 	vacuumlo.o
 
+EXTRA_INSTALL = contrib/lo
 TAP_TESTS = 1
 
 PG_CPPFLAGS = -I$(libpq_srcdir)
