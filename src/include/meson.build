@@ -33,12 +33,28 @@ config_paths_data.set_quoted('HTMLDIR', dir_prefix / dir_doc_html)
 config_paths_data.set_quoted('MANDIR', dir_prefix / dir_man)
 
 
+# meson adds the flags for b_sanitize itself, so they're not in cflags or
+# c_args. PGXS needs them too, so that extensions are built with the same
+# sanitizers, and so that it can tell which sanitizers the build uses. meson
+# has no way to get those flags, so this mirrors sanitizer_compile_args() of
+# the minimum meson version we support, where b_sanitize is a comma-separated
+# string, like get_option() still returns it to us:
+# https://github.com/mesonbuild/meson/blob/0.57.2/mesonbuild/compilers/mixins/gnu.py#L290-L296
+sanitize_args = []
+b_sanitize = get_option('b_sanitize')
+if b_sanitize not in ['', 'none'] and cc.get_argument_syntax() == 'gcc'
+  sanitize_args += '-fsanitize=' + b_sanitize
+  if 'address' in b_sanitize.split(',')
+    sanitize_args += '-fno-omit-frame-pointer'
+  endif
+endif
+
 var_cc = ' '.join(cc.cmd_array())
 var_cpp = ' '.join(cc.cmd_array() + ['-E'])
-var_cflags = ' '.join(cflags + cflags_builtin + cflags_warn + get_option('c_args'))
+var_cflags = ' '.join(cflags + cflags_builtin + cflags_warn + sanitize_args + get_option('c_args'))
 if have_cxx
   var_cxx = ' '.join(cxx.cmd_array())
-  var_cxxflags = ' '.join(cxxflags + cxxflags_builtin + cxxflags_warn + get_option('cpp_args'))
+  var_cxxflags = ' '.join(cxxflags + cxxflags_builtin + cxxflags_warn + sanitize_args + get_option('cpp_args'))
 else
   # Default to 'g++' so that PGXS users get a clear "g++ not found"
   # error when building C++ extensions.  Otherwise, they'd get a
@@ -54,6 +70,7 @@ var_cflags_sl = ' '.join(cc.get_supported_arguments('-fPIC'))
 var_ldflags = ' '.join(
   ldflags
   + cc.get_supported_link_arguments('-Wl,--as-needed')
+  + sanitize_args
   + get_option('c_link_args')
 )
 var_ldflags_sl = ''.join(ldflags_sl)

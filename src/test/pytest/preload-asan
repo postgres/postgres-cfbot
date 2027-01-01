@@ -1,0 +1,75 @@
+#!/bin/sh
+#
+# preload-asan
+#	Run a command with the ASAN runtime of the PostgreSQL build preloaded.
+#
+# Usage: preload-asan COMMAND [ARGS...]
+#
+# meson and make run pytest through this script when the build uses ASAN,
+# because libpq gets loaded into Python, and the ASAN runtime has to be the
+# first library in the process (see src/test/pytest/README). It preloads the
+# runtime pg_config is linked against, so it matches the build's compiler.
+# Without one it just runs the command.
+#
+# PG_PRELOADED_ASAN tells pgpyt which runtime got preloaded, so that it can
+# keep the programs it starts from inheriting it, and report it when the
+# preload got lost, which macOS does to DYLD_* variables but not to this one.
+#
+# Copyright (c) 2026, PostgreSQL Global Development Group
+#
+# src/test/pytest/preload-asan
+
+pg_config=$(command -v "${PG_CONFIG:-pg_config}") || {
+	echo "preload-asan: pg_config not found, set PG_CONFIG or add it to PATH" >&2
+	exit 1
+}
+
+if [ "$(uname -s)" = Darwin ]; then
+	# The runtime is referenced through @rpath, so ask the compiler the build
+	# used for its location. Not just any clang: Apple's and LLVM's ship
+	# different versions of the runtime. Unquoted, because CC can contain
+	# more than the compiler, e.g. "ccache clang".
+	if otool -L "$pg_config" 2>/dev/null | grep -q libclang_rt.asan_osx_dynamic; then
+		cc=$("$pg_config" --cc 2>/dev/null)
+		rt=$($cc -print-file-name=libclang_rt.asan_osx_dynamic.dylib)
+		DYLD_INSERT_LIBRARIES="$rt${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+		export DYLD_INSERT_LIBRARIES
+		PG_PRELOADED_ASAN=$rt
+		export PG_PRELOADED_ASAN
+	fi
+else
+	# gcc by default, and clang with -shared-libsan, link the programs against
+	# a shared runtime, which ldd shows.
+	rt=$(ldd "$pg_config" 2>/dev/null | awk '/libasan|libclang_rt\.asan/ { print $3; exit }')
+	# clang by default, and gcc with -static-libasan, link a static copy of the
+	# runtime into each program instead, and none into libpq, which then has
+	# undefined ASAN symbols. So preload the compiler's shared runtime.
+	if [ -z "$rt" ] &&
+		nm -D "$("$pg_config" --libdir 2>/dev/null)/libpq.so.5" 2>/dev/null |
+		grep -q ' U __asan_init'; then
+		# Unquoted when used below, because CC can contain more than the
+		# compiler, e.g. "ccache clang".
+		cc=$("$pg_config" --cc 2>/dev/null)
+		# The runtime's name depends on the compiler: clang's is
+		# libclang_rt.asan-<arch>.so, or libclang_rt.asan.so on distributions
+		# that put it in a per-target directory instead, and gcc's is
+		# libasan.so. -print-file-name prints the name unchanged when the
+		# compiler doesn't have that file, so try each until one is found.
+		for name in "libclang_rt.asan-$(uname -m).so" libclang_rt.asan.so libasan.so; do
+			file=$($cc -print-file-name="$name" 2>/dev/null)
+			if [ "$file" != "$name" ] && [ -f "$file" ]; then
+				rt=$file
+				break
+			fi
+		done
+	fi
+	if [ -n "$rt" ]; then
+		# The runtime has to come before any other preloaded library.
+		LD_PRELOAD="$rt${LD_PRELOAD:+:$LD_PRELOAD}"
+		export LD_PRELOAD
+		PG_PRELOADED_ASAN=$rt
+		export PG_PRELOADED_ASAN
+	fi
+fi
+
+exec "$@"

@@ -1607,6 +1607,17 @@ build-postgresql:
        </listitem>
       </varlistentry>
 
+      <varlistentry id="configure-option-enable-pytest">
+       <term><option>--enable-pytest</option></term>
+       <listitem>
+        <para>
+         Enable tests using pytest.  This requires a Python installation with
+         pytest version 7.2 or later.
+         See <xref linkend="regress-pytest"/> for more information.
+        </para>
+       </listitem>
+      </varlistentry>
+
       <varlistentry id="configure-option-enable-depend">
        <term><option>--enable-depend</option></term>
        <listitem>
@@ -3173,6 +3184,17 @@ ninja install
         Enable tests using the Perl TAP tools.  Defaults to auto and requires
         a Perl installation and the Perl module <literal>IPC::Run</literal>.
         See <xref linkend="regress-tap"/> for more information.
+       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="configure-pytest-meson">
+      <term><option>-Dpytest={ auto | enabled | disabled }</option></term>
+      <listitem>
+       <para>
+        Enable tests using pytest.  Defaults to auto and requires a Python
+        installation with pytest version 7.2 or later.
+        See <xref linkend="regress-pytest"/> for more information.
        </para>
       </listitem>
      </varlistentry>

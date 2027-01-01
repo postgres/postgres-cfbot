@@ -1828,6 +1828,70 @@ endif
 
 
 ###############################################################
+# Library: pytest
+###############################################################
+
+pytest_enabled = false
+pytest_version = ''
+pytest_cmd = ['pytest']  # dummy, overwritten when pytest is found
+# We also configure the same PYTHONPATH in the pytest settings in
+# pyproject.toml, but pytest versions below 8.4 only apply that setting after
+# loading the plugins listed in its addopts. So on lower versions, running the
+# tests fails with an import error for the 'pgpyt.fixtures' plugin, because
+# it's only findable through that not-yet-applied PYTHONPATH. So the tests get
+# this PYTHONPATH too. This won't help people manually running pytest outside
+# of meson/make, but we expect those to use a recent enough version of pytest
+# anyway (and if not they can manually configure PYTHONPATH too).
+pytest_env = {'PYTHONPATH': meson.project_source_root() / 'src' / 'test' / 'pytest'}
+
+pytestopt = get_option('pytest')
+if not pytestopt.disabled()
+  pytest = find_program(get_option('PYTEST'), native: true, required: false)
+
+  if pytest.found()
+    pytest_cmd = [pytest.full_path()]
+  else
+    # Try python -m pytest as a fallback
+    pytest_cmd = [python.full_path(), '-m', 'pytest']
+  endif
+
+  # Clearing addopts and filterwarnings keeps pytest from importing our
+  # modules, which pytest before 8.4 can't find without PYTHONPATH, and which
+  # run pg_config, which may not exist yet. That's also why we can't use
+  # pytest.version(): meson provides no way to pass arguments to its --version
+  # probe. And pytest.version() would need meson >= 0.62 anyway which we don't
+  # require yet.
+  #
+  # This also fails if pytest is older than the minversion in pyproject.toml.
+  pytest_version_c = run_command(pytest_cmd, '-o', 'addopts=', '-o', 'filterwarnings=',
+    '--version', check: false)
+  if pytest_version_c.returncode() == 0
+    pytest_enabled = true
+    pytest_version = pytest_version_c.stdout().strip().split(' ')[-1]
+  endif
+
+  if not pytest_enabled and pytestopt.enabled()
+    error('pytest not found, could not get its version, or its version is too old (see minversion in pyproject.toml)')
+  endif
+endif
+
+# With ASAN, pytest runs through preload-asan (see src/test/pytest/README).
+# ASAN can also be enabled with -fsanitize in CFLAGS, which doesn't show up in
+# b_sanitize.
+sanitizers = get_option('b_sanitize').split(',')
+foreach arg : get_option('c_args')
+  if arg.startswith('-fsanitize=')
+    sanitizers += arg.substring(11).split(',')
+  endif
+endforeach
+preload_asan_cmd = []
+if 'address' in sanitizers and host_system != 'windows'
+  preload_asan_cmd = [meson.project_source_root() / 'src' / 'test' / 'pytest' / 'preload-asan']
+endif
+
+
+
+###############################################################
 # Library: zstd
 ###############################################################
 
@@ -3390,6 +3454,11 @@ tests = []
 
 # Default options for targets
 
+# Test timeout for all regress, isolation, TAP and pytest suites. Can be
+# raised for an individual test by setting the 'timeout' key in its
+# test_kwargs.
+test_timeout = 1000
+
 # First identify rpaths
 bin_install_rpaths = []
 lib_install_rpaths = []
@@ -4041,7 +4110,7 @@ foreach test_dir : tests
       test_kwargs = {
         'protocol': 'tap',
         'priority': 10,
-        'timeout': 1000,
+        'timeout': test_timeout,
         'depends': test_deps + t.get('deps', []),
         'env': env,
       } + t.get('test_kwargs', {})
@@ -4114,7 +4183,7 @@ foreach test_dir : tests
       test_kwargs = {
         'protocol': 'tap',
         'suite': test_group,
-        'timeout': 1000,
+        'timeout': test_timeout,
         'depends': test_deps + t.get('deps', []),
         'env': env,
       } + t.get('test_kwargs', {})
@@ -4137,6 +4206,64 @@ foreach test_dir : tests
             '--testname', onetap_p,
             '--', test_command,
             test_dir['sd'] / onetap,
+          ],
+        )
+      endforeach
+      install_suites += test_group
+    elif kind == 'pytest'
+      testwrap_pytest = testwrap_base
+      if not pytest_enabled
+        testwrap_pytest += ['--skip', 'pytest not enabled']
+      endif
+
+      test_command = preload_asan_cmd + pytest_cmd
+
+      test_command += [
+        '-c', meson.project_source_root() / 'pyproject.toml',
+        '--verbose',
+        '-p', 'pgtap',  # enable our test reporter plugin
+        '-ra',  # show skipped and xfailed tests too
+      ]
+
+      # Add temporary install, the build directory for non-installed binaries and
+      # also test/ for non-installed test binaries built separately.
+      env = test_env
+      env.prepend('PATH', temp_install_bindir, test_dir['bd'], test_dir['bd'] / 'test')
+      temp_install_datadir = '@0@@1@'.format(test_install_destdir, dir_prefix / dir_data)
+      env.set('share_contrib_dir', temp_install_datadir / 'contrib')
+      env.prepend('PYTHONPATH', pytest_env['PYTHONPATH'])
+
+      foreach name, value : t.get('env', {})
+        env.set(name, value)
+      endforeach
+
+      test_group = test_dir['name']
+      test_kwargs = {
+        'protocol': 'tap',
+        'suite': test_group,
+        'timeout': test_timeout,
+        'depends': test_deps + t.get('deps', []),
+        'env': env,
+      } + t.get('test_kwargs', {})
+
+      foreach onetest : t['tests']
+        # Make test names prettier, remove pyt/ and .py
+        onetest_p = onetest
+        if onetest_p.startswith('pyt/')
+          onetest_p = onetest.split('pyt/')[1]
+        endif
+        if onetest_p.endswith('.py')
+          onetest_p = fs.stem(onetest_p)
+        endif
+
+        test(test_dir['name'] / onetest_p,
+          python,
+          kwargs: test_kwargs,
+          args: testwrap_pytest + [
+            '--testgroup', test_dir['name'],
+            '--testname', onetest_p,
+            '--', test_command,
+            test_dir['sd'] / onetest,
           ],
         )
       endforeach
@@ -4345,6 +4472,7 @@ summary(
     'bison': '@0@ @1@'.format(bison.full_path(), bison_version),
     'dtrace': dtrace,
     'flex': '@0@ @1@'.format(flex.full_path(), flex_version),
+    'pytest': pytest_enabled ? ' '.join(pytest_cmd) + ' ' + pytest_version : not_found_dep,
   },
   section: 'Programs',
 )
