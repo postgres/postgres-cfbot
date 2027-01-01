@@ -1178,7 +1178,8 @@ vacuum_get_cutoffs(Relation rel, const VacuumParams *params,
 	 * that only one vacuum process can be working on a particular table at
 	 * any time, and that each vacuum is always an independent transaction.
 	 */
-	cutoffs->OldestXmin = GetOldestNonRemovableTransactionId(rel);
+	cutoffs->OldestXmin =
+		GetOldestNonRemovableTransactionIdExt(rel, &cutoffs->OldestXminBlocker);
 
 	Assert(TransactionIdIsNormal(cutoffs->OldestXmin));
 
