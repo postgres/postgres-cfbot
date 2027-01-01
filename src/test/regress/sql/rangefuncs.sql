@@ -830,3 +830,38 @@ select * from a, coalesce(b) as c(d int, e int, f int, g int);  -- fail
 with a(b) as (values (row(1,2,3)))
 select * from a, coalesce(b) as c(d int, e int, f float);  -- fail
 select * from int8_tbl, coalesce(row(1)) as (a int, b int);  -- fail
+
+-- check detection of dropped attributes in returned record types
+create type rngfunc_dropped as (a int, b int);
+alter type rngfunc_dropped drop attribute b;
+
+create function rngfunc_srf_dropped() returns setof record language sql as $$
+  select row(1)::rngfunc_dropped::record;
+$$;
+select * from rngfunc_srf_dropped() as t(a int, b int);  -- fail
+
+create function rngfunc_rec_dropped() returns record language sql as $$
+  select row(1)::rngfunc_dropped::record;
+$$;
+select * from rngfunc_rec_dropped() as t(a int, b int);  -- fail
+
+create function rngfunc_ret_dropped() returns setof rngfunc_dropped language sql as $$
+  select row(1)::rngfunc_dropped;
+$$;
+select * from rngfunc_ret_dropped();
+
+drop function rngfunc_srf_dropped();
+drop function rngfunc_rec_dropped();
+drop function rngfunc_ret_dropped();
+drop type rngfunc_dropped;
+
+create type rngfunc_dropped_first as (a text, b int);
+alter type rngfunc_dropped_first drop attribute a;
+
+create function rngfunc_srf_dropped_first() returns setof record language sql as $$
+  select row(42)::rngfunc_dropped_first::record;
+$$;
+select * from rngfunc_srf_dropped_first() as t(a text, b int);  -- fail
+
+drop function rngfunc_srf_dropped_first();
+drop type rngfunc_dropped_first;
