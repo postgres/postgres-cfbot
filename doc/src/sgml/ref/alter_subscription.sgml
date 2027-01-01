@@ -302,8 +302,9 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
       <link linkend="sql-createsubscription-params-with-two-phase"><literal>two_phase</literal></link>,
       <link linkend="sql-createsubscription-params-with-retain-dead-tuples"><literal>retain_dead_tuples</literal></link>,
       <link linkend="sql-createsubscription-params-with-max-retention-duration"><literal>max_retention_duration</literal></link>,
-      <link linkend="sql-createsubscription-params-with-wal-receiver-timeout"><literal>wal_receiver_timeout</literal></link>, and
-      <link linkend="sql-createsubscription-params-with-conflict-log-destination"><literal>conflict_log_destination</literal></link>.
+      <link linkend="sql-createsubscription-params-with-wal-receiver-timeout"><literal>wal_receiver_timeout</literal></link>,
+      <link linkend="sql-createsubscription-params-with-conflict-log-destination"><literal>conflict_log_destination</literal></link>, and
+      <link linkend="sql-createsubscription-params-with-messages"><literal>messages</literal></link>.
       Only a superuser can set <literal>password_required = false</literal>.
      </para>
 
@@ -419,8 +420,12 @@ ALTER SUBSCRIPTION <replaceable class="parameter">name</replaceable> RENAME TO <
           Specifies the finish LSN of the remote transaction whose changes
           are to be skipped by the logical replication worker.  The finish LSN
           is the LSN at which the transaction is either committed or prepared.
-          Skipping individual subtransactions is not supported.  Setting
-          <literal>NONE</literal> resets the LSN.
+          Skipping individual subtransactions is not supported.  A
+          non-transactional logical decoding message (see
+          <link linkend="sql-createsubscription-params-with-messages"><literal>messages</literal></link>)
+          belongs to no transaction and is skipped by specifying its own LSN,
+          the value returned by <function>pg_logical_emit_message</function>.
+          Setting <literal>NONE</literal> resets the LSN.
          </para>
         </listitem>
        </varlistentry>

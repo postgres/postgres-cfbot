@@ -518,6 +518,73 @@ CREATE SUBSCRIPTION <replaceable class="parameter">subscription_name</replaceabl
         </listitem>
        </varlistentry>
 
+       <varlistentry id="sql-createsubscription-params-with-messages">
+        <term><literal>messages</literal> (<type>boolean</type>)</term>
+        <listitem>
+         <para>
+          Specifies whether the subscription requests the publisher to send
+          logical decoding messages, that is, those emitted with
+          <link linkend="pg-logical-emit-message"><function>pg_logical_emit_message</function></link>.
+          The default is <literal>false</literal>.
+         </para>
+         <para>
+          Messages are acted upon by a handler that an extension loaded on
+          the subscriber through
+          <link linkend="guc-shared-preload-libraries"><varname>shared_preload_libraries</varname></link>
+          registers for them. The apply worker refuses to start while this
+          option is enabled and no handler is installed.
+         </para>
+         <para>
+          A transactional message is applied as part of the remote transaction
+          that emitted it, and is handled like any other change of that
+          transaction: it is applied as the transaction arrives when the
+          transaction is streamed (see
+          <link linkend="sql-createsubscription-params-with-streaming"><literal>streaming</literal></link>),
+          at prepare time when it is prepared (see
+          <link linkend="sql-createsubscription-params-with-two-phase"><literal>two_phase</literal></link>),
+          and it is skipped together with the transaction by
+          <link linkend="sql-altersubscription-params-skip"><literal>SKIP</literal></link>.
+         </para>
+         <para>
+          A non-transactional message belongs to no transaction. It is applied
+          as soon as it is decoded, even if the transaction that emitted it
+          later aborts, and is committed on the subscriber as a transaction of
+          its own, so it may be applied before transactions that were written
+          before it on the publisher. If the handler fails on it, the message
+          can be skipped by giving its LSN to
+          <link linkend="sql-altersubscription-params-skip"><literal>SKIP</literal></link>;
+          that is the value <function>pg_logical_emit_message</function>
+          returned, and it is also reported in the error context.
+         </para>
+         <para>
+          A handler whose work is confined to the database sees each message
+          take effect once: that work commits with the transaction that applied
+          the message, or is lost with it when the transaction fails or the
+          subscriber crashes before the commit is durable, in which case the
+          message is delivered again. A handler that acts outside the database
+          must therefore be prepared to run more than once for the same
+          message, and out of commit order.
+         </para>
+         <para>
+          Messages are not restricted to the tables or schemas of the
+          subscribed publications: every message emitted in the publisher
+          database is sent, subject only to
+          <link linkend="sql-createsubscription-params-with-origin"><literal>origin</literal></link>
+          filtering. Message contents are supplied by whoever calls
+          <function>pg_logical_emit_message</function> on the publisher, which
+          by default any role may do, so a handler should treat them as
+          untrusted input. A message is an arbitrary string of bytes, and is
+          transmitted without character set conversion; it may therefore
+          contain embedded nulls, and need not be valid text in the encoding
+          of either database.
+         </para>
+         <para>
+          If the publisher is a <productname>PostgreSQL</productname> version
+          before 20, messages are not requested and this option has no effect.
+         </para>
+        </listitem>
+       </varlistentry>
+
        <varlistentry id="sql-createsubscription-params-with-origin">
         <term><literal>origin</literal> (<type>string</type>)</term>
         <listitem>
