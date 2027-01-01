@@ -328,6 +328,10 @@ SELECT p.f1, poly.f1, poly.f1 @> p.f1 AS contains
 SELECT p.f1, poly.f1, p.f1 <@ poly.f1 AS contained
    FROM POLYGON_TBL poly, POINT_TBL p;
 
+-- NaN in the point or in a polygon vertex means "not contained"
+SELECT point '(5,NaN)' <@ polygon '((0,0),(0,10),(10,10),(10,0))' AS nan_point,
+       point '(20,5)' <@ polygon '((0,0),(0,10),(10,10),(10,0),(NaN,NaN))' AS nan_vertex;
+
 SELECT npoints(f1) AS npoints, f1 AS polygon
    FROM POLYGON_TBL;
 
