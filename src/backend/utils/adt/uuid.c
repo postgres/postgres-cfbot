@@ -300,11 +300,11 @@ Datum
 uuid_send(PG_FUNCTION_ARGS)
 {
 	pg_uuid_t  *uuid = PG_GETARG_UUID_P(0);
-	StringInfoData buffer;
+	StringInfo	buffer;
 
-	pq_begintypsend(&buffer);
-	pq_sendbytes(&buffer, uuid->data, UUID_LEN);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buffer));
+	buffer = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendbytes(buffer, uuid->data, UUID_LEN);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buffer));
 }
 
 /* internal uuid compare function */

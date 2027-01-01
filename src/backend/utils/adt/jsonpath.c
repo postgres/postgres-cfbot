@@ -147,19 +147,19 @@ Datum
 jsonpath_send(PG_FUNCTION_ARGS)
 {
 	JsonPath   *in = PG_GETARG_JSONPATH_P(0);
-	StringInfoData buf;
+	StringInfo	buf;
 	StringInfoData jtext;
 	int			version = JSONPATH_VERSION;
 
 	initStringInfo(&jtext);
 	(void) jsonPathToCstring(&jtext, in, VARSIZE(in));
 
-	pq_begintypsend(&buf);
-	pq_sendint8(&buf, version);
-	pq_sendtext(&buf, jtext.data, jtext.len);
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendint8(buf, version);
+	pq_sendtext(buf, jtext.data, jtext.len);
 	pfree(jtext.data);
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*

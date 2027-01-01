@@ -134,11 +134,11 @@ Datum
 cstring_send(PG_FUNCTION_ARGS)
 {
 	char	   *str = PG_GETARG_CSTRING(0);
-	StringInfoData buf;
+	StringInfo	buf;
 
-	pq_begintypsend(&buf);
-	pq_sendtext(&buf, str, strlen(str));
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	pq_sendtext(buf, str, strlen(str));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*
@@ -284,11 +284,11 @@ void_recv(PG_FUNCTION_ARGS)
 Datum
 void_send(PG_FUNCTION_ARGS)
 {
-	StringInfoData buf;
+	StringInfo	buf;
 
 	/* send an empty string */
-	pq_begintypsend(&buf);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	buf = pq_begintypsend_fcinfo(fcinfo);
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 /*

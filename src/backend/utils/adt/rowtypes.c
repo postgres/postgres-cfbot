@@ -697,7 +697,7 @@ record_send(PG_FUNCTION_ARGS)
 	int			i;
 	Datum	   *values;
 	bool	   *nulls;
-	StringInfoData buf;
+	StringInfo	buf;
 
 	check_stack_depth();		/* recurses for record-type columns */
 
@@ -748,7 +748,7 @@ record_send(PG_FUNCTION_ARGS)
 	heap_deform_tuple(&tuple, tupdesc, values, nulls);
 
 	/* And build the result string */
-	pq_begintypsend(&buf);
+	buf = pq_begintypsend_fcinfo(fcinfo);
 
 	/* Need to scan to count nondeleted columns */
 	validcols = 0;
@@ -757,7 +757,7 @@ record_send(PG_FUNCTION_ARGS)
 		if (!TupleDescAttr(tupdesc, i)->attisdropped)
 			validcols++;
 	}
-	pq_sendint32(&buf, validcols);
+	pq_sendint32(buf, validcols);
 
 	for (i = 0; i < ncolumns; i++)
 	{
@@ -765,18 +765,17 @@ record_send(PG_FUNCTION_ARGS)
 		ColumnIOData *column_info = &my_extra->columns[i];
 		Oid			column_type = att->atttypid;
 		Datum		attr;
-		bytea	   *outputbytes;
 
 		/* Ignore dropped columns in datatype */
 		if (att->attisdropped)
 			continue;
 
-		pq_sendint32(&buf, column_type);
+		pq_sendint32(buf, column_type);
 
 		if (nulls[i])
 		{
 			/* emit -1 data length to signify a NULL */
-			pq_sendint32(&buf, -1);
+			pq_sendint32(buf, -1);
 			continue;
 		}
 
@@ -794,17 +793,14 @@ record_send(PG_FUNCTION_ARGS)
 		}
 
 		attr = values[i];
-		outputbytes = SendFunctionCall(&column_info->proc, attr);
-		pq_sendint32(&buf, VARSIZE(outputbytes) - VARHDRSZ);
-		pq_sendbytes(&buf, VARDATA(outputbytes),
-					 VARSIZE(outputbytes) - VARHDRSZ);
+		SendFunctionCallInto(&column_info->proc, attr, buf);
 	}
 
 	pfree(values);
 	pfree(nulls);
 	ReleaseTupleDesc(tupdesc);
 
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	PG_RETURN_BYTEA_P(pq_endtypsend_fcinfo(fcinfo, buf));
 }
 
 
