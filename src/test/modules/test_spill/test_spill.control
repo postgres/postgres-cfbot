@@ -1,0 +1,4 @@
+comment = 'Tests for spilling to temporary files: BufFile and tuplestore'
+default_version = '1.0'
+module_pathname = '$libdir/test_spill'
+relocatable = true

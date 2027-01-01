@@ -31,17 +31,37 @@ static TupleTableSlot *NamedTuplestoreScanNext(NamedTuplestoreScanState *node);
 static TupleTableSlot *
 NamedTuplestoreScanNext(NamedTuplestoreScanState *node)
 {
+	Tuplestorestate *ts = node->relation;
 	TupleTableSlot *slot;
+	int64		cur;
 
 	/* We intentionally do not support backward scan. */
 	Assert(ScanDirectionIsForward(node->ss.ps.state->es_direction));
 
 	/*
+	 * Move read pointer 0 to my row, if another scan moved it.  Moving back
+	 * starts with a rewind, as tuplestore_seek() moves back only with
+	 * backward capability.  In a spilled store the seek then jumps to the row
+	 * if the store has an index file, as transition tables do, and steps over
+	 * the rows otherwise, as in a store registered without random access.
+	 */
+	tuplestore_select_read_pointer(ts, 0);
+	cur = tuplestore_tell(ts);
+	if (cur != node->row)
+	{
+		if (node->row < cur)
+			tuplestore_rescan(ts);
+		if (!tuplestore_seek(ts, node->row))
+			elog(ERROR, "could not seek to row " INT64_FORMAT " of named tuplestore",
+				 node->row);
+	}
+
+	/*
 	 * Get the next tuple from tuplestore. Return NULL if no more tuples.
 	 */
 	slot = node->ss.ss_ScanTupleSlot;
-	tuplestore_select_read_pointer(node->relation, node->readptr);
-	(void) tuplestore_gettupleslot(node->relation, true, false, slot);
+	(void) tuplestore_gettupleslot(ts, true, false, slot);
+	node->row = tuplestore_tell(ts);
 	return slot;
 }
 
@@ -110,22 +130,12 @@ ExecInitNamedTuplestoreScan(NamedTuplestoreScan *node, EState *estate, int eflag
 	Assert(enr->reldata);
 	scanstate->relation = (Tuplestorestate *) enr->reldata;
 	scanstate->tupdesc = ENRMetadataGetTupDesc(&(enr->md));
-	scanstate->readptr =
-		tuplestore_alloc_read_pointer(scanstate->relation, EXEC_FLAG_REWIND);
 
 	/*
-	 * The new read pointer copies its position from read pointer 0, which
-	 * could be anywhere, so explicitly rewind it.
+	 * Scans share read pointer 0 and each keeps its own row, so a scan takes
+	 * nothing from the tuplestore that would need giving back.
 	 */
-	tuplestore_select_read_pointer(scanstate->relation, scanstate->readptr);
-	tuplestore_rescan(scanstate->relation);
-
-	/*
-	 * XXX: Should we add a function to free that read pointer when done?
-	 *
-	 * This was attempted, but it did not improve performance or memory usage
-	 * in any tested cases.
-	 */
+	scanstate->row = 0;
 
 	/*
 	 * Miscellaneous initialization
@@ -164,16 +174,11 @@ ExecInitNamedTuplestoreScan(NamedTuplestoreScan *node, EState *estate, int eflag
 void
 ExecReScanNamedTuplestoreScan(NamedTuplestoreScanState *node)
 {
-	Tuplestorestate *tuplestorestate = node->relation;
-
 	if (node->ss.ps.ps_ResultTupleSlot)
 		ExecClearTuple(node->ss.ps.ps_ResultTupleSlot);
 
 	ExecScanReScan(&node->ss);
 
-	/*
-	 * Rewind my own pointer.
-	 */
-	tuplestore_select_read_pointer(tuplestorestate, node->readptr);
-	tuplestore_rescan(tuplestorestate);
+	/* The next read starts over */
+	node->row = 0;
 }

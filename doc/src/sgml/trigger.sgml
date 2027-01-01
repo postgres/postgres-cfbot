@@ -420,6 +420,13 @@
     commands issued within the trigger function.
    </para>
 
+   <para>
+    A transition table that does not fit in <xref linkend="guc-work-mem"/> is
+    written to two temporary files, one for its rows and one that takes 8
+    bytes per row for their positions.  Both count against
+    <xref linkend="guc-temp-file-limit"/>.
+   </para>
+
   </sect1>
 
   <sect1 id="trigger-datachanges">
@@ -804,6 +811,13 @@ typedef struct Trigger
         containing zero or more rows in the format specified by
         <structfield>tg_relation</structfield>, or a <symbol>NULL</symbol> pointer
         if there is no <literal>NEW TABLE</literal> transition relation.
+       </para>
+       <para>
+        Queries that refer to a transition relation read its tuplestore
+        through read pointer 0, so code that also reads
+        <structfield>tg_oldtable</structfield> or
+        <structfield>tg_newtable</structfield> directly should allocate a read
+        pointer of its own.
        </para>
       </listitem>
      </varlistentry>

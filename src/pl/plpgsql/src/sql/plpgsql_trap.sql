@@ -171,3 +171,79 @@ commit;				-- still fails
 
 drop function trap_foreign_key(int);
 drop function trap_foreign_key_2();
+
+-- A result store stays usable after an exception block catches a failed put,
+-- also when the failed row spans blocks already written out, whether a put or
+-- the read of the result comes next
+create function trap_spill(width int, again bool) returns setof text
+language plpgsql as $$
+begin
+  begin
+    for i in 1..1000 loop
+      return next repeat('x', width);
+    end loop;
+  exception when configuration_limit_exceeded then
+    perform set_config('temp_file_limit', '-1', true);
+    if again then
+      return next 'done';
+    end if;
+  end;
+end$$;
+
+set work_mem = '64kB';
+set temp_file_limit = '100kB';
+set temp_file_extra_buffers = 1;
+select count(*) > 1 as kept, count(*) filter (where t = 'done') as done,
+  count(*) filter (where length(t) not in (4, 1000)) as bad
+  from trap_spill(1000, true) t;
+set temp_file_limit = '100kB';
+select count(*) > 1 as kept, count(*) filter (where t = 'done') as done,
+  count(*) filter (where length(t) not in (4, 1000)) as bad
+  from trap_spill(1000, false) t;
+set temp_file_limit = '300kB';
+select count(*) > 1 as kept, count(*) filter (where t = 'done') as done,
+  count(*) filter (where length(t) not in (4, 30000)) as bad
+  from trap_spill(30000, true) t;
+set temp_file_limit = '300kB';
+select count(*) > 1 as kept, count(*) filter (where t = 'done') as done,
+  count(*) filter (where length(t) not in (4, 30000)) as bad
+  from trap_spill(30000, false) t;
+reset temp_file_extra_buffers;
+reset temp_file_limit;
+reset work_mem;
+
+drop function trap_spill(int, bool);
+
+-- A put refused before the rows in memory move to a file loses only its row
+create function trap_refuse() returns table (id int, pad text)
+language plpgsql as $$
+declare
+  refused int := 0;
+begin
+  for i in 1..200 loop
+    begin
+      id := i;
+      pad := repeat('x', 1000);
+      return next;
+    exception when configuration_limit_exceeded then
+      refused := refused + 1;
+      if refused = 3 then
+        perform set_config('temp_file_limit', '-1', true);
+      end if;
+    end;
+  end loop;
+  id := -refused;
+  return next;
+end$$;
+
+set work_mem = '64kB';
+set temp_file_limit = '10kB';
+select count(*) filter (where id > 0) as kept,
+  count(distinct id) filter (where id > 0) as distinct_ids,
+  min(id) as refused, max(id) as last,
+  count(*) filter (where length(pad) <> 1000) as bad
+  from trap_refuse();
+reset temp_file_limit;
+reset work_mem;
+
+drop function trap_refuse();

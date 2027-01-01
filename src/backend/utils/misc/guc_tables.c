@@ -79,6 +79,7 @@
 #include "replication/slotsync.h"
 #include "replication/syncrep.h"
 #include "storage/aio.h"
+#include "storage/buffile.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
 #include "storage/copydir.h"
