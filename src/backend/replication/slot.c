@@ -2116,13 +2116,6 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 
 		if (active_proc != INVALID_PROC_NUMBER)
 		{
-			/*
-			 * Prepare the sleep on the slot's condition variable before
-			 * releasing the lock, to close a possible race condition if the
-			 * slot is released before the sleep below.
-			 */
-			ConditionVariablePrepareToSleep(&s->active_cv);
-
 			LWLockRelease(ReplicationSlotControlLock);
 			released_lock = true;
 
@@ -2155,7 +2148,13 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 				last_signaled_pid = active_pid;
 			}
 
-			/* Wait until the slot is released. */
+			/*
+			 * Wait until the slot is released.  The owner might have released
+			 * it since we looked, so we must check again once we are in the
+			 * wait list.  We didn't prepare to sleep, so the first call here
+			 * only adds us to the list and returns, and the loop does that
+			 * check.
+			 */
 			ConditionVariableSleep(&s->active_cv,
 								   WAIT_EVENT_REPLICATION_SLOT_DROP);
 
@@ -2202,6 +2201,8 @@ InvalidatePossiblyObsoleteSlot(uint32 possible_causes,
 			break;
 		}
 	}
+
+	ConditionVariableCancelSleep();
 
 	Assert(released_lock == !LWLockHeldByMe(ReplicationSlotControlLock));
 
