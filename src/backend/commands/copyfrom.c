@@ -525,8 +525,9 @@ CopyMultiInsertBufferFlush(CopyMultiInsertInfo *miinfo,
 
 			/* Update the row counter and progress of the COPY command */
 			*processed += inserted;
-			pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED,
-										 *processed);
+			if (cstate->progress)
+				pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED,
+											 *processed);
 		}
 
 		for (i = 0; i < nused; i++)
@@ -604,8 +605,9 @@ CopyMultiInsertBufferFlush(CopyMultiInsertInfo *miinfo,
 
 		/* Update the row counter and progress of the COPY command */
 		*processed += nused;
-		pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED,
-									 *processed);
+		if (cstate->progress)
+			pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED,
+										 *processed);
 
 		/* reset cur_lineno and line_buf_valid to what they were */
 		cstate->line_buf_valid = line_buf_valid;
@@ -1167,8 +1169,9 @@ CopyFrom(CopyFromState cstate)
 			cstate->escontext->error_occurred = false;
 
 			/* Report that this tuple was skipped by the ON_ERROR clause */
-			pgstat_progress_update_param(PROGRESS_COPY_TUPLES_SKIPPED,
-										 cstate->num_errors);
+			if (cstate->progress)
+				pgstat_progress_update_param(PROGRESS_COPY_TUPLES_SKIPPED,
+											 cstate->num_errors);
 
 			if (cstate->opts.reject_limit > 0 &&
 				cstate->num_errors > cstate->opts.reject_limit)
@@ -1202,8 +1205,9 @@ CopyFrom(CopyFromState cstate)
 				 * Report that this tuple was filtered out by the WHERE
 				 * clause.
 				 */
-				pgstat_progress_update_param(PROGRESS_COPY_TUPLES_EXCLUDED,
-											 ++excluded);
+				if (cstate->progress)
+					pgstat_progress_update_param(PROGRESS_COPY_TUPLES_EXCLUDED,
+												 ++excluded);
 				continue;
 			}
 		}
@@ -1454,8 +1458,9 @@ CopyFrom(CopyFromState cstate)
 			 * for counting tuples inserted by an INSERT command.  Update
 			 * progress of the COPY command as well.
 			 */
-			pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED,
-										 ++processed);
+			if (cstate->progress)
+				pgstat_progress_update_param(PROGRESS_COPY_TUPLES_PROCESSED,
+											 ++processed);
 		}
 	}
 
@@ -1532,6 +1537,7 @@ CopyFrom(CopyFromState cstate)
  * 'data_source_cb': callback that provides the input data
  * 'attnamelist': List of char *, columns to include. NIL selects all cols.
  * 'options': List of DefElem. See copy_opt_item in gram.y for selections.
+ * 'progress': Should progress be reported?
  *
  * Returns a CopyFromState, to be passed to NextCopyFrom and related functions.
  */
@@ -1543,7 +1549,8 @@ BeginCopyFrom(ParseState *pstate,
 			  bool is_program,
 			  copy_data_source_cb data_source_cb,
 			  List *attnamelist,
-			  List *options)
+			  List *options,
+			  bool progress)
 {
 	CopyFromState cstate;
 	bool		pipe = (filename == NULL);
@@ -1849,8 +1856,10 @@ BeginCopyFrom(ParseState *pstate,
 	cstate->defaults = palloc0_array(bool, tupDesc->natts);
 
 	/* initialize progress */
-	pgstat_progress_start_command(PROGRESS_COMMAND_COPY,
-								  cstate->rel ? RelationGetRelid(cstate->rel) : InvalidOid);
+	cstate->progress = progress;
+	if (cstate->progress)
+		pgstat_progress_start_command(PROGRESS_COMMAND_COPY,
+									  cstate->rel ? RelationGetRelid(cstate->rel) : InvalidOid);
 	cstate->bytes_processed = 0;
 
 	/* We keep those variables in cstate. */
@@ -1926,7 +1935,8 @@ BeginCopyFrom(ParseState *pstate,
 		}
 	}
 
-	pgstat_progress_update_multi_param(3, progress_cols, progress_vals);
+	if (cstate->progress)
+		pgstat_progress_update_multi_param(3, progress_cols, progress_vals);
 
 	cstate->routine->CopyFromStart(cstate, tupDesc);
 
@@ -1958,7 +1968,8 @@ EndCopyFrom(CopyFromState cstate)
 							cstate->filename)));
 	}
 
-	pgstat_progress_end_command();
+	if (cstate->progress)
+		pgstat_progress_end_command(false);
 
 	MemoryContextDelete(cstate->copycontext);
 	pfree(cstate);

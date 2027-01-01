@@ -1450,6 +1450,32 @@ CREATE VIEW pg_stat_progress_create_index AS
     FROM pg_stat_get_progress_info('CREATE INDEX') AS S
         LEFT JOIN pg_database D ON S.datid = D.oid;
 
+CREATE VIEW pg_stat_progress_reindex_table AS
+    SELECT
+        S.pid AS pid, S.datid AS datid, D.datname AS datname,
+        S.relid AS relid,
+        CASE S.param1 WHEN 1 THEN 'REINDEX TABLE'
+                      WHEN 2 THEN 'REINDEX TABLE CONCURRENTLY'
+                      END AS command,
+        CASE S.param7 WHEN 0 THEN 'initializing'
+                      WHEN 1 THEN 'waiting for writers before build'
+                      WHEN 2 THEN 'creating indexes'
+                      WHEN 3 THEN 'waiting for writers before validation'
+                      WHEN 4 THEN 'building indexes'
+                      WHEN 5 THEN 'validating indexes'
+                      WHEN 8 THEN 'waiting for readers before marking dead'
+                      WHEN 9 THEN 'waiting for readers before dropping'
+                      END as phase,
+        S.param4 AS lockers_total,
+        S.param5 AS lockers_done,
+        S.param6 AS current_locker_pid,
+        S.param8 AS indexes_total,
+        S.param9 AS indexes_created,
+        S.param10 AS indexes_built,
+        S.param11 AS indexes_validated
+    FROM pg_stat_get_progress_info('REINDEX TABLE') AS S
+        LEFT JOIN pg_database D ON S.datid = D.oid;
+
 CREATE VIEW pg_stat_progress_basebackup AS
     SELECT
         S.pid AS pid,
