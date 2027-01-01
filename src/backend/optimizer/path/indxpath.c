@@ -130,6 +130,7 @@ static double adjust_rowcount_for_semijoins(PlannerInfo *root,
 											Index outer_relid,
 											double rowcount);
 static double approximate_joinrel_size(PlannerInfo *root, Relids relids);
+static List *find_predicate_clauses(RelOptInfo *rel, IndexOptInfo *index);
 static void match_restriction_clauses_to_index(PlannerInfo *root,
 											   IndexOptInfo *index,
 											   IndexClauseSet *clauseset);
@@ -3916,6 +3917,40 @@ match_clause_to_ordering_op(IndexOptInfo *index,
  ****************************************************************************/
 
 /*
+ * find_predicate_clauses
+ *		Find the restriction clauses that prove a partial index's predicate.
+ *
+ * Returns NIL if some part of the predicate can't be proven from a single
+ * restriction clause.
+ */
+static List *
+find_predicate_clauses(RelOptInfo *rel, IndexOptInfo *index)
+{
+	List	   *result = NIL;
+
+	foreach_ptr(Node, pred, index->indpred)
+	{
+		bool		found = false;
+
+		foreach_node(RestrictInfo, rinfo, rel->baserestrictinfo)
+		{
+			if (predicate_implied_by(list_make1(pred), list_make1(rinfo),
+									 false))
+			{
+				result = list_append_unique_ptr(result, rinfo);
+				found = true;
+				break;
+			}
+		}
+
+		if (!found)
+			return NIL;
+	}
+
+	return result;
+}
+
+/*
  * check_index_predicates
  *		Set the predicate-derived IndexOptInfo fields for each index
  *		of the specified relation.
@@ -4044,6 +4079,9 @@ check_index_predicates(PlannerInfo *root, RelOptInfo *rel)
 		if (!index->predOK)		/* don't repeat work if already proven OK */
 			index->predOK = predicate_implied_by(index->indpred, clauselist,
 												 false);
+
+		if (index->predOK)
+			index->indpredclauses = find_predicate_clauses(rel, index);
 
 		/* If rel is an update target, leave indrestrictinfo as set above */
 		if (is_target_rel)

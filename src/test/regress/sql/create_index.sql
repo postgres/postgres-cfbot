@@ -850,6 +850,29 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM tenk1 LEFT JOIN tenk2 ON
   tenk1.hundred = 42 AND (tenk2.thousand = 42 OR tenk2.thousand = 41 OR tenk2.tenthous = 2) AND
   tenk2.hundred = tenk1.hundred;
+-- A clause that both proves a partial index's predicate and is matched to a
+-- column of another index must not be counted twice: a BitmapAnd is of no use
+-- for the first query, but it is for the second.
+CREATE TABLE bitmap_overlap (a int, state int, b int, pad text);
+INSERT INTO bitmap_overlap
+  SELECT i * 7 % 1000, CASE WHEN i % 40 < 3 THEN i % 40 ELSE 3 END, i, repeat('x', 200)
+  FROM generate_series(1, 10000) i;
+CREATE INDEX bitmap_overlap_open ON bitmap_overlap (a) WHERE state IN (0, 1, 2);
+CREATE INDEX bitmap_overlap_state ON bitmap_overlap (state, b);
+VACUUM ANALYZE bitmap_overlap;
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM bitmap_overlap WHERE state IN (0, 1);
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM bitmap_overlap WHERE state IN (0, 1) AND a < 100;
+
+RESET enable_seqscan;
+RESET enable_indexscan;
+DROP TABLE bitmap_overlap;
+
 --
 -- Check behavior with duplicate index column contents
 --

@@ -1147,6 +1147,47 @@ cost_bitmap_tree_node(Path *path, Cost *cost, Selectivity *selec)
 }
 
 /*
+ * bitmap_and_min_selectivity
+ *		Find a lower bound for the selectivity of a BitmapAnd
+ *
+ * Each input includes all the rows that satisfy the clauses the input was made
+ * from: those matched to index columns, and those proving the predicate of a
+ * partial index.  So the result includes all the rows that satisfy the union
+ * of these clauses.  In contrast to the inputs' selectivities, we can estimate
+ * the selectivity of that union without counting a clause several times.
+ *
+ * Returns 0 if we can't tell.
+ */
+static Selectivity
+bitmap_and_min_selectivity(BitmapAndPath *path, PlannerInfo *root)
+{
+	List	   *clauses = NIL;
+
+	foreach_ptr(Path, subpath, path->bitmapquals)
+	{
+		IndexPath  *ipath;
+
+		if (!IsA(subpath, IndexPath))
+			return 0.0;
+		ipath = (IndexPath *) subpath;
+
+		foreach_node(IndexClause, iclause, ipath->indexclauses)
+			clauses = list_append_unique_ptr(clauses, iclause->rinfo);
+
+		if (ipath->indexinfo->indpred != NIL)
+		{
+			if (ipath->indexinfo->indpredclauses == NIL)
+				return 0.0;
+			clauses = list_concat_unique_ptr(clauses,
+											 ipath->indexinfo->indpredclauses);
+		}
+	}
+
+	return clauselist_selectivity(root, clauses, path->path.parent->relid,
+								  JOIN_INNER, NULL);
+}
+
+/*
  * cost_bitmap_and_node
  *		Estimate the cost of a BitmapAnd node
  *
@@ -1166,7 +1207,8 @@ cost_bitmap_and_node(BitmapAndPath *path, PlannerInfo *root)
 	/*
 	 * We estimate AND selectivity on the assumption that the inputs are
 	 * independent.  This is probably often wrong, but we don't have the info
-	 * to do better.
+	 * to do better, except that we can avoid counting the same clause several
+	 * times.
 	 *
 	 * The runtime cost of the BitmapAnd itself is estimated at 100x
 	 * cpu_operator_cost for each tbm_intersect needed.  Probably too small,
@@ -1188,7 +1230,8 @@ cost_bitmap_and_node(BitmapAndPath *path, PlannerInfo *root)
 		if (l != list_head(path->bitmapquals))
 			totalCost += 100.0 * cpu_operator_cost;
 	}
-	path->bitmapselectivity = selec;
+	path->bitmapselectivity = Max(selec,
+								  bitmap_and_min_selectivity(path, root));
 	path->path.rows = 0;		/* per above, not used */
 	path->path.disabled_nodes = 0;
 	path->path.startup_cost = totalCost;
