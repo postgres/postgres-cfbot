@@ -284,3 +284,13 @@ SELECT setweight('a asd w:5,6,12B,13A zxc'::tsvector, 'c', ARRAY['a', 'zxc', '',
 SELECT ts_filter('base:7A empir:17 evil:15 first:11 galact:16 hidden:6A rebel:1A spaceship:2A strike:3A victori:12 won:9'::tsvector, '{a}');
 SELECT ts_filter('base hidden rebel spaceship strike'::tsvector, '{a}');
 SELECT ts_filter('base hidden rebel spaceship strike'::tsvector, '{a,b,NULL}');
+
+-- tsquery comparison must consider weight restrictions and prefix flags
+SELECT 'a:*'::tsquery = 'a'::tsquery AS prefix_eq,
+       'a:A'::tsquery = 'a'::tsquery AS weight_eq,
+       'a:AB'::tsquery = 'a:BA'::tsquery AS same_weights_eq;
+SELECT count(DISTINCT q) FROM (VALUES ('a'::tsquery), ('a:*'), ('a:A'), ('a:A*')) v(q);
+SELECT ts_rewrite('a:* & b'::tsquery, 'a'::tsquery, 'c'::tsquery);
+CREATE TEMP TABLE tsq_unique (q tsquery UNIQUE);
+INSERT INTO tsq_unique VALUES ('a'), ('a:*'), ('a:A'), ('a:A*');
+DROP TABLE tsq_unique;
