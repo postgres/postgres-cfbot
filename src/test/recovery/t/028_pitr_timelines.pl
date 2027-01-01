@@ -20,6 +20,9 @@
 # end-of-recovery record with TLI 1 -> 3.  That's what this test case
 # tests.
 #
+# Also check that the new timeline retains its earlier history when
+# its parent's history file is missing.
+#
 # The comments below contain lists of WAL segments at different points
 # in the tests, to make it easier to follow along.  They are correct
 # as of this writing, but the exact WAL segment numbers could change
@@ -136,9 +139,19 @@ $node_pitr->poll_query_until('postgres', "SELECT pg_is_in_recovery() = 'f';")
 $result = $node_pitr->safe_psql('postgres', "SELECT max(i) FROM foo;");
 is($result, qq{1}, "check table contents after point-in-time recovery");
 
+my $pitr_history =
+  slurp_file($node_pitr->data_dir . '/pg_wal/00000003.history');
+like(
+	$pitr_history,
+	qr/^1\t\S+\tat restore point "rp"$/,
+	'timeline 3 history has only the switch from timeline 1');
+
 # Insert a row so that we can check later that we successfully recover
 # back to this timeline.
 $node_pitr->safe_psql('postgres', "INSERT INTO foo VALUES(3);");
+
+my $restore_lsn = $node_pitr->safe_psql('postgres',
+	"SELECT pg_create_restore_point('on_timeline_three')");
 
 # Wait for the archiver to be running.  The startup process might have yet to
 # exit, in which case the postmaster has not started the archiver.  If we
@@ -172,5 +185,59 @@ $node_pitr2->poll_query_until('postgres', "SELECT pg_is_in_recovery() = 'f';")
 # Verify that we can see the row inserted after the PITR.
 $result = $node_pitr2->safe_psql('postgres', "SELECT max(i) FROM foo;");
 is($result, qq{3}, "check table contents after point-in-time recovery");
+
+my $primary_archive = $node_primary->archive_dir;
+$node_pitr2->poll_query_until('postgres',
+	"SELECT size IS NOT NULL FROM pg_stat_file('$primary_archive/00000004.history', true);"
+) or die "Timed out while waiting for archiving of 00000004.history";
+$node_pitr2->stop;
+
+# Timelines at this point, and the one that the last test creates:
+#
+#            rp
+# TLI 1 -----+--------+---->
+#            |        +---- TLI 2 (standby promotion)
+#            |
+# TLI 3      +-----+-----+
+#                  |     +---- TLI 4 (node_pitr2)
+#                  |
+# TLI 5            +---- (node_pitr3, at "on_timeline_three")
+#
+# Remove timeline 3's history file, so that the switch from 1 to 3 is only
+# known from timeline 4's history.
+#
+# Do this last.  Without 00000003.history, a later recovery using
+# 'latest' would stop looking for newer timelines at timeline 2.
+my $history3_path = "$primary_archive/00000003.history";
+my $history3 = slurp_file($history3_path);
+unlink($history3_path) or die "could not remove $history3_path: $!";
+
+my $node_pitr3 = PostgreSQL::Test::Cluster->new('node_pitr3');
+$node_pitr3->init_from_backup(
+	$node_primary, $backup_name,
+	standby => 0,
+	has_restoring => 1);
+$node_pitr3->append_conf(
+	'postgresql.conf', qq{
+recovery_target_timeline = '4'
+recovery_target_name = 'on_timeline_three'
+recovery_target_action = 'promote'
+});
+$node_pitr3->start;
+$node_pitr3->poll_query_until('postgres', "SELECT pg_is_in_recovery() = 'f';")
+  or die "Timed out while waiting for PITR promotion";
+
+$result = $node_pitr3->safe_psql('postgres', "SELECT max(i) FROM foo;");
+is($result, qq{3}, "recovery reached the row inserted on timeline 3");
+
+ok( !-e $node_pitr3->data_dir . '/pg_wal/00000003.history',
+	'intermediate timeline history is absent locally');
+
+my $history5 = slurp_file($node_pitr3->data_dir . '/pg_wal/00000005.history');
+is( $history5,
+	$history3 . "\n3\t$restore_lsn\tat restore point \"on_timeline_three\"\n",
+	'timeline 5 preserves timeline 3 history and branches at the restore point'
+);
+$node_pitr3->stop;
 
 done_testing();
