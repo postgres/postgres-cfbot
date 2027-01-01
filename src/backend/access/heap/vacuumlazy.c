@@ -147,6 +147,7 @@
 #include "pgstat.h"
 #include "portability/instr_time.h"
 #include "postmaster/autovacuum.h"
+#include "replication/slot.h"
 #include "storage/bufmgr.h"
 #include "storage/freespace.h"
 #include "storage/latch.h"
@@ -792,6 +793,18 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	 * to increase the number of dead tuples it can prune away.)
 	 */
 	vacrel->aggressive = vacuum_get_cutoffs(rel, params, &vacrel->cutoffs);
+
+	/*
+	 * If replication slots hold the cutoff back beyond max_slot_xid_age,
+	 * invalidate them and recompute the cutoffs.
+	 */
+	if (InvalidateXidAgedReplicationSlots(vacrel->cutoffs.OldestXmin,
+										  vacrel->cutoffs.OldestXminWithoutSlots,
+										  vacrel->cutoffs.SlotCatalogXminRelevant,
+										  true))	/* nowait */
+		vacrel->aggressive = vacuum_get_cutoffs(rel, params,
+												&vacrel->cutoffs);
+
 	vacrel->rel_pages = orig_rel_pages = RelationGetNumberOfBlocks(rel);
 	vacrel->vistest = GlobalVisTestFor(rel);
 

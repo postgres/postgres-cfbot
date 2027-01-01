@@ -258,6 +258,14 @@ typedef struct ComputeXidHorizonsResult
 	 * session's temporary tables.
 	 */
 	TransactionId temp_oldest_nonremovable;
+
+	/*
+	 * shared_oldest_nonremovable before the replication slots' xmin and
+	 * catalog_xmin are applied. With this a caller can tell whether a
+	 * replication slot is holding a horizon back. The xmin of a backend using
+	 * a slot is still included.
+	 */
+	TransactionId shared_oldest_nonremovable_without_slots;
 } ComputeXidHorizonsResult;
 
 /*
@@ -1832,6 +1840,9 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 	Assert(TransactionIdPrecedesOrEquals(h->shared_oldest_nonremovable,
 										 h->data_oldest_nonremovable));
 
+	/* Save this horizon before the replication slots are applied */
+	h->shared_oldest_nonremovable_without_slots = h->shared_oldest_nonremovable;
+
 	/*
 	 * Check whether there are replication slots requiring an older xmin.
 	 */
@@ -1878,6 +1889,10 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
 										 h->data_oldest_nonremovable));
 	Assert(TransactionIdPrecedesOrEquals(h->shared_oldest_nonremovable,
 										 h->catalog_oldest_nonremovable));
+
+	/* replication slots can only move a horizon backwards */
+	Assert(TransactionIdPrecedesOrEquals(h->shared_oldest_nonremovable,
+										 h->shared_oldest_nonremovable_without_slots));
 
 	/*
 	 * Horizons need to ensure that pg_subtrans access is still possible for
@@ -1943,11 +1958,39 @@ GlobalVisHorizonKindForRel(Relation rel)
 TransactionId
 GetOldestNonRemovableTransactionId(Relation rel)
 {
+	return GetOldestNonRemovableTransactionIdWithSlotInfo(rel, NULL, NULL);
+}
+
+/*
+ * Same as GetOldestNonRemovableTransactionId(), but also returns the
+ * cluster-wide horizon without the replication slots, and whether the slots'
+ * catalog_xmin is part of the horizon of the table, which is the case for
+ * catalog and shared relations. Both are optional. With these a caller can
+ * tell whether a replication slot is holding the table's horizon back.
+ *
+ * That horizon is cluster-wide even for a single table, as what holds a slot
+ * back can be in any database.
+ */
+TransactionId
+GetOldestNonRemovableTransactionIdWithSlotInfo(Relation rel,
+											   TransactionId *oldest_xmin_without_slots,
+											   bool *slot_catalog_xmin_relevant)
+{
 	ComputeXidHorizonsResult horizons;
+	GlobalVisHorizonKind kind;
 
 	ComputeXidHorizons(&horizons);
 
-	switch (GlobalVisHorizonKindForRel(rel))
+	kind = GlobalVisHorizonKindForRel(rel);
+
+	if (oldest_xmin_without_slots)
+		*oldest_xmin_without_slots =
+			horizons.shared_oldest_nonremovable_without_slots;
+	if (slot_catalog_xmin_relevant)
+		*slot_catalog_xmin_relevant = (kind == VISHORIZON_SHARED ||
+									   kind == VISHORIZON_CATALOG);
+
+	switch (kind)
 	{
 		case VISHORIZON_SHARED:
 			return horizons.shared_oldest_nonremovable;
