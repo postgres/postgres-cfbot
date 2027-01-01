@@ -1419,6 +1419,36 @@ CREATE UNIQUE INDEX parallel_hang_idx
 SET debug_parallel_query = on;
 DELETE FROM parallel_hang WHERE 380 <= i AND i <= 420;
 ROLLBACK;
+-- Parallel workers preserve rewindPlanIDs for parameterless subplans
+BEGIN;
+CREATE TABLE par_rewind_drv AS SELECT generate_series(1, 20) AS id;
+CREATE TABLE par_rewind_sub AS SELECT generate_series(1, 50) AS k;
+ANALYZE par_rewind_drv, par_rewind_sub;
+SET LOCAL debug_parallel_query = on;
+SET LOCAL max_parallel_workers_per_gather = 1;
+SET LOCAL parallel_leader_participation = off;
+SET LOCAL enable_material = off;
+DO $$
+DECLARE
+  plan jsonb;
+  sort_node jsonb;
+BEGIN
+  EXECUTE 'EXPLAIN (ANALYZE, FORMAT ''json'') ' ||
+          'SELECT id FROM par_rewind_drv ' ||
+          'WHERE id > ALL (SELECT k FROM par_rewind_sub ORDER BY k DESC)'
+    INTO plan;
+  sort_node := jsonb_path_query_first(plan, '$.**.Plans[*] ? (@."Node Type" == "Sort")');
+  IF (plan->0->'Plan'->>'Workers Launched')::int < 1 THEN
+    RAISE EXCEPTION 'expected parallel worker to launch';
+  END IF;
+  IF (sort_node->>'Actual Loops')::int <> 20 OR
+     (sort_node->'Plans'->0->>'Actual Loops')::int <> 1 THEN
+    RAISE EXCEPTION 'unexpected loops: sort=%, scan=%',
+      sort_node->>'Actual Loops', sort_node->'Plans'->0->>'Actual Loops';
+  END IF;
+END;
+$$;
+ROLLBACK;
 -- Check parallel worker stats
 select pg_stat_force_next_flush();
  pg_stat_force_next_flush 

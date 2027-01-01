@@ -210,11 +210,15 @@ ExecInitMaterial(Material *node, EState *estate, int eflags)
 	 * initialize child nodes
 	 *
 	 * We shield the child node from the need to support REWIND, BACKWARD, or
-	 * MARK/RESTORE.
+	 * MARK/RESTORE.  If we are buffering for REWIND and the child has no
+	 * external parameters, it will not be rescanned, so clear RESCAN as well.
 	 */
-	eflags &= ~(EXEC_FLAG_REWIND | EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK);
-
 	outerPlan = outerPlan(node);
+	eflags &= ~(EXEC_FLAG_REWIND | EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK);
+	if ((matstate->eflags & EXEC_FLAG_REWIND) != 0 &&
+		bms_is_empty(outerPlan->extParam))
+		eflags &= ~EXEC_FLAG_RESCAN;
+
 	outerPlanState(matstate) = ExecInitNode(outerPlan, estate, eflags);
 
 	/*

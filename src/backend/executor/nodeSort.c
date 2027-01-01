@@ -242,9 +242,14 @@ ExecInitSort(Sort *node, EState *estate, int eflags)
 	 * initialize child nodes
 	 *
 	 * We shield the child node from the need to support REWIND, BACKWARD, or
-	 * MARK/RESTORE.
+	 * MARK/RESTORE.  When randomAccess is enabled and the child has no
+	 * external parameters, ExecReScanSort replays the tuplesort without
+	 * rescanning the child (unless bounded-sort parameters change), so clear
+	 * RESCAN as well.
 	 */
 	eflags &= ~(EXEC_FLAG_REWIND | EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK);
+	if (sortstate->randomAccess && bms_is_empty(outerPlan(node)->extParam))
+		eflags &= ~EXEC_FLAG_RESCAN;
 
 	outerPlanState(sortstate) = ExecInitNode(outerPlan(node), estate, eflags);
 

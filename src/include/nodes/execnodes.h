@@ -2699,6 +2699,7 @@ typedef struct HashState
 
 	Tuplestorestate *null_tuple_store;	/* where to put null-keyed tuples */
 	bool		keep_null_tuples;	/* do we need to save such tuples? */
+	bool		retain_batches; /* retain multi-batch files for rescan? */
 
 	/*
 	 * In a parallelized hash join, the leader retains a pointer to the
