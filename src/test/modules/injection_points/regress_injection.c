@@ -19,13 +19,24 @@
 #include "miscadmin.h"
 #include "postmaster/autovacuum.h"
 #include "replication/logicalproto.h"
+#include "storage/condition_variable.h"
+#include "storage/latch.h"
 #include "storage/procarray.h"
 #include "utils/rel.h"
+#include "utils/timeout.h"
+#include "utils/wait_event.h"
 #include "utils/xid8.h"
 
+extern PGDLLEXPORT void cv_signal_sleeper(const char *name,
+										  const void *private_data,
+										  void *arg);
 extern PGDLLEXPORT void logicalrep_relation_redirect(const char *name,
 													 const void *private_data,
 													 void *arg);
+
+/* Used by cv_sleep_interrupted() and cv_signal_sleeper() */
+static ConditionVariable interrupted_cv;
+static bool interrupted_cv_sleeping = false;
 
 /*
  * Pretend that the publisher asked for a different target relation than it
@@ -47,6 +58,75 @@ logicalrep_relation_redirect(const char *name, const void *private_data,
 	*sep = '\0';
 	rel->nspname = target;
 	rel->relname = sep + 1;
+}
+
+/*
+ * cv_signal_sleeper - for condition_variable.sql
+ *
+ * Injection point callback that ends the wait in cv_sleep_interrupted(), as if
+ * another process had signaled the condition variable at this point.  This
+ * can't use ConditionVariableBroadcast(), which would cancel our own sleep.
+ */
+void
+cv_signal_sleeper(const char *name, const void *private_data, void *arg)
+{
+	/* Injection points are cluster-wide, so do nothing in other backends */
+	if (!interrupted_cv_sleeping)
+		return;
+
+	interrupted_cv_sleeping = false;
+	ConditionVariableSignal(&interrupted_cv);
+}
+
+/*
+ * cv_sleep_interrupted - for condition_variable.sql
+ *
+ * Sleep on a condition variable that is only signaled while this backend
+ * processes an interrupt, namely a client connection check, that also resets
+ * its latch.  cv_signal_sleeper() has to be attached to the injection point
+ * reached by that check, and client_connection_check_interval has to be set.
+ *
+ * If "pending" is false, the check becomes due while we're sleeping.  If it's
+ * true, the check is already due before that, but our latch has been reset in
+ * the meantime by another wait, with interrupts held off.
+ */
+PG_FUNCTION_INFO_V1(cv_sleep_interrupted);
+Datum
+cv_sleep_interrupted(PG_FUNCTION_ARGS)
+{
+	bool		pending = PG_GETARG_BOOL(0);
+
+	/*
+	 * Make sure that nothing but the check triggered below wakes us up, as
+	 * that could hide a lost signal.
+	 */
+	disable_timeout(IDLE_STATS_UPDATE_TIMEOUT, false);
+	disable_timeout(CLIENT_CONNECTION_CHECK_TIMEOUT, false);
+	CheckClientConnectionPending = false;
+
+	ConditionVariableInit(&interrupted_cv);
+	ConditionVariablePrepareToSleep(&interrupted_cv);
+	interrupted_cv_sleeping = true;
+
+	enable_timeout_after(CLIENT_CONNECTION_CHECK_TIMEOUT, 1);
+
+	if (pending)
+	{
+		HOLD_INTERRUPTS();
+		do
+		{
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, -1,
+							 PG_WAIT_EXTENSION);
+			ResetLatch(MyLatch);
+		} while (!CheckClientConnectionPending);
+		RESUME_INTERRUPTS();
+	}
+
+	while (interrupted_cv_sleeping)
+		ConditionVariableSleep(&interrupted_cv, PG_WAIT_EXTENSION);
+	ConditionVariableCancelSleep();
+
+	PG_RETURN_VOID();
 }
 
 /*
