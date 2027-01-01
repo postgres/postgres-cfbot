@@ -328,7 +328,7 @@ ambuildempty (Relation indexRelation);
    Build an empty index, and write it to the initialization fork (<symbol>INIT_FORKNUM</symbol>)
    of the given relation.  This method is called only for unlogged indexes; the
    empty index written to the initialization fork will be copied over the main
-   relation fork on each server restart.
+   relation fork when the unlogged relation is reset during recovery.
   </para>
 
   <para>

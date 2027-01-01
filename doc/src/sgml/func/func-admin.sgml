@@ -1731,9 +1731,9 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
         <returnvalue>bigint</returnvalue>
        </para>
        <para>
-        Computes the disk space used by the specified table, excluding indexes
-        (but including its TOAST table if any, free space map, and visibility
-        map).
+        Computes the disk space used by all forks of the specified table,
+        its TOAST table, and the TOAST table's indexes, if any. Indexes on
+        the specified table itself are excluded.
        </para></entry>
       </row>
 
