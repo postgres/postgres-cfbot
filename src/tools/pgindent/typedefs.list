@@ -367,6 +367,7 @@ BufferManagerRelation
 BufferStrategyControl
 BufferTag
 BufferUsage
+BufferWriteErrorContext
 BuildAccumulator
 BuiltinScript
 BulkInsertState
@@ -434,6 +435,7 @@ ChangeVarNodes_context
 ChannelName
 CheckPoint
 CheckPointStmt
+CheckpointBufferResult
 CheckpointStatsData
 CheckpointerRequest
 CheckpointerShmemStruct
@@ -3480,6 +3482,7 @@ WorkerJobRestorePtrType
 WorkerNodeInstrumentation
 Working_State
 WriteBufPtrType
+WriteBuffersOperation
 WriteBytePtrType
 WriteDataCallback
 WriteDataPtrType

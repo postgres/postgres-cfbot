@@ -551,6 +551,7 @@ extern void PageIndexMultiDelete(Page page, OffsetNumber *itemnos, int nitems);
 extern void PageIndexTupleDeleteNoCompact(Page page, OffsetNumber offnum);
 extern bool PageIndexTupleOverwrite(Page page, OffsetNumber offnum,
 									const void *newtup, Size newsize);
-extern void PageSetChecksum(Page page, BlockNumber blkno);
+extern void PagesSetChecksum(Page *pages, BlockNumber first_block,
+							 uint32 nblocks);
 
 #endif							/* BUFPAGE_H */
