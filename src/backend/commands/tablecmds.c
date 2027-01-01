@@ -13084,13 +13084,10 @@ ATExecAlterConstraintInternal(List **wqueue, ATAlterConstraint *cmdcon,
 	 * Do the catalog work for the enforceability or deferrability change,
 	 * recurse if necessary.
 	 *
-	 * Note that even if deferrability is requested to be altered along with
-	 * enforceability, we don't need to explicitly update multiple entries in
-	 * pg_trigger related to deferrability.
-	 *
-	 * Modifying foreign key enforceability involves either creating or
-	 * dropping the trigger, during which the deferrability setting will be
-	 * adjusted automatically.
+	 * Note that if enforceability actually changes for a foreign key, we
+	 * don't need to separately update pg_trigger for deferrability, since
+	 * creating or dropping the triggers will apply the new setting.  If
+	 * enforceability did not change, still apply any deferrability change.
 	 */
 	if (cmdcon->alterEnforceability)
 	{
@@ -13106,10 +13103,11 @@ ATExecAlterConstraintInternal(List **wqueue, ATAlterConstraint *cmdcon,
 														   contuple, recurse, false,
 														   NIL, lockmode);
 	}
-	else if (cmdcon->alterDeferrability &&
-			 ATExecAlterConstrDeferrability(wqueue, cmdcon, conrel, tgrel, rel,
-											contuple, recurse, &otherrelids,
-											lockmode))
+
+	if (!changed && cmdcon->alterDeferrability &&
+		ATExecAlterConstrDeferrability(wqueue, cmdcon, conrel, tgrel, rel,
+									   contuple, recurse, &otherrelids,
+									   lockmode))
 	{
 		/*
 		 * AlterConstrUpdateConstraintEntry already invalidated relcache for
@@ -13212,8 +13210,10 @@ ATExecAlterFKConstrEnforceability(List **wqueue, ATAlterConstraint *cmdcon,
 		fkconstraint->fk_matchtype = currcon->confmatchtype;
 		fkconstraint->fk_upd_action = currcon->confupdtype;
 		fkconstraint->fk_del_action = currcon->confdeltype;
-		fkconstraint->deferrable = currcon->condeferrable;
-		fkconstraint->initdeferred = currcon->condeferred;
+		fkconstraint->deferrable = cmdcon->alterDeferrability ?
+			cmdcon->deferrable : currcon->condeferrable;
+		fkconstraint->initdeferred = cmdcon->alterDeferrability ?
+			cmdcon->initdeferred : currcon->condeferred;
 
 		/* Create referenced triggers */
 		if (currcon->conrelid == fkrelid)
@@ -13988,7 +13988,8 @@ AlterConstrUpdateConstraintEntry(ATAlterConstraint *cmdcon, Relation conrel,
 	copyTuple = heap_copytuple(contuple);
 	copy_con = (Form_pg_constraint) GETSTRUCT(copyTuple);
 
-	if (cmdcon->alterEnforceability)
+	if (cmdcon->alterEnforceability &&
+		copy_con->conenforced != cmdcon->is_enforced)
 	{
 		copy_con->conenforced = cmdcon->is_enforced;
 
