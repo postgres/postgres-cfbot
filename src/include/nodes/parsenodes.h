@@ -256,6 +256,13 @@ typedef struct Query
 	ParseLoc	stmt_location;
 	/* length in bytes; 0 means "rest of string" */
 	ParseLoc	stmt_len pg_node_attr(query_jumble_ignore);
+
+	/*
+	 * Relation OIDs of named rowtypes consulted during parse analysis,
+	 * collected on the top-level Query for plan cache invalidation. Stored
+	 * queries are never reanalyzed, so don't save these in catalogs.
+	 */
+	List	   *rowtypeDeps pg_node_attr(equal_ignore, query_jumble_ignore, read_write_ignore, read_as(NIL));
 } Query;
 
 

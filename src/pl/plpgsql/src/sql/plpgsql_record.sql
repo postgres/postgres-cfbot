@@ -371,8 +371,18 @@ create function sillyaddone(int) returns int language plpgsql as
 $$ declare r mutable; begin r.f1 := $1; return r.f1 + 1; end $$;
 select sillyaddone(42);
 
--- test for change of type of column f1 should be here someday;
--- for now see plpgsql_cache test
+-- The type of the assignment target determines how to read the literal.
+create function assign_field() returns mutable language plpgsql as
+$$ declare r mutable; begin r.f1 := '01'; return r; end $$;
+select assign_field();
+alter table mutable alter column f1 type text;
+select assign_field();
+drop function assign_field();
+
+-- The cached expression r.f1 + 1 must also use the new field type.
+alter table mutable drop column f1;
+alter table mutable add column f1 float8;
+select sillyaddone(42);
 
 alter table mutable drop column f1;
 -- the context stack is different when debug_discard_caches

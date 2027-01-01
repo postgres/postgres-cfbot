@@ -3726,6 +3726,19 @@ record_plan_type_dependency(PlannerInfo *root, Oid typid)
 }
 
 /*
+ * Include dependencies on rowtypes consulted during parse analysis.
+ * The planner must also do this for SQL functions it inlines, since
+ * their bodies weren't visible when we examined the original query.
+ */
+void
+record_plan_rowtype_dependencies(PlannerInfo *root, const Query *query)
+{
+	if (query->rowtypeDeps)
+		root->glob->relationOids = list_concat(root->glob->relationOids,
+											   query->rowtypeDeps);
+}
+
+/*
  * extract_query_dependencies
  *		Given a rewritten, but not yet planned, query or queries
  *		(i.e. a Query node or list of Query nodes), extract dependencies
@@ -3788,6 +3801,8 @@ extract_query_dependencies_walker(Node *node, PlannerInfo *context)
 	{
 		Query	   *query = (Query *) node;
 		ListCell   *lc;
+
+		record_plan_rowtype_dependencies(context, query);
 
 		if (query->commandType == CMD_UTILITY)
 		{

@@ -24,7 +24,6 @@
 #include "parser/parse_expr.h"
 #include "parser/parse_relation.h"
 #include "parser/parse_target.h"
-#include "parser/parse_type.h"
 #include "parser/parsetree.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
@@ -776,7 +775,7 @@ transformAssignmentIndirection(ParseState *pstate,
 			baseTypeMod = targetTypMod;
 			baseTypeId = getBaseTypeAndTypmod(targetTypeId, &baseTypeMod);
 
-			typrelid = typeidTypeRelid(baseTypeId);
+			typrelid = recordRowtypeDependency(pstate, baseTypeId);
 			if (!typrelid)
 				ereport(ERROR,
 						(errcode(ERRCODE_DATATYPE_MISMATCH),
@@ -1470,6 +1469,7 @@ ExpandRowReference(ParseState *pstate, Node *expr,
 	else
 		tupleDesc = get_expr_result_tupdesc(expr, false);
 	Assert(tupleDesc);
+	recordRowtypeDependency(pstate, tupleDesc->tdtypeid);
 
 	/* Generate a list of references to the individual fields */
 	numAttrs = tupleDesc->natts;
