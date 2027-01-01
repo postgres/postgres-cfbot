@@ -265,5 +265,32 @@ foreach my $c (@dumpall_cases)
 		"restore from pg_dumpall --clean ($c->{name})");
 }
 
+# Truncate the last table data member at a row boundary.  Its tar header
+# still gives the size of the complete member.
+my $tarfile = "$backupdir/truncated.tar";
+$node->safe_psql(
+	'postgres', q{
+	CREATE TABLE tar_test (a text);
+	INSERT INTO tar_test VALUES ('first row'), ('last row');});
+$node->command_ok(
+	[
+		'pg_dump', '-Ft', '-a', '--no-sync',
+		'--table' => 'tar_test',
+		'--file' => $tarfile,
+		'postgres',
+	],
+	'dump table data in tar format');
+{
+	open my $fh, '+<:raw', $tarfile or die "could not open $tarfile: $!";
+	local $/;
+	my $pos = index(<$fh>, 'last row');
+	die "could not find last row in $tarfile" if $pos < 0;
+	truncate($fh, $pos) or die "could not truncate $tarfile: $!";
+	close $fh or die "could not close $tarfile: $!";
+}
+command_fails_like(
+	[ 'pg_restore', '-f', '-', $tarfile ],
+	qr/could not read from input file: end of file/,
+	'pg_restore rejects truncated table data in a tar archive');
 
 done_testing();

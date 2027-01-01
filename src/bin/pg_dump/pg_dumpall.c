@@ -686,14 +686,17 @@ main(int argc, char *argv[])
 		dumpTimestamp("Completed on");
 	fprintf(OPF, "--\n-- PostgreSQL database cluster dump complete\n--\n\n");
 
-	if (filename)
-	{
-		fclose(OPF);
+	/*
+	 * Check ferror() here instead of checking each fprintf().  Neither
+	 * fclose() nor fflush() is guaranteed to report an earlier write error.
+	 */
+	if (ferror(OPF))
+		pg_fatal("could not write to output file");
+	if ((filename ? fclose(OPF) : fflush(OPF)) != 0)
+		pg_fatal("could not write to output file: %m");
 
-		/* sync the resulting file, errors are not fatal */
-		if (dosync)
-			(void) fsync_fname(filename, false);
-	}
+	if (filename && dosync && fsync_fname(filename, false) != 0)
+		exit_nicely(1);
 
 	exit_nicely(0);
 }
@@ -1674,8 +1677,11 @@ dumpDatabases(PGconn *conn)
 		else
 			create_opts = "--create";
 
-		if (filename)
-			fclose(OPF);
+		/* Check for write errors before starting pg_dump, as in main(). */
+		if (ferror(OPF))
+			pg_fatal("could not write to output file");
+		if ((filename ? fclose(OPF) : fflush(OPF)) != 0)
+			pg_fatal("could not write to output file: %m");
 
 		ret = runPgDump(dbname, create_opts);
 		if (ret != 0)
