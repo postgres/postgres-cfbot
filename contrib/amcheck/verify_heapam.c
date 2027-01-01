@@ -75,6 +75,13 @@ typedef enum SkipPages
  */
 typedef struct ToastedAttribute
 {
+	/*
+	 * True if the main tuple's deleting XID has committed.  Independent
+	 * VACUUM of the TOAST relation may then have removed the value even when
+	 * xmax still follows our snapshot xmin (e.g. another database holds xmin
+	 * back).
+	 */
+	bool		toast_may_be_gone;
 	Oid8		va_valueid;		/* value ID (works for both Oid and Oid8) */
 	uint32		va_extinfo;		/* external size and compression method */
 	vartag_external tag;		/* VARTAG_ONDISK_OID or VARTAG_ONDISK_OID8 */
@@ -146,6 +153,7 @@ typedef struct HeapCheckContext
 
 	/* True if tuple's xmax makes it eligible for pruning */
 	bool		tuple_could_be_pruned;
+	bool		xmax_committed; /* deleting XID committed; TOAST may be gone */
 
 	/*
 	 * List of ToastedAttribute structs for toasted attributes which are not
@@ -1121,9 +1129,11 @@ check_tuple_header(HeapCheckContext *ctx)
  * If a tuple has been updated or deleted, we can still read the old tuple for
  * corruption checking purposes, as long as we are careful about concurrent
  * vacuums.  The main table tuple itself cannot be vacuumed away because we
- * hold a buffer lock on the page, but if the deleting transaction is older
- * than our transaction snapshot's xmin, then vacuum could remove the toast at
- * any time, so we must not try to follow TOAST pointers.
+ * hold a buffer lock on the page, but TOAST data of a committed delete may
+ * already be gone: VACUUM of the TOAST relation can use a horizon ahead of
+ * our snapshot xmin when another database holds xmin back.  We still try to
+ * check such TOAST values when present, but a missing value is not reported
+ * as corruption (see check_toasted_attribute).
  *
  * If xmin or xmax values are older than can be checked against clog, or appear
  * to be in the future (possibly due to wrap-around), then we cannot make a
@@ -1150,6 +1160,7 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
 	HeapTupleHeader tuphdr = ctx->tuphdr;
 
 	ctx->tuple_could_be_pruned = true;	/* have not yet proven otherwise */
+	ctx->xmax_committed = false;
 	*xmin_commit_status_ok = false; /* have not yet proven otherwise */
 
 	/* If xmin is normal, it should be within valid range */
@@ -1478,6 +1489,7 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
 				 */
 				ctx->tuple_could_be_pruned = TransactionIdPrecedes(xmax,
 																   ctx->safe_xmin);
+				ctx->xmax_committed = true;
 				break;
 			case XID_ABORTED:
 
@@ -1548,6 +1560,7 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
 			 */
 			ctx->tuple_could_be_pruned = TransactionIdPrecedes(xmax,
 															   ctx->safe_xmin);
+			ctx->xmax_committed = true;
 			break;
 
 		case XID_ABORTED:
@@ -1604,7 +1617,7 @@ check_toast_tuple(HeapTuple toasttup, HeapCheckContext *ctx,
 										 toast_valueid));
 		return;
 	}
-	if (chunk_seq != *expected_chunk_seq)
+	if (chunk_seq != *expected_chunk_seq && !ta->toast_may_be_gone)
 	{
 		/* Either the TOAST index is corrupt, or we don't have all chunks. */
 		report_toast_corruption(ctx, ta,
@@ -1651,17 +1664,22 @@ check_toast_tuple(HeapTuple toasttup, HeapCheckContext *ctx,
 	 */
 	if (chunk_seq > last_chunk_seq)
 	{
-		report_toast_corruption(ctx, ta,
-								psprintf("toast value %" PRIu64 " chunk %d follows last expected chunk %d",
-										 toast_valueid,
-										 chunk_seq, last_chunk_seq));
+		/*
+		 * A value ID that has been vacuumed away may have been reused by a
+		 * longer value.
+		 */
+		if (!ta->toast_may_be_gone)
+			report_toast_corruption(ctx, ta,
+									psprintf("toast value %" PRIu64 " chunk %d follows last expected chunk %d",
+											 toast_valueid,
+											 chunk_seq, last_chunk_seq));
 		return;
 	}
 
 	expected_size = chunk_seq < last_chunk_seq ? max_chunk_size
 		: extsize - (last_chunk_seq * max_chunk_size);
 
-	if (chunksize != expected_size)
+	if (chunksize != expected_size && !ta->toast_may_be_gone)
 		report_toast_corruption(ctx, ta,
 								psprintf("toast value %" PRIu64 " chunk %d has size %u, but expected size %u",
 										 toast_valueid,
@@ -1885,6 +1903,7 @@ check_tuple_attribute(HeapCheckContext *ctx)
 		ta->blkno = ctx->blkno;
 		ta->offnum = ctx->offnum;
 		ta->attnum = ctx->attnum;
+		ta->toast_may_be_gone = ctx->xmax_committed;
 		ctx->toasted_attributes = lappend(ctx->toasted_attributes, ta);
 	}
 
@@ -1893,9 +1912,9 @@ check_tuple_attribute(HeapCheckContext *ctx)
 
 /*
  * For each attribute collected in ctx->toasted_attributes, look up the value
- * in the toast table and perform checks on it.  This function should only be
- * called on toast pointers which cannot be vacuumed away during our
- * processing.
+ * in the toast table and perform checks on it.  Values of tuples whose
+ * deleting XID has committed may already have been pruned or vacuumed away,
+ * so only checks that remain valid then are performed on them.
  */
 static void
 check_toasted_attribute(HeapCheckContext *ctx, ToastedAttribute *ta)
@@ -1969,7 +1988,18 @@ check_toasted_attribute(HeapCheckContext *ctx, ToastedAttribute *ta)
 	}
 	systable_endscan_ordered(toastscan);
 
-	if (!found_toasttup)
+	if (ta->toast_may_be_gone)
+	{
+		/*
+		 * The deleting transaction of the main tuple has committed, so we
+		 * can't be certain that its externally toasted data hasn't been
+		 * pruned, or even vacuumed away and its value ID reused.  To avoid
+		 * false positives, the tests of how many chunks we found are
+		 * disarmed, as are the tests of chunk sequence and size in
+		 * check_toast_tuple().
+		 */
+	}
+	else if (!found_toasttup)
 		report_toast_corruption(ctx, ta,
 								psprintf("toast value %" PRIu64 " not found in toast table",
 										 toast_valueid));

@@ -160,4 +160,16 @@ extern void heap_fetch_toast_slice(Relation toastrel, Oid8 valueid,
 								   int32 attrsize, int32 sliceoffset,
 								   int32 slicelength, varlena *result);
 
+/* ----------
+ * heap_toast_value_is_complete
+ * heap_toast_fetch_value_if_complete
+ *
+ *	Check or fetch an on-disk external value stored in a heap TOAST
+ *	relation, reporting missing chunks to the caller instead of raising an
+ *	error.  Only meant for the TOAST data of RECENTLY_DEAD tuples.
+ * ----------
+ */
+extern bool heap_toast_value_is_complete(varlena *attr);
+extern varlena *heap_toast_fetch_value_if_complete(varlena *attr);
+
 #endif							/* HEAPTOAST_H */
