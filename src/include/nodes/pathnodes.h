@@ -271,6 +271,12 @@ typedef struct PlannerGlobal
 	/* extension state */
 	void	  **extension_state pg_node_attr(read_write_ignore);
 	int			extension_state_allocated;
+
+	/*
+	 * optional hash table with the same names as subplanNames; at the end so
+	 * that the offsets of the other fields don't change in released branches
+	 */
+	struct subplan_name_hash *subplanNameHash pg_node_attr(read_write_ignore);
 } PlannerGlobal;
 
 /* macro for fetching the Plan associated with a SubPlan node */
