@@ -46,6 +46,7 @@
 #include "utils/rel.h"
 #include "utils/selfuncs.h"
 #include "utils/syscache.h"
+#include "utils/typcache.h"
 
 /*
  * To avoid consuming too much memory during analysis and/or too much space
@@ -1719,6 +1720,155 @@ statext_is_compatible_clause(PlannerInfo *root, Node *clause, Index relid,
 }
 
 /*
+ * mcv_clause_pin_dimension
+ *		Inspect a single clause for MCV selectivity capping.
+ *
+ * Returns false if the clause must disqualify capping altogether (for example,
+ * a collation mismatch, composite NullTest, or non-B-tree operator that could
+ * cause mcv_get_match_bitmap() to miss an in-MCV item).
+ *
+ * Otherwise returns true, and if the clause pins a single dimension to one
+ * MCV group (default B-tree equality with a narrow constant, non-composite
+ * IS NULL, or a bare/negated boolean Var or statistics expression), stores
+ * that Var/Expr in *dim_expr.
+ */
+static bool
+mcv_clause_pin_dimension(Node *clause, Node **dim_expr)
+{
+	*dim_expr = NULL;
+
+	if (IsA(clause, RestrictInfo))
+		clause = (Node *) ((RestrictInfo *) clause)->clause;
+
+	if (IsA(clause, RelabelType))
+		clause = (Node *) ((RelabelType *) clause)->arg;
+
+	/* Var/Expr op Const */
+	if (is_opclause(clause))
+	{
+		OpExpr	   *opexpr = (OpExpr *) clause;
+		Node	   *clause_expr;
+		Const	   *cst;
+		TypeCacheEntry *typentry;
+
+		if (!examine_opclause_args(opexpr->args, &clause_expr, &cst, NULL) ||
+			opexpr->inputcollid != exprCollation(clause_expr))
+			return false;
+
+		typentry = lookup_type_cache(exprType(clause_expr),
+									 TYPECACHE_EQ_OPR |
+									 TYPECACHE_BTREE_OPFAMILY);
+		if (OidIsValid(typentry->eq_opr) && opexpr->opno == typentry->eq_opr)
+		{
+			/* Wide varlena rows are skipped when building MCV lists. */
+			if (cst->constisnull || cst->constlen != -1 ||
+				toast_raw_datum_size(cst->constvalue) <= WIDTH_THRESHOLD)
+				*dim_expr = clause_expr;
+			return true;
+		}
+
+		/* Extra B-tree range / <> filters don't pin, but remain safe to cap. */
+		return OidIsValid(typentry->btree_opf) &&
+			(op_in_opfamily(opexpr->opno, typentry->btree_opf) ||
+			 get_negator(opexpr->opno) == typentry->eq_opr);
+	}
+
+	/* Var/Expr IS [NOT] NULL */
+	if (IsA(clause, NullTest))
+	{
+		NullTest   *nt = (NullTest *) clause;
+
+		if (nt->argisrow)
+			return false;
+		if (nt->nulltesttype == IS_NULL)
+			*dim_expr = (Node *) nt->arg;
+		return true;
+	}
+
+	/* NOT var or NOT bare boolean expression (= FALSE) */
+	if (is_notclause(clause))
+	{
+		Node	   *arg = (Node *) get_notclausearg(clause);
+
+		if (IsA(arg, RelabelType))
+			arg = (Node *) ((RelabelType *) arg)->arg;
+
+		if (is_opclause(arg) || IsA(arg, NullTest) ||
+			IsA(arg, ScalarArrayOpExpr) || IsA(arg, BoolExpr))
+			return false;
+
+		*dim_expr = arg;
+		return true;
+	}
+
+	/* Reject IN/ANY/ALL and nested AND/OR clauses */
+	if (IsA(clause, ScalarArrayOpExpr) || IsA(clause, BoolExpr))
+		return false;
+
+	/* Bare boolean Var or statistics expression (= TRUE) */
+	*dim_expr = clause;
+	return true;
+}
+
+/*
+ * mcv_can_cap
+ *		Determines whether the MCV selectivity estimate can be capped at the
+ *		minimum frequency in the MCV list.
+ *
+ * When a combination of values does not appear in the MCV list, its
+ * selectivity is bounded above by the least common tracked combination.  This
+ * bound holds when every dimension of stat (both stat->keys and stat->exprs)
+ * is pinned to a single MCV group by at least one clause, and no other clause
+ * can cause mcv_get_match_bitmap() to miss an in-MCV match.
+ */
+static bool
+mcv_can_cap(StatisticExtInfo *stat, List *stat_clauses)
+{
+	Bitmapset  *pinned_attnums = NULL;
+	Bitmapset  *pinned_exprs = NULL;
+	ListCell   *lc;
+	bool		can_cap;
+
+	if (list_length(stat_clauses) <
+		bms_num_members(stat->keys) + list_length(stat->exprs))
+		return false;
+
+	foreach(lc, stat_clauses)
+	{
+		Node	   *dim_expr;
+
+		if (!mcv_clause_pin_dimension((Node *) lfirst(lc), &dim_expr))
+		{
+			bms_free(pinned_attnums);
+			bms_free(pinned_exprs);
+			return false;
+		}
+
+		if (dim_expr == NULL)
+			continue;
+
+		if (IsA(dim_expr, Var))
+			pinned_attnums = bms_add_member(pinned_attnums,
+											((Var *) dim_expr)->varattno);
+		else
+		{
+			int			idx = stat_find_expression(stat, dim_expr);
+
+			if (idx >= 0)
+				pinned_exprs = bms_add_member(pinned_exprs, idx);
+		}
+	}
+
+	can_cap = bms_equal(pinned_attnums, stat->keys) &&
+		bms_num_members(pinned_exprs) == list_length(stat->exprs);
+
+	bms_free(pinned_attnums);
+	bms_free(pinned_exprs);
+
+	return can_cap;
+}
+
+/*
  * statext_mcv_clauselist_selectivity
  *		Estimate clauses using the best multi-column statistics.
  *
@@ -1746,7 +1896,10 @@ statext_is_compatible_clause(PlannerInfo *root, Node *clause, Index relid,
  *
  * These are passed to mcv_combine_selectivities() which combines them to
  * produce a selectivity estimate that makes use of both per-column statistics
- * and the multi-column MCV statistics.
+ * and the multi-column MCV statistics.  For implicitly-ANDed clause lists,
+ * when no MCV items match and the clauses constrain all dimensions to single
+ * values, the combined estimate is additionally capped at the minimum
+ * frequency in the MCV list.
  *
  * 'estimatedclauses' is an input/output parameter.  We set bits for the
  * 0-based 'clauses' indexes we estimate for and also skip clause items that
@@ -2002,6 +2155,7 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 						mcv_sel,
 						mcv_basesel,
 						mcv_totalsel,
+						mcv_cap,
 						stat_sel;
 
 			/*
@@ -2019,13 +2173,17 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			mcv_sel = mcv_clauselist_selectivity(root, stat, stat_clauses,
 												 varRelid, jointype, sjinfo,
 												 rel, &mcv_basesel,
-												 &mcv_totalsel);
+												 &mcv_totalsel, &mcv_cap);
 
 			/* Combine the simple and multi-column estimates. */
 			stat_sel = mcv_combine_selectivities(simple_sel,
 												 mcv_sel,
 												 mcv_basesel,
 												 mcv_totalsel);
+
+			/* Cap to the least common MCV item when no MCV items matched. */
+			if (stat_sel > mcv_cap && mcv_can_cap(stat, stat_clauses))
+				stat_sel = mcv_cap;
 
 			/* Factor this into the overall result */
 			sel *= stat_sel;
