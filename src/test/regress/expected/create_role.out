@@ -93,6 +93,7 @@ ERROR:  role "regress_nosuch_admin_recursive" is a member of role "regress_nosuc
 SET SESSION AUTHORIZATION regress_createrole;
 CREATE DATABASE regress_nosuch_db;
 ERROR:  permission denied to create database
+DETAIL:  Only roles with the CREATEDB attribute may create databases.
 -- ok, regress_createrole can create new roles
 CREATE ROLE regress_plainrole;
 -- ok, roles with CREATEROLE can create new roles with it

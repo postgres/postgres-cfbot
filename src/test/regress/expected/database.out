@@ -20,8 +20,10 @@ GRANT regress_datdba_after TO regress_datdba_before;
 SET ROLE regress_datdba_before;
 ALTER DATABASE regression_utf8 OWNER TO regress_datdba_after;
 ERROR:  permission denied to change owner of database
+DETAIL:  Only roles with the CREATEDB attribute may change the owner of a database.
 REASSIGN OWNED BY regress_datdba_before TO regress_datdba_after;
 ERROR:  permission denied to change owner of database
+DETAIL:  Only roles with the CREATEDB attribute may change the owner of a database.
 RESET ROLE;
 ALTER ROLE regress_datdba_before CREATEDB;
 SET ROLE regress_datdba_before;
