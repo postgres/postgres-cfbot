@@ -800,50 +800,21 @@ objectsInSchemaToOids(ObjectType objtype, List *nspnames)
 				objects = list_concat(objects, objs);
 				break;
 			case OBJECT_SEQUENCE:
-				objs = getRelationsInNamespace(namespaceId, RELKIND_SEQUENCE);
-				objects = list_concat(objects, objs);
+				{
+					static const char seqkinds[] = {RELKIND_SEQUENCE, '\0'};
+
+					objs = GetNamespaceRelations(namespaceId, seqkinds);
+					objects = list_concat(objects, objs);
+				}
 				break;
 			case OBJECT_FUNCTION:
 			case OBJECT_PROCEDURE:
 			case OBJECT_ROUTINE:
-				{
-					ScanKeyData key[2];
-					int			keycount;
-					Relation	rel;
-					TableScanDesc scan;
-					HeapTuple	tuple;
-
-					keycount = 0;
-					ScanKeyInit(&key[keycount++],
-								Anum_pg_proc_pronamespace,
-								BTEqualStrategyNumber, F_OIDEQ,
-								ObjectIdGetDatum(namespaceId));
-
-					if (objtype == OBJECT_FUNCTION)
-						/* includes aggregates and window functions */
-						ScanKeyInit(&key[keycount++],
-									Anum_pg_proc_prokind,
-									BTEqualStrategyNumber, F_CHARNE,
-									CharGetDatum(PROKIND_PROCEDURE));
-					else if (objtype == OBJECT_PROCEDURE)
-						ScanKeyInit(&key[keycount++],
-									Anum_pg_proc_prokind,
-									BTEqualStrategyNumber, F_CHAREQ,
-									CharGetDatum(PROKIND_PROCEDURE));
-
-					rel = table_open(ProcedureRelationId, AccessShareLock);
-					scan = table_beginscan_catalog(rel, keycount, key);
-
-					while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
-					{
-						Oid			oid = ((Form_pg_proc) GETSTRUCT(tuple))->oid;
-
-						objects = lappend_oid(objects, oid);
-					}
-
-					table_endscan(scan);
-					table_close(rel, AccessShareLock);
-				}
+				/* OBJECT_FUNCTION includes aggregates and window functions */
+				objs = GetNamespaceFunctions(namespaceId,
+											 objtype != OBJECT_PROCEDURE,
+											 objtype != OBJECT_FUNCTION);
+				objects = list_concat(objects, objs);
 				break;
 			default:
 				/* should not happen */

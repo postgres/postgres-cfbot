@@ -19,17 +19,24 @@
  */
 #include "postgres.h"
 
+#include "access/genam.h"
+#include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/parallel.h"
+#include "access/table.h"
+#include "access/tableam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "catalog/catalog.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_conversion.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_depend.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_operator.h"
@@ -53,10 +60,12 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
+#include "utils/fmgroids.h"
 #include "utils/guc_hooks.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/varlena.h"
@@ -3712,6 +3721,366 @@ NameListToQuotedString(const List *names)
 	}
 
 	return string.data;
+}
+
+/*
+ * When a namespace holds more than 1/NAMESPACE_SCAN_DIVISOR of a catalog, one
+ * pass over the catalog is cheaper than a lookup per member.
+ */
+#define NAMESPACE_SCAN_DIVISOR	64
+
+/*
+ * Decide whether to scan the whole catalog rather than look up each of the
+ * "ncandidates" objects that pg_depend lists for a namespace.  Before
+ * choosing a scan, scale the last tuple density to the current catalog
+ * size: the catalog can grow substantially between analyze runs.
+ */
+static bool
+namespace_scan_is_cheaper(Oid catalogId, int ncandidates)
+{
+	Relation	rel;
+	double		reltuples;
+
+	rel = table_open(catalogId, AccessShareLock);
+	reltuples = rel->rd_rel->reltuples;
+	if (reltuples > 0 && ncandidates > reltuples / NAMESPACE_SCAN_DIVISOR)
+	{
+		BlockNumber pages;
+		double		allvisfrac;
+
+		table_relation_estimate_size(rel, NULL, &pages, &reltuples,
+									 &allvisfrac);
+	}
+	table_close(rel, AccessShareLock);
+
+	return reltuples > 0 && ncandidates > reltuples / NAMESPACE_SCAN_DIVISOR;
+}
+
+/*
+ * Scan all of pg_class for the relations in a namespace with one of the
+ * given relkinds.
+ */
+static List *
+scan_namespace_relations(Oid namespaceId, const char *relkinds)
+{
+	List	   *result = NIL;
+	Relation	rel;
+	TableScanDesc scan;
+	ScanKeyData key[1];
+	HeapTuple	tuple;
+
+	ScanKeyInit(&key[0],
+				Anum_pg_class_relnamespace,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(namespaceId));
+
+	rel = table_open(RelationRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(rel, 1, key);
+
+	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
+	{
+		Form_pg_class classForm = (Form_pg_class) GETSTRUCT(tuple);
+
+		if (strchr(relkinds, classForm->relkind) != NULL)
+			result = lappend_oid(result, classForm->oid);
+	}
+
+	table_endscan(scan);
+	table_close(rel, AccessShareLock);
+
+	/* see GetNamespaceRelations about the order */
+	list_sort(result, list_oid_cmp);
+	return result;
+}
+
+/*
+ * Scan all of pg_proc for the functions and/or procedures in a namespace.
+ */
+static List *
+scan_namespace_functions(Oid namespaceId, bool functions, bool procedures)
+{
+	List	   *result = NIL;
+	Relation	rel;
+	TableScanDesc scan;
+	ScanKeyData key[1];
+	HeapTuple	tuple;
+
+	ScanKeyInit(&key[0],
+				Anum_pg_proc_pronamespace,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(namespaceId));
+
+	rel = table_open(ProcedureRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(rel, 1, key);
+
+	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
+	{
+		Form_pg_proc procForm = (Form_pg_proc) GETSTRUCT(tuple);
+
+		if (procForm->prokind == PROKIND_PROCEDURE ? procedures : functions)
+			result = lappend_oid(result, procForm->oid);
+	}
+
+	table_endscan(scan);
+	table_close(rel, AccessShareLock);
+
+	/* see GetNamespaceRelations about the order */
+	list_sort(result, list_oid_cmp);
+	return result;
+}
+
+#ifdef USE_ASSERT_CHECKING
+/*
+ * Does object catalogId/objectId have a pg_depend entry on namespaceId?
+ */
+static bool
+object_depends_on_namespace(Oid catalogId, Oid objectId, Oid namespaceId)
+{
+	Relation	depRel;
+	ScanKeyData key[3];
+	SysScanDesc scan;
+	HeapTuple	tup;
+	bool		found = false;
+
+	depRel = table_open(DependRelationId, AccessShareLock);
+
+	ScanKeyInit(&key[0],
+				Anum_pg_depend_classid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(catalogId));
+	ScanKeyInit(&key[1],
+				Anum_pg_depend_objid,
+				BTEqualStrategyNumber, F_OIDEQ,
+				ObjectIdGetDatum(objectId));
+	ScanKeyInit(&key[2],
+				Anum_pg_depend_objsubid,
+				BTEqualStrategyNumber, F_INT4EQ,
+				Int32GetDatum(0));
+
+	scan = systable_beginscan(depRel, DependDependerIndexId, true,
+							  NULL, 3, key);
+
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend deprec = (Form_pg_depend) GETSTRUCT(tup);
+
+		if (deprec->refclassid == NamespaceRelationId &&
+			deprec->refobjid == namespaceId &&
+			deprec->refobjsubid == 0)
+		{
+			found = true;
+			break;
+		}
+	}
+
+	systable_endscan(scan);
+	table_close(depRel, AccessShareLock);
+
+	return found;
+}
+
+/*
+ * The namespace of a pg_class or pg_proc entry, or InvalidOid if it is gone.
+ */
+static Oid
+object_namespace(Oid catalogId, Oid objectId)
+{
+	HeapTuple	tuple;
+	Oid			result = InvalidOid;
+
+	if (catalogId == RelationRelationId)
+	{
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(objectId));
+		if (HeapTupleIsValid(tuple))
+		{
+			result = ((Form_pg_class) GETSTRUCT(tuple))->relnamespace;
+			ReleaseSysCache(tuple);
+		}
+	}
+	else
+	{
+		Assert(catalogId == ProcedureRelationId);
+		tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(objectId));
+		if (HeapTupleIsValid(tuple))
+		{
+			result = ((Form_pg_proc) GETSTRUCT(tuple))->pronamespace;
+			ReleaseSysCache(tuple);
+		}
+	}
+
+	return result;
+}
+
+/*
+ * Check a member list built from pg_depend against a scan of the catalog.
+ *
+ * The pg_depend route depends on every member having a dependency on its
+ * namespace; one that lacks it would be left out without any error.  So in
+ * assert-enabled builds, every object the scan finds must be in "members",
+ * unless it gained its pg_depend entry (was created or moved in) or left
+ * the namespace after pg_depend was read.  We look at pg_depend before
+ * pg_class, because a concurrent move changes both in one transaction.
+ */
+static void
+check_namespace_members(Oid catalogId, Oid namespaceId,
+						List *members, List *scanned)
+{
+	ListCell   *lc;
+
+	foreach(lc, scanned)
+	{
+		Oid			objectId = lfirst_oid(lc);
+
+		if (list_member_oid(members, objectId))
+			continue;
+		if (object_depends_on_namespace(catalogId, objectId, namespaceId))
+			continue;
+		if (object_namespace(catalogId, objectId) != namespaceId)
+			continue;
+
+		elog(ERROR, "object %u of catalog %u in namespace %u has no pg_depend entry on its namespace",
+			 objectId, catalogId, namespaceId);
+	}
+}
+#endif							/* USE_ASSERT_CHECKING */
+
+/*
+ * GetNamespaceRelations
+ *		Return the OIDs of the relations in a namespace whose relkind is one
+ *		of the characters in "relkinds".
+ *
+ * pg_class has no index on relnamespace, so a plain search costs a scan of
+ * the whole catalog no matter how small the namespace is.  But every table,
+ * view, materialized view, sequence, foreign table and partitioned table
+ * records a pg_depend entry on its namespace (see heap_create_with_catalog),
+ * and pg_depend is indexed by referenced object, so we can find the members
+ * of a namespace from there.  Two cases are not covered by pg_depend:
+ *
+ * - No dependencies are recorded on a pinned namespace (pg_catalog, pg_toast
+ *	 and so on), so for those we scan pg_class as before.
+ *
+ * - Indexes, composite types and TOAST tables have no namespace dependency
+ *	 of their own.  Callers must not ask for those relkinds.
+ *
+ * When system indexes are ignored, scan pg_class directly rather than
+ * scanning pg_depend without its reference index.
+ *
+ * A pg_depend entry is only a candidate: a relation can also depend on some
+ * other namespace through an expression (a regnamespace constant in a
+ * partition key, say), so each one is rechecked against its pg_class row.
+ *
+ * Looking up each candidate costs far more than reading one row in a scan,
+ * so if the namespace turns out to hold a sizable part of pg_class we scan
+ * anyway (see namespace_scan_is_cheaper).
+ *
+ * The result is sorted by OID, whichever way it was found.  Callers such as
+ * GRANT update every member, and a catalog scan may start anywhere in the
+ * heap (synchronized scans), so without a fixed order two sessions working
+ * on the same namespace could take the row locks in different orders and
+ * deadlock.
+ */
+List *
+GetNamespaceRelations(Oid namespaceId, const char *relkinds)
+{
+	List	   *result = NIL;
+	List	   *candidates;
+	ListCell   *lc;
+
+	Assert(relkinds != NULL);
+	Assert(strchr(relkinds, RELKIND_INDEX) == NULL);
+	Assert(strchr(relkinds, RELKIND_PARTITIONED_INDEX) == NULL);
+	Assert(strchr(relkinds, RELKIND_COMPOSITE_TYPE) == NULL);
+	Assert(strchr(relkinds, RELKIND_TOASTVALUE) == NULL);
+
+	if (IgnoreSystemIndexes || IsPinnedObject(NamespaceRelationId, namespaceId))
+		return scan_namespace_relations(namespaceId, relkinds);
+
+	candidates = getDependentObjectsOfClass(RelationRelationId,
+											NamespaceRelationId,
+											namespaceId);
+	if (namespace_scan_is_cheaper(RelationRelationId, list_length(candidates)))
+	{
+		list_free(candidates);
+		return scan_namespace_relations(namespaceId, relkinds);
+	}
+
+	foreach(lc, candidates)
+	{
+		Oid			relid = lfirst_oid(lc);
+		HeapTuple	tuple;
+		Form_pg_class classForm;
+
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+		if (!HeapTupleIsValid(tuple))
+			continue;			/* concurrently dropped */
+		classForm = (Form_pg_class) GETSTRUCT(tuple);
+		if (classForm->relnamespace == namespaceId &&
+			strchr(relkinds, classForm->relkind) != NULL)
+			result = lappend_oid(result, relid);
+		ReleaseSysCache(tuple);
+	}
+	list_free(candidates);
+
+#ifdef USE_ASSERT_CHECKING
+	check_namespace_members(RelationRelationId, namespaceId, result,
+							scan_namespace_relations(namespaceId, relkinds));
+#endif
+
+	return result;
+}
+
+/*
+ * GetNamespaceFunctions
+ *		Return the OIDs of the functions (including aggregates and window
+ *		functions) and/or procedures in a namespace.
+ *
+ * Same method as GetNamespaceRelations: every pg_proc entry records a
+ * dependency on its namespace (see ProcedureCreate) unless the namespace is
+ * pinned.  Scan pg_proc directly if system indexes are ignored.
+ */
+List *
+GetNamespaceFunctions(Oid namespaceId, bool functions, bool procedures)
+{
+	List	   *result = NIL;
+	List	   *candidates;
+	ListCell   *lc;
+
+	if (IgnoreSystemIndexes || IsPinnedObject(NamespaceRelationId, namespaceId))
+		return scan_namespace_functions(namespaceId, functions, procedures);
+
+	candidates = getDependentObjectsOfClass(ProcedureRelationId,
+											NamespaceRelationId,
+											namespaceId);
+	if (namespace_scan_is_cheaper(ProcedureRelationId, list_length(candidates)))
+	{
+		list_free(candidates);
+		return scan_namespace_functions(namespaceId, functions, procedures);
+	}
+
+	foreach(lc, candidates)
+	{
+		Oid			procid = lfirst_oid(lc);
+		HeapTuple	tuple;
+		Form_pg_proc procForm;
+
+		tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(procid));
+		if (!HeapTupleIsValid(tuple))
+			continue;			/* concurrently dropped */
+		procForm = (Form_pg_proc) GETSTRUCT(tuple);
+		if (procForm->pronamespace == namespaceId &&
+			(procForm->prokind == PROKIND_PROCEDURE ? procedures : functions))
+			result = lappend_oid(result, procid);
+		ReleaseSysCache(tuple);
+	}
+	list_free(candidates);
+
+#ifdef USE_ASSERT_CHECKING
+	check_namespace_members(ProcedureRelationId, namespaceId, result,
+							scan_namespace_functions(namespaceId, functions,
+													 procedures));
+#endif
+
+	return result;
 }
 
 /*
