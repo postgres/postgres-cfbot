@@ -41,18 +41,21 @@ static const char *SlotSyncSkipReasonNames[] = {
  * given arguments. Note that this function doesn't release the created
  * slot.
  *
+ * If persistency is RS_EPHEMERAL, the caller is responsible for calling
+ * ReplicationSlotPersist() once initialization succeeds.
+ *
  * If restart_lsn is a valid value, we use it without WAL reservation
  * routine. So the caller must guarantee that WAL is available.
  */
 static void
 create_physical_replication_slot(char *name, bool immediately_reserve,
-								 bool temporary, XLogRecPtr restart_lsn)
+								 ReplicationSlotPersistency persistency,
+								 XLogRecPtr restart_lsn)
 {
 	Assert(!MyReplicationSlot);
 
 	/* acquire replication slot, this will check for conflicting names */
-	ReplicationSlotCreate(name, false,
-						  temporary ? RS_TEMPORARY : RS_PERSISTENT, false,
+	ReplicationSlotCreate(name, false, persistency, false,
 						  false, false, false);
 
 	if (immediately_reserve)
@@ -94,7 +97,7 @@ pg_create_physical_replication_slot(PG_FUNCTION_ARGS)
 
 	create_physical_replication_slot(NameStr(*name),
 									 immediately_reserve,
-									 temporary,
+									 temporary ? RS_TEMPORARY : RS_PERSISTENT,
 									 InvalidXLogRecPtr);
 
 	values[0] = NameGetDatum(&MyReplicationSlot->data.name);
@@ -763,10 +766,20 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 										false);
 	}
 	else
+	{
+		/*
+		 * Initially create a non-temporary physical destination slot as
+		 * ephemeral so that it is dropped on release if the copy fails before
+		 * we finish validating the source slot and recomputing required WAL
+		 * and xmin limits.  We'll make it persistent at the end.  Temporary
+		 * slots can be created as temporary from the start as they are
+		 * dropped on error as well.
+		 */
 		create_physical_replication_slot(NameStr(*dst_name),
 										 true,
-										 temporary,
+										 temporary ? RS_TEMPORARY : RS_EPHEMERAL,
 										 src_restart_lsn);
+	}
 
 	/*
 	 * Update the destination slot to current values of the source slot;
@@ -807,9 +820,8 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 		 * source slot is dropped and copied from an older slot during
 		 * installation.)
 		 *
-		 * Since erroring out will release the destination slot (and drop it
-		 * unless it is a persistent physical slot), we don't need to release
-		 * it here.
+		 * Since erroring out will release and drop the destination slot, we
+		 * don't need to release it here.
 		 */
 		if (!second_slot_contents.in_use ||
 			copy_restart_lsn < src_restart_lsn ||
@@ -870,7 +882,7 @@ copy_replication_slot(FunctionCallInfo fcinfo, bool logical_slot)
 	}
 
 	/* target slot fully created, mark as persistent if needed */
-	if (logical_slot && !temporary)
+	if (!temporary)
 		ReplicationSlotPersist();
 
 	/* All done.  Set up the return values */
