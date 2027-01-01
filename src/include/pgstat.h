@@ -269,6 +269,25 @@ typedef struct PgStat_TableXactStatus
 	struct PgStat_TableXactStatus *next;	/* next of same subxact */
 } PgStat_TableXactStatus;
 
+/* ----------
+ * PgStat_RelDeadTupleCounts	Shared dead-tuple count read for VACUUM
+ *
+ * Backend-local copy of a relation's shared dead_tuples counter and reset
+ * timestamp, read directly from shared pgstats (never cached by
+ * stats_fetch_consistency and excluding backend-local pending stats).
+ *
+ * valid is true whenever pgstat_track_counts was enabled at the time of the
+ * read; a missing or dropped entry yields valid = true with zeroed fields so
+ * that dead tuples flushed into a newly created entry are still accounted for.
+ * ----------
+ */
+typedef struct PgStat_RelDeadTupleCounts
+{
+	bool		valid;
+	PgStat_Counter dead_tuples;
+	TimestampTz stat_reset_time;
+} PgStat_RelDeadTupleCounts;
+
 
 /* ------------------------------------------------------------
  * Data structures on disk and in shared memory follow
@@ -783,8 +802,11 @@ extern void pgstat_init_relation(Relation rel);
 extern void pgstat_assoc_relation(Relation rel);
 extern void pgstat_unlink_relation(Relation rel);
 
+extern void pgstat_get_rel_dead_tuple_counts(Relation rel,
+											 PgStat_RelDeadTupleCounts *counts);
 extern void pgstat_report_vacuum(Relation rel, PgStat_Counter livetuples,
 								 PgStat_Counter deadtuples,
+								 const PgStat_RelDeadTupleCounts *scan_counts,
 								 TimestampTz starttime);
 extern void pgstat_report_analyze(Relation rel,
 								  PgStat_Counter livetuples, PgStat_Counter deadtuples,

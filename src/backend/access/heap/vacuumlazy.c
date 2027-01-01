@@ -338,6 +338,10 @@ typedef struct LVRelState
 	/* Statistics output by us, for table */
 	double		new_rel_tuples; /* new estimated total # of tuples */
 	double		new_live_tuples;	/* new estimated total # of live tuples */
+
+	/* Shared dead-tuple stats read right after phase I heap scan finishes */
+	PgStat_RelDeadTupleCounts stats_after_scan;
+
 	/* Statistics output by index AMs */
 	IndexBulkDeleteResult **indstats;
 
@@ -980,6 +984,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 						 vacrel->new_live_tuples,
 						 vacrel->recently_dead_tuples +
 						 vacrel->missed_dead_tuples,
+						 &vacrel->stats_after_scan,
 						 starttime);
 	pgstat_progress_end_command();
 
@@ -1611,6 +1616,16 @@ lazy_scan_heap(LVRelState *vacrel)
 		vacrel->missed_dead_tuples;
 
 	read_stream_end(stream);
+
+	/*
+	 * Read the relation's shared dead-tuple count right after phase I
+	 * finishes so pgstat_report_vacuum() can preserve concurrent dead-tuple
+	 * stats flushed during final index/heap vacuuming, index cleanup, and
+	 * truncation.
+	 */
+	pgstat_get_rel_dead_tuple_counts(vacrel->rel, &vacrel->stats_after_scan);
+
+	INJECTION_POINT("vacuum-after-heap-scan", NULL);
 
 	/*
 	 * Do index vacuuming (call each index's ambulkdelete routine), then do
