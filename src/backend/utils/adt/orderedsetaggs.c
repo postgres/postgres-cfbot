@@ -26,6 +26,7 @@
 #include "utils/array.h"
 #include "utils/fmgrprotos.h"
 #include "utils/lsyscache.h"
+#include "utils/timestamp.h"
 #include "utils/tuplesort.h"
 
 
@@ -505,17 +506,46 @@ float8_lerp(Datum lo, Datum hi, double pct)
 {
 	double		loval = DatumGetFloat8(lo);
 	double		hival = DatumGetFloat8(hi);
+	double		diff = hival - loval;
 
-	return Float8GetDatum(loval + (pct * (hival - loval)));
+	/*
+	 * If an input is infinite, adding the scaled difference to loval could
+	 * give NaN.  Use a weighted sum then.
+	 *
+	 * If only hival - loval overflows, do the same calculation as below on
+	 * halved values.  Halving values that large is exact, so the result is
+	 * the one we would get if the difference could be represented.
+	 */
+	if (unlikely(isinf(loval) || isinf(hival)))
+		return Float8GetDatum((1.0 - pct) * loval + pct * hival);
+	if (unlikely(isinf(diff)))
+		return Float8GetDatum(2.0 * (loval / 2.0 +
+									 pct * (hival / 2.0 - loval / 2.0)));
+
+	return Float8GetDatum(loval + (pct * diff));
 }
 
 static Datum
 interval_lerp(Datum lo, Datum hi, double pct)
 {
-	Datum		diff_result = DirectFunctionCall2(interval_mi, hi, lo);
-	Datum		mul_result = DirectFunctionCall2(interval_mul,
-												 diff_result,
-												 Float8GetDatumFast(pct));
+	Interval   *loval = DatumGetIntervalP(lo);
+	Interval   *hival = DatumGetIntervalP(hi);
+	Datum		diff_result;
+	Datum		mul_result;
+
+	/*
+	 * If lo is infinite, so is the result, unless hi is the opposite
+	 * infinity.  Don't try to compute that, because subtracting equal
+	 * infinities would fail.
+	 */
+	if ((INTERVAL_IS_NOBEGIN(loval) && !INTERVAL_IS_NOEND(hival)) ||
+		(INTERVAL_IS_NOEND(loval) && !INTERVAL_IS_NOBEGIN(hival)))
+		return lo;
+
+	diff_result = DirectFunctionCall2(interval_mi, hi, lo);
+	mul_result = DirectFunctionCall2(interval_mul,
+									 diff_result,
+									 Float8GetDatumFast(pct));
 
 	return DirectFunctionCall2(interval_pl, mul_result, lo);
 }
