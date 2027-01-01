@@ -200,7 +200,7 @@ typedef struct HashMetaPageData
 {
 	uint32		hashm_magic;	/* magic no. for hash tables */
 	uint32		hashm_version;	/* version ID */
-	double		hashm_ntuples;	/* number of tuples stored in the table */
+	double		hashm_ntuples;	/* estimated number of index tuples */
 	uint16		hashm_ffactor;	/* target fill factor (tuples/bucket) */
 	uint16		hashm_bsize;	/* index page size (bytes) */
 	uint16		hashm_bmsize;	/* bitmap array size (bytes) - must be a power
@@ -220,6 +220,13 @@ typedef struct HashMetaPageData
 } HashMetaPageData;
 
 typedef HashMetaPageData *HashMetaPage;
+
+/* Refreshing the metapage copy must preserve pending increments. */
+typedef struct HashMetaCacheData
+{
+	HashMetaPageData meta;		/* cached copy of the metapage */
+	uint32		pending;		/* tuples not yet added to hashm_ntuples */
+} HashMetaCacheData;
 
 typedef struct HashOptions
 {

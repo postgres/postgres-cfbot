@@ -57,7 +57,9 @@
  * This data record is used for XLOG_HASH_INSERT
  *
  * Backup Blk 0: original page (data contains the inserted tuple)
- * Backup Blk 1: metapage (HashMetaPageData)
+ * Backup Blk 1: metapage, present only if the tuple count was updated
+ * (unless replaced by a full-page image, data is a uint32 increment, or
+ * empty for an increment of one)
  */
 typedef struct xl_hash_insert
 {

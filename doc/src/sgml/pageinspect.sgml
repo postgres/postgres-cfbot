@@ -928,7 +928,9 @@ test=# SELECT * FROM hash_bitmap_info('con_hash_index', 2052);
     <listitem>
      <para>
       <function>hash_metapage_info</function> returns information stored
-      in the meta page of a <acronym>HASH</acronym> index.  For example:
+      in the meta page of a <acronym>HASH</acronym> index.  The
+      <structfield>ntuples</structfield> field estimates the number of index
+      tuples for deciding when to split a bucket.  For example:
 <screen>
 test=# SELECT magic, version, ntuples, ffactor, bsize, bmsize, bmshift,
 test-#     maxbucket, highmask, lowmask, ovflpoint, firstfree, nmaps, procid,

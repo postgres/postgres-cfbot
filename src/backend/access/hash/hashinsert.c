@@ -20,7 +20,11 @@
 #include "access/xloginsert.h"
 #include "miscadmin.h"
 #include "storage/predicate.h"
+#include "utils/injection_point.h"
 #include "utils/rel.h"
+
+/* Maximum tuple count increment applied by one insert. */
+#define HASH_MAX_PENDING_TUPLES	256
 
 static void _hash_vacuum_one_page(Relation rel, Relation hrel,
 								  Buffer metabuf, Buffer buf);
@@ -47,6 +51,9 @@ _hash_doinsert(Relation rel, IndexTuple itup, Relation heapRel, bool sorted)
 	HashPageOpaque pageopaque;
 	Size		itemsz;
 	bool		do_expand;
+	bool		metalocked;
+	HashMetaCacheData *cache;
+	uint32		ntup_delta = 0;
 	uint32		hashkey;
 	Bucket		bucket;
 	OffsetNumber itup_off;
@@ -191,10 +198,19 @@ restart_insert:
 	}
 
 	/*
-	 * Write-lock the metapage so we can increment the tuple count. After
-	 * incrementing it, check to see if it's time for a split.
+	 * If the metapage is busy, let a later insert count this tuple.  Wait
+	 * only if there is no cache entry or this backend would reach the cap.
+	 * Fetch rd_amcache here, after operations that can process invalidations.
 	 */
-	LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
+	metalocked = !IS_INJECTION_POINT_ATTACHED("hash-insert-defer-count") &&
+		ConditionalLockBuffer(metabuf);
+	cache = rel->rd_amcache;
+	if (!metalocked &&
+		(cache == NULL || cache->pending == HASH_MAX_PENDING_TUPLES - 1))
+	{
+		LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
+		metalocked = true;
+	}
 
 	/* Do the update.  No ereport(ERROR) until changes are logged */
 	START_CRIT_SECTION();
@@ -203,15 +219,28 @@ restart_insert:
 	itup_off = _hash_pgaddtup(rel, buf, itemsz, itup, sorted);
 	MarkBufferDirty(buf);
 
-	/* metapage operations */
-	metap = HashPageGetMeta(metapage);
-	metap->hashm_ntuples += 1;
+	do_expand = false;
+	if (metalocked)
+	{
+		/* metapage operations */
+		ntup_delta = 1;
+		if (cache)
+		{
+			ntup_delta += cache->pending;
+			cache->pending = 0;
+		}
 
-	/* Make sure this stays in sync with _hash_expandtable() */
-	do_expand = metap->hashm_ntuples >
-		(double) metap->hashm_ffactor * (metap->hashm_maxbucket + 1);
+		metap = HashPageGetMeta(metapage);
+		metap->hashm_ntuples += ntup_delta;
 
-	MarkBufferDirty(metabuf);
+		/* Make sure this stays in sync with _hash_expandtable() */
+		do_expand = metap->hashm_ntuples >
+			(double) metap->hashm_ffactor * (metap->hashm_maxbucket + 1);
+
+		MarkBufferDirty(metabuf);
+	}
+	else
+		cache->pending++;
 
 	/* XLOG stuff */
 	if (RelationNeedsWAL(rel))
@@ -223,7 +252,12 @@ restart_insert:
 		XLogBeginInsert();
 		XLogRegisterData(&xlrec, SizeOfHashInsert);
 
-		XLogRegisterBuffer(1, metabuf, REGBUF_STANDARD);
+		if (metalocked)
+		{
+			XLogRegisterBuffer(1, metabuf, REGBUF_STANDARD);
+			if (ntup_delta > 1)
+				XLogRegisterBufData(1, &ntup_delta, sizeof(uint32));
+		}
 
 		XLogRegisterBuffer(0, buf, REGBUF_STANDARD);
 		XLogRegisterBufData(0, itup, IndexTupleSize(itup));
@@ -234,12 +268,14 @@ restart_insert:
 		recptr = XLogGetFakeLSN(rel);
 
 	PageSetLSN(BufferGetPage(buf), recptr);
-	PageSetLSN(BufferGetPage(metabuf), recptr);
+	if (metalocked)
+		PageSetLSN(BufferGetPage(metabuf), recptr);
 
 	END_CRIT_SECTION();
 
 	/* drop lock on metapage, but keep pin */
-	LockBuffer(metabuf, BUFFER_LOCK_UNLOCK);
+	if (metalocked)
+		LockBuffer(metabuf, BUFFER_LOCK_UNLOCK);
 
 	/*
 	 * Release the modified page and ensure to release the pin on primary
@@ -417,8 +453,12 @@ _hash_vacuum_one_page(Relation rel, Relation hrel, Buffer metabuf, Buffer buf)
 		pageopaque = HashPageGetOpaque(page);
 		pageopaque->hasho_flag &= ~LH_PAGE_HAS_DEAD_TUPLES;
 
+		/* the count can be low by pending tuples; don't let it go negative */
 		metap = HashPageGetMeta(BufferGetPage(metabuf));
-		metap->hashm_ntuples -= ndeletable;
+		if (metap->hashm_ntuples > ndeletable)
+			metap->hashm_ntuples -= ndeletable;
+		else
+			metap->hashm_ntuples = 0;
 
 		MarkBufferDirty(buf);
 		MarkBufferDirty(metabuf);
