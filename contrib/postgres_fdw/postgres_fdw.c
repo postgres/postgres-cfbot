@@ -7164,6 +7164,19 @@ function_rte_pushdown_ok(PlannerInfo *root, RelOptInfo *rel,
 			funcrettype == VOIDOID)
 			return false;
 
+		/*
+		 * Reject functions returning a collatable type.  Once the function
+		 * RTE is part of the foreign join, foreign_expr_walker() would treat
+		 * its Vars like foreign-table columns, whose collations are assumed
+		 * to match the remote side because the user declared them so.  There
+		 * is no such declaration for a function's result: it typically has
+		 * the local database's default collation, while the remote server
+		 * would use its own default, so that comparisons, sorting and
+		 * aggregates over the column could give different answers there.
+		 */
+		if (OidIsValid(exprCollation(rtfunc->funcexpr)))
+			return false;
+
 		if (contain_subplans(rtfunc->funcexpr))
 			return false;
 		if (!is_foreign_expr(root, fdwrel, fdwrel->fdw_private, (Expr *) rtfunc->funcexpr))

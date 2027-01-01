@@ -857,6 +857,21 @@ SELECT t1.c1, u.ord
 FROM ft1 t1, unnest(ARRAY[1, 5, 10]::int[]) WITH ORDINALITY AS u(id, ord)
 WHERE t1.c1 = u.id;
 
+-- A function returning a collatable type can't be pushed down: its result has
+-- the local database's default collation, which the remote server might not
+-- agree with.
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT t1.c1, u.x
+FROM ft1 t1,
+     ROWS FROM (unnest(ARRAY[1, 5, 10]::int[]),
+                json_array_elements_text('["a", "B", "c"]')) AS u(id, x)
+WHERE t1.c1 = u.id AND u.x < 'd' ORDER BY u.x COLLATE "C";
+SELECT t1.c1, u.x
+FROM ft1 t1,
+     ROWS FROM (unnest(ARRAY[1, 5, 10]::int[]),
+                json_array_elements_text('["a", "B", "c"]')) AS u(id, x)
+WHERE t1.c1 = u.id AND u.x < 'd' ORDER BY u.x COLLATE "C";
+
 -- Same function RTE joined with two different foreign servers: planner picks
 -- one absorption + a local join with the second foreign server.  The fact
 -- that the function is IMMUTABLE makes this safe even if both sides chose to
