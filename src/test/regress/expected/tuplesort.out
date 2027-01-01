@@ -133,6 +133,26 @@ SELECT abort_increasing, noabort_increasing FROM abbrev_abort_uuids ORDER BY noa
  00000000-0000-0000-0000-000000010009 | 00000000-0000-0000-0000-000000010009
 (5 rows)
 
+SELECT id % 2, id % 3 FROM abbrev_abort_uuids ORDER BY 1, 2 LIMIT 5;
+ ?column? | ?column? 
+----------+----------
+        0 |        0
+        0 |        0
+        0 |        0
+        0 |        0
+        0 |        0
+(5 rows)
+
+SELECT id % 2, (id % 2) + 1 FROM abbrev_abort_uuids ORDER BY 1 LIMIT 5;
+ ?column? | ?column? 
+----------+----------
+        0 |        1
+        0 |        1
+        0 |        1
+        0 |        1
+        0 |        1
+(5 rows)
+
 ----
 -- Check index creation uses of tuplesort wrt. abbreviated keys
 ----

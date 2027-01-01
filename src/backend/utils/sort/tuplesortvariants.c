@@ -28,6 +28,7 @@
 #include "catalog/index.h"
 #include "catalog/pg_collation.h"
 #include "executor/executor.h"
+#include "miscadmin.h"
 #include "pg_trace.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
@@ -740,31 +741,146 @@ tuplesort_begin_datum(Oid datumType, Oid sortOperator, Oid sortCollation,
 }
 
 /*
+ * Check whether an input Datum beats the root of the full bounded heap.
+ */
+static inline bool
+bounded_datum_beats_root(TuplesortPublic *base, Datum datum1, bool isnull1)
+{
+	MemoryContext oldcontext;
+	int			compare;
+
+	/* bounded sorts never use abbreviated keys */
+	Assert(base->sortKeys->abbrev_converter == NULL);
+	Assert(base->nKeys == 1);
+
+	oldcontext = MemoryContextSwitchTo(base->sortcontext);
+	compare = ApplySortComparator(datum1, isnull1,
+								  base->boundedRoot->datum1,
+								  base->boundedRoot->isnull1,
+								  base->sortKeys);
+	MemoryContextSwitchTo(oldcontext);
+
+	/* the heap is in reverse sort order; ties are discarded */
+	return compare > 0;
+}
+
+/*
+ * Compare an input slot with base->boundedRoot on secondary sort keys.
+ * Caller must be in base->sortcontext.
+ */
+static pg_noinline int
+bounded_slot_tiebreak(TuplesortPublic *base, TupleTableSlot *slot)
+{
+	SortSupport sortKey = base->sortKeys + 1;
+	TupleDesc	tupDesc = (TupleDesc) base->arg;
+	MinimalTuple rmtup = (MinimalTuple) base->boundedRoot->tuple;
+	HeapTupleData rtup;
+	int			nkey;
+
+	rtup.t_len = rmtup->t_len + MINIMAL_TUPLE_OFFSET;
+	rtup.t_data = (HeapTupleHeader) ((char *) rmtup - MINIMAL_TUPLE_OFFSET);
+
+	for (nkey = 1; nkey < base->nKeys; nkey++, sortKey++)
+	{
+		AttrNumber	attno = sortKey->ssup_attno;
+		Datum		datum1,
+					datum2;
+		bool		isnull1,
+					isnull2;
+		int			compare;
+
+		datum1 = slot_getattr(slot, attno, &isnull1);
+		datum2 = heap_getattr(&rtup, attno, tupDesc, &isnull2);
+
+		compare = ApplySortComparator(datum1, isnull1,
+									  datum2, isnull2,
+									  sortKey);
+		if (compare != 0)
+			return compare;
+	}
+
+	return 0;
+}
+
+/*
+ * Check whether an input slot beats the root of the full bounded heap,
+ * returning the leading key in *datum1 and *isnull1.
+ */
+static inline bool
+bounded_slot_beats_root(TuplesortPublic *base, TupleTableSlot *slot,
+						Datum *datum1, bool *isnull1)
+{
+	MemoryContext oldcontext;
+	int			compare;
+
+	/* bounded sorts never use abbreviated keys */
+	Assert(base->sortKeys->abbrev_converter == NULL);
+
+	*datum1 = slot_getattr(slot, base->sortKeys[0].ssup_attno, isnull1);
+
+	oldcontext = MemoryContextSwitchTo(base->sortcontext);
+	compare = ApplySortComparator(*datum1, *isnull1,
+								  base->boundedRoot->datum1,
+								  base->boundedRoot->isnull1,
+								  base->sortKeys);
+	if (compare == 0 && base->nKeys > 1)
+		compare = bounded_slot_tiebreak(base, slot);
+	MemoryContextSwitchTo(oldcontext);
+
+	/* the heap is in reverse sort order; ties are discarded */
+	return compare > 0;
+}
+
+/*
  * Accept one tuple while collecting input data for sort.
  *
- * Note that the input data is always copied; the caller need not save it.
+ * Note that the input data is copied if it is kept; the caller need not save
+ * it.
  */
 void
 tuplesort_puttupleslot(Tuplesortstate *state, TupleTableSlot *slot)
 {
 	TuplesortPublic *base = TuplesortstateGetPublic(state);
-	MemoryContext oldcontext = MemoryContextSwitchTo(base->tuplecontext);
+	MemoryContext oldcontext;
 	TupleDesc	tupDesc = (TupleDesc) base->arg;
 	SortTuple	stup;
 	MinimalTuple tuple;
 	HeapTupleData htup;
 	Size		tuplen;
+	bool		bounded = (base->boundedRoot != NULL);
+	Datum		datum1 = (Datum) 0;
+	bool		isnull1 = false;
+
+	/* in a bounded sort, avoid copying a tuple that would be discarded */
+	if (bounded && !bounded_slot_beats_root(base, slot, &datum1, &isnull1))
+	{
+		CHECK_FOR_INTERRUPTS();
+		return;
+	}
 
 	/* copy the tuple into sort storage */
+	oldcontext = MemoryContextSwitchTo(base->tuplecontext);
 	tuple = ExecCopySlotMinimalTuple(slot);
 	stup.tuple = tuple;
 	/* set up first-column key value */
-	htup.t_len = tuple->t_len + MINIMAL_TUPLE_OFFSET;
-	htup.t_data = (HeapTupleHeader) ((char *) tuple - MINIMAL_TUPLE_OFFSET);
-	stup.datum1 = heap_getattr(&htup,
-							   base->sortKeys[0].ssup_attno,
-							   tupDesc,
-							   &stup.isnull1);
+	if (bounded &&
+		(isnull1 ||
+		 TupleDescCompactAttr(tupDesc,
+							  base->sortKeys[0].ssup_attno - 1)->attbyval))
+	{
+		/* NULL and pass-by-value keys do not point into the slot */
+		stup.datum1 = isnull1 ? (Datum) 0 : datum1;
+		stup.isnull1 = isnull1;
+	}
+	else
+	{
+		htup.t_len = tuple->t_len + MINIMAL_TUPLE_OFFSET;
+		htup.t_data = (HeapTupleHeader) ((char *) tuple - MINIMAL_TUPLE_OFFSET);
+		stup.datum1 = heap_getattr(&htup,
+								   base->sortKeys[0].ssup_attno,
+								   tupDesc,
+								   &stup.isnull1);
+	}
 
 	/* GetMemoryChunkSpace is not supported for bump contexts */
 	if (TupleSortUseBumpTupleCxt(base->sortopt))
@@ -772,9 +888,12 @@ tuplesort_puttupleslot(Tuplesortstate *state, TupleTableSlot *slot)
 	else
 		tuplen = GetMemoryChunkSpace(tuple);
 
-	tuplesort_puttuple_common(state, &stup,
-							  base->sortKeys->abbrev_converter &&
-							  !stup.isnull1, tuplen);
+	if (bounded)
+		tuplesort_puttuple_bounded(state, &stup, tuplen);
+	else
+		tuplesort_puttuple_common(state, &stup,
+								  base->sortKeys->abbrev_converter &&
+								  !stup.isnull1, tuplen);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -940,16 +1059,22 @@ tuplesort_putgintuple(Tuplesortstate *state, GinTuple *tuple, Size size)
 /*
  * Accept one Datum while collecting input data for sort.
  *
- * If the Datum is pass-by-ref type, the value will be copied.
+ * If the Datum is pass-by-ref type, the value will be copied if it is kept.
  */
 void
 tuplesort_putdatum(Tuplesortstate *state, Datum val, bool isNull)
 {
 	TuplesortPublic *base = TuplesortstateGetPublic(state);
-	MemoryContext oldcontext = MemoryContextSwitchTo(base->tuplecontext);
 	TuplesortDatumArg *arg = (TuplesortDatumArg *) base->arg;
 	SortTuple	stup;
 	Size		tuplen;
+	bool		bounded = (base->boundedRoot != NULL);
+
+	if (bounded && !bounded_datum_beats_root(base, val, isNull))
+	{
+		CHECK_FOR_INTERRUPTS();
+		return;
+	}
 
 	/*
 	 * Pass-by-value types or null values are just stored directly in
@@ -976,6 +1101,8 @@ tuplesort_putdatum(Tuplesortstate *state, Datum val, bool isNull)
 	}
 	else
 	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(base->tuplecontext);
+
 		stup.isnull1 = false;
 		stup.datum1 = datumCopy(val, false, arg->datumTypeLen);
 		stup.tuple = DatumGetPointer(stup.datum1);
@@ -987,13 +1114,16 @@ tuplesort_putdatum(Tuplesortstate *state, Datum val, bool isNull)
 										   arg->datumTypeLen));
 		else
 			tuplen = GetMemoryChunkSpace(stup.tuple);
+		MemoryContextSwitchTo(oldcontext);
 	}
 
-	tuplesort_puttuple_common(state, &stup,
-							  base->tuples &&
-							  base->sortKeys->abbrev_converter && !isNull, tuplen);
-
-	MemoryContextSwitchTo(oldcontext);
+	if (bounded)
+		tuplesort_puttuple_bounded(state, &stup, tuplen);
+	else
+		tuplesort_puttuple_common(state, &stup,
+								  base->tuples &&
+								  base->sortKeys->abbrev_converter && !isNull,
+								  tuplen);
 }
 
 /*
