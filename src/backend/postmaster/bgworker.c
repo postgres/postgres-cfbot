@@ -13,6 +13,7 @@
 #include "postgres.h"
 
 #include "access/parallel.h"
+#include "access/xlog.h"
 #include "commands/repack.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
@@ -785,8 +786,20 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 	}
 	else
 	{
+		/*
+		 * SanityCheckBackgroundWorker() already ensures this, but
+		 * double-check anyway since we aren't handling that case separately
+		 * here.
+		 */
+		Assert(worker->bgw_flags & BGWORKER_SHMEM_ACCESS);
+
+		/*
+		 * Workers with shared memory access need to handle SIGUSR1 to
+		 * participate in the ProcSignalBarrier mechanism. But they won't be
+		 * running actions that need cancellation from user.
+		 */
 		pqsignal(SIGINT, PG_SIG_IGN);
-		pqsignal(SIGUSR1, PG_SIG_IGN);
+		pqsignal(SIGUSR1, procsignal_sigusr1_handler);
 		pqsignal(SIGFPE, PG_SIG_IGN);
 	}
 	pqsignal(SIGTERM, die);
@@ -844,6 +857,53 @@ BackgroundWorkerMain(const void *startup_data, size_t startup_data_len)
 	 * Early initialization.
 	 */
 	BaseInit();
+
+	/*
+	 * Workers that connect to a database do this initialization in
+	 * InitPostgres(). Workers with shared-memory access but without a
+	 * database connection need it here.
+	 */
+	if (!(worker->bgw_flags & BGWORKER_BACKEND_DATABASE_CONNECTION))
+	{
+		/*
+		 * Prevent consuming interrupts between setting ProcSignalInit and
+		 * setting the initial local data checksum value.  If a barrier is
+		 * emitted, and absorbed, before local cached state is initialized the
+		 * state transition can be invalid.
+		 */
+		HOLD_INTERRUPTS();
+
+		ProcSignalInit(NULL, 0);
+
+		/*
+		 * Initialize a local cache of the data_checksum_version, to be
+		 * updated by the procsignal-based barriers.
+		 *
+		 * This intentionally happens after initializing the procsignal,
+		 * otherwise we might miss a state change. This means we can get a
+		 * barrier for the state we've just initialized - but it can happen
+		 * only once.
+		 *
+		 * The postmaster (which is what gets forked into the new child
+		 * process) does not handle barriers, therefore it may not have the
+		 * current value of LocalDataChecksumState value (it'll have the value
+		 * read from the control file, which may be arbitrarily old).
+		 *
+		 * NB: Even if the postmaster handled barriers, the value might still
+		 * be stale, as it might have changed after this process forked.
+		 */
+		InitLocalDataChecksumState();
+
+		RESUME_INTERRUPTS();
+
+		/*
+		 * Initialize the process-local logical info WAL logging state.
+		 *
+		 * This must be called after ProcSignalInit() so that the process can
+		 * participate in procsignal-based barriers that update this state.
+		 */
+		InitializeProcessXLogLogicalInfo();
+	}
 
 	/*
 	 * Look up the entry point function, loading its library if necessary.
