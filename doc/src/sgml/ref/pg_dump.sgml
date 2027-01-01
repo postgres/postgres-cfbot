@@ -1666,6 +1666,20 @@ CREATE DATABASE foo WITH TEMPLATE template0;
   </para>
 
   <para>
+   <application>pg_dump</application> takes its snapshot before it locks
+   the tables it dumps.  If <command>TRUNCATE</command>, a table-rewriting
+   form of <command>ALTER TABLE</command>, or <command>REPACK</command>
+   with the <literal>CONCURRENTLY</literal> option commits on a table after
+   the snapshot was taken but before <application>pg_dump</application> has
+   locked that table, the table can be dumped without its rows, with no
+   error reported (see <xref linkend="mvcc-caveats"/>).  To avoid this, do
+   not run these commands at the same time as
+   <application>pg_dump</application>.  With <option>--snapshot</option>,
+   the snapshot can be much older than the start of the dump, so also make
+   sure that none of these commands has committed since it was taken.
+  </para>
+
+  <para>
    When a dump without schema is chosen and the option <option>--disable-triggers</option>
    is used, <application>pg_dump</application> emits commands
    to disable triggers on user tables before inserting the data,
