@@ -1,0 +1,90 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1sp s1ro s1r s1rel s2r s1w s1c s2w s2c
+step s1sp: SAVEPOINT sp;
+step s1ro: SET TRANSACTION READ ONLY;
+step s1r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s1rel: RELEASE SAVEPOINT sp;
+step s2r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s1w: UPDATE account SET balance = 0 WHERE id = 1;
+step s1c: COMMIT;
+step s2w: UPDATE account SET balance = 0 WHERE id = 2;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s2c: COMMIT;
+
+starting permutation: s1sp s1ro s1r s1rb s2r s1w s1c s2w s2c
+step s1sp: SAVEPOINT sp;
+step s1ro: SET TRANSACTION READ ONLY;
+step s1r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s1rb: ROLLBACK TO SAVEPOINT sp;
+step s2r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s1w: UPDATE account SET balance = 0 WHERE id = 1;
+step s1c: COMMIT;
+step s2w: UPDATE account SET balance = 0 WHERE id = 2;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s2c: COMMIT;
+
+starting permutation: s2r s1sp s1ro s1r s1rel s2w s2c s1w s1c
+step s2r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s1sp: SAVEPOINT sp;
+step s1ro: SET TRANSACTION READ ONLY;
+step s1r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s1rel: RELEASE SAVEPOINT sp;
+step s2w: UPDATE account SET balance = 0 WHERE id = 2;
+step s2c: COMMIT;
+step s1w: UPDATE account SET balance = 0 WHERE id = 1;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s1c: COMMIT;
+
+starting permutation: s2r s1d s1sp s1ro s1r s2w s2c s1rel s1w s1c
+step s2r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s1d: SET TRANSACTION DEFERRABLE;
+step s1sp: SAVEPOINT sp;
+step s1ro: SET TRANSACTION READ ONLY;
+step s1r: SELECT sum(balance) FROM account;
+sum
+---
+ 20
+(1 row)
+
+step s2w: UPDATE account SET balance = 0 WHERE id = 2;
+step s2c: COMMIT;
+step s1rel: RELEASE SAVEPOINT sp;
+step s1w: UPDATE account SET balance = 0 WHERE id = 1;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step s1c: COMMIT;
