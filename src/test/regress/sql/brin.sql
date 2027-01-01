@@ -534,3 +534,63 @@ CREATE INDEX brin_insert_optimization_idx ON brin_insert_optimization USING brin
 UPDATE brin_insert_optimization SET a = a;
 REINDEX INDEX CONCURRENTLY brin_insert_optimization_idx;
 DROP TABLE brin_insert_optimization;
+
+-- A bitmap index scan on the inner side of a nested loop is rescanned once
+-- per outer row.  Each scan must free what it allocates, or the query grows
+-- by several kB per outer row.  A cursor keeps the query running between
+-- rescans; check that no "brin dtuple" context is left behind and that the
+-- memory under the cursor's portal does not grow over 150 more rescans.
+-- int4_minmax_multi_ops covers the consistent functions that take all the
+-- scan keys of a column in one call.
+CREATE TABLE brin_rescan_outer (lo int);
+INSERT INTO brin_rescan_outer SELECT g * 40 FROM generate_series(1, 200) g;
+CREATE TABLE brin_rescan (a int, b int);
+INSERT INTO brin_rescan SELECT g, g FROM generate_series(1, 10000) g;
+CREATE INDEX brin_rescan_a_idx ON brin_rescan USING brin (a)
+  WITH (pages_per_range = 1);
+CREATE INDEX brin_rescan_b_idx ON brin_rescan USING brin (b int4_minmax_multi_ops)
+  WITH (pages_per_range = 1);
+VACUUM ANALYZE brin_rescan_outer, brin_rescan;
+
+CREATE FUNCTION brin_rescan_cursor_bytes() RETURNS bigint LANGUAGE sql AS $$
+  WITH ctx AS (SELECT * FROM pg_backend_memory_contexts),
+       portal AS (SELECT level, path[level] AS id FROM ctx
+                  WHERE name = 'PortalContext' AND ident = 'c')
+  SELECT sum(ctx.total_bytes)::bigint FROM ctx, portal
+  WHERE ctx.path[portal.level] = portal.id
+$$;
+
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_hashjoin = off;
+SET LOCAL enable_mergejoin = off;
+SET LOCAL enable_material = off;
+SET LOCAL enable_memoize = off;
+
+EXPLAIN (COSTS OFF)
+SELECT o.lo FROM brin_rescan_outer o JOIN brin_rescan t ON t.a = o.lo;
+DECLARE c CURSOR FOR
+  SELECT o.lo FROM brin_rescan_outer o JOIN brin_rescan t ON t.a = o.lo;
+MOVE FORWARD 20 IN c;
+SELECT brin_rescan_cursor_bytes() AS before_bytes \gset
+MOVE FORWARD 150 IN c;
+SELECT count(*) AS dtuple_contexts FROM pg_backend_memory_contexts
+  WHERE name = 'brin dtuple';
+SELECT brin_rescan_cursor_bytes() <= :before_bytes AS no_growth;
+CLOSE c;
+
+EXPLAIN (COSTS OFF)
+SELECT o.lo FROM brin_rescan_outer o JOIN brin_rescan t ON t.b = o.lo;
+DECLARE c CURSOR FOR
+  SELECT o.lo FROM brin_rescan_outer o JOIN brin_rescan t ON t.b = o.lo;
+MOVE FORWARD 20 IN c;
+SELECT brin_rescan_cursor_bytes() AS before_bytes \gset
+MOVE FORWARD 150 IN c;
+SELECT count(*) AS dtuple_contexts FROM pg_backend_memory_contexts
+  WHERE name = 'brin dtuple';
+SELECT brin_rescan_cursor_bytes() <= :before_bytes AS no_growth;
+CLOSE c;
+COMMIT;
+
+DROP FUNCTION brin_rescan_cursor_bytes();
+DROP TABLE brin_rescan_outer, brin_rescan;
