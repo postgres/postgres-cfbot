@@ -3012,6 +3012,7 @@ StdRdOptToastValueType
 StdRdOptions
 Step
 StopList
+StorageIOUsage
 StrategyNumber
 StreamCtl
 StreamStopReason
