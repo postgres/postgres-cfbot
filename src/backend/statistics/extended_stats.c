@@ -1197,6 +1197,72 @@ has_stats_of_kind(List *stats, char requiredkind)
 }
 
 /*
+ * Remove wrappers around the current expression only.  A collation-changing
+ * relabel must be retained because it can affect MCV grouping.  Coercions
+ * that convert values or check domain constraints are not wrappers.
+ */
+static Node *
+statext_strip_clause_wrappers(Node *node)
+{
+	while (node != NULL)
+	{
+		if (IsA(node, RestrictInfo))
+			node = (Node *) ((RestrictInfo *) node)->clause;
+		else if (IsA(node, RelabelType) &&
+				 ((RelabelType *) node)->resultcollid ==
+				 exprCollation((Node *) ((RelabelType *) node)->arg))
+			node = (Node *) ((RelabelType *) node)->arg;
+		else
+			break;
+	}
+
+	return node;
+}
+
+/*
+ * Match the whole clause against stored expressions, ignoring wrappers at
+ * the root on both sides.  Do not search its arguments for other matches.
+ * Return the zero-based expression index, or -1 when none matches.
+ *
+ * Keep this separate from the original operand matching rules.  If relabels
+ * were removed, also require compatible base types and identical collations.
+ */
+int
+statext_find_clause_expression(Node *clause, List *exprs)
+{
+	Node	   *expr;
+	ListCell   *lc;
+
+	if (exprs == NIL)
+		return -1;
+
+	while (IsA(clause, RestrictInfo))
+		clause = (Node *) ((RestrictInfo *) clause)->clause;
+	expr = statext_strip_clause_wrappers(clause);
+
+	foreach(lc, exprs)
+	{
+		Node	   *stat_expr = (Node *) lfirst(lc);
+		Node	   *bare_expr = statext_strip_clause_wrappers(stat_expr);
+
+		if (!equal(expr, bare_expr))
+			continue;
+
+		if (clause != expr || stat_expr != bare_expr)
+		{
+			if ((exprType(clause) != exprType(stat_expr) &&
+				 getBaseType(exprType(clause)) != getBaseType(exprType(stat_expr))) ||
+				exprCollation(clause) != exprCollation(stat_expr))
+				continue;
+		}
+
+		return foreach_current_index(lc);
+	}
+
+	return -1;
+}
+
+/*
  * stat_find_expression
  *		Search for an expression in statistics object's list of expressions.
  *
@@ -1254,32 +1320,41 @@ stat_covers_expressions(StatisticExtInfo *stat, List *exprs,
 }
 
 /*
- * choose_best_statistics
+ * choose_best_statistics_ext
  *		Look for and return statistics with the specified 'requiredkind' which
- *		have keys that match at least two of the given attnums.  Return NULL if
- *		there's no match.
+ *		cover at least two attributes and/or expressions in the given clauses.
+ *		Return NULL if there's no match.
  *
  * The current selection criteria is very simple - we choose the statistics
- * object referencing the most attributes in covered (and still unestimated
- * clauses), breaking ties in favor of objects with fewer keys overall.
+ * object referencing the most attributes and expressions in covered (and
+ * still unestimated) clauses, breaking ties in favor of objects with fewer
+ * keys overall, then objects covering more of the remaining clauses.
  *
- * The clause_attnums is an array of bitmaps, storing attnums for individual
- * clauses. A NULL element means the clause is either incompatible or already
- * estimated.
+ * clause_attnums and clause_exprs contain the attributes and expressions
+ * extracted from each clause.  If both entries are NULL, the clause is
+ * incompatible or already estimated.
  *
- * XXX If multiple statistics objects tie on both criteria, then which object
- * is chosen depends on the order that they appear in the stats list. Perhaps
- * further tiebreakers are needed.
+ * When clauses is supplied, try a whole-clause expression match only if the
+ * original attribute/expression coverage fails.  Such a match contributes
+ * one expression dimension, without any of its underlying attributes.
+ * With clauses == NIL, use only the original coverage checks.
+ *
+ * XXX If multiple statistics objects tie on all three criteria, then which
+ * object is chosen depends on the order that they appear in the stats list.
+ * Perhaps further tiebreakers are needed.
  */
-StatisticExtInfo *
-choose_best_statistics(List *stats, char requiredkind, bool inh,
-					   Bitmapset **clause_attnums, List **clause_exprs,
-					   int nclauses)
+static StatisticExtInfo *
+choose_best_statistics_ext(List *stats, char requiredkind, bool inh,
+						   Bitmapset **clause_attnums, List **clause_exprs,
+						   int nclauses, List *clauses)
 {
 	ListCell   *lc;
 	StatisticExtInfo *best_match = NULL;
 	int			best_num_matched = 2;	/* goal #1: maximize */
 	int			best_match_keys = (STATS_MAX_DIMENSIONS + 1);	/* goal #2: minimize */
+	int			best_match_clause = 0;
+
+	Assert(clauses == NIL || nclauses == list_length(clauses));
 
 	foreach(lc, stats)
 	{
@@ -1289,6 +1364,8 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 		Bitmapset  *matched_exprs = NULL;
 		int			num_matched;
 		int			numkeys;
+		int			match_clause = 0;
+		bool		is_best_match = false;
 
 		/* skip statistics that are not of the correct type */
 		if (info->kind != requiredkind)
@@ -1314,14 +1391,29 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 			if (!clause_attnums[i] && !clause_exprs[i])
 				continue;
 
-			/* ignore clauses that are not covered by this object */
+			/* Prefer original coverage; otherwise try only the whole clause. */
 			if (!bms_is_subset(clause_attnums[i], info->keys) ||
 				!stat_covers_expressions(info, clause_exprs[i], &expr_idxs))
-				continue;
+			{
+				int			expr_idx;
 
-			/* record attnums and indexes of expressions covered */
-			matched_attnums = bms_add_members(matched_attnums, clause_attnums[i]);
+				/* A failed coverage check must not contribute dimensions. */
+				bms_free(expr_idxs);
+				expr_idxs = NULL;
+				if (clauses == NIL || info->exprs == NIL)
+					continue;
+				expr_idx = statext_find_clause_expression(list_nth(clauses, i),
+														  info->exprs);
+				if (expr_idx < 0)
+					continue;
+				expr_idxs = bms_add_member(expr_idxs, expr_idx);
+			}
+			else
+				matched_attnums = bms_add_members(matched_attnums, clause_attnums[i]);
+
+			match_clause++;
 			matched_exprs = bms_add_members(matched_exprs, expr_idxs);
+			bms_free(expr_idxs);
 		}
 
 		num_matched = bms_num_members(matched_attnums) + bms_num_members(matched_exprs);
@@ -1339,18 +1431,47 @@ choose_best_statistics(List *stats, char requiredkind, bool inh,
 		 * Use this object when it increases the number of matched attributes
 		 * and expressions or when it matches the same number of attributes
 		 * and expressions but these stats have fewer keys than any previous
-		 * match.
+		 * match.  If both dimension counts tie, prefer covering more clauses
+		 * together rather than estimating the remaining clauses separately.
+		 * This is a heuristic: clause count alone says nothing about how much
+		 * of the data the MCV list covers.
 		 */
-		if (num_matched > best_num_matched ||
-			(num_matched == best_num_matched && numkeys < best_match_keys))
+		if (num_matched > best_num_matched)
+			is_best_match = true;
+		else if (num_matched == best_num_matched)
+		{
+			if (numkeys < best_match_keys)
+				is_best_match = true;
+			else if (numkeys == best_match_keys)
+			{
+				if (match_clause > best_match_clause)
+					is_best_match = true;
+			}
+		}
+
+		if (is_best_match)
 		{
 			best_match = info;
 			best_num_matched = num_matched;
 			best_match_keys = numkeys;
+			best_match_clause = match_clause;
 		}
 	}
 
 	return best_match;
+}
+
+/*
+ * Keep the exported interface and its original coverage rules unchanged.
+ */
+StatisticExtInfo *
+choose_best_statistics(List *stats, char requiredkind, bool inh,
+					   Bitmapset **clause_attnums, List **clause_exprs,
+					   int nclauses)
+{
+	return choose_best_statistics_ext(stats, requiredkind, inh,
+									  clause_attnums, clause_exprs,
+									  nclauses, NIL);
 }
 
 /*
@@ -1812,12 +1933,15 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 	{
 		StatisticExtInfo *stat;
 		List	   *stat_clauses;
+		List	   *stat_clause_exprs;
+		List	   *stat_clauses_partial;
+		ListCell   *lc_expr;
 		Bitmapset  *simple_clauses;
 
 		/* find the best suited statistics object for these attnums */
-		stat = choose_best_statistics(rel->statlist, STATS_EXT_MCV, rte->inh,
-									  list_attnums, list_exprs,
-									  list_length(clauses));
+		stat = choose_best_statistics_ext(rel->statlist, STATS_EXT_MCV, rte->inh,
+										  list_attnums, list_exprs,
+										  list_length(clauses), clauses);
 
 		/*
 		 * if no (additional) matching stats could be found then we've nothing
@@ -1826,11 +1950,20 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 		if (!stat)
 			break;
 
-		/* Ensure choose_best_statistics produced an expected stats type. */
+		/* Ensure choose_best_statistics_ext produced an expected stats type. */
 		Assert(stat->kind == STATS_EXT_MCV);
 
 		/* now filter the clauses to be estimated using the selected MCV */
 		stat_clauses = NIL;
+
+		/*
+		 * Parallel list: stored expression for whole matches, NULL otherwise.
+		 * The OR branch walks this list together with stat_clauses, so every
+		 * accepted clause needs an entry, including a NULL placeholder for
+		 * clauses accepted by the original coverage checks.
+		 */
+		stat_clause_exprs = NIL;
+		stat_clauses_partial = NIL;
 
 		/* record which clauses are simple (single column or expression) */
 		simple_clauses = NULL;
@@ -1838,13 +1971,16 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 		listidx = -1;
 		foreach(l, clauses)
 		{
+			int			expr_idx = -1;
+			Node	   *stat_expr = NULL;
+
 			/* Increment the index before we decide if to skip the clause. */
 			listidx++;
 
 			/*
 			 * Ignore clauses from which we did not extract any attnums or
 			 * expressions (this needs to be consistent with what we do in
-			 * choose_best_statistics).
+			 * choose_best_statistics_ext).
 			 *
 			 * This also eliminates already estimated clauses - both those
 			 * estimated before and during applying extended statistics.
@@ -1862,11 +1998,17 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			 * covered by the chosen statistics object.
 			 *
 			 * We need to check both attributes and expressions, and reject if
-			 * either is not covered.
+			 * either is not covered.  If original coverage fails, try a whole
+			 * expression match, without checking any of its arguments.
 			 */
 			if (!bms_is_subset(list_attnums[listidx], stat->keys) ||
 				!stat_covers_expressions(stat, list_exprs[listidx], NULL))
-				continue;
+			{
+				expr_idx = statext_find_clause_expression(lfirst(l), stat->exprs);
+				if (expr_idx < 0)
+					continue;
+				stat_expr = list_nth(stat->exprs, expr_idx);
+			}
 
 			/*
 			 * Now we know the clause is compatible (we have either attnums or
@@ -1874,7 +2016,8 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			 */
 
 			/* record simple clauses (single column or expression) */
-			if ((list_attnums[listidx] == NULL &&
+			if (expr_idx >= 0 ||
+				(list_attnums[listidx] == NULL &&
 				 list_length(list_exprs[listidx]) == 1) ||
 				(list_exprs[listidx] == NIL &&
 				 bms_membership(list_attnums[listidx]) == BMS_SINGLETON))
@@ -1883,11 +2026,14 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 
 			/* add clause to list and mark it as estimated */
 			stat_clauses = lappend(stat_clauses, (Node *) lfirst(l));
+			stat_clause_exprs = lappend(stat_clause_exprs, stat_expr);
+			if (!is_or && stat_expr == NULL)
+				stat_clauses_partial = lappend(stat_clauses_partial, lfirst(l));
 			*estimatedclauses = bms_add_member(*estimatedclauses, listidx);
 
 			/*
-			 * Reset the pointers, so that choose_best_statistics knows this
-			 * clause was estimated and does not consider it again.
+			 * Reset the pointers, so that choose_best_statistics_ext knows
+			 * this clause was estimated and does not consider it again.
 			 */
 			bms_free(list_attnums[listidx]);
 			list_attnums[listidx] = NULL;
@@ -1917,7 +2063,7 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			 * equal to all the clauses processed so far, combined with "OR".
 			 */
 			listidx = 0;
-			foreach(l, stat_clauses)
+			forboth(l, stat_clauses, lc_expr, stat_clause_exprs)
 			{
 				Node	   *clause = (Node *) lfirst(l);
 				Selectivity simple_sel,
@@ -1934,10 +2080,15 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 				 * "Simple" selectivity of the next clause and its overlap
 				 * with any of the previous clauses.  These are our initial
 				 * estimates of P(B) and P(A AND B), assuming independence of
-				 * columns/clauses.
+				 * columns/clauses.  For a whole-clause match, estimate the
+				 * stored boolean expression directly, without decomposing its
+				 * arguments.
 				 */
-				simple_sel = clause_selectivity_ext(root, clause, varRelid,
-													jointype, sjinfo, false);
+				if (lfirst(lc_expr) != NULL)
+					simple_sel = boolvarsel(root, lfirst(lc_expr), varRelid);
+				else
+					simple_sel = clause_selectivity_ext(root, clause, varRelid,
+														jointype, sjinfo, false);
 
 				overlap_simple_sel = simple_or_sel * simple_sel;
 
@@ -2006,11 +2157,18 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 
 			/*
 			 * "Simple" selectivity, i.e. without any extended statistics,
-			 * essentially assuming independence of the columns/clauses.
+			 * essentially assuming independence of the columns/clauses.  Keep
+			 * original-path clauses together for ordinary range pairing, and
+			 * estimate whole-clause matches directly as boolean expressions.
 			 */
-			simple_sel = clauselist_selectivity_ext(root, stat_clauses,
+			simple_sel = clauselist_selectivity_ext(root, stat_clauses_partial,
 													varRelid, jointype,
 													sjinfo, false);
+			foreach(lc_expr, stat_clause_exprs)
+			{
+				if (lfirst(lc_expr) != NULL)
+					simple_sel *= boolvarsel(root, lfirst(lc_expr), varRelid);
+			}
 
 			/*
 			 * Multi-column estimate using MCV statistics, along with base and
@@ -2030,6 +2188,9 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			/* Factor this into the overall result */
 			sel *= stat_sel;
 		}
+
+		list_free(stat_clause_exprs);
+		list_free(stat_clauses_partial);
 	}
 
 	return sel;
