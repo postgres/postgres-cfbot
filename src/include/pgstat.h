@@ -161,7 +161,9 @@ StaticAssertDecl(sizeof(PgStat_TableCounts) == 5 * sizeof(PgStat_Counter),
  * table data).
  *
  * tuples_inserted/updated/deleted/hot_updated/newpage_updated count attempted
- * actions, regardless of whether the transaction committed.  delta_live_tuples,
+ * actions, regardless of whether the transaction committed.  Like
+ * tuples_inserted, ins_since_vacuum includes aborted inserts, but it can be
+ * reset separately by a committed truncate.  delta_live_tuples,
  * delta_dead_tuples, and changed_tuples are set depending on commit or abort.
  * Note that delta_live_tuples and delta_dead_tuples can be negative!
  * ----------
@@ -173,13 +175,14 @@ typedef struct PgStat_TableCountsXact
 	PgStat_Counter tuples_deleted;
 	PgStat_Counter tuples_hot_updated;
 	PgStat_Counter tuples_newpage_updated;
+	PgStat_Counter ins_since_vacuum;
 
 	PgStat_Counter delta_live_tuples;
 	PgStat_Counter delta_dead_tuples;
 	PgStat_Counter changed_tuples;
 } PgStat_TableCountsXact;
 
-StaticAssertDecl(sizeof(PgStat_TableCountsXact) == 8 * sizeof(PgStat_Counter),
+StaticAssertDecl(sizeof(PgStat_TableCountsXact) == 9 * sizeof(PgStat_Counter),
 				 "PgStat_TableCountsXact has no padding");
 
 /* ----------
@@ -232,7 +235,6 @@ typedef struct PgStat_RelationStatus
 		{
 			Oid			id;		/* table's OID */
 			bool		shared; /* is it a shared catalog? */
-			bool		truncdropped;	/* pending truncate/drop reset */
 			struct PgStat_TableXactStatus *trans;	/* lowest subxact's counts */
 			PgStat_TableCounts counts;	/* event counts to be sent */
 			PgStat_TableCountsXact counts_xact; /* transactional counts */
@@ -257,10 +259,12 @@ typedef struct PgStat_TableXactStatus
 											 * (sub)xact */
 	bool		truncdropped;	/* relation truncated/dropped in this
 								 * (sub)xact */
-	/* tuples i/u/d prior to truncate/drop */
+	/* counters restored if the truncate/drop aborts: */
 	PgStat_Counter inserted_pre_truncdrop;
 	PgStat_Counter updated_pre_truncdrop;
 	PgStat_Counter deleted_pre_truncdrop;
+	PgStat_Counter ins_since_vacuum_pre_truncdrop;
+	PgStat_Counter delta_dead_tuples_pre_truncdrop;
 	int			nest_level;		/* subtransaction nest level */
 	/* links to other structs for same relation: */
 	struct PgStat_TableXactStatus *upper;	/* next higher subxact if any */
@@ -935,6 +939,7 @@ extern PgStat_StatSubEntry *pgstat_fetch_stat_subscription(Oid subid);
  */
 
 extern void AtEOXact_PgStat(bool isCommit, bool parallel);
+extern void AtEOXact_PgStat_PreLocks(void);
 extern void AtEOSubXact_PgStat(bool isCommit, int nestDepth);
 extern void AtPrepare_PgStat(void);
 extern void PostPrepare_PgStat(void);

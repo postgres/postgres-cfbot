@@ -6,6 +6,9 @@ setup
     INSERT INTO test_stat_tab(key, value) VALUES('k0', 1);
     INSERT INTO test_stat_oid(name, oid) VALUES('test_stat_tab', 'test_stat_tab'::regclass);
 
+    CREATE TABLE test_stat_trunc(value int);
+    INSERT INTO test_stat_oid(name, oid) VALUES('test_stat_trunc', 'test_stat_trunc'::regclass);
+
     -- include 10us sleep to ensure that runtime measures as more than zero
     CREATE FUNCTION test_stat_func() RETURNS VOID LANGUAGE plpgsql AS
       $$BEGIN PERFORM pg_sleep(10e-6); END;$$;
@@ -33,6 +36,7 @@ teardown
     DROP TABLE test_slru_stats;
 
     DROP TABLE IF EXISTS test_stat_tab;
+    DROP TABLE IF EXISTS test_stat_trunc;
     DROP FUNCTION IF EXISTS test_stat_func();
     DROP FUNCTION IF EXISTS test_stat_func2();
     DROP FUNCTION test_stat_func_ifexists();
@@ -47,6 +51,10 @@ step s1_clear_snapshot { SELECT pg_stat_clear_snapshot(); }
 step s1_begin { BEGIN; }
 step s1_commit { COMMIT; }
 step s1_rollback { ROLLBACK; }
+step s1_savepoint_p1 { SAVEPOINT p1; }
+step s1_rollback_to_p1 { ROLLBACK TO SAVEPOINT p1; }
+step s1_savepoint_p2 { SAVEPOINT p2; }
+step s1_rollback_to_p2 { ROLLBACK TO SAVEPOINT p2; }
 step s1_prepare_a { PREPARE TRANSACTION 'a'; }
 step s1_commit_prepared_a { COMMIT PREPARED 'a'; }
 step s1_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
@@ -97,6 +105,21 @@ step s1_table_update_k2 { UPDATE test_stat_tab SET value = value + 1 WHERE key =
 step s1_table_delete_k1 { DELETE FROM test_stat_tab WHERE key = 'k1';}
 step s1_table_truncate { TRUNCATE test_stat_tab; }
 step s1_table_drop { DROP TABLE test_stat_tab; }
+step s1_trunc_insert_five { INSERT INTO test_stat_trunc SELECT generate_series(1, 5); }
+step s1_trunc_insert_one { INSERT INTO test_stat_trunc VALUES (1); }
+step s1_trunc_insert_three { INSERT INTO test_stat_trunc SELECT generate_series(1, 3); }
+step s1_trunc_delete_one { DELETE FROM test_stat_trunc WHERE value = 1; }
+step s1_trunc_truncate { TRUNCATE test_stat_trunc; }
+step s1_trunc_prepare_after_dml {
+    BEGIN;
+    INSERT INTO test_stat_trunc SELECT generate_series(1, 30);
+    DELETE FROM test_stat_trunc WHERE value <= 10;
+    COMMIT;
+    BEGIN;
+    TRUNCATE test_stat_trunc;
+    PREPARE TRANSACTION 'a';
+}
+step s1_trunc_count { SELECT count(*) FROM test_stat_trunc; }
 
 step s1_table_stats {
     SELECT
@@ -110,6 +133,27 @@ step s1_table_stats {
         pg_stat_get_vacuum_count(tso.oid) AS vacuum_count
     FROM test_stat_oid AS tso
     WHERE tso.name = 'test_stat_tab'
+}
+step s1_table_ins_since_vacuum {
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab'
+}
+
+step s1_trunc_ins_since_vacuum {
+    SELECT pg_stat_get_ins_since_vacuum(tso.oid) AS n_ins_since_vacuum
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_trunc'
+}
+step s1_trunc_dead_tuples {
+    SELECT pg_stat_get_dead_tuples(tso.oid) AS n_dead_tup
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_trunc'
+}
+step s1_trunc_live_tuples {
+    SELECT pg_stat_get_live_tuples(tso.oid) AS n_live_tup
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_trunc'
 }
 
 # SLRU stats steps
@@ -138,6 +182,9 @@ step s2_commit { COMMIT; }
 step s2_commit_prepared_a { COMMIT PREPARED 'a'; }
 step s2_rollback_prepared_a { ROLLBACK PREPARED 'a'; }
 step s2_ff { SELECT pg_stat_force_next_flush(); }
+step s2_reset_trunc_stats {
+    SELECT pg_stat_reset_single_table_counters('test_stat_trunc'::regclass);
+}
 
 # Function stats steps
 step s2_track_funcs_all { SET track_functions = 'all'; }
@@ -158,6 +205,16 @@ step s2_func_stats {
 # Relation stats steps
 step s2_table_select { SELECT * FROM test_stat_tab ORDER BY key, value; }
 step s2_table_update_k1 { UPDATE test_stat_tab SET value = value + 1 WHERE key = 'k1';}
+step s2_table_have_stats {
+    SELECT pg_stat_have_stats('relation',
+                              (SELECT oid FROM pg_database
+                               WHERE datname = current_database()),
+                              tso.oid::int8)
+    FROM test_stat_oid AS tso
+    WHERE tso.name = 'test_stat_tab';
+}
+step s2_trunc_delete_one { DELETE FROM test_stat_trunc WHERE value = 1; }
+step s2_trunc_insert_one { INSERT INTO test_stat_trunc VALUES (1); }
 
 # SLRU stats steps
 step s2_big_notify { SELECT pg_notify('stats_test_use',
@@ -492,6 +549,34 @@ permutation
   s1_table_stats
 
 
+### A committed truncate reset precedes later transactions
+
+permutation
+  s1_trunc_insert_five
+  s1_ff
+  s1_begin
+  s1_trunc_truncate
+  s1_commit
+  s2_trunc_insert_one
+  s2_ff
+  s1_ff
+  s1_trunc_live_tuples
+  s1_trunc_ins_since_vacuum
+
+# The truncate reset and its tuple counts become visible together
+permutation
+  s1_trunc_insert_five
+  s1_ff
+  s1_begin
+  s1_trunc_truncate
+  s1_trunc_insert_three
+  s1_commit
+  s2_trunc_delete_one
+  s2_ff
+  s1_ff
+  s1_trunc_live_tuples
+
+
 ### 2PC: transactional and non-transactional counters work correctly
 
 # S1 prepares, S2 commits prepared
@@ -505,6 +590,7 @@ permutation
   s1_table_select
   s1_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 # S1 prepares, S2 commits prepared
 permutation
@@ -517,6 +603,7 @@ permutation
   s1_table_select
   s1_ff s2_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 # S1 prepares, S2 commits prepared
 permutation
@@ -529,6 +616,7 @@ permutation
   s1_table_select
   s1_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 # S1 prepares, S1 aborts prepared
 permutation
@@ -541,6 +629,7 @@ permutation
   s1_table_select
   s1_ff s2_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
 
 
 ### 2PC: truncate handling
@@ -565,14 +654,26 @@ permutation
   s1_begin
   s1_table_update_k1 # should *not* be counted, different rel
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p1
+  s1_trunc_insert_five
+  s1_rollback_to_p1
   s1_table_truncate
+  s1_trunc_truncate
   s1_table_insert_k1 # should be counted
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p2
+  s1_trunc_insert_five
+  s1_rollback_to_p2
   s1_prepare_a
   s1_ff # flush out non-transactional stats, might happen anyway
   s2_commit_prepared_a
   s2_ff
   s1_table_stats
+  s1_table_ins_since_vacuum
+  s1_trunc_ins_since_vacuum
+  s1_trunc_dead_tuples
 
 # S1 prepares, S1 aborts prepared
 permutation
@@ -594,13 +695,64 @@ permutation
   s1_begin
   s1_table_update_k1 # should be counted
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p1
+  s1_trunc_insert_five
+  s1_rollback_to_p1
   s1_table_truncate
+  s1_trunc_truncate
   s1_table_insert_k1 # should *not* be counted, different rel
   s1_table_update_k1 # ditto
+  s1_trunc_insert_five
+  s1_savepoint_p2
+  s1_trunc_insert_three
+  s1_rollback_to_p2
   s1_prepare_a
   s2_rollback_prepared_a
   s1_ff s2_ff
   s1_table_stats
+  s1_trunc_ins_since_vacuum
+  s1_trunc_dead_tuples
+
+# A prepared truncate reset precedes later transactions
+permutation
+  s1_trunc_insert_five
+  s1_ff
+  s1_begin
+  s1_trunc_truncate
+  s1_prepare_a
+  s2_commit_prepared_a
+  s1_trunc_insert_one
+  s1_ff
+  s2_ff
+  s1_trunc_live_tuples
+  s1_trunc_ins_since_vacuum
+
+# The prepared truncate reset and its tuple counts become visible together
+permutation
+  s1_trunc_insert_five
+  s1_ff
+  s1_begin
+  s1_trunc_truncate
+  s1_trunc_insert_three
+  s1_prepare_a
+  s2_commit_prepared_a
+  s1_trunc_delete_one
+  s1_ff
+  s2_ff
+  s1_trunc_live_tuples
+
+# ROLLBACK PREPARED does not restore counters from an earlier transaction
+permutation
+  s1_trunc_prepare_after_dml
+  s1_ff
+  s2_reset_trunc_stats
+  s2_rollback_prepared_a
+  s2_ff
+  s1_trunc_live_tuples
+  s1_trunc_dead_tuples
+  s1_trunc_ins_since_vacuum
+  s1_trunc_count
 
 
 ### 2PC: rolled back drop maintains live / dead counters
@@ -636,6 +788,19 @@ permutation
   s2_rollback_prepared_a
   s1_ff s2_ff
   s1_table_stats
+
+# S1 prepares, S2 commits a drop
+permutation
+  s1_begin
+  s1_table_insert_k1
+  s1_savepoint_p1
+  s1_table_insert_k1
+  s1_rollback_to_p1
+  s1_table_drop
+  s1_prepare_a
+  s2_commit_prepared_a
+  s1_ff s2_ff
+  s2_table_have_stats
 
 
 ######################
