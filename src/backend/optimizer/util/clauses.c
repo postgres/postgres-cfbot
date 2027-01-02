@@ -3652,6 +3652,18 @@ eval_const_expressions_mutator(Node *node,
 												  (Expr *) formatted_expr,
 												  copyObject(jve->format));
 			}
+		case T_JsonBehavior:
+			{
+				JsonBehavior *newbehavior;
+
+				/*
+				 * Drop raw_expr, which is only for deparsing stored
+				 * expressions and isn't kept up to date by the planner.
+				 */
+				newbehavior = (JsonBehavior *) ece_generic_processing(node);
+				newbehavior->raw_expr = NULL;
+				return (Node *) newbehavior;
+			}
 		case T_JsonConstructorExpr:
 			{
 				JsonConstructorExpr *jce = (JsonConstructorExpr *) node;

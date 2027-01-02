@@ -4857,6 +4857,7 @@ transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
 {
 	JsonBehaviorType btype = default_behavior;
 	Node	   *expr = NULL;
+	Node	   *raw_expr = NULL;
 	bool		coerce_at_runtime = false;
 	int			location = -1;
 
@@ -4904,6 +4905,49 @@ transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
 								  get_collation_name(exprcoll),
 								  get_collation_name(targetcoll)),
 						parser_errposition(pstate, exprLocation(expr)));
+
+			/*
+			 * Keep the expression as it is before coercion, for deparsing.
+			 */
+			raw_expr = copyObject(expr);
+			if (IsA(raw_expr, CollateExpr))
+			{
+				CollateExpr *coll = (CollateExpr *) raw_expr;
+
+				/*
+				 * Drop a COLLATE that cannot affect the result: one below
+				 * another, or any if the RETURNING type has no collation.  If
+				 * the expression is coerced below, that drops them too, and
+				 * then no dependency is recorded for their collations.
+				 */
+				while (IsA(coll->arg, CollateExpr))
+					coll->arg = ((CollateExpr *) coll->arg)->arg;
+				if (!type_is_collatable(returning->typid))
+					raw_expr = (Node *) coll->arg;
+			}
+
+			/*
+			 * Convert a literal, as its meaning can depend on settings such
+			 * as DateStyle.  But keep it as it is for a type with a
+			 * collation, jsonb, boolean, and domains over them: a constant of
+			 * the base type can be read back with another collation, or be
+			 * coerced to the domain in another way.
+			 */
+			if (IsA(raw_expr, Const) && exprType(raw_expr) == UNKNOWNOID &&
+				!((Const *) raw_expr)->constisnull &&
+				!OidIsValid(get_typcollation(returning->typid)) &&
+				getBaseType(returning->typid) != JSONBOID &&
+				getBaseType(returning->typid) != BOOLOID)
+			{
+				int32		basetypmod = returning->typmod;
+				Oid			basetype = getBaseTypeAndTypmod(returning->typid,
+															&basetypmod);
+
+				raw_expr = coerce_type(pstate, raw_expr, UNKNOWNOID,
+									   basetype, basetypmod,
+									   COERCION_IMPLICIT,
+									   COERCE_IMPLICIT_CAST, -1);
+			}
 		}
 	}
 
@@ -4942,19 +4986,37 @@ transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
 			coerce_at_runtime = true;
 
 			/*
-			 * json_populate_type() expects to be passed a jsonb value, so gin
-			 * up a Const containing the appropriate boolean value represented
-			 * as jsonb, discarding the original Const containing a plain
-			 * boolean.
+			 * json_populate_type() expects to be passed a jsonb value, so
+			 * convert a boolean DEFAULT expression to jsonb by way of text.
+			 * Unlike to_jsonb(), that is immutable.  The expression for the
+			 * TRUE and FALSE behaviors is a Const containing a plain boolean,
+			 * so just replace that with the same value as jsonb.
 			 */
 			if (exprType(expr) == BOOLOID)
 			{
-				char	   *val = btype == JSON_BEHAVIOR_TRUE ? "true" : "false";
+				if (btype == JSON_BEHAVIOR_DEFAULT)
+				{
+					CoerceViaIO *iocoerce = makeNode(CoerceViaIO);
 
-				expr = (Node *) makeConst(JSONBOID, -1, InvalidOid, -1,
-										  DirectFunctionCall1(jsonb_in,
-															  CStringGetDatum(val)),
-										  false, false);
+					iocoerce->arg = (Expr *)
+						makeFuncExpr(F_TEXT_BOOL, TEXTOID, list_make1(expr),
+									 InvalidOid, InvalidOid,
+									 COERCE_IMPLICIT_CAST);
+					iocoerce->resulttype = JSONBOID;
+					iocoerce->resultcollid = InvalidOid;
+					iocoerce->coerceformat = COERCE_IMPLICIT_CAST;
+					iocoerce->location = -1;
+					expr = (Node *) iocoerce;
+				}
+				else
+				{
+					char	   *val = btype == JSON_BEHAVIOR_TRUE ? "true" : "false";
+
+					expr = (Node *) makeConst(JSONBOID, -1, InvalidOid, -1,
+											  DirectFunctionCall1(jsonb_in,
+																  CStringGetDatum(val)),
+											  false, false);
+				}
 			}
 		}
 		else
@@ -5011,6 +5073,7 @@ transformJsonBehavior(ParseState *pstate, JsonExpr *jsexpr,
 	else
 		behavior = makeJsonBehavior(btype, expr, location);
 
+	behavior->raw_expr = raw_expr;
 	behavior->coerce = coerce_at_runtime;
 
 	return behavior;
