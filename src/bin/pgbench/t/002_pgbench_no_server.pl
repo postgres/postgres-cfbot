@@ -117,7 +117,7 @@ my @options = (
 	],
 	[
 		'-T XOR -t',
-		'-P 1 --progress-timestamp -l --sampling-rate=0.001 -T 10 -t 1000',
+		'-P 1.5 --progress-timestamp -l --sampling-rate=0.001 -T 10 -t 1000',
 		[qr{-t/--transactions and -T/--time cannot be used}]
 	],
 	[ 'bad variable', '--define foobla', [qr{invalid variable definition}] ],
