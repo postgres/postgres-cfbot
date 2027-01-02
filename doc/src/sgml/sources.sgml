@@ -909,7 +909,7 @@ BETTER: unrecognized node type: 42
     <para>
      Code in <productname>PostgreSQL</productname> should only rely on language
      features available in the C11 standard. That means a conforming
-     C11 compiler has to be able to compile postgres, at least aside
+     C11 compiler has to be able to compile <application>postgres</application>, at least aside
      from a few platform dependent pieces.
     </para>
     <para>
@@ -987,7 +987,7 @@ MemoryContextSwitchTo(MemoryContext context)
      Barring special arrangements code in signal handlers may only
      call async-signal safe functions (as defined in POSIX) and access
      variables of type <literal>volatile sig_atomic_t</literal>. A few
-     functions in <command>postgres</command> are also deemed signal safe, importantly
+     functions in <application>postgres</application> are also deemed signal safe, importantly
      <function>SetLatch()</function>.
     </para>
     <para>

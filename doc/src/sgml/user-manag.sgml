@@ -105,7 +105,7 @@ SELECT rolname FROM pg_roles WHERE rolcanlogin;
    system always contains one predefined login-capable role. This role
    is always a <quote>superuser</quote>, and it will have
    the same name as the operating system user that initialized the
-   database cluster with <command>initdb</command> unless a different name
+   database cluster with <application>initdb</application> unless a different name
    is specified.  This role is often named
    <literal>postgres</literal>. In order to create more roles you
    first have to connect as this initial role.
@@ -118,11 +118,11 @@ SELECT rolname FROM pg_roles WHERE rolcanlogin;
    The role name to use for a particular database
    connection is indicated by the client that is initiating the
    connection request in an application-specific fashion. For example,
-   the <command>psql</command> program uses the
+   the <application>psql</application> program uses the
    <option>-U</option> command line option to indicate the role to
    connect as.  Many applications assume the name of the current
    operating system user by default (including
-   <command>createuser</command> and <command>psql</command>).  Therefore it
+   <application>createuser</application> and <application>psql</application>).  Therefore it
    is often convenient to maintain a naming correspondence between
    roles and operating system users.
   </para>

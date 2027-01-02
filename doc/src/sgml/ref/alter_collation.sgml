@@ -120,7 +120,7 @@ HINT:  Rebuild all objects affected by this collation and run ALTER COLLATION pg
    certain sort order.  Generally, this should be avoided, but it can happen
    in legitimate circumstances, such as when upgrading the operating system
    to a new major version or when
-   using <command>pg_upgrade</command> to upgrade to server binaries linked
+   using <application>pg_upgrade</application> to upgrade to server binaries linked
    with a newer version of ICU.  When this happens, all objects depending on
    the collation should be rebuilt, for example,
    using <command>REINDEX</command>.  When that is done, the collation version

@@ -51,14 +51,14 @@
 
    <para>
     Locale support is automatically initialized when a database
-    cluster is created using <command>initdb</command>.
-    <command>initdb</command> will initialize the database cluster
+    cluster is created using <application>initdb</application>.
+    <application>initdb</application> will initialize the database cluster
     with the locale setting of its execution environment by default,
     so if your system is already set to use the locale that you want
     in your database cluster then there is nothing else you need to
     do.  If you want to use a different locale (or you are not sure
     which locale your system is set to), you can instruct
-    <command>initdb</command> exactly which locale to use by
+    <application>initdb</application> exactly which locale to use by
     specifying the <option>--locale</option> option. For example:
 <screen>
 initdb --locale=sv_SE
@@ -127,7 +127,7 @@ initdb --locale=sv_SE
     </informaltable>
 
     The category names translate into names of
-    <command>initdb</command> options to override the locale choice
+    <application>initdb</application> options to override the locale choice
     for a specific category.  For instance, to set the locale to
     French Canadian, but use U.S. rules for formatting currency, use
     <literal>initdb --locale=fr_CA --lc-monetary=en_US</literal>.
@@ -150,7 +150,7 @@ initdb --locale=sv_SE
     (But you can alleviate this restriction using collations, as discussed
     in <xref linkend="collation"/>.)
     The default values for these
-    categories are determined when <command>initdb</command> is run, and
+    categories are determined when <application>initdb</application> is run, and
     those values are used when new databases are created, unless
     specified otherwise in the <command>CREATE DATABASE</command> command.
    </para>
@@ -160,7 +160,7 @@ initdb --locale=sv_SE
     by setting the server configuration parameters
     that have the same name as the locale categories (see <xref
     linkend="runtime-config-client-format"/> for details).  The values
-    that are chosen by <command>initdb</command> are actually only written
+    that are chosen by <application>initdb</application> are actually only written
     into the configuration file <filename>postgresql.conf</filename> to
     serve as defaults when the server is started.  If you remove these
     assignments from <filename>postgresql.conf</filename> then the
@@ -282,7 +282,7 @@ initdb --locale=sv_SE
    <para>
     Locales can be selected in different scopes depending on requirements.
     The above overview showed how locales are specified using
-    <command>initdb</command> to set the defaults for the entire cluster.  The
+    <application>initdb</application> to set the defaults for the entire cluster.  The
     following list shows where locales can be selected.  Each item provides
     the defaults for the subsequent items, and each lower item allows
     overriding the defaults on a finer granularity.
@@ -302,7 +302,7 @@ initdb --locale=sv_SE
 
     <listitem>
      <para>
-      As shown above, command-line options for <command>initdb</command>
+      As shown above, command-line options for <application>initdb</application>
       specify the locale settings for a newly initialized database cluster.
       Use this if the operating system does not have the locale configuration
       you want for your database system.
@@ -313,7 +313,7 @@ initdb --locale=sv_SE
      <para>
       A locale can be selected separately for each database.  The SQL command
       <command>CREATE DATABASE</command> and its command-line equivalent
-      <command>createdb</command> have options for that.  Use this for example
+      <application>createdb</application> have options for that.  Use this for example
       if a database cluster houses databases for multiple tenants with
       different requirements.
      </para>
@@ -970,7 +970,7 @@ SELECT * FROM test1 ORDER BY a || b COLLATE "fr_FR";
     If the operating system provides support for using multiple locales
     within a single program (<function>newlocale</function> and related functions),
     or if support for ICU is configured,
-    then when a database cluster is initialized, <command>initdb</command>
+    then when a database cluster is initialized, <application>initdb</application>
     populates the system catalog <literal>pg_collation</literal> with
     collations based on all the locales it finds in the operating
     system at the time.
@@ -988,7 +988,7 @@ SELECT * FROM test1 ORDER BY a || b COLLATE "fr_FR";
    <para>
     For example, the operating system might
     provide a locale named <literal>de_DE.utf8</literal>.
-    <command>initdb</command> would then create a collation named
+    <application>initdb</application> would then create a collation named
     <literal>de_DE.utf8</literal> for encoding <literal>UTF8</literal>
     that has both <symbol>LC_COLLATE</symbol> and
     <symbol>LC_CTYPE</symbol> set to <literal>de_DE.utf8</literal>.
@@ -1046,7 +1046,7 @@ SELECT a COLLATE "C" &lt; b COLLATE "POSIX" FROM test1;
     With ICU, it is not sensible to enumerate all possible locale names.  ICU
     uses a particular naming system for locales, but there are many more ways
     to name a locale than there are actually distinct locales.
-    <command>initdb</command> uses the ICU APIs to extract a set of distinct
+    <application>initdb</application> uses the ICU APIs to extract a set of distinct
     locales to populate the initial set of collations.  Collations provided by
     ICU are created in the SQL environment with names in BCP 47 language tag
     format, with a <quote>private use</quote>
@@ -1112,7 +1112,7 @@ SELECT a COLLATE "C" &lt; b COLLATE "POSIX" FROM test1;
     The standard and predefined collations are in the
     schema <literal>pg_catalog</literal>, like all predefined objects.
     User-defined collations should be created in user schemas.  This also
-    ensures that they are saved by <command>pg_dump</command>.
+    ensures that they are saved by <application>pg_dump</application>.
    </para>
 
    <sect4 id="collation-managing-create-libc">
@@ -1768,7 +1768,7 @@ ORDER BY c COLLATE ebcdic;
    for use within the server (that is, as a server-side encoding).
    The default character set is selected while
    initializing your <productname>PostgreSQL</productname> database
-   cluster using <command>initdb</command>.  It can be overridden when you
+   cluster using <application>initdb</application>.  It can be overridden when you
    create a database, so you can have multiple
    databases each with a different character set.
   </para>
@@ -2220,7 +2220,7 @@ ORDER BY c COLLATE ebcdic;
     <title>Setting the Character Set</title>
 
     <para>
-     <command>initdb</command> defines the default character set (encoding)
+     <application>initdb</application> defines the default character set (encoding)
      for a <productname>PostgreSQL</productname> cluster. For example,
 
 <screen>
@@ -2232,7 +2232,7 @@ initdb -E EUC_JP
      can use <option>--encoding</option> instead of
      <option>-E</option> if you prefer longer option strings.
      If no <option>-E</option> or <option>--encoding</option> option is
-     given, <command>initdb</command> attempts to determine the appropriate
+     given, <application>initdb</application> attempts to determine the appropriate
      encoding to use based on the specified or default locale.
     </para>
 
@@ -2262,7 +2262,7 @@ CREATE DATABASE korean WITH ENCODING 'EUC_KR' LC_COLLATE='ko_KR.euckr' LC_CTYPE=
     <para>
      The encoding for a database is stored in the system catalog
      <literal>pg_database</literal>.  You can see it by using the
-     <command>psql</command> <option>-l</option> option or the
+     <application>psql</application> <option>-l</option> option or the
      <command>\l</command> command.
 
 <screen>

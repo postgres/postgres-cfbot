@@ -501,7 +501,7 @@
     <para>
      The operating system user that owns the
      <glossterm linkend="glossary-data-directory">data directory</glossterm>
-     and under which the <literal>postgres</literal> process is run.
+     and under which the <application>postgres</application> process is run.
      It is required that this user exist prior to creating a new
      <glossterm linkend="glossary-db-cluster">database cluster</glossterm>.
     </para>

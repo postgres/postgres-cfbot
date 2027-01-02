@@ -286,7 +286,7 @@
    are specifically talking about the backend process, mention that, do not
    just say <quote>PostgreSQL crashes</quote>.  A crash of a single
    backend process is quite different from crash of the parent
-   <quote>postgres</quote> process; please don't say <quote>the server
+   <quote><application>postgres</application></quote> process; please don't say <quote>the server
    crashed</quote> when you mean a single backend process went down, nor vice versa.
    Also, client programs such as the interactive frontend <quote><application>psql</application></quote>
    are completely separate from the backend.  Please try to be specific

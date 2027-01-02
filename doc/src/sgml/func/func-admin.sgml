@@ -262,7 +262,7 @@
     The process ID of an active backend can be found from
     the <structfield>pid</structfield> column of the
     <structname>pg_stat_activity</structname> view, or by listing the
-    <command>postgres</command> processes on the server (using
+    <application>postgres</application> processes on the server (using
     <application>ps</application> on Unix or the <application>Task
     Manager</application> on <productname>Windows</productname>).
     The role of an active backend can be found from the
@@ -1933,7 +1933,7 @@ postgres=# SELECT '0/0'::pg_lsn + pd.segment_number * ps.setting::int + :offset 
         Adds collations to the system
         catalog <structname>pg_collation</structname> based on all the locales
         it finds in the operating system.  This is
-        what <command>initdb</command> uses; see
+        what <application>initdb</application> uses; see
         <xref linkend="collation-managing"/> for more details.  If additional
         locales are installed into the operating system later on, this
         function can be run again to add collations for the new locales.
