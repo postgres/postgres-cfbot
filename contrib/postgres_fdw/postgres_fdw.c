@@ -7859,6 +7859,13 @@ postgresGetForeignJoinPaths(PlannerInfo *root,
 	}
 
 	/*
+	 * Save the join's restriction list so upper paths (e.g., LIMIT pushdown)
+	 * can pass it as fdw_restrictinfo even if joinrel's ForeignPaths are
+	 * pruned by add_path().
+	 */
+	fpinfo->restrictlist = extra->restrictlist;
+
+	/*
 	 * Compute the selectivity and cost of the local_conds, so we don't have
 	 * to do it over again for each path. The best we can do for these
 	 * conditions is to estimate selectivity on the basis of local statistics.
@@ -8550,6 +8557,19 @@ add_foreign_final_paths(PlannerInfo *root, RelOptInfo *input_rel,
 				(IsA(path, ProjectionPath) &&
 				 IsA(((ProjectionPath *) path)->subpath, ForeignPath)))
 			{
+				ForeignPath *fpath;
+
+				/*
+				 * We need the ForeignPath's fdw_restrictinfo to pass down to
+				 * the final path, since create_scan_plan() consults it to
+				 * find any pseudoconstant quals that need a gating Result
+				 * node.
+				 */
+				if (IsA(path, ProjectionPath))
+					fpath = (ForeignPath *) ((ProjectionPath *) path)->subpath;
+				else
+					fpath = (ForeignPath *) path;
+
 				/*
 				 * Create foreign final path; this gets rid of a
 				 * no-longer-needed outer plan (if any), which makes the
@@ -8564,8 +8584,7 @@ add_foreign_final_paths(PlannerInfo *root, RelOptInfo *input_rel,
 													   path->total_cost,
 													   path->pathkeys,
 													   NULL,	/* no extra plan */
-													   NIL, /* no fdw_restrictinfo
-															 * list */
+													   fpath->fdw_restrictinfo,
 													   NIL);	/* no fdw_private */
 
 				/* and add it to the final_rel */
@@ -8691,7 +8710,10 @@ add_foreign_final_paths(PlannerInfo *root, RelOptInfo *input_rel,
 
 	/*
 	 * Create foreign final path; this gets rid of a no-longer-needed outer
-	 * plan (if any), which makes the EXPLAIN output look cleaner
+	 * plan (if any), which makes the EXPLAIN output look cleaner.  For a join
+	 * relation, pass its saved restrictlist as fdw_restrictinfo so
+	 * create_scan_plan() can find any pseudoconstant quals that need a gating
+	 * Result node.
 	 */
 	final_path = create_foreign_upper_path(root,
 										   input_rel,
@@ -8702,7 +8724,8 @@ add_foreign_final_paths(PlannerInfo *root, RelOptInfo *input_rel,
 										   total_cost,
 										   pathkeys,
 										   NULL,	/* no extra plan */
-										   NIL, /* no fdw_restrictinfo list */
+										   IS_JOIN_REL(input_rel) ?
+										   ifpinfo->restrictlist : NIL,
 										   fdw_private);
 
 	/* and add it to the final_rel */
