@@ -2343,6 +2343,63 @@ select * from (select coalesce(x, '{0}') as x from (values (null::int[]), ('{1}'
   full join (values (1), (2)) b(x) on a.x[1] = b.x
   where coalesce(a.x[1], b.x) = 0;
 
+-- a JsonExpr isn't null-preserving in its PASSING values, nor in its context
+-- item if it returns a domain that could reject the NULL
+explain (costs off)
+select * from (values (null::int), (1)) a(x)
+  full join (values (0), (1)) b(x)
+    on a.x = json_value(jsonb '0', '$' passing b.x as p returning int)
+  where coalesce(a.x, json_value(jsonb '0', '$' passing b.x as p returning int)) = 0
+  order by a.x, b.x;
+
+select * from (values (null::int), (1)) a(x)
+  full join (values (0), (1)) b(x)
+    on a.x = json_value(jsonb '0', '$' passing b.x as p returning int)
+  where coalesce(a.x, json_value(jsonb '0', '$' passing b.x as p returning int)) = 0
+  order by a.x, b.x;
+
+create domain fj_int_nn as int not null;
+
+select * from (values (null::int), (1)) a(x)
+  full join (values ('0'::jsonb), ('1')) b(j)
+    on a.x = json_value(b.j, '$' returning fj_int_nn default 0 on error)
+  where coalesce(a.x, json_value(b.j, '$' returning fj_int_nn default 0 on error)) = 0
+  order by a.x, b.j;
+
+drop domain fj_int_nn;
+
+-- nor is it null-preserving if the context item's cast function is inlined
+-- to an expression that ignores its input, leaving the Var only in the
+-- JsonValueExpr's raw_expr
+create type fj_tag as enum ('a', 'b');
+create function fj_tag_jsonb(fj_tag) returns jsonb
+  language sql stable return to_jsonb(0);
+create cast (fj_tag as jsonb) with function fj_tag_jsonb(fj_tag);
+
+explain (costs off)
+select * from (values (null::int), (1)) a(x)
+  full join (values ('a'::fj_tag), ('b')) b(v)
+    on a.x = json_value(b.v, '$' returning int)
+  where coalesce(a.x, json_value(b.v, '$' returning int)) = 0
+  order by a.x, b.v;
+
+select * from (values (null::int), (1)) a(x)
+  full join (values ('a'::fj_tag), ('b')) b(v)
+    on a.x = json_value(b.v, '$' returning int)
+  where coalesce(a.x, json_value(b.v, '$' returning int)) = 0
+  order by a.x, b.v;
+
+drop cast (fj_tag as jsonb);
+drop function fj_tag_jsonb(fj_tag);
+drop type fj_tag;
+
+-- but one depending only on its context item is null-preserving
+explain (costs off)
+select * from (values (null::int), (1)) a(x)
+  full join (values ('0'::jsonb), ('1')) b(j)
+    on a.x = json_value(b.j, '$' returning int)
+  where coalesce(a.x, json_value(b.j, '$' returning int)) = 0;
+
 --
 -- check deductions from FULL JOIN clauses and COALESCE() = constant: the
 -- join clause's operands may appear in either order, but must come from
