@@ -182,6 +182,37 @@ SELECT to_char(date '2010-02-01', 'DD TMMON YYYY' COLLATE "tr_TR");
 SELECT to_char(date '2010-04-01', 'DD TMMON YYYY');
 SELECT to_char(date '2010-04-01', 'DD TMMON YYYY' COLLATE "tr_TR");
 
+-- Fill mode with locale-dependent group separators and decimal points.
+SET lc_numeric = 'de_DE.utf8';
+SET lc_monetary = 'de_DE.utf8';
+SELECT to_number('1.234,56', 'FM9G999D99');
+SELECT to_number(to_char(1.23, 'FM9G999.99'), 'FM9G999.99');
+SELECT to_number(to_char(1.23, 'FM9,999D99'), 'FM9,999D99');
+SELECT to_number('1234.567.891', 'FM9999.999G999');
+-- A multi-byte currency symbol must not cause the loss of a trailing sign.
+SELECT to_number(to_char(-1234.5, 'FM9G999D99LMI'), 'FM9G999D99LMI');
+RESET lc_numeric;
+RESET lc_monetary;
+-- Preserve correct round trips with signs within the numeric field.
+-- This test needs a multi-byte group separator; do not skip the other locale
+-- tests if fr_FR.utf8 is unavailable.
+DO $$
+BEGIN
+    BEGIN
+        PERFORM set_config('lc_numeric', 'fr_FR.utf8', true);
+    EXCEPTION
+        WHEN invalid_parameter_value THEN
+            RETURN;
+    END;
+    IF to_number(to_char(-12, 'FM9,9,PLG9'), 'FM9,9,PLG9')
+           IS DISTINCT FROM -12::numeric
+       OR to_number(to_char(1234, 'FM9,9,MIG999'), 'FM9,9,MIG999')
+           IS DISTINCT FROM 1234::numeric THEN
+        RAISE EXCEPTION 'fill mode changed a round trip with an embedded sign';
+    END IF;
+END;
+$$;
+
 -- to_date
 
 SELECT to_date('01 ŞUB 2010', 'DD TMMON YYYY');
