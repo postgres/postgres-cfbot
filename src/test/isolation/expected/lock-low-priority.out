@@ -1,0 +1,16 @@
+Parsed test spec with 4 sessions
+
+starting permutation: h_lock l1_lock n_lock n_commit w_lock n_lock h_commit w_commit n_commit l1_commit
+step h_lock: BEGIN; LOCK TABLE lptab IN ACCESS SHARE MODE;
+step l1_lock: BEGIN; LOCK TABLE lptab LOW PRIORITY; <waiting ...>
+step n_lock: BEGIN; LOCK TABLE lptab IN ACCESS SHARE MODE;
+step n_commit: COMMIT;
+step w_lock: BEGIN; LOCK TABLE lptab; <waiting ...>
+step n_lock: BEGIN; LOCK TABLE lptab IN ACCESS SHARE MODE; <waiting ...>
+step h_commit: COMMIT;
+step w_lock: <... completed>
+step w_commit: COMMIT;
+step n_lock: <... completed>
+step n_commit: COMMIT;
+step l1_lock: <... completed>
+step l1_commit: COMMIT;

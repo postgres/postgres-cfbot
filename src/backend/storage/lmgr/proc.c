@@ -519,6 +519,7 @@ InitProcess(void)
 	/* Check that group locking fields are in a proper initial state. */
 	Assert(MyProc->lockGroupLeader == NULL);
 	Assert(dlist_is_empty(&MyProc->lockGroupMembers));
+	MyProc->lockGroupGotAhead = false;
 
 	/* Initialize wait event information. */
 	MyProc->wait_event_info = 0;
@@ -1197,7 +1198,8 @@ AuxiliaryPidGetProc(int pid)
  * NOTES: The process queue is now a priority queue for locking.
  */
 ProcWaitStatus
-JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
+JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait,
+			  bool lowPriority)
 {
 	LOCKMODE	lockmode = locallock->tag.mode;
 	LOCK	   *lock = locallock->lock;
@@ -1313,7 +1315,8 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 				break;
 			}
 			/* Nope, so advance to next waiter */
-			aheadRequests |= LOCKBIT_ON(proc->waitLockMode);
+			if (!proc->waitLowPriority)
+				aheadRequests |= LOCKBIT_ON(proc->waitLockMode);
 		}
 	}
 
@@ -1331,6 +1334,23 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 	if (dontWait)
 		return PROC_WAIT_STATUS_ERROR;
 
+	if (!lowPriority && !dclist_is_empty(waitQueue))
+	{
+		PGPROC	   *proc = insert_before;
+
+		if (proc == NULL)
+			proc = dclist_tail_element(PGPROC, waitLink, waitQueue);
+
+		while (proc->waitLowPriority)
+		{
+			insert_before = proc;
+			if (!dclist_has_prev(waitQueue, &proc->waitLink))
+				break;
+			proc = dlist_container(PGPROC, waitLink,
+								   dclist_prev_node(waitQueue, &proc->waitLink));
+		}
+	}
+
 	/*
 	 * Insert self into queue, at the position determined above.
 	 */
@@ -1340,12 +1360,15 @@ JoinWaitQueue(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
 		dclist_push_tail(waitQueue, &MyProc->waitLink);
 
 	lock->waitMask |= LOCKBIT_ON(lockmode);
+	if (lowPriority)
+		lock->nLowPriorityWaiters++;
 
 	/* Set up wait information in PGPROC object, too */
 	MyProc->heldLocks = myProcHeldLocks;
 	MyProc->waitLock = lock;
 	MyProc->waitProcLock = proclock;
 	MyProc->waitLockMode = lockmode;
+	MyProc->waitLowPriority = lowPriority;
 
 	MyProc->waitStatus = PROC_WAIT_STATUS_WAITING;
 
@@ -1378,6 +1401,7 @@ ProcSleep(LOCALLOCK *locallock)
 	bool		logged_lock_wait = false;
 	ProcWaitStatus myWaitStatus;
 	DeadLockState deadlock_state;
+	TimestampTz recheckTime = 0;
 
 	/* The caller must've armed the on-error cleanup mechanism */
 	Assert(GetAwaitedLock() == locallock);
@@ -1512,14 +1536,37 @@ ProcSleep(LOCALLOCK *locallock)
 		}
 		else
 		{
-			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH, 0,
+			int			wakeEvents = WL_LATCH_SET | WL_EXIT_ON_PM_DEATH;
+			long		recheckDelay = 0;
+
+			if (MyProc->lockGroupGotAhead && recheckTime == 0 &&
+				deadlock_state != DS_NOT_YET_CHECKED)
+			{
+				MyProc->lockGroupGotAhead = false;
+				recheckTime = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+														  DeadlockTimeout);
+			}
+			if (recheckTime != 0)
+			{
+				wakeEvents |= WL_TIMEOUT;
+				recheckDelay = TimestampDifferenceMilliseconds(GetCurrentTimestamp(),
+															   recheckTime);
+			}
+			(void) WaitLatch(MyLatch, wakeEvents, recheckDelay,
 							 PG_WAIT_LOCK | locallock->tag.lock.locktag_type);
 			ResetLatch(MyLatch);
+			if (recheckTime != 0 && GetCurrentTimestamp() >= recheckTime)
+			{
+				recheckTime = 0;
+				if (!MyProc->lockGroupGotAhead)
+					got_deadlock_timeout = true;
+			}
 			/* check for deadlocks first, as that's probably log-worthy */
 			if (got_deadlock_timeout)
 			{
-				deadlock_state = CheckDeadLock();
 				got_deadlock_timeout = false;
+				MyProc->lockGroupGotAhead = false;
+				deadlock_state = CheckDeadLock();
 			}
 			CHECK_FOR_INTERRUPTS();
 		}
@@ -1815,6 +1862,8 @@ ProcWakeup(PGPROC *proc, ProcWaitStatus waitStatus)
 
 	/* Remove process from wait queue */
 	dclist_delete_from_thoroughly(&proc->waitLock->waitProcs, &proc->waitLink);
+	if (proc->waitLowPriority)
+		proc->waitLock->nLowPriorityWaiters--;
 
 	/* Clean up process' state and pass it the ok/fail signal */
 	proc->waitLock = NULL;
@@ -1838,6 +1887,8 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 {
 	dclist_head *waitQueue = &lock->waitProcs;
 	LOCKMASK	aheadRequests = 0;
+	LOCKMASK	lowPriorityRequests = 0;
+	int			nOrdinary = dclist_count(waitQueue) - lock->nLowPriorityWaiters;
 	dlist_mutable_iter miter;
 
 	if (dclist_is_empty(waitQueue))
@@ -1847,12 +1898,17 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 	{
 		PGPROC	   *proc = dlist_container(PGPROC, waitLink, miter.cur);
 		LOCKMODE	lockmode = proc->waitLockMode;
+		LOCKMASK	conflictMask = lockMethodTable->conflictTab[lockmode];
+
+		if (!proc->waitLowPriority)
+			nOrdinary--;
 
 		/*
 		 * Waken if (a) doesn't conflict with requests of earlier waiters, and
 		 * (b) doesn't conflict with already-held locks.
 		 */
-		if ((lockMethodTable->conflictTab[lockmode] & aheadRequests) == 0 &&
+		if ((conflictMask & aheadRequests) == 0 &&
+			!(proc->waitLowPriority && (conflictMask & lowPriorityRequests)) &&
 			!LockCheckConflicts(lockMethodTable, lockmode, lock,
 								proc->waitProcLock))
 		{
@@ -1867,7 +1923,14 @@ ProcLockWakeup(LockMethod lockMethodTable, LOCK *lock)
 			 * Lock conflicts: Don't wake, but remember requested mode for
 			 * later checks.
 			 */
-			aheadRequests |= LOCKBIT_ON(lockmode);
+			if (proc->waitLowPriority)
+				lowPriorityRequests |= LOCKBIT_ON(lockmode);
+			else
+				aheadRequests |= LOCKBIT_ON(lockmode);
+			if ((aheadRequests & LOCKBIT_ON(AccessExclusiveLock)) ||
+				(nOrdinary == 0 &&
+				 (lowPriorityRequests & LOCKBIT_ON(AccessExclusiveLock))))
+				break;
 		}
 	}
 }
@@ -2091,6 +2154,31 @@ ProcSendSignal(ProcNumber procNumber)
 		elog(ERROR, "procNumber out of range");
 
 	SetLatch(&GetPGProcByNumber(procNumber)->procLatch);
+}
+
+void
+LockGroupNotifyGotAhead(void)
+{
+	PGPROC	   *leader = MyProc->lockGroupLeader;
+	LWLock	   *leader_lwlock;
+	dlist_iter	iter;
+
+	if (leader == NULL)
+		return;
+
+	leader_lwlock = LockHashPartitionLockByProc(leader);
+	LWLockAcquire(leader_lwlock, LW_SHARED);
+	dlist_foreach(iter, &leader->lockGroupMembers)
+	{
+		PGPROC	   *member = dlist_container(PGPROC, lockGroupLink, iter.cur);
+
+		if (member != MyProc && !member->lockGroupGotAhead)
+		{
+			member->lockGroupGotAhead = true;
+			SetLatch(&member->procLatch);
+		}
+	}
+	LWLockRelease(leader_lwlock);
 }
 
 /*

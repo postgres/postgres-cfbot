@@ -21,10 +21,14 @@
 #include "commands/lockcmds.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "replication/origin.h"
+#include "replication/slot.h"
 #include "rewrite/rewriteHandler.h"
 #include "storage/lmgr.h"
+#include "storage/lock.h"
 #include "utils/acl.h"
 #include "utils/lsyscache.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 static void LockTableRecurse(Oid reloid, LOCKMODE lockmode, bool nowait);
@@ -52,13 +56,15 @@ LockTableCommand(LockStmt *lockstmt)
 		Oid			reloid;
 
 		reloid = RangeVarGetRelidExtended(rv, lockstmt->mode,
-										  lockstmt->nowait ? RVR_NOWAIT : 0,
+										  (lockstmt->nowait ? RVR_NOWAIT : 0) |
+										  (lockstmt->lowpriority ? RVR_LOW_PRIORITY : 0),
 										  RangeVarCallbackForLockTable,
-										  &lockstmt->mode);
+										  lockstmt);
+		MyXactFlags |= XACT_FLAGS_LOCKEDTABLE;
 
 		if (get_rel_relkind(reloid) == RELKIND_VIEW)
 			LockViewRecurse(reloid, lockstmt->mode, lockstmt->nowait, NIL);
-		else if (recurse)
+		else if (recurse && !lockstmt->lowpriority)
 			LockTableRecurse(reloid, lockstmt->mode, lockstmt->nowait);
 	}
 }
@@ -71,7 +77,7 @@ static void
 RangeVarCallbackForLockTable(const RangeVar *rv, Oid relid, Oid oldrelid,
 							 void *arg)
 {
-	LOCKMODE	lockmode = *(LOCKMODE *) arg;
+	LockStmt   *lockstmt = (LockStmt *) arg;
 	char		relkind;
 	char		relpersistence;
 	AclResult	aclresult;
@@ -113,9 +119,47 @@ RangeVarCallbackForLockTable(const RangeVar *rv, Oid relid, Oid oldrelid,
 		MyXactFlags |= XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
 
 	/* Check permissions. */
-	aclresult = LockTableAclCheck(relid, lockmode, GetUserId());
+	aclresult = LockTableAclCheck(relid, lockstmt->mode, GetUserId());
 	if (aclresult != ACLCHECK_OK)
 		aclcheck_error(aclresult, get_relkind_objtype(get_rel_relkind(relid)), rv->relname);
+
+	if (lockstmt->lowpriority)
+	{
+		LOCKTAG		heldtag;
+
+		if (FirstSnapshotSet ||
+			((MyXactFlags & XACT_FLAGS_LOCKEDTABLE) &&
+			 !GetAnyGrantedHeavyweightLock(&heldtag)))
+			ereport(ERROR,
+					(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+					 errmsg("LOW PRIORITY must be used before any query")));
+
+		if (OidIsValid(oldrelid) && oldrelid != relid)
+			ereport(ERROR,
+					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+					 errmsg("relation \"%s\" was replaced while waiting for the lock",
+							rv->relname)));
+
+		if (oldrelid != relid && GetAnyGrantedHeavyweightLock(&heldtag))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("LOW PRIORITY cannot be used while holding other locks")));
+
+		if (list_length(lockstmt->relations) != 1 ||
+			relkind == RELKIND_VIEW ||
+			(rv->inh && find_inheritance_children(relid, NoLock) != NIL))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("LOW PRIORITY can lock only one table")));
+
+		if (replorigin_xact_state.origin != InvalidReplOriginId ||
+			ReplicationSlotOwnedBySession())
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("LOW PRIORITY cannot be used while using a replication origin or slot")));
+
+		InvalidateCatalogSnapshot();
+	}
 }
 
 /*

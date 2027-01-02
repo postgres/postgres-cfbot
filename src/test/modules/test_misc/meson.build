@@ -26,6 +26,8 @@ tests += {
       't/015_temp_schema_exit_deferrable.pl',
       't/016_heap_scan_stream.pl',
       't/017_toast_oid_reuse.pl',
+      't/018_lock_group_deadlock.pl',
+      't/019_lock_low_priority_autovacuum.pl',
     ],
     # The injection points are cluster-wide, so disable installcheck
     'runningcheck': false,
