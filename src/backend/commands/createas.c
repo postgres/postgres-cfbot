@@ -620,6 +620,14 @@ intorel_shutdown(DestReceiver *self)
 	{
 		FreeBulkInsertState(myState->bistate);
 		table_finish_bulk_insert(myState->rel, myState->ti_options);
+
+		/*
+		 * Normal CREATE MATERIALIZED VIEW populates the view by way of
+		 * RefreshMatViewByOid(), which records the refresh itself.  We get
+		 * here with a matview only for EXPLAIN ANALYZE, so record it now.
+		 */
+		if (into->viewQuery != NULL)
+			MatViewStatRecordRefresh(myState->reladdr.objectId);
 	}
 
 	/* close rel, but keep lock until commit */

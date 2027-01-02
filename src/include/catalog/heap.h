@@ -148,6 +148,7 @@ extern void RemoveAttributeById(Oid relid, AttrNumber attnum);
 
 extern void CopyStatistics(Oid fromrelid, Oid torelid);
 extern void RemoveStatistics(Oid relid, AttrNumber attnum);
+extern void RemoveMatViewStat(Oid relid);
 
 extern const FormData_pg_attribute *SystemAttributeDefinition(AttrNumber attno);
 
