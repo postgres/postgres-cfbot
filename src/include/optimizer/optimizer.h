@@ -146,6 +146,8 @@ extern bool contain_volatile_functions_not_nextval(Node *clause);
 
 extern Node *eval_const_expressions(PlannerInfo *root, Node *node);
 
+extern List *simplify_index_predicate(PlannerInfo *root, List *predicate);
+
 extern void convert_saop_to_hashed_saop(Node *node);
 
 extern Node *estimate_expression_value(PlannerInfo *root, Node *node);

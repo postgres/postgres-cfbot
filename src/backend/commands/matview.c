@@ -31,6 +31,7 @@
 #include "executor/executor.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
+#include "optimizer/optimizer.h"
 #include "pgstat.h"
 #include "rewrite/rewriteHandler.h"
 #include "storage/lmgr.h"
@@ -908,13 +909,14 @@ is_usable_unique_index(Relation indexRel)
 
 	/*
 	 * Must be unique, valid, immediate, non-partial, and be defined over
-	 * plain user columns (not expressions).
+	 * plain user columns (not expressions).  A predicate that simplifies to
+	 * true does not make it partial.
 	 */
 	if (indexStruct->indisunique &&
 		indexStruct->indimmediate &&
 		indexStruct->indisvalid &&
-		RelationGetIndexPredicate(indexRel) == NIL &&
-		indexStruct->indnatts > 0)
+		indexStruct->indnatts > 0 &&
+		simplify_index_predicate(NULL, RelationGetIndexPredicate(indexRel)) == NIL)
 	{
 		/*
 		 * The point of groveling through the index columns individually is to

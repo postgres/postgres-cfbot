@@ -2655,6 +2655,14 @@ ALTER TABLE partitioned DROP COLUMN a;
 ALTER TABLE partitioned ALTER COLUMN a TYPE char(5);
 ALTER TABLE partitioned DROP COLUMN b;
 ALTER TABLE partitioned ALTER COLUMN b TYPE char(5);
+-- same, for a column that const-simplification would remove from the key
+CREATE TABLE partitioned_case (
+	a int,
+	b int
+) PARTITION BY RANGE ((CASE WHEN true THEN a ELSE b END));
+ALTER TABLE partitioned_case DROP COLUMN b;
+ALTER TABLE partitioned_case ALTER COLUMN b TYPE char(5);
+DROP TABLE partitioned_case;
 
 -- specifying storage parameters for partitioned tables is not supported
 ALTER TABLE partitioned SET (fillfactor=100);

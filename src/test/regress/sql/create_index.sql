@@ -1164,8 +1164,9 @@ REINDEX INDEX CONCURRENTLY concur_reindex_ddl_ind2; -- dropped
 DROP TABLE concur_reindex_ddl_tab;
 DROP FUNCTION concur_reindex_ddl_im(int);
 DROP FUNCTION concur_reindex_ddl_f();
--- Same, with the function called when the index definitions are created.
--- This involves phase 1 of REINDEX CONCURRENTLY.
+-- Same, with the function called with a constant argument.  Phase 1 of
+-- REINDEX CONCURRENTLY does not const-simplify index expressions, so the
+-- function is only called in phase 2, leaving invalid indexes behind.
 CREATE TABLE concur_reindex_ddl_tab (i int);
 INSERT INTO concur_reindex_ddl_tab VALUES (1);
 CREATE FUNCTION concur_reindex_ddl_f() RETURNS void LANGUAGE plpgsql AS
@@ -1187,6 +1188,13 @@ SELECT c.relname, i.indisvalid FROM pg_index i
 DROP TABLE concur_reindex_ddl_tab;
 DROP FUNCTION concur_reindex_ddl_im(int);
 DROP FUNCTION concur_reindex_ddl_f();
+
+-- REINDEX CONCURRENTLY keeps a predicate that simplifies to true
+CREATE TABLE concur_reindex_pred_tab (a int);
+CREATE INDEX concur_reindex_pred_ind ON concur_reindex_pred_tab (a) WHERE 1 = 1;
+REINDEX INDEX CONCURRENTLY concur_reindex_pred_ind;
+SELECT pg_get_indexdef('concur_reindex_pred_ind'::regclass);
+DROP TABLE concur_reindex_pred_tab;
 
 -- Partitions
 -- Create some partitioned tables
