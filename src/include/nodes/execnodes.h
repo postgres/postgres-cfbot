@@ -2265,6 +2265,15 @@ typedef struct HashJoinState
 	bool		hj_KeepNullTuples;
 	bool		hj_MatchedOuter;
 	bool		hj_OuterNotEmpty;
+	/* outer tuples read ahead so that their buckets can be prefetched */
+	TupleTableSlot **hj_OuterGroup;
+	uint32	   *hj_OuterGroupHash;
+	int		   *hj_OuterGroupBucket;
+	bool	   *hj_OuterGroupNull;
+	int			hj_OuterGroupLen;
+	int			hj_OuterGroupPos;
+	int			hj_OuterGroupTarget;	/* how many to read ahead next */
+	bool		hj_OuterGroupDone;
 } HashJoinState;
 
 
