@@ -514,6 +514,10 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		&&CASE_EEOP_FUNCEXPR_STRICT_2,
 		&&CASE_EEOP_FUNCEXPR_FUSAGE,
 		&&CASE_EEOP_FUNCEXPR_STRICT_FUSAGE,
+		&&CASE_EEOP_FUNCEXPR_SAFE,
+		&&CASE_EEOP_FUNCEXPR_STRICT_SAFE,
+		&&CASE_EEOP_FUNCEXPR_SAFE_FUSAGE,
+		&&CASE_EEOP_FUNCEXPR_STRICT_SAFE_FUSAGE,
 		&&CASE_EEOP_BOOL_AND_STEP_FIRST,
 		&&CASE_EEOP_BOOL_AND_STEP,
 		&&CASE_EEOP_BOOL_AND_STEP_LAST,
@@ -578,6 +582,7 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		&&CASE_EEOP_XMLEXPR,
 		&&CASE_EEOP_JSON_CONSTRUCTOR,
 		&&CASE_EEOP_IS_JSON,
+		&&CASE_EEOP_SAFETYPE_CAST,
 		&&CASE_EEOP_JSONEXPR_PATH,
 		&&CASE_EEOP_JSONEXPR_COERCION,
 		&&CASE_EEOP_JSONEXPR_COERCION_FINISH,
@@ -940,6 +945,37 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 			EEO_NEXT();
 		}
 
+		EEO_CASE(EEOP_FUNCEXPR_SAFE)
+		{
+			FunctionCallInfo fcinfo = op->d.func.fcinfo_data;
+			Datum		d;
+
+
+			if (SOFT_ERROR_OCCURRED(fcinfo->context))
+			{
+				*op->resnull = true;
+				*op->resvalue = (Datum) 0;
+				EEO_NEXT();
+			}
+
+			fcinfo->isnull = false;
+			d = op->d.func.fn_addr(fcinfo);
+			*op->resvalue = d;
+			*op->resnull = fcinfo->isnull;
+
+			/*
+			 * A function that reported an error softly returned a dummy
+			 * datum.
+			 */
+			if (SOFT_ERROR_OCCURRED(fcinfo->context))
+			{
+				*op->resnull = true;
+				*op->resvalue = (Datum) 0;
+			}
+
+			EEO_NEXT();
+		}
+
 		/* strict function call with more than two arguments */
 		EEO_CASE(EEOP_FUNCEXPR_STRICT)
 		{
@@ -1016,6 +1052,54 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 			EEO_NEXT();
 		}
 
+		EEO_CASE(EEOP_FUNCEXPR_STRICT_SAFE)
+		{
+			FunctionCallInfo fcinfo = op->d.func.fcinfo_data;
+			NullableDatum *args = fcinfo->args;
+			Datum		d;
+
+			/*
+			 * An earlier step has already failed softly, so this result will
+			 * be thrown away.  Skip the call: its arguments may be derived
+			 * from the failed value, and calling the function on them could
+			 * raise a hard error, such as division by zero in 1 /
+			 * coalesce(VALUE::int2, 0).
+			 */
+			if (SOFT_ERROR_OCCURRED(fcinfo->context))
+			{
+				*op->resnull = true;
+				*op->resvalue = (Datum) 0;
+				EEO_NEXT();
+			}
+
+			for (int argno = 0; argno < op->d.func.nargs; argno++)
+			{
+				if (args[argno].isnull)
+				{
+					*op->resnull = true;
+					*op->resvalue = (Datum) 0;
+					goto strictsafe_fail;
+				}
+			}
+			fcinfo->isnull = false;
+			d = op->d.func.fn_addr(fcinfo);
+			*op->resvalue = d;
+			*op->resnull = fcinfo->isnull;
+
+			/*
+			 * A function that reported an error softly returned a dummy
+			 * datum.
+			 */
+			if (SOFT_ERROR_OCCURRED(fcinfo->context))
+			{
+				*op->resnull = true;
+				*op->resvalue = (Datum) 0;
+			}
+
+	strictsafe_fail:
+			EEO_NEXT();
+		}
+
 		EEO_CASE(EEOP_FUNCEXPR_FUSAGE)
 		{
 			/* not common enough to inline */
@@ -1024,9 +1108,23 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 			EEO_NEXT();
 		}
 
+		EEO_CASE(EEOP_FUNCEXPR_SAFE_FUSAGE)
+		{
+			ExecEvalFuncExprFusage(state, op, econtext);
+
+			EEO_NEXT();
+		}
+
 		EEO_CASE(EEOP_FUNCEXPR_STRICT_FUSAGE)
 		{
 			/* not common enough to inline */
+			ExecEvalFuncExprStrictFusage(state, op, econtext);
+
+			EEO_NEXT();
+		}
+
+		EEO_CASE(EEOP_FUNCEXPR_STRICT_SAFE_FUSAGE)
+		{
 			ExecEvalFuncExprStrictFusage(state, op, econtext);
 
 			EEO_NEXT();
@@ -1934,6 +2032,27 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 			ExecEvalJsonIsPredicate(state, op);
 
 			EEO_NEXT();
+		}
+
+		EEO_CASE(EEOP_SAFETYPE_CAST)
+		{
+			SafeTypeCastState *stcstate = op->d.stcexpr.stcstate;
+
+			if (SOFT_ERROR_OCCURRED(&stcstate->escontext))
+			{
+				/*
+				 * The conversion failed softly, so fall through to evaluate
+				 * the DEFAULT expression.  Clear the error first, so that the
+				 * next evaluation starts afresh.
+				 */
+				stcstate->escontext.error_occurred = false;
+				*op->resnull = true;
+				*op->resvalue = (Datum) 0;
+
+				EEO_NEXT();
+			}
+			else
+				EEO_JUMP(stcstate->jump_end);
 		}
 
 		EEO_CASE(EEOP_JSONEXPR_PATH)
@@ -2994,7 +3113,7 @@ ExecEvalStepOp(ExprState *state, ExprEvalStep *op)
  */
 
 /*
- * Evaluate EEOP_FUNCEXPR_FUSAGE
+ * Evaluate EEOP_FUNCEXPR_FUSAGE, EEOP_FUNCEXPR_SAFE_FUSAGE
  */
 void
 ExecEvalFuncExprFusage(ExprState *state, ExprEvalStep *op,
@@ -3004,6 +3123,19 @@ ExecEvalFuncExprFusage(ExprState *state, ExprEvalStep *op,
 	PgStat_FunctionCallUsage fcusage;
 	Datum		d;
 
+	/*
+	 * An earlier step has already failed softly, so this result will be
+	 * thrown away.  Skip the call: its arguments may be derived from the
+	 * failed value, and calling the function on them could raise a hard
+	 * error, such as division by zero in 1 / coalesce(VALUE::int2, 0).
+	 */
+	if (SOFT_ERROR_OCCURRED(fcinfo->context))
+	{
+		*op->resnull = true;
+		*op->resvalue = (Datum) 0;
+		return;
+	}
+
 	pgstat_init_function_usage(fcinfo, &fcusage);
 
 	fcinfo->isnull = false;
@@ -3011,11 +3143,21 @@ ExecEvalFuncExprFusage(ExprState *state, ExprEvalStep *op,
 	*op->resvalue = d;
 	*op->resnull = fcinfo->isnull;
 
+	/*
+	 * A function that reported an error softly returned a dummy datum. Hand a
+	 * NULL to whatever consumes the result instead.
+	 */
+	if (SOFT_ERROR_OCCURRED(fcinfo->context))
+	{
+		*op->resnull = true;
+		*op->resvalue = (Datum) 0;
+	}
+
 	pgstat_end_function_usage(&fcusage, true);
 }
 
 /*
- * Evaluate EEOP_FUNCEXPR_STRICT_FUSAGE
+ * Evaluate EEOP_FUNCEXPR_STRICT_FUSAGE, EEOP_FUNCEXPR_STRICT_SAFE_FUSAGE
  */
 void
 ExecEvalFuncExprStrictFusage(ExprState *state, ExprEvalStep *op,
@@ -3027,6 +3169,19 @@ ExecEvalFuncExprStrictFusage(ExprState *state, ExprEvalStep *op,
 	NullableDatum *args = fcinfo->args;
 	int			nargs = op->d.func.nargs;
 	Datum		d;
+
+	/*
+	 * An earlier step has already failed softly, so this result will be
+	 * thrown away.  Skip the call: its arguments may be derived from the
+	 * failed value, and calling the function on them could raise a hard
+	 * error, such as division by zero in 1 / coalesce(VALUE::int2, 0).
+	 */
+	if (SOFT_ERROR_OCCURRED(fcinfo->context))
+	{
+		*op->resnull = true;
+		*op->resvalue = (Datum) 0;
+		return;
+	}
 
 	/* strict function, so check for NULL args */
 	for (int argno = 0; argno < nargs; argno++)
@@ -3044,6 +3199,16 @@ ExecEvalFuncExprStrictFusage(ExprState *state, ExprEvalStep *op,
 	d = op->d.func.fn_addr(fcinfo);
 	*op->resvalue = d;
 	*op->resnull = fcinfo->isnull;
+
+	/*
+	 * A function that reported an error softly returned a dummy datum. Hand a
+	 * NULL to whatever consumes the result instead.
+	 */
+	if (SOFT_ERROR_OCCURRED(fcinfo->context))
+	{
+		*op->resnull = true;
+		*op->resvalue = (Datum) 0;
+	}
 
 	pgstat_end_function_usage(&fcusage, true);
 }
@@ -3427,6 +3592,13 @@ ExecEvalArrayExpr(ExprState *state, ExprEvalStep *op)
 	/* Set non-null as default */
 	*op->resnull = false;
 
+	if (SOFT_ERROR_OCCURRED(op->d.arrayexpr.escontext))
+	{
+		*op->resnull = true;
+		*op->resvalue = (Datum) 0;
+		return;
+	}
+
 	if (!op->d.arrayexpr.multidims)
 	{
 		/* Elements are presumably of scalar type */
@@ -3661,6 +3833,17 @@ ExecEvalArrayCoerce(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
 							  econtext,
 							  op->d.arraycoerce.resultelemtype,
 							  op->d.arraycoerce.amstate);
+
+	if (SOFT_ERROR_OCCURRED(op->d.arraycoerce.elemexprstate->escontext))
+	{
+		*op->resvalue = (Datum) 0;
+		*op->resnull = true;
+
+		/*
+		 * A soft error occurred.  The owner of the ErrorSaveContext should
+		 * reset escontext->error_occurred before the next evaluation.
+		 */
+	}
 }
 
 /*

@@ -612,6 +612,9 @@ extern Datum DirectFunctionCall9Coll(PGFunction func, Oid collation,
 									 Datum arg6, Datum arg7, Datum arg8,
 									 Datum arg9);
 
+extern bool DirectFunctionCall1CollSafe(PGFunction func, Oid collation,
+										Datum arg1, Node *escontext,
+										Datum *result);
 /*
  * These functions work like the DirectFunctionCall functions except that
  * they use the flinfo parameter to initialise the fcinfo for the call.
@@ -763,6 +766,13 @@ extern Datum OidFunctionCall9Coll(Oid functionId, Oid collation,
 #define OidFunctionCall9(functionId, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) \
 	OidFunctionCall9Coll(functionId, InvalidOid, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)
 
+
+/*
+ * These macros allow the collation argument to be omitted (with a default of
+ * InvalidOid, ie, no collation).
+ */
+#define DirectFunctionCall1Safe(func, arg1, escontext, retValue) \
+	DirectFunctionCall1CollSafe(func, InvalidOid, arg1, escontext, retValue)
 
 /* Special cases for convenient invocation of datatype I/O functions. */
 extern Datum InputFunctionCall(FmgrInfo *flinfo, const char *str,

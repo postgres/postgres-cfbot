@@ -1047,6 +1047,16 @@ WHERE c.castmethod = 'b' AND
  pg_ndistinct      | bytea             |        0 | i
 (10 rows)
 
+-- List built-in casts whose function is not error safe
+SELECT c.castsource::regtype, c.casttarget::regtype, p.proname, p.prosrc
+FROM pg_cast c JOIN pg_proc p ON p.oid = c.castfunc
+WHERE c.oid < 16384 AND NOT p.proerrorsafe
+ORDER BY 1, 2;
+ castsource | casttarget | proname |    prosrc    
+------------+------------+---------+--------------
+ money      | numeric    | numeric | cash_numeric
+(1 row)
+
 -- **************** pg_conversion ****************
 -- Look for illegal values in pg_conversion fields.
 SELECT c.oid, c.conname

@@ -1899,13 +1899,32 @@ Datum
 text_regclass(PG_FUNCTION_ARGS)
 {
 	text	   *relname = PG_GETARG_TEXT_PP(0);
+	Node	   *escontext = fcinfo->context;
 	Oid			result;
 	RangeVar   *rv;
+	List	   *names;
 
-	rv = makeRangeVarFromNameList(textToQualifiedNameList(relname));
+	names = textToQualifiedNameListSafe(relname, escontext);
+	if (names == NIL)
+		PG_RETURN_NULL();
 
-	/* We might not even have permissions on this relation; don't lock it. */
-	result = RangeVarGetRelid(rv, NoLock, false);
+	rv = makeRangeVarFromNameListSafe(names, escontext);
+	if (rv == NULL)
+		PG_RETURN_NULL();
+
+	/*
+	 * We might not even have permissions on this relation; don't lock it.
+	 *
+	 * When errors are to be reported softly, look the relation up with
+	 * missing_ok, as regclassin() does, and report a missing schema or
+	 * relation ourselves.
+	 */
+	result = RangeVarGetRelid(rv, NoLock, escontext != NULL);
+	if (!OidIsValid(result))
+		ereturn(escontext, (Datum) 0,
+				errcode(ERRCODE_UNDEFINED_TABLE),
+				errmsg("relation \"%s\" does not exist",
+					   NameListToString(names)));
 
 	PG_RETURN_OID(result);
 }

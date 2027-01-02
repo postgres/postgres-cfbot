@@ -441,6 +441,68 @@ assign_collations_walker(Node *node, assign_collations_context *context)
 					exprSetCollation(node, collation);
 			}
 			break;
+		case T_SafeTypeCastExpr:
+			{
+				/*
+				 * The result has the collation of the target type, unless the
+				 * source or the DEFAULT expression carries an explicit
+				 * COLLATE, which then wins, as it would in a plain CAST or in
+				 * a CASE branch:
+				 *
+				 * CAST(x COLLATE "C" AS text DEFAULT ...)        gives "C"
+				 * CAST(x AS text DEFAULT 'b' COLLATE "C" ...)    gives "C"
+				 *
+				 * An implicit collation of the source does not matter; that
+				 * of the DEFAULT must be the target type's.
+				 */
+				SafeTypeCastExpr *stc = (SafeTypeCastExpr *) node;
+				assign_collations_context argcontext = loccontext;
+				assign_collations_context defcontext = loccontext;
+				Oid			typcollation = get_typcollation(stc->resulttype);
+
+				(void) assign_collations_walker((Node *) stc->arg, &argcontext);
+				assign_expr_collations(context->pstate, (Node *) stc->castexpr);
+				(void) assign_collations_walker((Node *) stc->defexpr, &defcontext);
+
+				collation = typcollation;
+				strength = OidIsValid(collation) ? COLLATE_IMPLICIT : COLLATE_NONE;
+				location = exprLocation(node);
+
+				if (OidIsValid(typcollation))
+				{
+					if (argcontext.strength == COLLATE_EXPLICIT)
+					{
+						collation = argcontext.collation;
+						strength = COLLATE_EXPLICIT;
+						location = argcontext.location;
+					}
+
+					if (defcontext.strength == COLLATE_EXPLICIT)
+					{
+						if (strength == COLLATE_EXPLICIT &&
+							defcontext.collation != collation)
+							ereport(ERROR,
+									errcode(ERRCODE_COLLATION_MISMATCH),
+									errmsg("collation mismatch between explicit collations \"%s\" and \"%s\"",
+										   get_collation_name(collation),
+										   get_collation_name(defcontext.collation)),
+									parser_errposition(context->pstate,
+													   defcontext.location));
+						collation = defcontext.collation;
+						strength = COLLATE_EXPLICIT;
+						location = defcontext.location;
+					}
+					else if (exprCollation((Node *) stc->defexpr) != typcollation)
+						ereport(ERROR,
+								errcode(ERRCODE_COLLATION_MISMATCH),
+								errmsg("collation of CAST DEFAULT expression conflicts with target type collation"),
+								parser_errposition(context->pstate,
+												   exprLocation((Node *) stc->defexpr)));
+				}
+
+				exprSetCollation(node, collation);
+			}
+			break;
 		case T_TargetEntry:
 			(void) expression_tree_walker(node,
 										  assign_collations_walker,
